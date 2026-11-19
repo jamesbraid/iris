@@ -628,6 +628,36 @@ fn a_gl_copy_between_the_drawables_moves_the_rectangle() {
     assert_eq!(got, [0x1100_00ff, 0x2200_00ff, 0x1100_00ff, 0x2200_00ff, 0x3300_00ff, 0x4400_00ff]);
 }
 
+/// A copy rectangle the operands give 16 bits each way is cut to what the destination holds before the copy
+/// stages it: 65535 by 65535 asked for 17 GB and aborted the process.
+#[test]
+fn a_copy_of_the_largest_rectangle_is_cut_to_the_destination() {
+    // The view may show 65520 by 4096; a board of 128 MB holds 64M pixels of 2 bytes.
+    let [x, y] = crate::copy::cut((60, 70), (0xffff, 0xffff), (65520, 4096), 1 << 26, (false, false));
+    assert_eq!([x, y], [(0, 0, 65460), (0, 0, (1 << 26) / 65460)]);
+    let (mut s, _) = window();
+    pixel_write(&mut s, 30, 40, 0x1100_00ff);
+    s.draw_mask = 4;
+    copy_block(&mut s, [0x3000_0019, 40 << 16 | 30, 0x0050_2050, 0xffff_ffff, 0x9263_3042, 0x3000_0010, 70 << 16 | 60, 0x3863_204b]);
+    assert_eq!(pixel(&s, 1, 60, 70), 0x1100_00ff, "the copy still ran");
+}
+
+/// A surface in memory can be wider than any drawable (its pitch goes to 4095 tiles), and a copy between two
+/// such moves every column.
+#[test]
+fn a_copy_wider_than_a_drawable_moves_every_column() {
+    let codec = Codec::Texel { bytes: 4, field: 5 };
+    let (mut s, _) = window();
+    let (pitch, src, dst) = (320u32, 0x40000u32, 0x60000u32);
+    let columns = [0i32, 4095, 4096, 4999];
+    for x in columns {
+        scratch(&s, src, pitch, 2, codec).store_word(x, 0, 0x1100_0000 | x as u32);
+    }
+    copy_block(&mut s, [src, 0, pitch << 16 | pitch, 1 << 16 | 5000, 0x0001_2000, dst, 0, 0x0001_2000]);
+    let got = columns.map(|x| scratch(&s, dst, pitch, 2, codec).load_word(x, 0));
+    assert_eq!(got, columns.map(|x| Some(0x1100_0000 | x as u32)));
+}
+
 /// TyrQuake's water and lava: it draws the warped liquid into its
 /// 10:10:10:2 window and copies it into the liquid's 8:8:8:8 texture
 /// (glCopyTexSubImage). The copy's source format byte 0x02 names the
