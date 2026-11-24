@@ -3336,3 +3336,41 @@ fn irix_405_tokens_map_down_by_one() {
         assert_eq!(remap_405(t), t);
     }
 }
+
+/// An outline box (sbox) whose far corner is off any screen: only the part inside the window draws. The first box's
+/// far edge at i32::MAX overflowed `xb + 1`; the second's also made the row loop step two billion rows.
+#[test]
+fn a_box_far_off_the_screen_is_clipped_not_walked() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        gl_setup_window(g);
+        let fl = |v: f32| v.to_bits();
+        for v in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.0f32] { cmd(g, 0x037, fl(v)); }
+        cmd(g, 0x6913, 0x00ff_ffff);
+        cmd(g, 0x052, fl(10.0));
+        for v in [100.0f32, 1e30, 120.0] { data(g, fl(v)); }
+        g.wait_idle();
+        assert_eq!((gl_px(g, 30, 100), gl_px(g, 399, 120)), (0xffffff, 0xffffff), "top and bottom reach the window's edge");
+        cmd(g, 0x052, fl(10.0));
+        for v in [20.0f32, 1e30, 1e30] { data(g, fl(v)); }
+        cmd(g, 0x052, fl(-1e30));
+        for v in [-1e30f32, 50.0, 30.0] { data(g, fl(v)); }
+        g.wait_idle();
+        assert_eq!(gl_px(g, 30, 20), 0xffffff, "the near corner's edges draw");
+        assert_eq!(gl_px(g, 30, 25), 0, "outline only");
+    });
+}
+
+/// A box whose far corner is the window's last pixel draws its right and top edges there.
+#[test]
+fn a_box_ending_on_the_window_s_last_pixel_draws_its_far_edges() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x6913, 0x00ff_ffff);
+    cmd(g, 0x052, fl(10.0));
+    for v in [20.0f32, 399.0, 299.0] { data(g, fl(v)); }
+    g.wait_idle();
+    assert_eq!([(399, 100), (50, 299), (399, 299), (10, 20)].map(|(x, y)| gl_px(g, x, y)), [0xffffff; 4]);
+    assert_eq!([(398, 100), (400, 100), (50, 298), (50, 300)].map(|(x, y)| gl_px(g, x, y)), [0; 4]);
+}

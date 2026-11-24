@@ -85,3 +85,13 @@ pub fn until(mut cond: impl FnMut() -> bool) -> bool {
     }
     true
 }
+
+/// Run a test body that a bug could keep from ever returning: dropping a board waits for its threads, so one
+/// that is stuck would hang the test. This fails it instead, and leaves the stuck thread to the process's end.
+pub fn finishes(body: impl FnOnce() + Send + 'static) {
+    let run = std::thread::spawn(body);
+    assert!(until(|| run.is_finished()), "the test is stuck");
+    if let Err(panic) = run.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
