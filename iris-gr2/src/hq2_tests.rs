@@ -3645,3 +3645,39 @@ fn a_pixel_dma_read_given_up_leaves_nothing_in_the_port() {
         assert_eq!(r32(g, 0x6a068), 0, "an empty port");
     });
 }
+
+/// A pixel DMA read's size is the guest's. One of 2^62 words sends what the reader takes, right from the first word,
+/// then ends with FIN2, which the kernel waits for; and the board still reads after it.
+#[test]
+fn a_pixel_dma_read_of_any_size_streams_and_raises_fin2() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        pixels_to_read(g);
+        for (rows, wpr) in [(0x7fff_ffff, 0x7fff_ffff), (1, 2)] {
+            w32(g, 0x6a04c, 0);
+            cmd(g, super::hq2::HQ2_2D_DMA_READ_PIXELS, 50);
+            for v in [6, 8, rows, wpr, 0, 0] { cmd(g, 0, v); }
+            assert_eq!([r32(g, 0x6a068), r32(g, 0x6a068)], [0x0505_0505, 0], "{rows} rows of {wpr}");
+            assert_eq!(raised(g, 2), 2, "FIN2 after {rows} rows of {wpr}");
+        }
+    });
+}
+
+/// READ_IMAGE stops where shram ends, however many rows it names, and raises the FIN3 the X server spins on. Rows of
+/// no words never reach that end.
+#[test]
+fn a_read_image_past_shram_raises_fin3() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_BUF_SELECT, 0);
+        data(g, 0);
+        for (wpr, rows) in [(0x1000, 0x1000), (0, u32::MAX), (0x7fff_ffff, 0x7fff_ffff)] {
+            w32(g, 0x6b000, 0);
+            cmd(g, HQ2_2D_READ_IMAGE, wpr);
+            for v in [0, 0, 64, rows] { data(g, v); }
+            assert_eq!(raised(g, 1), 1, "FIN3 after {rows} rows of {wpr}");
+        }
+    });
+}

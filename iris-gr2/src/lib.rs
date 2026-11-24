@@ -972,13 +972,15 @@ impl Gr2 {
                 };
                 match dest {
                     hq2::ReadDest::Shram(base) => {
-                        req.pack(read, &mut self.g.regs().shram[base..]);
+                        let mut dst = self.g.regs().shram[base..].iter_mut();
+                        req.pack(read, |w| dst.next().map(|d| *d = w).is_some());
                         self.g.regs().hq.fin[hq2::FIN3].store(1, Ordering::Release);
                     }
                     hq2::ReadDest::Gedma => {
-                        let mut words = vec![0u32; req.rows as usize * req.words_per_row as usize];
-                        req.pack(read, &mut words);
-                        self.gedma_out(&words);
+                        // The size is the guest's, so the words are not built first: they go out as
+                        // the reader takes them, and stop when it does.
+                        self.g.gedma_begin();
+                        req.pack(read, |w| self.g.gedma_push(w));
                         // The kernel polls FIN2 once its VDMA has read them.
                         self.g.regs().hq.fin[hq2::FIN2].store(1, Ordering::Release);
                     }
