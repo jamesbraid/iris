@@ -315,20 +315,21 @@ impl ReadImage {
         match self.s2d.buf_select { 2 => 4, 1 => 2, _ => 1 }
     }
 
-    /// Pack the rectangle (as `read` returns VRAM words) into `dst`:
-    /// rows of `words_per_row` words, MSB = first pixel, the first pixel
-    /// of each row in slot `buf_offset`.
-    pub fn pack(&self, read: impl Fn(i32, i32) -> u32, dst: &mut [u32]) {
+    /// Pack the rectangle into `put` until that returns false: rows of `words_per_row` words, first
+    /// pixel in the MSB and in slot `buf_offset`. `read` returns VRAM words.
+    pub fn pack(&self, read: impl Fn(i32, i32) -> u32, mut put: impl FnMut(u32) -> bool) {
         let per_word = self.per_word();
         let bits = 32 / per_word;
         let mask = if bits == 32 { u32::MAX } else { (1 << bits) - 1 };
         let off = self.s2d.buf_offset.min(per_word - 1) as i32;
         let wpr = self.words_per_row as usize;
+        if wpr == 0 {
+            return;
+        }
         for r in 0..self.rows as usize {
             let down = if self.bottom_up { (self.rows as i32).wrapping_sub(1).wrapping_sub(r as i32) } else { r as i32 };
             let gy = self.top.wrapping_sub(down);
             for k in 0..wpr {
-                let Some(d) = dst.get_mut(r * wpr + k) else { return };
                 let mut word = 0;
                 for p in 0..per_word {
                     let i = (k as u32).wrapping_mul(per_word).wrapping_add(p) as i32 - off;
@@ -337,7 +338,9 @@ impl ReadImage {
                         word |= v << (32 - bits * (p + 1));
                     }
                 }
-                *d = word;
+                if !put(word) {
+                    return;
+                }
             }
         }
     }
