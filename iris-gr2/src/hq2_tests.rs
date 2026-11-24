@@ -3374,3 +3374,33 @@ fn a_box_ending_on_the_window_s_last_pixel_draws_its_far_edges() {
     assert_eq!([(399, 100), (50, 299), (399, 299), (10, 20)].map(|(x, y)| gl_px(g, x, y)), [0xffffff; 4]);
     assert_eq!([(398, 100), (400, 100), (50, 298), (50, 300)].map(|(x, y)| gl_px(g, x, y)), [0; 4]);
 }
+
+/// A segment spans at most 0xffff in x or y: that one draws, one pixel longer is dropped, and so is one that
+/// overflowed `2 * err`. A segment after them still draws.
+#[test]
+fn a_line_longer_than_a_coordinate_can_span_is_dropped() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, hq2::HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 2);
+        for v in [0xff, 3, 0] { data(g, v); }
+        let px = |x: i32, y: i32| g.vram()[(1023 - y) as usize * FB_W + x as usize] & 0xff;
+        let line = |s: [u32; 4]| {
+            cmd(g, HQ2_2D_LINE_SEG, 0);
+            for v in s { data(g, v); }
+            for v in [0; 4] { data(g, v); }
+            cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+            g.wait_idle();
+        };
+        line([0, 100, 0xffff, 100]);
+        assert_eq!(px(5, 100), 2, "a span of 0xffff draws");
+        line([0, 200, 0x1_0000, 200]);
+        assert_eq!(px(5, 200), 0, "one more is dropped");
+        line([0, 0, 0x7fff_ffff, 0x7fff_ffff]);
+        assert_eq!(px(5, 5), 0, "so is one past any sum");
+        line([200, 300, 210, 300]);
+        assert!((200..=209).all(|x| px(x, 300) == 2), "the next one draws");
+    });
+}
