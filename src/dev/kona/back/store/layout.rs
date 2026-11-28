@@ -31,6 +31,8 @@
 use crate::dev::kona::ident::Product;
 use std::ops::Range;
 
+pub mod wide;
+
 /// The first colour word of a level-0 layout at window offset 0. The textport,
 /// the X path, the GL path's draw target and the display's compose all use this
 /// word and the one after it (the second buffer of a double-buffered window), so
@@ -426,6 +428,35 @@ mod tests {
     fn accumulation_words_follow_the_colour_size() {
         let acc = |rgb, index| Layout::new(&cfg([0, rgb, index, 0, 0, 0, 0, 0, 25, 0]), 0, 64).unwrap().accumulation.len();
         assert_eq!([acc(8, 0), acc(12, 0), acc(0, 8)], [3, 4, 0]);
+    }
+
+    /// The 12-bit RGBA visuals of the decoded visual tables, by the depth that first offers them:
+    /// Small only single-buffered, Medium the double-buffered one with accumulation and stencil, and the
+    /// stereo variants from Medium (established).
+    #[test]
+    fn the_twelve_bit_visuals_first_fit_the_depths_the_tables_name() {
+        let fits = |c: [u32; 10], depth: Depth| Layout::new(&cfg(c), 0, depth.words() as u32).is_ok();
+        let single = [0, 12, 0, 0, 0, 0, 31, 1, 32, 0];
+        let double = [0, 12, 0, 1, 0, 0, 32, 8, 32, 0];
+        let stereo = [0, 12, 0, 1, 1, 0, 32, 8, 32, 0];
+        assert_eq!(Layout::new(&cfg(single), 0, 8).unwrap().words(), 8);
+        assert_eq!(Layout::new(&cfg(double), 0, 16).unwrap().words(), 10);
+        assert_eq!(Layout::new(&cfg(stereo), 0, 16).unwrap().words(), 13);
+        for (c, first) in [(single, Depth::Small), (double, Depth::Medium), (stereo, Depth::Medium)] {
+            assert_eq!(Depth::ALL.map(|d| fits(c, d)), Depth::ALL.map(|d| d >= first), "{c:?}");
+        }
+        assert_eq!(Layout::new(&cfg(double), 0, 8), Err(Refusal::OverBudget));
+    }
+
+    /// An eight-sample 12-bit window with 24-bit depth, stencil and accumulation takes 28 words: Large
+    /// and Extra-Large hold it, Medium does not.
+    #[test]
+    fn large_and_extra_large_hold_what_medium_cannot() {
+        let c = cfg([0, 12, 0, 1, 0, 8, 24, 8, 32, 0]);
+        let l = Layout::new(&c, 0, Depth::Large.words() as u32).unwrap();
+        assert_eq!((l.colour.len(), l.depth.len(), l.stencil.len(), l.multisample.len(), l.accumulation.len(), l.words()), (3, 6, 2, 12, 4, 28));
+        assert!(Layout::new(&c, 0, Depth::ExtraLarge.words() as u32).is_ok());
+        assert_eq!(Layout::new(&c, 0, Depth::Medium.words() as u32), Err(Refusal::OverBudget));
     }
 
     /// The window offset moves every plane's base together; above level 0 the
