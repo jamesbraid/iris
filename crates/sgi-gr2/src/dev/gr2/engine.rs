@@ -41,6 +41,8 @@ const FIFO_END: u32 = 0x60000;
 /// How long `scanout` and `observe` wait for queued work, in host time, before they go on without it: a
 /// stalled port cannot be drained from inside the call.
 const OBSERVE_WAIT: Duration = Duration::from_millis(100);
+/// How long a wait polls before it sleeps: a sleep is 50 us at best and often the whole wait.
+const WAIT_SPIN: Duration = Duration::from_micros(30);
 /// How long the board must show no progress, in host time, before a stall that only the shell's time can
 /// end is reported as one. A long command is not a stall: reporting it early would jump the shell's clock
 /// past the guest's own poll.
@@ -211,15 +213,19 @@ impl<M: HostMem> Gr2Engine<M> {
 
     /// Wait up to `limit` of host time for the board's queues to drain; whether they did.
     fn wait_for_idle(&self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
+        let start = Instant::now();
         loop {
             if self.gr.idle() {
                 return true;
             }
-            if self.parked || self.faulted() || Instant::now() >= end || self.stalled_until().is_some() {
+            if self.parked || self.faulted() || start.elapsed() >= limit || self.stalled_until().is_some() {
                 return false;
             }
-            std::thread::sleep(Duration::from_micros(50));
+            if start.elapsed() < WAIT_SPIN {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
     }
 
