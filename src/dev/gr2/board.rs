@@ -76,6 +76,12 @@ pub const CMD_FIFO_DEPTH: u32 = 63;
 /// Approximation, for scale only: a word leaves the FIFO every 4 clocks of a 33 MHz HQ2.
 pub const CMD_FIFO_DRAIN_NS: u64 = 121;
 
+/// An HQ2 with nothing to do polls this long, then dozes in timed sleeps that producers do not
+/// signal (so a store never pays a wake), then parks until a producer signals it.
+const HQ_SPIN: std::time::Duration = std::time::Duration::from_micros(2);
+const HQ_DOZE: std::time::Duration = std::time::Duration::from_micros(50);
+const HQ_DOZES: u32 = 4;
+
 pub const HQ_QUEUE_CAP: usize = 65536;
 pub const RE3_QUEUE_CAP: usize = 65536;
 /// Words the HQ2_GEDMA read port holds ahead of its reader (power of two).
@@ -218,6 +224,7 @@ pub struct Gr2 {
     /// so a push reads a line nobody writes instead of taking the thread's
     /// slot lock and unparking it every time. Each on its own cache line.
     pub(super) hq_asleep: crossbeam_utils::CachePadded<AtomicBool>,
+    pub(super) hq_wait: crossbeam_utils::CachePadded<HqWait>,
     /// Bumped by every CPU write to the RE3 registers: HQ2's register
     /// shadow (`hq_loop`'s Sink) no longer knows what RE3 holds then.
     pub(super) re3_cpu_writes: crossbeam_utils::CachePadded<AtomicU32>,
@@ -323,6 +330,15 @@ impl PublishedRe3Telemetry {
 // thread only. `cycles` is set once during single-threaded setup.
 unsafe impl Sync for Gr2 {}
 unsafe impl Send for Gr2 {}
+
+/// The HQ2 thread's idle waits: `dozing` is set while it sleeps on a timer only a waiter's `kick_hq` cuts
+/// short. The counts are for tests: dozes begun, parks begun, and kick calls that found it dozing.
+pub(super) struct HqWait {
+    dozing: AtomicBool,
+    dozes: AtomicU64,
+    parks: AtomicU64,
+    kicks: AtomicU64,
+}
 
 /// Whether the n-th undecoded access is reported: the 1st, 2nd, 4th, 8th and so on, so a polling guest
 /// leaves a few lines, not a flood.
@@ -527,6 +543,7 @@ impl Gr2 {
     pub fn wait_idle(&self) {
         let backoff = crossbeam_utils::Backoff::new();
         while !self.idle() {
+            self.kick_hq();
             backoff.snooze();
         }
     }
@@ -622,6 +639,55 @@ impl Gr2 {
 
     pub(super) fn wake_hq(&self) {
         Self::wake(&self.hq_asleep, &self.hq_thread);
+    }
+
+    /// Sleep `nap` on a timer unless `has_work` finds a push made before `dozing` was raised. Same
+    /// flag-fence-recheck as `sleep`; only `kick` ends it early.
+    pub(super) fn doze(dozing: &AtomicBool, nap: std::time::Duration, mut has_work: impl FnMut() -> bool) {
+        dozing.store(true, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !has_work() {
+            // Windows' park_timeout rounds up to whole milliseconds: poll there instead.
+            #[cfg(not(windows))]
+            thread::park_timeout(nap);
+            #[cfg(windows)]
+            {
+                let end = std::time::Instant::now() + nap;
+                while std::time::Instant::now() < end && !has_work() {
+                    thread::yield_now();
+                }
+            }
+        }
+        dozing.store(false, Ordering::Relaxed);
+    }
+
+    /// Unpark a consumer that is dozing; whether it was.
+    pub(super) fn kick(dozing: &AtomicBool, slot: &Mutex<Option<thread::Thread>>) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let dozing = dozing.load(Ordering::Relaxed);
+        if dozing {
+            Self::unpark(slot);
+        }
+        dozing
+    }
+
+    fn hq_doze(&self) {
+        self.hq_wait.dozes.fetch_add(1, Ordering::Relaxed);
+        Self::doze(&self.hq_wait.dozing, HQ_DOZE, || self.hq_fifo.peek().is_some());
+    }
+
+    /// Cut a dozing HQ2's sleep short: for a caller that is about to wait for what it has queued. A
+    /// parked one needs nothing, its pushes already signalled it.
+    pub(super) fn kick_hq(&self) {
+        if Self::kick(&self.hq_wait.dozing, &self.hq_thread) {
+            self.hq_wait.kicks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// How often the HQ2 thread began a doze and a park, and how many kick calls found it dozing.
+    pub fn hq_wait_counts(&self) -> (u64, u64, u64) {
+        let w = &*self.hq_wait;
+        (w.dozes.load(Ordering::Relaxed), w.parks.load(Ordering::Relaxed), w.kicks.load(Ordering::Relaxed))
     }
 
     pub(super) fn wake_re3(&self) {
@@ -803,6 +869,9 @@ impl Gr2 {
         if n != 0 {
             self.wake_hq();
         }
+        if n < words.len() {
+            self.kick_hq();
+        }
         n
     }
 
@@ -828,6 +897,9 @@ impl Gr2 {
 
     pub(super) fn reg_read(&self, off: u32) -> BusRead32 {
         let res = self.reg_read_inner(off);
+        if res.status == BUS_BUSY {
+            self.kick_hq();
+        }
         if res.status == BUS_OK && !(FIFO..FIFO_END).contains(&off) && self.tracing(debug::TRACE_CPU) {
             self.trace_cpu(false, off, res.data);
         }
@@ -858,14 +930,22 @@ impl Gr2 {
                     }
                 }
             }
-            0x6b000 => if self.fin3_pending.load(Ordering::Acquire) != 0 { 0 } else { r.hq.fin[hq2::FIN3].load(Ordering::Acquire) },
+            0x6b000 => if self.fin3_pending.load(Ordering::Acquire) != 0 {
+                self.kick_hq();
+                0
+            } else {
+                r.hq.fin[hq2::FIN3].load(Ordering::Acquire)
+            },
             HQREGS..HQREGS_END => {
                 // Sample "HQ2 has work" before reading the register: the HQ2
                 // raises FIN2 before it consumes the entry and drops
                 // hq_busy, so if it was idle before the read, the read sees
                 // every FIN2 it raised (sampling after would race).
-                let hq_working = off - HQREGS == hq2::HQ_VERSION
-                    && (!self.hq_fifo.is_empty() || self.hq_busy.load(Ordering::Acquire));
+                let hq_working = !self.hq_fifo.is_empty() || self.hq_busy.load(Ordering::Acquire);
+                // Any of these registers (version, FIN1-3, GEPC, INTR) is what a guest polls for the HQ2's output.
+                if hq_working {
+                    self.kick_hq();
+                }
                 let mut v = r.hq.read(off - HQREGS);
                 if off - HQREGS == hq2::HQ_VERSION {
                     // Status bits 12:6: words in the command FIFO.
@@ -910,6 +990,9 @@ impl Gr2 {
 
     pub(super) fn reg_write(&self, off: u32, val: u32) -> u32 {
         let st = self.reg_write_inner(off, val);
+        if st == BUS_BUSY {
+            self.kick_hq();
+        }
         if st == BUS_OK && !(FIFO..FIFO_END).contains(&off) && self.tracing(debug::TRACE_CPU) {
             self.trace_cpu(true, off, val);
         }
@@ -1255,7 +1338,7 @@ impl Gr2 {
         }
         *self.hq_thread.lock() = Some(thread::current());
         let mut sink = Sink { g: self, stage: [(0, 0); STAGE], n: 0, shadow: [0; 64], known: 0, cpu_writes: 0 };
-        let backoff = crossbeam_utils::Backoff::new();
+        let (mut idle_since, mut dozed) = (None, 0);
         while self.running.load(Ordering::Relaxed) {
             if let Some((index, val)) = self.hq_fifo.peek() {
                 if index == u32::MAX {
@@ -1278,17 +1361,26 @@ impl Gr2 {
                         |n| Some(n.saturating_sub(1)));
                 }
                 self.hq_fifo.consume();
-                backoff.reset();
+                (idle_since, dozed) = (None, 0);
             } else {
                 // Out of work: what is staged goes to RE3 before HQ2 reports
                 // idle.
                 sink.flush();
                 self.hq_fifo.flush_head();
                 self.hq_busy.store(false, Ordering::Release);
-                if backoff.is_completed() {
-                    Self::sleep(&self.hq_asleep, || self.hq_fifo.peek().is_some());
+                if idle_since.get_or_insert_with(std::time::Instant::now).elapsed() < HQ_SPIN {
+                    std::hint::spin_loop();
+                } else if dozed < HQ_DOZES {
+                    dozed += 1;
+                    self.hq_doze();
                 } else {
-                    backoff.snooze();
+                    Self::sleep(&self.hq_asleep, || {
+                        let work = self.hq_fifo.peek().is_some();
+                        if !work {
+                            self.hq_wait.parks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        work
+                    });
                 }
             }
         }
@@ -1439,6 +1531,7 @@ impl Gr2 {
                 if fins != 0 {
                     self.fin3_pending.fetch_sub(fins, Ordering::AcqRel);
                 }
+                self.kick_hq();
                 return BUS_BUSY;
             }
             self.cmd_fifo_push(2);
@@ -1468,4 +1561,96 @@ pub(super) const FIN2_STALL_LIMIT: std::time::Duration = std::time::Duration::fr
 /// FIFO tokens that raise FIN3 when executed (GL Finish, 2D sync).
 pub(super) fn is_fin3_token(idx: u32) -> bool {
     idx == hq2::CMD_READBACK_KICK || idx == hq2::HQ_GL_FIN3
+}
+
+#[cfg(test)]
+mod park_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The producer's push and wake land after the consumer's last look at the queue: the flag was
+    /// already up, so the park returns at once and not at the 50 ms backstop.
+    #[test]
+    fn a_wake_after_the_last_look_is_not_lost() {
+        let asleep = AtomicBool::new(false);
+        let slot = Mutex::new(Some(thread::current()));
+        let t0 = Instant::now();
+        Gr2::sleep(&asleep, || {
+            Gr2::wake(&asleep, &slot);
+            false
+        });
+        assert!(t0.elapsed() < Duration::from_millis(25), "parked through the wake: {:?}", t0.elapsed());
+    }
+
+    #[cfg(not(windows))]
+    const NAP: Duration = Duration::from_millis(50);
+
+    /// The kick arrives after the doze's last look and the unpark waits as a token: the sleep ends at
+    /// once, not at its timer.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_kick_after_the_last_look_ends_the_doze() {
+        let dozing = AtomicBool::new(false);
+        let slot = Mutex::new(Some(thread::current()));
+        let t0 = Instant::now();
+        Gr2::doze(&dozing, NAP, || {
+            assert!(Gr2::kick(&dozing, &slot));
+            false
+        });
+        assert!(t0.elapsed() < NAP / 2, "dozed through the kick: {:?}", t0.elapsed());
+    }
+
+    /// A push made before the flag went up is seen by the look: no sleep at all.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_doze_looks_again_before_it_sleeps() {
+        let dozing = AtomicBool::new(false);
+        let t0 = Instant::now();
+        Gr2::doze(&dozing, NAP, || true);
+        assert!(t0.elapsed() < NAP / 2, "slept with work queued: {:?}", t0.elapsed());
+    }
+
+    /// Once awake the flag is down: a later kick finds nothing to wake and leaves no token behind.
+    #[test]
+    fn a_doze_ends_with_its_flag_down() {
+        let dozing = AtomicBool::new(false);
+        let slot = Mutex::new(Some(thread::current()));
+        Gr2::doze(&dozing, Duration::from_millis(1), || false);
+        assert!(!dozing.load(Ordering::Relaxed));
+        assert!(!Gr2::kick(&dozing, &slot));
+    }
+
+    /// A push that finds the consumer awake costs a flag read, not the thread slot's lock.
+    #[test]
+    fn a_wake_of_an_awake_consumer_takes_no_lock() {
+        let asleep = AtomicBool::new(false);
+        let slot = Mutex::new(None);
+        let held = slot.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(|| {
+                Gr2::wake(&asleep, &slot);
+                tx.send(()).unwrap();
+            });
+            let done = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(held);
+            assert!(done, "the wake waited for the slot's lock");
+        });
+    }
+
+    /// A caller refused by a full queue kicks too. A running HQ2 drains before it dozes, so the flag is raised by
+    /// hand on a board that is not started.
+    #[test]
+    fn a_push_refused_by_a_full_queue_kicks_a_dozing_hq2() {
+        let g = Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
+        while g.hq_fifo.try_push(hq2::PUC_COLOR, 0) {}
+        g.hq_wait.dozing.store(true, Ordering::Relaxed);
+        let kicks = || g.hq_wait_counts().2;
+        assert_eq!(g.reg_write(FIFO + 4 * hq2::PUC_COLOR, 0), BUS_BUSY);
+        assert_eq!(kicks(), 1, "a refused store");
+        assert_eq!(g.push_gedma(&[1, 2]), 0);
+        assert_eq!(kicks(), 2, "a short push_gedma");
+        assert_eq!(g.write64_inner(GR2_BASE + FIFO as u64, 0), BUS_BUSY);
+        assert_eq!(kicks(), 3, "a refused pair");
+    }
 }
