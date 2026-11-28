@@ -49,9 +49,9 @@
 //! error flag, rebuild again and run the built-in fallback combination. The stored words are
 //! video commands framed as on the command page: the command, its data words and their checksum;
 //! the image is accepted only whole, every command known with the table's data-word count and
-//! every checksum matching. The run records the size the frame-buffer set-up gave (`frame`), but the
-//! board keeps the managed size it was configured with and reports that one to the X server; a
-//! combination that names another is logged and the other size is ignored.
+//! every checksum matching. The run records the size and depth the frame-buffer set-up gave (`frame`,
+//! `depth`), but a power-up run leaves the managed size the board was configured with; a request that
+//! arrives later (`take_frame`) sets the managed size, within the configured area, and the depth.
 //!
 //! Approximated: the default-state rebuild is the model's reset channel state with every channel
 //! disabled and blanked and its format name cleared; a command the table gives no length for
@@ -65,6 +65,7 @@
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
+use crate::dev::kona::back::store::layout::{allocation, depth_within, Depth, IR3_WORDS_PER_RM};
 use crate::dev::kona::defs::*;
 use crate::dev::kona::stream::Stream;
 use crate::devlog::LogModule;
@@ -84,12 +85,6 @@ pub const FB: (u32, u32) = (1280, 1024);
 
 /// The largest width or height a command may name.
 const MAX_DIM: u32 = 16384;
-
-/// The raster managers' pixel memory, and the width the budget rounds up to: a combination is within budget
-/// when managers x 20,971,520 / (height x width to a multiple of 160) is at least 8 for Small
-/// pixels and 16 for Medium.
-const RM_PIXEL_BYTES: u64 = 20_971_520;
-const TILE_WIDTH: u64 = 160;
 
 /// One channel's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,9 +181,15 @@ pub struct Channels {
     pub blanked: bool,
     /// The managed area frame-buffer set-up last named.
     pub frame: (u32, u32),
+    /// The depth that set-up chose (inferred: the host names the deepest its budget holds, or a depth within it).
+    pub depth: Option<Depth>,
+    /// What the last accepted set-up named, until the back end takes it with `take_frame`.
+    pending: Option<((u32, u32), Depth)>,
     /// A setter raised the error flag, which stops a stored combination.
     pub error: bool,
     rm_count: u32,
+    /// Budget words each raster manager adds, which the product decides.
+    words_per_rm: u64,
     /// The channels the display board has, at most `CHANNELS`: those past it do not exist.
     count: usize,
     /// The option mask the board reports (request 18), and whether the option board's channel exists: the
@@ -212,12 +213,18 @@ impl Channels {
         c.loaded = true;
         c.format = FB;
         c.input = [0, FB.1 - 1, FB.0, FB.1];
-        Channels { channel, blanked: false, frame: FB, error: false, rm_count, count: CHANNELS, option_mask: 0, option_channel: false }
+        Channels { channel, blanked: false, frame: FB, depth: None, pending: None, error: false, rm_count, words_per_rm: IR3_WORDS_PER_RM, count: CHANNELS, option_mask: 0, option_channel: false }
     }
 
     /// The same display generator with a board of `count` channels, 1 to `CHANNELS`.
     pub fn with_count(mut self, count: usize) -> Channels {
         self.count = count.clamp(1, CHANNELS);
+        self
+    }
+
+    /// The budget words each raster manager adds (`layout::words_per_rm`).
+    pub fn with_pixel_words(mut self, words_per_rm: u64) -> Self {
+        self.words_per_rm = words_per_rm;
         self
     }
 
@@ -277,44 +284,45 @@ impl Channels {
     }
 
     pub fn reset(&mut self) {
-        *self = Channels::new(self.rm_count).with_count(self.count).with_option_mask(self.option_mask);
+        *self = Channels::new(self.rm_count).with_pixel_words(self.words_per_rm).with_count(self.count).with_option_mask(self.option_mask);
     }
 
     /// The state, as the stream module reads and writes it.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
-        let Self { channel: _, blanked: _, frame: _, error: _, rm_count: _, count: _, option_mask: _, option_channel: _ } = self;
+        let Self { channel: _, blanked: _, frame: _, depth: _, pending: _, error: _, rm_count: _, words_per_rm: _, count: _, option_mask: _, option_channel: _ } = self;
         self.channel.iter_mut().for_each(|c| c.visit(s));
         s.bool(&mut self.blanked);
         s.u32(&mut self.frame.0);
         s.u32(&mut self.frame.1);
+        let mut code = self.depth.map_or(u32::MAX, Depth::code);
+        s.u32(&mut code);
+        self.depth = Depth::from_code(code);
         s.bool(&mut self.error);
     }
 
-    /// Raster-manager pixel budget at a managed size: how many bytes a pixel may take.
-    fn budget(&self, width: u32, height: u32) -> u64 {
-        let area = (width as u64).div_ceil(TILE_WIDTH) * TILE_WIDTH * height as u64;
-        if area == 0 {
-            0
-        } else {
-            self.rm_count.max(1) as u64 * RM_PIXEL_BYTES / area
+    /// The frame-buffer set-up [width, height, pixel depth], as the firmware runs it. An area the
+    /// loader cannot allocate, or one that holds no Small pixels, raises the error flag, and so does a
+    /// depth (0 to 3) deeper than the budget holds; any other depth takes the deepest that fits. It
+    /// never replies.
+    fn setup_frame_buffer(&mut self, width: u32, height: u32, depth: u32) {
+        let held = allocation(width, height).and_then(|_| depth_within(self.words_per_rm, self.rm_count.max(1), width, height));
+        let Some(deepest) = held else {
+            crate::dlog!(LogModule::Kona, "kona: no Small pixels fit {width}x{height} in {} raster managers", self.rm_count);
+            self.error = true;
+            return;
+        };
+        let chosen = Depth::from_code(depth).unwrap_or(deepest);
+        if chosen > deepest {
+            crate::dlog!(LogModule::Kona, "kona: depth {depth} is deeper than {width}x{height} holds ({deepest:?})");
+            self.error = true;
+            return;
         }
+        (self.frame, self.depth, self.pending) = ((width, height), Some(chosen), Some(((width, height), chosen)));
     }
 
-    /// The frame-buffer set-up [width, height, pixel depth], as the firmware runs it: a budget below
-    /// Small's, or a named depth (0 to 3) the budget does not cover, raises the error flag; -1,
-    /// -2 and other values pick a depth within budget. It never replies.
-    fn setup_frame_buffer(&mut self, width: u32, height: u32, depth: u32) {
-        const NEED: [u64; 4] = [8, 16, 32, 64];
-        let budget = self.budget(width, height);
-        if budget < NEED[0] {
-            crate::dlog!(LogModule::Kona, "kona: not enough raster managers for Small pixels at {width}x{height}");
-            self.error = true;
-        } else if let Some(&need) = NEED.get(depth as usize) {
-            if budget < need {
-                self.error = true;
-            }
-        }
-        self.frame = (width, height);
+    /// The area and depth of a set-up accepted since the last call.
+    pub fn take_frame(&mut self) -> Option<((u32, u32), Depth)> {
+        self.pending.take()
     }
 
     /// The reply to a video Get, as the bytes that go on the return page from byte 8: the reply id,
@@ -718,6 +726,26 @@ mod tests {
         let mut one = Channels::new(1);
         one.set(VIDEO_SETUP_FRAME_BUFFER, &[4096, 4096, u32::MAX]);
         assert!(one.error, "not even Small pixels are within budget");
+    }
+
+    #[test]
+    fn a_set_up_takes_the_named_depth_or_the_deepest_the_budget_holds() {
+        use crate::dev::kona::back::store::layout::{Depth::*, IR4_WORDS_PER_RM};
+        let up = |c: &mut Channels, d: [u32; 3]| {
+            c.set(VIDEO_SETUP_FRAME_BUFFER, &d);
+            (c.error, c.take_frame())
+        };
+        let mut c = Channels::new(2);
+        assert_eq!(up(&mut c, [1920, 1200, u32::MAX]), (false, Some(((1920, 1200), Medium))));
+        assert_eq!(up(&mut c, [1920, 1200, 0]), (false, Some(((1920, 1200), Small))), "a shallower depth is allowed");
+        assert_eq!(c.depth, Some(Small));
+        assert_eq!(up(&mut c, [1920, 1200, 2]), (true, None), "deeper than the budget holds");
+        assert_eq!((c.frame, c.depth), ((1920, 1200), Some(Small)), "a refused set-up changes nothing");
+        let mut ir4 = Channels::new(1).with_pixel_words(IR4_WORDS_PER_RM);
+        assert_eq!(up(&mut ir4, [2048, 1120, u32::MAX]), (false, Some(((2048, 1120), ExtraLarge))));
+        assert_eq!(up(&mut ir4, [2048, 1120, 3]).1.map(|f| f.1), Some(ExtraLarge));
+        let mut huge = Channels::new(4).with_pixel_words(IR4_WORDS_PER_RM);
+        assert!(up(&mut huge, [70_000, 8, u32::MAX]).0, "the rounded width does not fit its 16-bit field");
     }
 
     #[test]

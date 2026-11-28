@@ -1195,6 +1195,25 @@ fn video_setters_reach_the_channels_and_a_reset_restores_them() {
     assert_eq!(b.channels.channel[2].cursor_priority, 0);
 }
 
+/// A frame-buffer set-up (request 8) sets the managed area and depth when the budget holds them and the
+/// store is big enough; a power-up run leaves the configured area.
+#[test]
+fn a_frame_buffer_set_up_sets_the_managed_area_within_the_store() {
+    let cfg = KonaConfig { managed: (1920, 1200), ..test_cfg() };
+    let mut b = KonaBackend::new(cfg);
+    let (host, mut core) = crate::dev::kona::tests::bare(&TestHost::new(), cfg);
+    let mut set = |b: &mut KonaBackend, data: &[u32]| {
+        b.job(&mut BackPort { core: &mut core, host: &host }, Job::Video { command: VIDEO_SETUP_FRAME_BUFFER, data });
+        (b.pixel_depth(), core.managed)
+    };
+    use store::layout::Depth::*;
+    assert_eq!(set(&mut b, &[1280, 1024, u32::MAX]), (Some(Large), (1280, 1024)), "two managers hold Large pixels at 1280 x 1024");
+    assert_eq!(set(&mut b, &[1920, 1200, 2]), (Some(Large), (1280, 1024)), "Large is deeper than 1920 x 1200 holds: refused");
+    assert_eq!(set(&mut b, &[2048, 1120, 0]), (Some(Large), (1280, 1024)), "past the store: refused");
+    assert_eq!(set(&mut b, &[1920, 1200, 1]), (Some(Medium), (1920, 1200)));
+    assert_eq!(set(&mut b, &[1920, 1200, u32::MAX]), (Some(Medium), (1920, 1200)));
+}
+
 /// The channels are part of the saved small state: what the video setters left comes back from a snapshot
 /// into a fresh backend, and a snapshot of the restored backend is the same bytes.
 #[test]

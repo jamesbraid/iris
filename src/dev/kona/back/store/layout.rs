@@ -28,6 +28,7 @@
 //! level below 0, an auxiliary buffer, and an accumulation buffer on a 16-bit
 //! colour size (its words depend on a firmware mode value nothing defines).
 
+use crate::dev::kona::ident::Product;
 use std::ops::Range;
 
 /// The first colour word of a level-0 layout at window offset 0. The textport,
@@ -127,9 +128,14 @@ const WIDTH_UNIT: u32 = 160;
 /// The classes, in words per pixel, largest first.
 const CLASSES: [u32; 5] = [64, 32, 16, 8, 4];
 
+/// Budget words a raster manager adds: 5 * 2^22 on an InfiniteReality2 and 3, 5 * 2^27 on a 4
+/// (software expectation, the driver's arithmetic; that they are 32-bit words is inferred).
+pub const IR3_WORDS_PER_RM: u64 = 5 << 22;
+pub const IR4_WORDS_PER_RM: u64 = 5 << 27;
+
 /// The budget in 32-bit words for `rm_count` raster managers.
 fn budget_words(rm_count: u32) -> u64 {
-    (5u64 << 22) * rm_count as u64
+    IR3_WORDS_PER_RM * rm_count as u64
 }
 
 /// The managed area's pixels as the host counts them.
@@ -146,6 +152,55 @@ pub fn record_words(rm_count: u32, width: u32, height: u32) -> u32 {
     }
     let quotient = budget_words(rm_count) / pixels;
     CLASSES.into_iter().find(|&c| quotient >= c as u64).unwrap_or(0)
+}
+
+/// The budget a raster manager of `product` adds. Exhaustive, so a new product has to name its own.
+pub fn words_per_rm(product: Product) -> u64 {
+    match product {
+        Product::Ir2 | Product::Ir2e | Product::Ir3 => IR3_WORDS_PER_RM,
+        Product::Ir4 => IR4_WORDS_PER_RM,
+    }
+}
+
+/// The area as the loader allocates it: width up to a multiple of 160, height up to 8, with no
+/// upper clamp (2048 x 1120 is 2080 x 1120). `None` for an empty side or one past its 16-bit field.
+pub fn allocation(width: u32, height: u32) -> Option<(u32, u32)> {
+    let (w, h) = (width.div_ceil(WIDTH_UNIT) * WIDTH_UNIT, height.div_ceil(8) * 8);
+    (width != 0 && height != 0 && w <= u16::MAX as u32 && h <= u16::MAX as u32).then_some((w, h))
+}
+
+/// A pixel depth, code 0 to 3: 8, 16, 32 or 64 budget words a pixel (software expectation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Depth {
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl Depth {
+    pub const ALL: [Depth; 4] = [Depth::Small, Depth::Medium, Depth::Large, Depth::ExtraLarge];
+
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_code(code: u32) -> Option<Depth> {
+        Self::ALL.get(code as usize).copied()
+    }
+
+    /// The budget words a pixel needs at this depth.
+    pub fn words(self) -> u64 {
+        8 << self.code()
+    }
+}
+
+/// The deepest depth `rm_count` managers of `words_per_rm` hold at the area, or `None` when not
+/// even Small fits. The host's resolver (log2 of this quotient, 3 to 7, to codes 0 to 3) names it
+/// when a request names none.
+pub fn depth_within(words_per_rm: u64, rm_count: u32, width: u32, height: u32) -> Option<Depth> {
+    let quotient = (words_per_rm * rm_count as u64).checked_div(managed_pixels(width, height))?;
+    Depth::ALL.into_iter().rev().find(|d| quotient >= d.words())
 }
 
 /// A window's planes as word ranges in a pixel's record.
@@ -274,6 +329,43 @@ mod tests {
         // 1920 x 1200: 20,971,520 / 2,304,000 = 9, so the 8-word class.
         assert_eq!(record_words(1, 1920, 1200), 8);
         assert_eq!(record_words(1, 0, 1024), 0);
+    }
+
+    #[test]
+    fn the_loader_rounds_the_width_to_160_and_the_height_to_8() {
+        assert_eq!(allocation(1280, 1024), Some((1280, 1024)));
+        assert_eq!(allocation(2048, 1120), Some((2080, 1120)));
+        assert_eq!(allocation(1921, 1081), Some((2080, 1088)));
+        assert_eq!(allocation(0, 8), None);
+        assert_eq!(allocation(8, 0), None);
+        assert_eq!(allocation(65_440, 8), Some((65_440, 8)));
+        assert_eq!(allocation(65_441, 8), None, "the rounded width is a 16-bit field");
+        assert_eq!(allocation(160, 65_529), None);
+    }
+
+    /// The budget over the 160-rounded pixel count, against thresholds 8, 16, 32 and 64.
+    #[test]
+    fn the_budget_chooses_the_depth_by_area_and_raster_managers() {
+        use Depth::*;
+        let ir3 = words_per_rm(Product::Ir3);
+        assert_eq!(ir3, IR3_WORDS_PER_RM);
+        let at = |per_rm, w, h| [1, 2, 4].map(|rms| depth_within(per_rm, rms, w, h));
+        assert_eq!(at(ir3, 1280, 1024), [Some(Medium), Some(Large), Some(ExtraLarge)]);
+        assert_eq!(at(ir3, 1920, 1200), [Some(Small), Some(Medium), Some(Large)]);
+        assert_eq!(at(ir3, 2048, 1120), [Some(Small), Some(Medium), Some(Large)], "2080 x 1120 counted");
+        assert_eq!(at(IR4_WORDS_PER_RM, 1280, 1024), [Some(ExtraLarge); 3]);
+        assert_eq!(at(IR4_WORDS_PER_RM, 1920, 1200), [Some(ExtraLarge); 3]);
+        assert_eq!(at(IR4_WORDS_PER_RM, 2048, 1120), [Some(ExtraLarge); 3]);
+        assert_eq!(depth_within(ir3, 1, 4096, 4096), None, "under 8 words a pixel");
+        assert_eq!(depth_within(ir3, 1, 0, 1024), None);
+    }
+
+    #[test]
+    fn a_depth_is_its_code_and_its_words() {
+        assert_eq!(Depth::ALL.map(|d| (d.code(), d.words())), [(0, 8), (1, 16), (2, 32), (3, 64)]);
+        assert_eq!(Depth::from_code(3), Some(Depth::ExtraLarge));
+        assert_eq!(Depth::from_code(4), None);
+        assert_eq!(Depth::from_code(u32::MAX), None);
     }
 
     fn cfg(w: [u32; 10]) -> BufferConfig {

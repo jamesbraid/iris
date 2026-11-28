@@ -52,7 +52,7 @@ use crate::gfx_display::GfxDisplay;
 use display::screen::Display;
 use display::tables::Tables;
 use display::{ColourMap, Compositor};
-use store::layout::{BufferConfig, Layout, Refusal};
+use store::layout::{words_per_rm, BufferConfig, Depth, Layout, Refusal};
 use textport::Textport;
 use context::Contexts;
 use draw::RasterCounts;
@@ -363,7 +363,7 @@ impl KonaBackend {
             regions: RegionCounts::default(),
             dac_cursor_loads: 0,
             dac_cursor_refused: 0,
-            channels: display::channels::Channels::new(cfg.rm_count).with_count(cfg.display_board().channels as usize).with_option_mask(cfg.option_mask()),
+            channels: display::channels::Channels::new(cfg.rm_count).with_pixel_words(words_per_rm(cfg.product)).with_count(cfg.display_board().channels as usize).with_option_mask(cfg.option_mask()),
             option: display::option::OptionBoard::new(cfg.option_mask()),
             tex_counts: Default::default(),
             pix_counts: Default::default(),
@@ -394,6 +394,11 @@ impl KonaBackend {
             last_layout: None,
             pending_config: None,
         }
+    }
+
+    /// The pixel depth the last accepted frame-buffer set-up chose.
+    pub fn pixel_depth(&self) -> Option<Depth> {
+        self.channels.depth
     }
 
     /// A buffer configuration: lay its planes out in a pixel's words, within
@@ -1552,9 +1557,9 @@ impl KonaBackend {
             Job::Retrace { tag } => port.set_retrace_tag(tag),
             Job::DmaIn { io, physical, lines, per_line, pitch } => return self.dma_rows(port, io, physical, lines, per_line, pitch),
             Job::FirmwareStart { combination } => {
-                // The store keeps the configured size; a combination that sets another is logged and the
-                // configured size is what the configuration request reports.
+                // A power-up combination leaves the configured size; a later request 8 sets it.
                 let frame = self.channels.start(combination);
+                self.channels.take_frame();
                 self.timing_generation.iter_mut().for_each(|g| *g += 1);
                 self.sync_blank();
                 if frame != self.cfg.managed {
@@ -1782,7 +1787,16 @@ impl KonaBackend {
                     port.swap_ready_drive(drive);
                 }
                 self.channels.set_option_channel(self.option.present());
-                self.channels.set(command, data);
+                // The screen is the area the store holds: a set-up past it is refused whole.
+                let screen = self.cfg.managed;
+                if command == VIDEO_SETUP_FRAME_BUFFER && (data.first().copied().unwrap_or(0) > screen.0 || data.get(1).copied().unwrap_or(0) > screen.1) {
+                    crate::dlog!(LogModule::Kona, "kona: a managed area of {:?} is past the {}x{} the board holds; refused", &data[..data.len().min(2)], screen.0, screen.1);
+                } else {
+                    self.channels.set(command, data);
+                }
+                if let Some(((width, height), _)) = self.channels.take_frame() {
+                    port.set_managed_size(width, height);
+                }
                 let option = self.channels.option_index();
                 let blanked = command == VIDEO_CHANNEL_BLANKING && data.get(1).is_some_and(|&b| b != 0);
                 if blanked && option.is_some() && option == self.channels.physical(data[0]) {
