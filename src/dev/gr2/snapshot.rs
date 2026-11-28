@@ -8,6 +8,8 @@ use std::sync::atomic::Ordering;
 
 const GR2_SNAPSHOT_VERSION: u32 = 1;
 const GR2_STATE_MAX_BYTES: usize = 8 << 20;
+/// An image from before `stencil_wmask` and `stencil_mode` lacks these bytes.
+const RE3_CONTEXT_SHORT_OK: usize = 8;
 
 pub type Gr2SnapshotParts = (String, Vec<(String, Vec<u32>)>);
 
@@ -94,15 +96,16 @@ fn raw_bytes<T>(value: &T) -> Vec<u8> {
     bytes
 }
 
-fn decode_raw<T>(name: &str, bytes: &[u8]) -> Result<Box<T>, String> {
-    if bytes.len() != size_of::<T>() {
+/// `short` is how many trailing bytes an older image may lack; they restore as zero.
+fn decode_raw<T>(name: &str, bytes: &[u8], short: usize) -> Result<Box<T>, String> {
+    if bytes.len() > size_of::<T>() || bytes.len() + short < size_of::<T>() {
         return Err(format!(
             "GR2 {name} image is {} bytes, expected {}",
             bytes.len(),
             size_of::<T>()
         ));
     }
-    let mut value = Box::<T>::new_uninit();
+    let mut value = Box::<T>::new_zeroed();
     // SAFETY: callers use this only for GR2's fixed-layout, numeric,
     // all-bit-pattern-valid plain-data structures.
     unsafe {
@@ -324,9 +327,9 @@ impl Gr2 {
                 state.gedma.len()
             ));
         }
-        let regs = decode_raw::<Gr2Regs>("register", &state.regs)?;
-        let mut hq = decode_raw::<Hq2Engine>("HQ2", &state.hq)?;
-        let re3 = decode_raw::<Re3Context>("RE3 context", &state.re3)?;
+        let regs = decode_raw::<Gr2Regs>("register", &state.regs, 0)?;
+        let mut hq = decode_raw::<Hq2Engine>("HQ2", &state.hq, 0)?;
+        let re3 = decode_raw::<Re3Context>("RE3 context", &state.re3, RE3_CONTEXT_SHORT_OK)?;
         validate_regs(&regs, self.variant)?;
         hq.validate_snapshot()?;
         validate_re3(&re3)?;
@@ -490,6 +493,34 @@ mod tests {
             .unwrap_err()
             .contains("outside"));
         assert_eq!(g.vram()[0], 0x00ab_cdef);
+    }
+
+    /// Restore a snapshot whose RE3 context image `edit` has changed.
+    fn restore_with_re3_image(g: &Gr2, edit: impl FnOnce(&mut Vec<u8>)) -> Result<(), String> {
+        let (metadata, mut parts) = g.snapshot_parts().unwrap();
+        let state_part = parts.iter_mut().find(|(name, _)| name == "state").unwrap();
+        let mut state = decode_state(&unpack_bytes("state", &state_part.1).unwrap()).unwrap();
+        edit(&mut state.re3);
+        let bytes = postcard::to_allocvec(&state).unwrap();
+        state_part.1 = pack_bytes(&bytes).unwrap();
+        let mut value: Gr2Metadata = toml::from_str(&metadata).unwrap();
+        value.state_bytes = bytes.len() as u64;
+        g.restore_snapshot_parts(&toml::to_string(&value).unwrap(), &parts)
+    }
+
+    #[test]
+    fn restore_zero_fills_an_re3_image_without_the_stencil_words() {
+        let g = live_gr2(Gr2Variant::Xz);
+        g.stop();
+        unsafe { (*g.re3.get()).ctx.stencil_mode = 5 };
+        let cut = |n: usize| move |v: &mut Vec<u8>| v.truncate(v.len() - n);
+        restore_with_re3_image(&g, cut(RE3_CONTEXT_SHORT_OK)).unwrap();
+        assert_eq!(unsafe { (*g.re3.get()).ctx.stencil_mode }, 0);
+        let err = restore_with_re3_image(&g, cut(RE3_CONTEXT_SHORT_OK + 1)).unwrap_err();
+        assert!(err.contains("RE3 context image"), "{err}");
+        // One byte too long would overrun the context if the guard let it through.
+        let err = restore_with_re3_image(&g, |v| v.push(0)).unwrap_err();
+        assert!(err.contains("RE3 context image"), "{err}");
     }
 
     #[test]
