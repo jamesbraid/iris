@@ -14,11 +14,13 @@
 //! - `scanout` composes on the CPU and waits a bounded time for queued work (`OBSERVE_WAIT`). Its size and
 //!   `head_timing` come from the VC1 and the monitor code (`display.rs`).
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use sgi_engine::inject::{hit, Point};
 use sgi_engine::{BoardEngine, Event, Fault, HeadTiming, HostMem, Idle, Mark, Outbox, Pump, Read, Rect, Refused, StallOn, StateSink, StateSource, Write};
 
 use super::board::{Gr2, Gr2Probe, GR2_BASE, GR2_SLOT_SIZE};
@@ -75,6 +77,14 @@ impl Failure {
         self.text.lock().clone()
     }
 
+    /// The fault, taking a panic the board kept whose hook has not run yet.
+    fn seen(&self, gr: &Gr2, out: &Outbox) -> Option<String> {
+        if let Some(p) = gr.panic_message() {
+            self.set(&p, out);
+        }
+        self.get()
+    }
+
     /// Record the first fault and tell the shell.
     fn set(&self, why: &str, out: &Outbox) {
         {
@@ -91,6 +101,8 @@ impl Failure {
 
 pub struct Gr2Engine<M: HostMem> {
     gr: Arc<Gr2>,
+    /// `gr` for the composers: `load` and `reset` replace the board, and they follow.
+    board: Arc<Mutex<Arc<Gr2>>>,
     config: Config,
     out: Arc<Outbox>,
     failure: Arc<Failure>,
@@ -115,6 +127,17 @@ pub struct Gr2Engine<M: HostMem> {
 /// compose gives 0xAABBGGRR; the interface wants 0x00RRGGBB.
 fn to_rgb(p: u32) -> u32 {
     ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff)
+}
+
+/// Display rows `first` up to `end` into `out`, `w` words a row, through `buf`.
+fn compose_into(gr: &Gr2, buf: &mut Vec<u32>, w: usize, first: usize, end: usize, out: &mut [u32]) {
+    let r = gr.regs();
+    buf.resize(gr2comp::OUT_STRIDE * FB_H, 0);
+    gr2comp::compose_rows(gr.vram(), &r.vc1, &r.xmap, &r.dac, buf, first, end);
+    for y in first..end {
+        let row = &buf[y * gr2comp::OUT_STRIDE..][..w];
+        out[y * w..][..w].iter_mut().zip(row).for_each(|(o, &p)| *o = to_rgb(p));
+    }
 }
 
 fn new_board(config: &Config, out: &Arc<Outbox>, failure: &Arc<Failure>) -> Result<Arc<Gr2>, String> {
@@ -148,7 +171,7 @@ impl<M: HostMem> Gr2Engine<M> {
         let failure = Arc::new(Failure::default());
         let gr = new_board(&config, &out, &failure)?;
         gr.start_engine();
-        Ok(Gr2Engine { gr, config, out, failure, _mem: mem, parked: false, generation: 0, picture: None, progress: Mutex::new((0, Instant::now())), timing: Mutex::new((0, 0)), compose_buf: Vec::new(), clock_ns: 0, irq_seen: 0 })
+        Ok(Gr2Engine { board: Arc::new(Mutex::new(gr.clone())), gr, config, out, failure, _mem: mem, parked: false, generation: 0, picture: None, progress: Mutex::new((0, Instant::now())), timing: Mutex::new((0, 0)), compose_buf: Vec::new(), clock_ns: 0, irq_seen: 0 })
     }
 
     /// The board, for tests and for shells that read its registers directly.
@@ -184,15 +207,14 @@ impl<M: HostMem> Gr2Engine<M> {
         let (w, h) = self.size();
         let (first, end) = (first.min(h) as usize, end.min(h) as usize);
         if first < end && out.len() >= w as usize * h as usize {
-            let r = self.gr.regs();
-            self.compose_buf.resize(gr2comp::OUT_STRIDE * FB_H, 0);
-            gr2comp::compose_rows(self.gr.vram(), &r.vc1, &r.xmap, &r.dac, &mut self.compose_buf, first, end);
-            for y in first..end {
-                let row = &self.compose_buf[y * gr2comp::OUT_STRIDE..][..w as usize];
-                out[y * w as usize..][..w as usize].iter_mut().zip(row).for_each(|(o, &p)| *o = to_rgb(p));
-            }
+            compose_into(&self.gr, &mut self.compose_buf, w as usize, first, end, out);
         }
         Ok((w, h))
+    }
+
+    /// A reader for a thread of the caller's, beside every call on the engine. See `Composer`.
+    pub fn composer(&self) -> Composer {
+        Composer { board: self.board.clone(), probe: self.config.probe, out: self.out.clone(), failure: self.failure.clone(), buf: Vec::new(), owed: vec![false; FB_H] }
     }
 
     fn faulted(&self) -> bool {
@@ -201,10 +223,7 @@ impl<M: HostMem> Gr2Engine<M> {
 
     /// The fault, taking a panic the board kept whose hook has not run yet.
     fn fault_text(&self) -> Option<String> {
-        if let Some(p) = self.gr.panic_message() {
-            self.failure.set(&p, &self.out);
-        }
-        self.failure.get()
+        self.failure.seen(&self.gr, &self.out)
     }
 
     fn valid(bits: u32, off: u32) -> bool {
@@ -315,6 +334,80 @@ impl<M: HostMem> Gr2Engine<M> {
             px.extend(row[..w as usize].iter().map(|&p| to_rgb(p)));
         }
         self.picture = Some((now, px));
+    }
+}
+
+/// `Gr2Engine::composer`'s handle: `take_damage` and `scanout_rows` with no engine state, so a thread may use it
+/// beside engine calls. It reads the board as the display thread does (tearing tolerated); a panic faults the engine.
+pub struct Composer {
+    board: Arc<Mutex<Arc<Gr2>>>,
+    probe: Gr2Probe,
+    out: Arc<Outbox>,
+    failure: Arc<Failure>,
+    /// `compose_rows`'s output, stride `OUT_STRIDE`.
+    buf: Vec<u32>,
+    /// Display rows `take_damage` named that no compose has covered yet: a take names them again.
+    owed: Vec<bool>,
+}
+
+impl Composer {
+    /// Run `f` as an engine call runs: a panic faults the engine and answers Err, it does not unwind into the C caller.
+    fn guarded<R>(&mut self, what: &str, f: impl FnOnce(&mut Self) -> Result<R, Fault>) -> Result<R, Fault> {
+        let run = AssertUnwindSafe(|| {
+            hit(Point::Frame);
+            f(self)
+        });
+        catch_unwind(run).unwrap_or_else(|p| {
+            let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+            let why = format!("panic in the {what}: {}", why.as_deref().unwrap_or("unknown panic"));
+            self.failure.set(&why, &self.out);
+            Err(Fault(why))
+        })
+    }
+
+    /// The display rows that may have changed since the last take, as runs `(first, end)`: the board's marks and
+    /// the rows an earlier take named that `scanout_rows` has not composed.
+    pub fn take_damage(&mut self) -> Result<Vec<(u32, u32)>, Fault> {
+        self.guarded("CPU damage take", |c| c.take_damage_inner())
+    }
+
+    fn take_damage_inner(&mut self) -> Result<Vec<(u32, u32)>, Fault> {
+        let gr = self.board.lock().clone();
+        if let Some(f) = self.failure.seen(&gr, &self.out) {
+            return Err(Fault(f));
+        }
+        for (first, end) in gr.take_damaged_rows().display_runs() {
+            self.owed[first as usize..end as usize].fill(true);
+        }
+        let (_, h) = display::size(&gr.regs().vc1, &self.probe);
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for y in (0..h as usize).filter(|&y| self.owed[y]) {
+            match runs.last_mut() {
+                Some(r) if r.1 == y as u32 => r.1 += 1,
+                _ => runs.push((y as u32, y as u32 + 1)),
+            }
+        }
+        Ok(runs)
+    }
+
+    /// As `Gr2Engine::scanout_rows`, answering the size this call composed for, which a mode change may have moved.
+    /// Rows not composed (a buffer too short) stay owed.
+    pub fn scanout_rows(&mut self, first: u32, end: u32, out: &mut [u32]) -> Result<(u32, u32), Fault> {
+        self.guarded("CPU compose", |c| c.scanout_rows_inner(first, end, out))
+    }
+
+    fn scanout_rows_inner(&mut self, first: u32, end: u32, out: &mut [u32]) -> Result<(u32, u32), Fault> {
+        let gr = self.board.lock().clone();
+        if let Some(f) = self.failure.seen(&gr, &self.out) {
+            return Err(Fault(f));
+        }
+        let (w, h) = display::size(&gr.regs().vc1, &self.probe);
+        let (first, end) = (first.min(h) as usize, end.min(h) as usize);
+        if first < end && out.len() >= w as usize * h as usize {
+            compose_into(&gr, &mut self.buf, w as usize, first, end, out);
+            self.owed[first..end].fill(false);
+        }
+        Ok((w, h))
     }
 }
 
@@ -545,6 +638,7 @@ impl<M: HostMem> BoardEngine for Gr2Engine<M> {
         let fresh = new_board(&self.config, &self.out, &self.failure).map_err(Refused::Mismatch)?;
         super::state::load(&fresh, src)?;
         self.gr = fresh;
+        *self.board.lock() = self.gr.clone();
         self.irq_seen = self.irq_levels();
         self.picture = None;
         self.generation += 1;
@@ -561,6 +655,7 @@ impl<M: HostMem> BoardEngine for Gr2Engine<M> {
             return Err(Refused::NotQuiesced);
         }
         self.gr = new_board(&self.config, &self.out, &self.failure).map_err(Refused::Mismatch)?;
+        *self.board.lock() = self.gr.clone();
         self.irq_seen = self.irq_levels();
         *self.failure.text.lock() = None;
         self.out.clear();

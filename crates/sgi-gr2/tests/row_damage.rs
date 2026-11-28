@@ -511,3 +511,171 @@ fn a_z_clear_names_nothing() {
     }
     assert_eq!(v.look(&mut rig, "a Z clear"), vec![]);
 }
+
+// ---- the composer: the same rows and pictures, with no engine call in between ----
+
+use sgi_gr2::dev::gr2::engine::Composer;
+
+/// Take the composer's damage and compose its runs into `shown`, which must be 1280 by 1024.
+fn composer_look(rig: &mut Rig, c: &mut Composer, shown: &mut [u32]) -> Vec<(u32, u32)> {
+    rig.idle();
+    let runs = c.take_damage().unwrap();
+    for &(a, b) in &runs {
+        assert_eq!(c.scanout_rows(a, b, shown).unwrap(), (1280, 1024));
+    }
+    runs
+}
+
+fn whole(rig: &mut Rig) -> Vec<u32> {
+    let mut px = Vec::new();
+    rig.e.scanout(0, &mut px).unwrap();
+    px
+}
+
+#[test]
+fn the_composers_rows_are_the_engines_byte_for_byte() {
+    let mut rig = rig();
+    load_cursor(&mut rig, 200, 300);
+    let mut c = rig.e.composer();
+    let mut ours = vec![0xdead_beef; 1280 * 1024];
+    assert_eq!(composer_look(&mut rig, &mut c, &mut ours), vec![(0, 1024)], "the first look");
+    assert!(ours == whole(&mut rig));
+
+    rig.w32(VC1 + 0x18, CURSOR_ON);
+    rig.rect(5, 100, 120, 300, 130);
+    rig.rect(6, 0, 10, 50, 12);
+    rig.rect(7, 0, 900, 50, 902);
+    rig.idle();
+    let runs = c.take_damage().unwrap();
+    assert_eq!(runs, vec![display(900, 902), (300, 332), display(120, 130), display(10, 12)]);
+    // The same runs through the engine's own entry, into a buffer that starts the same.
+    let mut theirs = ours.clone();
+    for &(a, b) in &runs {
+        c.scanout_rows(a, b, &mut ours).unwrap();
+        rig.e.scanout_rows(a, b, &mut theirs).unwrap();
+    }
+    assert!(ours == theirs, "the composer and the engine compose different rows");
+    assert!(ours == whole(&mut rig), "and the picture is the whole compose");
+}
+
+#[test]
+fn rows_taken_and_not_composed_are_named_by_the_next_take() {
+    let mut rig = rig();
+    let mut c = rig.e.composer();
+    let mut shown = vec![0; 1280 * 1024];
+    composer_look(&mut rig, &mut c, &mut shown);
+    rig.rect(5, 100, 120, 300, 130);
+    rig.rect(6, 0, 900, 50, 902);
+    rig.idle();
+    let both = vec![display(900, 902), display(120, 130)];
+    assert_eq!(c.take_damage().unwrap(), both);
+    // A compose that does not happen (a buffer a row long but not the picture) gives the size and keeps the rows.
+    assert_eq!(c.scanout_rows(0, 1024, &mut vec![0u32; 1280 * 512]).unwrap(), (1280, 1024));
+    assert_eq!(c.take_damage().unwrap(), both, "nothing composed");
+    // One run composed: the other is named again, and then not.
+    c.scanout_rows(both[0].0, both[0].1, &mut shown).unwrap();
+    assert_eq!(c.take_damage().unwrap(), vec![both[1]]);
+    c.scanout_rows(both[1].0, both[1].1, &mut shown).unwrap();
+    assert_eq!(c.take_damage().unwrap(), vec![]);
+    assert!(shown == whole(&mut rig));
+}
+
+#[test]
+fn a_draw_after_a_take_is_shown_by_the_next_compose() {
+    let mut rig = rig();
+    let mut c = rig.e.composer();
+    let mut shown = vec![0; 1280 * 1024];
+    composer_look(&mut rig, &mut c, &mut shown);
+    rig.rect(5, 100, 120, 300, 130);
+    rig.idle();
+    let runs = c.take_damage().unwrap();
+    // A draw between the take and the compose, whose rows the take did not name.
+    rig.rect(6, 0, 900, 50, 902);
+    rig.idle();
+    for &(a, b) in &runs {
+        c.scanout_rows(a, b, &mut shown).unwrap();
+    }
+    assert_eq!(c.take_damage().unwrap(), vec![display(900, 902)]);
+    composer_look(&mut rig, &mut c, &mut shown);
+    assert!(shown == whole(&mut rig));
+}
+
+#[test]
+fn drawing_beside_composing_leaves_nothing_stale() {
+    let mut rig = rig();
+    let mut c = rig.e.composer();
+    let mut shown = vec![0; 1280 * 1024];
+    composer_look(&mut rig, &mut c, &mut shown);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..300u32 {
+                let y = (i * 37) % 1000;
+                rig.rect(1 + i % 200, i % 800, y, i % 800 + 100, y + 20);
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let runs = c.take_damage().unwrap();
+            for &(a, b) in &runs {
+                c.scanout_rows(a, b, &mut shown).unwrap();
+            }
+        }
+    });
+    composer_look(&mut rig, &mut c, &mut shown);
+    assert!(shown == whole(&mut rig), "a row the draw changed after its compose stayed stale");
+}
+
+#[test]
+fn a_size_change_between_the_take_and_the_compose_reports_the_new_size() {
+    let mut rig = rig();
+    let mut c = rig.e.composer();
+    let mut shown = vec![0; 1280 * 1024];
+    composer_look(&mut rig, &mut c, &mut shown);
+    rig.rect(5, 100, 120, 300, 130);
+    rig.idle();
+    let runs = c.take_damage().unwrap();
+    // The 1024 by 768 mode: the width half-word (1025 for 1024) and the line tables' bounds.
+    vc1_sram(&mut rig, 0x9f2, 1025);
+    vc1_reg(&mut rig, 0x40, 0xb00);
+    vc1_reg(&mut rig, 0x42, 0xb00 + 2 * 768);
+    rig.idle();
+    let (a, b) = runs[0];
+    assert_eq!(c.scanout_rows(a, b, &mut shown).unwrap(), (1024, 768));
+    let mut theirs = vec![0; 1024 * 768];
+    assert_eq!(rig.e.scanout_rows(a, b, &mut theirs).unwrap(), (1024, 768));
+    let mut ours = vec![0; 1024 * 768];
+    assert_eq!(c.scanout_rows(a, b, &mut ours).unwrap(), (1024, 768));
+    assert!(ours == theirs);
+    // Rows past the new height are not named.
+    assert!(c.take_damage().unwrap().iter().all(|r| r.1 <= 768));
+}
+
+#[test]
+fn a_composer_follows_a_board_a_load_and_a_reset_replace() {
+    let mut rig = rig();
+    let mut c = rig.e.composer();
+    let mut shown = vec![0; 1280 * 1024];
+    composer_look(&mut rig, &mut c, &mut shown);
+    rig.rect(5, 0, 10, 100, 20);
+    composer_look(&mut rig, &mut c, &mut shown);
+    let drawn = whole(&mut rig);
+    let mut chunks: Vec<Chunk> = Vec::new();
+    sgi_engine::shell::quiesce(&mut rig.e, &mut rig.now, 1_000_000, 100).unwrap();
+    rig.e.save(&mut chunks).unwrap();
+    rig.e.resume();
+    rig.rect(6, 200, 400, 300, 420);
+    composer_look(&mut rig, &mut c, &mut shown);
+    assert!(shown != drawn, "the draw after the save shows");
+    sgi_engine::shell::quiesce(&mut rig.e, &mut rig.now, 1_000_000, 100).unwrap();
+    rig.e.load(&mut VecSource::new(chunks)).unwrap();
+    rig.e.resume();
+    assert_eq!(composer_look(&mut rig, &mut c, &mut shown), vec![(0, 1024)], "a load names every row");
+    assert!(shown == drawn, "the composer shows the loaded board");
+    sgi_engine::shell::quiesce(&mut rig.e, &mut rig.now, 1_000_000, 100).unwrap();
+    rig.e.reset().unwrap();
+    rig.e.resume();
+    assert_eq!(composer_look(&mut rig, &mut c, &mut shown), vec![(0, 1024)], "a reset names every row");
+    assert!(shown == whole(&mut rig), "the composer shows the new board");
+    assert!(shown != drawn, "and not the old one");
+}

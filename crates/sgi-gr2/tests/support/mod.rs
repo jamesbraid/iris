@@ -121,3 +121,61 @@ impl Rig {
         }
     }
 }
+
+/// The C ABI's handle, built as a C shell would.
+pub mod cabi {
+    use std::ffi::{c_int, c_void};
+    use std::ptr::{null, null_mut};
+
+    use sgi_engine::ffi::*;
+    use sgi_gr2::ffi::*;
+
+    unsafe extern "C" fn ram_read(_: *mut c_void, _: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
+        unsafe { std::ptr::write_bytes(buf, 0, len) };
+        0
+    }
+
+    unsafe extern "C" fn ram_write(_: *mut c_void, _: u64, _: *const u8, _: usize, _: u32) -> c_int {
+        0
+    }
+
+    pub fn host() -> IrisEngineHost {
+        IrisEngineHost {
+            abi_version: IRIS_ENGINE_ABI_VERSION,
+            struct_size: std::mem::size_of::<IrisEngineHost>() as u32,
+            user: null_mut(),
+            ram_read: Some(ram_read),
+            ram_write: Some(ram_write),
+            bus_read: None,
+            bus_write: None,
+            notify: None,
+        }
+    }
+
+    pub fn config(mode: u32, gpu: u32) -> IrisGr2Config {
+        IrisGr2Config {
+            common: IrisEngineConfig {
+                abi_version: IRIS_ENGINE_ABI_VERSION,
+                struct_size: std::mem::size_of::<IrisGr2Config>() as u32,
+                mode,
+                queue_ops: 0,
+                gpu,
+                gpu_backend: null(),
+                lent_ptr: null_mut(),
+                lent_len: 0,
+                reserved: [0; 4],
+            },
+            ges: 2,
+            ports: [0xdd, 0x3c, 0xfc, 0xff],
+            hq_rev: 0,
+            aux_window: 0,
+            jit: 0,
+        }
+    }
+
+    pub fn new() -> *mut IrisEngine {
+        let h = unsafe { sgi_gr2_new(&config(1, IRIS_ENGINE_GPU_NONE), &host()) };
+        assert!(!h.is_null());
+        h
+    }
+}
