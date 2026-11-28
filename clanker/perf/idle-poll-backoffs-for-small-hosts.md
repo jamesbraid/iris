@@ -50,6 +50,9 @@ path*, sized as if it were the wake path:
 - **gr2 / mgras / o2gfx engine sleep()**: park backstop 2ms -> 50ms. A missed
   wake is impossible by the protocol; if one ever happened it would cost one
   50ms latency, never correctness.
+- **gr2 HQ2 idle**: before it parks, the HQ2 polls 2 us, then dozes in up to
+  four 50 us timed sleeps that stores do not signal. Anything that waits for
+  the HQ2 calls `kick_hq` to cut a doze short (`board.rs`).
 - **ip32 service loop**: adaptive — 100µs while CRIME is interrupting
   (machine busy: net frames, audio, keys all raise interrupts), backing off
   to 2ms while it is quiet.

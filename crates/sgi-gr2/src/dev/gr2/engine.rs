@@ -218,6 +218,7 @@ impl<M: HostMem> Gr2Engine<M> {
             if self.gr.idle() {
                 return true;
             }
+            self.gr.kick_hq();
             if self.parked || self.faulted() || start.elapsed() >= limit || self.stalled_until().is_some() {
                 return false;
             }
@@ -374,6 +375,9 @@ impl<M: HostMem> BoardEngine for Gr2Engine<M> {
             let Some(w) = self.gr.gedma_pop() else { break };
             out[n] = w;
             n += 1;
+        }
+        if n < out.len() {
+            self.gr.kick_hq();
         }
         n
     }
