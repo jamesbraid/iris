@@ -2635,7 +2635,8 @@ fn the_sample_mask_and_alpha_to_mask_thin_the_coverage() {
 }
 
 /// ms a frame of glDrawPixels of a `BENCH_W` x `BENCH_H` (720 x 486) image, `BENCH_CASE` rgba8, rgb8, rgba16 or rgb10a2
-/// (all by default), `BENCH_FRAMES` a run (0: build only), `BENCH_RUNS` runs; the far corner is checked.
+/// (all by default), `BENCH_FRAMES` a run (0: build only), `BENCH_RUNS` runs; the far corner is checked. `BENCH_OVER`
+/// blends by source alpha, the state the plain path's blend takes.
 #[test]
 #[ignore]
 fn bench_draw_pixels() {
@@ -2655,6 +2656,10 @@ fn bench_draw_pixels() {
         let m = crate::dev::gl::math::ortho(0.0, w as f32, 0.0, h as f32, -1.0, 1.0);
         command(&mut b, Grammar::Gl, LOAD_MATRIX_16_FLOATS, &m.map(f32::to_bits));
         at(&mut b, 0, 0);
+        if env("BENCH_OVER", 0) != 0 {
+            command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[crate::dev::kona::defs::gl::BLEND]);
+            command(&mut b, Grammar::Gl, SET_BLEND_FACTORS, &[crate::dev::kona::defs::gl::SRC_ALPHA, crate::dev::kona::defs::gl::ONE_MINUS_SRC_ALPHA]);
+        }
         let mut seed = 0x1234_5678u32;
         // RGB bytes (words 0) are rows of w * 3 bytes padded to a word; the others take `words` a pixel.
         let len = if words == 0 { (w as usize * 3).div_ceil(4) * h as usize } else { w as usize * h as usize * words };
