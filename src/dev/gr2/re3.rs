@@ -270,6 +270,15 @@ pub struct Re3Context {
     pub da: i64,
 }
 
+impl Re3Context {
+    /// The blend stage runs only when the logic op is COPY: the colour stage takes
+    /// blend or logic op, not both (Elan Graphics Technical Report: established).
+    #[inline]
+    pub fn blends(&self) -> bool {
+        self.blend & 1 != 0 && self.reg[RE3_LOGIC_OP] & 0xf == ROP_COPY
+    }
+}
+
 pub const SPAN_BUCKET_LIMITS: [u32; 8] = [4, 8, 16, 32, 64, 256, 1024, u32::MAX];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -384,7 +393,7 @@ impl Re3 {
 
         let fb_reads_per_pixel = 1
             + u64::from(c.reg[RE3_WID_TEST_ON] != 0)
-            + u64::from(c.blend & 1 != 0);
+            + u64::from(c.blends());
         s.framebuffer_read_words = s
             .framebuffer_read_words
             .saturating_add(pixels.saturating_mul(fb_reads_per_pixel));
@@ -581,15 +590,9 @@ impl Re3 {
         self.pack(ch(c.r) | (ch(c.g) << 8) | (ch(c.b) << 16), x, y)
     }
 
-    /// Colour for a SMOOTH span pixel at `off`, blended with the frame
-    /// buffer when RE3_OP_SET_BLENDER is on.
+    /// Colour for a SMOOTH span pixel at `off`, blended with the frame buffer.
     #[inline]
     fn color_blended(&self, x: i32, y: i32, off: usize) -> u32 {
-        let c = &self.ctx;
-        // No blending in colour-index mode (GL).
-        if c.blend & 1 == 0 || c.pixfmt == PIXFMT_CI12 || c.pixfmt == PIXFMT_CI8 {
-            return self.color(x, y);
-        }
         self.pack(self.blend_rgb(off), x, y)
     }
 
@@ -630,17 +633,13 @@ impl Re3 {
         c.pixfmt == PIXFMT_RGB12 && c.reg[RE3_DITHER_ON] != 0 && c.reg[RE3_LOGIC_OP] & 0xf != ROP_COPY
     }
 
-    /// The logic op on the 24-bit colour (blended if `blend`) and each 12-bit
-    /// buffer's expanded old value, then the dither and the masked write.
+    /// The logic op on the 24-bit colour (no blend: the op is not COPY) and each
+    /// 12-bit buffer's expanded old value, then the dither and the masked write.
     #[inline]
-    fn store_rgb12_dither(&mut self, off: usize, aux: u32, x: i32, y: i32, mask: u32, blend: bool) {
+    fn store_rgb12_dither(&mut self, off: usize, aux: u32, x: i32, y: i32, mask: u32) {
         let c = &self.ctx;
-        let rgb = if blend {
-            self.blend_rgb(off)
-        } else {
-            let ch = |v: i64| (v >> 11).clamp(0, 255) as u32;
-            ch(c.r) | (ch(c.g) << 8) | (ch(c.b) << 16)
-        };
+        let ch = |v: i64| (v >> 11).clamp(0, 255) as u32;
+        let rgb = ch(c.r) | (ch(c.g) << 8) | (ch(c.b) << 16);
         let op = c.reg[RE3_LOGIC_OP];
         let dst = self.vram[off];
         let half = |d12: u32| {
@@ -841,6 +840,8 @@ impl Re3 {
     fn draw_shaded_span(&mut self) {
         let (aux, mask) = self.aux_and_mask();
         let rop_first = self.rop_before_dither();
+        // No blending in colour-index mode (GL).
+        let blend = self.ctx.blends() && self.ctx.pixfmt != PIXFMT_CI12 && self.ctx.pixfmt != PIXFMT_CI8;
         let mut n = 0u32;
         while self.ctx.numpix > 0 {
             self.ctx.numpix -= 1;
@@ -850,9 +851,9 @@ impl Re3 {
                 let off = y as usize * FB_W + x as usize;
                 if self.wid_ok(DRAW_SMOOTH, off) && self.zs_test(off) {
                     if rop_first {
-                        self.store_rgb12_dither(off, aux, x, y, mask, self.ctx.blend & 1 != 0);
+                        self.store_rgb12_dither(off, aux, x, y, mask);
                     } else {
-                        let c = self.color_blended(x, y, off);
+                        let c = if blend { self.color_blended(x, y, off) } else { self.color(x, y) };
                         self.store(off, aux | c, mask);
                     }
                 }
@@ -888,7 +889,7 @@ impl Re3 {
                 let off = y as usize * FB_W + x as usize;
                 if self.wid_ok(DRAW_FLAT_5, off) {
                     if ROP_FIRST {
-                        self.store_rgb12_dither(off, aux, x, y, mask, false);
+                        self.store_rgb12_dither(off, aux, x, y, mask);
                     } else {
                         let c = if per_pixel { self.color(x, y) } else { c };
                         self.store(off, aux | c, mask);

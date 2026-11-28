@@ -932,7 +932,7 @@ impl<'a> E<'a> {
     /// `store_rgb12_dither`: the logic op on the 24-bit colour and each
     /// 12-bit buffer's expanded old value, dithered, then the masked write.
     fn store_rgb12_dither(&mut self, s: &Span, it: &[Variable; 7], addr: Value, dst: Value, x: Value, y: Value) {
-        let rgb = if self.k.blend.is_some() { self.blend_rgb(it, s, dst) } else { self.rgb8(it) };
+        let rgb = self.rgb8(it);
         let mut half = [dst; 2];
         for (h, sh) in [0i64, 12].into_iter().enumerate() {
             let v = self.b.ins().ushr_imm_s(dst, sh);

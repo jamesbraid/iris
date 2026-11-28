@@ -160,8 +160,35 @@ fn rop_runs_before_dither_in_rgb12() {
     let want = 0x724 | 0x28c << 12;
     assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 1, 0), want);
     assert_eq!(xor_rgb12_pixel(DRAW_FLAT_5, 1, 0), want);
-    assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 1, 1), 0x038 | 0x5a1 << 12, "blend, then XOR");
+    assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 1, 1), want, "XOR wins over the blend");
     assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 0, 0), 0x714 | 0x28d << 12);
+}
+
+/// One SMOOTH pixel of colour 0xf0 over 0xff with ZERO/ZERO blending on
+/// (the blend alone gives 0) and the given logic op.
+fn blend_and_rop_pixel(op: u32) -> u32 {
+    let mut r = bare_re3();
+    setup(&mut r);
+    r.set_blend(1);
+    r.vram[0] = 0xff;
+    for (reg, v) in [
+        (RE3_LOGIC_OP, op),
+        (RE3_RED_START, 0xf0 << 11),
+        (RE3_X_STEP, 1 << 14),
+        (RE3_SPAN_LEN, 1),
+        (RE3_DRAW_TRIGGER, DRAW_SMOOTH),
+    ] {
+        r.write_reg(reg, v);
+    }
+    px(&r, 0, 0)
+}
+
+/// Blend or logic op, not both: XOR alone gives 0x0f, `s | !d` (op 11) 0xfffff0, blend alone 0.
+#[test]
+fn logic_op_wins_over_blend() {
+    assert_eq!(blend_and_rop_pixel(6), 0x0f);
+    assert_eq!(blend_and_rop_pixel(11), 0xff_fff0);
+    assert_eq!(blend_and_rop_pixel(ROP_COPY), 0);
 }
 
 #[test]
