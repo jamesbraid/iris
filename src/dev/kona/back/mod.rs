@@ -1580,7 +1580,9 @@ impl KonaBackend {
                 let c = self.contexts.select(port.context());
                 let words = gl::query::answer(&mut c.gl, &mut self.query_counts, selector, args);
                 // The reply: the count at byte 4, the words from byte 8, then the completion word.
-                if port.context().is_some() && port.return_page_valid() {
+                if words.len() >= gl::tally::LARGE_REPLY_WORDS {
+                    self.query_counts.diverted += 1;
+                } else if port.context().is_some() && port.return_page_valid() {
                     port.post_return(4, &gl::query::reply_bytes(&words));
                 } else {
                     self.query_counts.unposted += 1;
@@ -1615,6 +1617,15 @@ impl KonaBackend {
             // The client sends it when it registers the instruments buffer again, which the model does not
             // keep; the select and feedback passes here have no DMA channel to reprogram, so it changes nothing.
             Job::Command { grammar: Grammar::Gl, selector: RESTART_SELECT_OR_FEEDBACK, .. } => {}
+            Job::Command { grammar: Grammar::Gl, selector: selector @ (SET_UP_HISTOGRAM | RESET_HISTOGRAM | SET_UP_MIN_MAX_TRACKING | RESET_MIN_MAX_TRACKING), args, .. } => {
+                let t = &mut self.contexts.select(port.context()).gl.tally;
+                match selector {
+                    SET_UP_HISTOGRAM if !t.set_up_histogram(args) => self.gl.counts.note(selector),
+                    RESET_HISTOGRAM => t.reset_histogram(),
+                    RESET_MIN_MAX_TRACKING | SET_UP_MIN_MAX_TRACKING => t.reset_min_max(),
+                    _ => {}
+                }
+            }
             Job::Command { grammar: Grammar::Gl, selector, args, .. } if gl::class(selector) == gl::Class::Mode => {
                 let c = self.contexts.select(port.context());
                 gl::query::mode_command(&mut c.gl, &mut self.query_counts, selector, args);

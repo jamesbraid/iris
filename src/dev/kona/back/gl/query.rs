@@ -272,6 +272,8 @@ pub struct Counts {
     pub overflows: u64,
     /// Replies with no context current or no return page registered, which are not posted.
     pub unposted: u64,
+    /// Replies too big for the return page, which the driver reads another way.
+    pub diverted: u64,
     /// Push-attributes tokens, each answered with a bare completion.
     pub pushes: u64,
     /// Pushes onto a full stack, which the pipe also closes.
@@ -284,7 +286,7 @@ pub struct Counts {
 impl Counts {
     pub fn render(&self) -> String {
         format!(
-            "{} answered, {} empty by selector {:?}, {} unknown state names {:?}, {} unsent forms, {} not posted; attribute pushes {} ({} onto a full stack, {} with a read-back left empty), pops {}; select and feedback {} passes, {} words, {} hits, {} overflowed",
+            "{} answered, {} empty by selector {:?}, {} unknown state names {:?}, {} unsent forms, {} not posted, {} left to the driver; attribute pushes {} ({} onto a full stack, {} with a read-back left empty), pops {}; select and feedback {} passes, {} words, {} hits, {} overflowed",
             self.answered,
             self.empty.values().sum::<u64>(),
             self.empty.iter().map(|(k, v)| format!("{k:#x} x {v}")).collect::<Vec<_>>(),
@@ -292,6 +294,7 @@ impl Counts {
             self.unknown_state.iter().map(|(k, v)| format!("{k:#x} x {v}")).collect::<Vec<_>>(),
             self.unsent,
             self.unposted,
+            self.diverted,
             self.pushes,
             self.pushes_full,
             self.pushes_unread,
@@ -472,6 +475,8 @@ pub fn answer(gl: &mut Gl, c: &mut Counts, selector: u32, a: &[u32]) -> Vec<u32>
             _ => vec![0; 4],
         },
         (QUERY_TEXTURE_GENERATION_FLOAT, &[coord, name]) => texgen(gl, coord, name),
+        (QUERY_HISTOGRAM, _) if !gl.tally.histogram().is_empty() => gl.tally.histogram().to_vec(),
+        (QUERY_MIN_MAX_RESULTS, _) => gl.tally.min_max(),
         (QUERY_LINE_MODE_LIMIT_TABLE, _) => (0..8).flat_map(|_| [0x2000, 0x2000, 0, 0]).collect(),
         // Anything else the table lists: nothing the model keeps answers it.
         (QUERY_STATE_FLOAT | QUERY_STATE_INTEGER | QUERY_LIGHT_INTEGER | QUERY_MATERIAL_INTEGER | QUERY_TEXTURE_ENVIRONMENT_INTEGER, _) => {

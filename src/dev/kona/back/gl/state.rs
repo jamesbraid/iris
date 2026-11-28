@@ -247,6 +247,8 @@ pub struct Gl {
     pub feed: super::query::Feed,
     /// How many attribute-stack entries a push has made and a pop has not taken back.
     pub attrib_depth: u32,
+    /// The histogram and min/max results the queries read.
+    pub tally: super::tally::Tally,
     /// The draw state built from the above, kept until a state command changes it.
     ds: Option<DrawState>,
 }
@@ -299,6 +301,7 @@ impl Default for Gl {
             pix: Default::default(),
             feed: Default::default(),
             attrib_depth: 0,
+            tally: Default::default(),
             ds: None,
         };
         g.light.init();
@@ -422,7 +425,7 @@ impl Gl {
     /// is made again (`dirty`) on a load.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { mode: _, mv: _, proj: _, tex: _, light: _, normal_stale: _, color: _, index: _, clear_index: _, ci: _, normal: _, texcoord: _, edge_flag: _, user_plane: _, user_on: _, texgen: _, raster: _, in_begin: _, prim: _, error: _, light_bits: _, dirty: _, layout: _, double: _, origin: _, clip: _, placed: _, window_id: _, id_test: _, display_id: _, shown: _, draw: _, clear_colour: _, clear_depth: _, clear_stencil: _, texture: _, pix: _, feed: _, attrib_depth: _, ds: _ } = self;
+        let Self { mode: _, mv: _, proj: _, tex: _, light: _, normal_stale: _, color: _, index: _, clear_index: _, ci: _, normal: _, texcoord: _, edge_flag: _, user_plane: _, user_on: _, texgen: _, raster: _, in_begin: _, prim: _, error: _, light_bits: _, dirty: _, layout: _, double: _, origin: _, clip: _, placed: _, window_id: _, id_test: _, display_id: _, shown: _, draw: _, clear_colour: _, clear_depth: _, clear_stencil: _, texture: _, pix: _, feed: _, attrib_depth: _, tally: _, ds: _ } = self;
         s.u32(&mut self.mode);
         visit_stack(s, &mut self.mv);
         visit_stack(s, &mut self.proj);
@@ -480,6 +483,7 @@ impl Gl {
         self.pix.visit(s);
         self.feed.visit(s);
         s.u32(&mut self.attrib_depth);
+        self.tally.visit(s);
         if s.loading() {
             self.in_begin = false;
             self.dirty = true;

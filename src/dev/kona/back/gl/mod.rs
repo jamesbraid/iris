@@ -55,6 +55,7 @@
 pub mod pixels;
 pub mod query;
 pub mod state;
+pub mod tally;
 pub mod texture;
 pub mod vertex;
 

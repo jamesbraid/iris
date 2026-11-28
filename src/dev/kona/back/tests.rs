@@ -2524,6 +2524,44 @@ fn queries_are_answered_from_the_contexts_state() {
 }
 
 
+/// A histogram set-up sizes the reply at four counts a bin, a reset zeroes it, and a reply too big for
+/// the return page is left to the driver.
+#[test]
+fn a_histogram_replies_with_its_bins_and_a_big_one_is_left_to_the_driver() {
+    let mut b = gl_window();
+    let mut ask = |b: &mut KonaBackend| {
+        let c = b.contexts.select(None);
+        gl::query::answer(&mut c.gl, &mut b.query_counts, QUERY_HISTOGRAM, &[0x8024])
+    };
+    assert!(ask(&mut b).is_empty(), "no histogram yet");
+    command(&mut b, Grammar::Gl, SET_UP_HISTOGRAM, &[0x8024, 256, 0x1907, 0, 0]);
+    assert_eq!(ask(&mut b), vec![0; 1024]);
+    command(&mut b, Grammar::Gl, SET_UP_HISTOGRAM, &[0x8024, 300, 0x1907, 0, 0]);
+    command(&mut b, Grammar::Gl, RESET_HISTOGRAM, &[0x8024]);
+    assert_eq!(ask(&mut b).len(), 1024, "a size nobody documents leaves the histogram as it was");
+    command(&mut b, Grammar::Gl, SET_UP_HISTOGRAM, &[0x8024, 4096, 0x1907, 0, 0]);
+    assert_eq!(ask(&mut b).len(), 16384);
+    command(&mut b, Grammar::Gl, QUERY_HISTOGRAM, &[0x8024]);
+    assert_eq!(b.query_counts.diverted, 1);
+    assert_eq!(b.query_counts.unposted, 0);
+}
+
+/// An unused min/max reads 1.0 in four words and 0.0 in four, and a reset or set-up restores that.
+#[test]
+fn an_unused_min_max_reads_one_then_zero() {
+    let mut b = gl_window();
+    let seeds: Vec<u32> = [1.0f32; 4].iter().chain(&[0.0f32; 4]).map(|f| f.to_bits()).collect();
+    let mut ask = |b: &mut KonaBackend| {
+        let c = b.contexts.select(None);
+        gl::query::answer(&mut c.gl, &mut b.query_counts, QUERY_MIN_MAX_RESULTS, &[0x802e])
+    };
+    assert_eq!(ask(&mut b), seeds);
+    b.contexts.select(None).gl.tally = Default::default();
+    command(&mut b, Grammar::Gl, SET_UP_MIN_MAX_TRACKING, &[0x802e, 0x1907]);
+    command(&mut b, Grammar::Gl, RESET_MIN_MAX_TRACKING, &[0x802e]);
+    assert_eq!(ask(&mut b), seeds);
+}
+
 // ---- Multisample ----
 
 /// `gl_window` reconfigured with `samples` samples and a 24-bit depth buffer.
