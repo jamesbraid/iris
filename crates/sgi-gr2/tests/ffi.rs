@@ -7,55 +7,9 @@ use std::ptr::{null, null_mut};
 use sgi_engine::ffi::*;
 use sgi_gr2::dev::gr2::hq2;
 use sgi_gr2::ffi::*;
+use support::cabi::{config, host, new};
 
-unsafe extern "C" fn ram_read(_: *mut c_void, _: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
-    unsafe { std::ptr::write_bytes(buf, 0, len) };
-    0
-}
-
-unsafe extern "C" fn ram_write(_: *mut c_void, _: u64, _: *const u8, _: usize, _: u32) -> c_int {
-    0
-}
-
-fn host() -> IrisEngineHost {
-    IrisEngineHost {
-        abi_version: IRIS_ENGINE_ABI_VERSION,
-        struct_size: std::mem::size_of::<IrisEngineHost>() as u32,
-        user: null_mut(),
-        ram_read: Some(ram_read),
-        ram_write: Some(ram_write),
-        bus_read: None,
-        bus_write: None,
-        notify: None,
-    }
-}
-
-fn config(mode: u32, gpu: u32) -> IrisGr2Config {
-    IrisGr2Config {
-        common: IrisEngineConfig {
-            abi_version: IRIS_ENGINE_ABI_VERSION,
-            struct_size: std::mem::size_of::<IrisGr2Config>() as u32,
-            mode,
-            queue_ops: 0,
-            gpu,
-            gpu_backend: null(),
-            lent_ptr: null_mut(),
-            lent_len: 0,
-            reserved: [0; 4],
-        },
-        ges: 2,
-        ports: [0xdd, 0x3c, 0xfc, 0xff],
-        hq_rev: 0,
-        aux_window: 0,
-        jit: 0,
-    }
-}
-
-fn new() -> *mut IrisEngine {
-    let h = unsafe { sgi_gr2_new(&config(1, IRIS_ENGINE_GPU_NONE), &host()) };
-    assert!(!h.is_null());
-    h
-}
+mod support;
 
 fn wr(h: *mut IrisEngine, off: u32, val: u64) {
     for _ in 0..1000 {
@@ -189,5 +143,82 @@ fn the_damage_and_row_entries_name_and_compose_the_drawn_rows() {
     let mut small = [0u32; 4];
     assert_eq!(unsafe { sgi_gr2_scanout_rows(h, 0, 1, small.as_mut_ptr(), small.len(), &mut w, &mut hgt) }, IRIS_ENGINE_ERROR, "a buffer too small");
     assert_eq!((w, hgt), (1280, 1024), "which still says the size");
+    unsafe { iris_engine_free(h) };
+}
+
+/// What the notify callback does once armed: say the call is under way, then hold it until released.
+struct Gate {
+    armed: std::sync::atomic::AtomicBool,
+    started: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+unsafe extern "C" fn hold(user: *mut c_void) {
+    let g = unsafe { &*(user as *const Gate) };
+    if g.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        g.started.lock().unwrap().send(()).unwrap();
+        // A timeout lets the call finish, so the test fails on its assertions, not by aborting here.
+        let _ = g.release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+    }
+}
+
+struct Raw<T>(*mut T);
+unsafe impl<T> Send for Raw<T> {}
+
+#[test]
+fn the_composer_runs_beside_an_engine_call_and_neither_is_refused() {
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gate = Gate { armed: false.into(), started: started_tx.into(), release: release_rx.into() };
+    let mut host = host();
+    host.user = &gate as *const Gate as *mut c_void;
+    host.notify = Some(hold);
+    let h = unsafe { sgi_gr2_new(&config(1, IRIS_ENGINE_GPU_NONE), &host) };
+    assert!(!h.is_null());
+    wr(h, 0x6a070, 0);
+    wr(h, 0x6a078, 0);
+    for (index, v) in [(hq2::PUC_INIT, 1), (hq2::PUC_COLOR, 5), (hq2::PUC_RECTI2D, 0), (hq2::PUC_DATA, 0), (hq2::PUC_DATA, 9), (hq2::PUC_DATA, 100)] {
+        wr(h, 0x40000 + 4 * index, v);
+    }
+    let mut i = IrisEngineIdle::default();
+    unsafe { iris_engine_wait_idle(h, 0, 1_000_000_000, &mut i) };
+    let c = unsafe { sgi_gr2_composer_new(h) };
+    assert!(!c.is_null());
+    let (ph, pc) = (Raw(h), Raw(c));
+    std::thread::scope(|s| {
+        let side = s.spawn(move || {
+            let (h, c) = (ph, pc);
+            started.recv_timeout(std::time::Duration::from_secs(20)).expect("the engine call started");
+            // The engine is in a call: its own entries are refused, the composer's are not.
+            let mut v = 0u64;
+            assert_eq!(unsafe { iris_engine_read(h.0, 0x6c000, 8, &mut v) }, IRIS_ENGINE_FAULT, "the call is under way");
+            let (mut runs, mut n) = ([0u32; 8], 0usize);
+            assert_eq!(unsafe { sgi_gr2_composer_take_damage(c.0, runs.as_mut_ptr(), 4, &mut n) }, IRIS_ENGINE_OK);
+            assert_eq!((n, runs[..2].to_vec()), (1, vec![0, 1024]), "the first look is the whole picture");
+            let mut px = vec![0u32; 1280 * 1024];
+            let (mut w, mut hgt) = (0u32, 0u32);
+            assert_eq!(unsafe { sgi_gr2_composer_scanout_rows(c.0, 0, 1024, px.as_mut_ptr(), px.len(), &mut w, &mut hgt) }, IRIS_ENGINE_OK);
+            assert_eq!((w, hgt), (1280, 1024));
+            release.send(()).unwrap();
+            px
+        });
+        gate.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A word to a port nothing has: the engine posts a note, and its notify hook holds this call.
+        assert_eq!(unsafe { iris_engine_push_words(h, 0x1234, [0u32].as_ptr(), 1) }, 0);
+        let px = side.join().unwrap();
+        // The composer's rows are the engine's.
+        let mut theirs = vec![0u32; 1280 * 1024];
+        let (mut w, mut hgt) = (0u32, 0u32);
+        assert_eq!(unsafe { iris_engine_scanout(h, 0, theirs.as_mut_ptr(), theirs.len(), &mut w, &mut hgt) }, IRIS_ENGINE_OK);
+        assert!(px == theirs);
+    });
+    assert_eq!(unsafe { iris_engine_read(h, 0x6c000, 8, &mut 0) }, IRIS_ENGINE_OK, "the refused call did not fault the engine");
+    let mut small = [0u32; 4];
+    let (mut w, mut hgt) = (0u32, 0u32);
+    assert_eq!(unsafe { sgi_gr2_composer_scanout_rows(c, 0, 1, small.as_mut_ptr(), small.len(), &mut w, &mut hgt) }, IRIS_ENGINE_ERROR, "a buffer too small");
+    assert_eq!((w, hgt), (1280, 1024), "which still says the size");
+    assert_eq!(unsafe { sgi_gr2_composer_take_damage(null_mut(), null_mut(), 0, null_mut()) }, IRIS_ENGINE_ERROR);
+    unsafe { sgi_gr2_composer_free(c) };
+    unsafe { sgi_gr2_composer_free(null_mut()) };
     unsafe { iris_engine_free(h) };
 }

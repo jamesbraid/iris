@@ -3,12 +3,13 @@
 //! it with cbindgen's.
 
 use std::ffi::c_int;
+use std::ptr::null_mut;
 
 use sgi_engine::ffi::{build, call, host_parts, read_config, CMem, IrisEngine, IrisEngineConfig, IrisEngineHost, IRIS_ENGINE_ERROR, IRIS_ENGINE_FAULT, IRIS_ENGINE_OK};
-use sgi_engine::BoardEngine;
+use sgi_engine::{BoardEngine, Fault};
 use sgi_engine::inject::Point;
 
-use crate::dev::gr2::engine::{Config, Gr2Engine};
+use crate::dev::gr2::engine::{Composer, Config, Gr2Engine};
 use crate::dev::gr2::{AuxWindow, Gr2Probe};
 
 /// Bit 0 of the engine's `irq_levels`: the HQ2 FIFO level, GIO interrupt line 0. Up while the command
@@ -95,6 +96,34 @@ pub unsafe extern "C" fn sgi_gr2_cursor_position(h: *mut IrisEngine, x: *mut i32
     }
 }
 
+/// `found` into `runs` (`2 * cap` words) and `n`, the nearest runs joined past `cap`.
+unsafe fn put_runs(mut found: Vec<(u32, u32)>, cap: usize, runs: *mut u32, n: *mut usize) -> c_int {
+    while found.len() > cap {
+        // Join the two runs with the least between them.
+        let at = (1..found.len()).min_by_key(|&i| found[i].0 - found[i - 1].1).unwrap_or(1);
+        found[at - 1].1 = found[at].1;
+        found.remove(at);
+    }
+    for (i, (first, end)) in found.iter().enumerate() {
+        unsafe {
+            *runs.add(2 * i) = *first;
+            *runs.add(2 * i + 1) = *end;
+        }
+    }
+    unsafe { *n = found.len() };
+    IRIS_ENGINE_OK
+}
+
+/// The size a row compose answered into `w` and `hgt`; ERROR when `cap` words do not hold the picture.
+unsafe fn put_size(size: Result<(u32, u32), Fault>, cap: usize, w: *mut u32, hgt: *mut u32) -> c_int {
+    let Ok((fw, fh)) = size else { return IRIS_ENGINE_FAULT };
+    unsafe { (*w, *hgt) = (fw, fh) };
+    if fw as usize * fh as usize > cap {
+        return IRIS_ENGINE_ERROR;
+    }
+    IRIS_ENGINE_OK
+}
+
 /// See `sgi_gr2_take_damage` in the C header.
 ///
 /// # Safety
@@ -109,19 +138,7 @@ pub unsafe extern "C" fn sgi_gr2_take_damage(h: *mut IrisEngine, runs: *mut u32,
             if e.fault().is_some() {
                 return IRIS_ENGINE_FAULT;
             }
-            let mut found = e.take_damage();
-            while found.len() > cap {
-                // Join the two runs with the least between them.
-                let at = (1..found.len()).min_by_key(|&i| found[i].0 - found[i - 1].1).unwrap_or(1);
-                found[at - 1].1 = found[at].1;
-                found.remove(at);
-            }
-            for (i, (first, end)) in found.iter().enumerate() {
-                *runs.add(2 * i) = *first;
-                *runs.add(2 * i + 1) = *end;
-            }
-            *n = found.len();
-            IRIS_ENGINE_OK
+            put_runs(e.take_damage(), cap, runs, n)
         })
     }
 }
@@ -138,12 +155,56 @@ pub unsafe extern "C" fn sgi_gr2_scanout_rows(h: *mut IrisEngine, first: u32, en
                 return IRIS_ENGINE_ERROR;
             }
             let out = if cap == 0 { &mut [][..] } else { std::slice::from_raw_parts_mut(buf, cap) };
-            let Ok((fw, fh)) = e.scanout_rows(first, end, out) else { return IRIS_ENGINE_FAULT };
-            (*w, *hgt) = (fw, fh);
-            if fw as usize * fh as usize > cap {
-                return IRIS_ENGINE_ERROR;
-            }
-            IRIS_ENGINE_OK
+            put_size(e.scanout_rows(first, end, out), cap, w, hgt)
         })
+    }
+}
+
+/// A compose handle (`Gr2Engine::composer`) for the entries below, which may run while other calls use `h`:
+/// they take no part in the engine's one-call-at-a-time guard. Freed with `sgi_gr2_composer_free`.
+pub struct IrisGr2Composer(Composer);
+
+/// # Safety
+/// `h` is a live GR2 handle.
+#[no_mangle]
+pub unsafe extern "C" fn sgi_gr2_composer_new(h: *mut IrisEngine) -> *mut IrisGr2Composer {
+    unsafe { call::<Gr2Engine<CMem>, _>(h, Point::Pixel, null_mut(), |e| Box::into_raw(Box::new(IrisGr2Composer(e.composer())))) }
+}
+
+/// As `sgi_gr2_take_damage`, on `c`; rows an earlier take named and `sgi_gr2_composer_scanout_rows` has not
+/// composed are named again.
+///
+/// # Safety
+/// `c` is a live composer, used by one thread at a time; `runs` and `n` as for `sgi_gr2_take_damage`.
+#[no_mangle]
+pub unsafe extern "C" fn sgi_gr2_composer_take_damage(c: *mut IrisGr2Composer, runs: *mut u32, cap: usize, n: *mut usize) -> c_int {
+    if c.is_null() || n.is_null() || cap == 0 || runs.is_null() {
+        return IRIS_ENGINE_ERROR;
+    }
+    match unsafe { &mut *c }.0.take_damage() {
+        Ok(found) => unsafe { put_runs(found, cap, runs, n) },
+        Err(_) => IRIS_ENGINE_FAULT,
+    }
+}
+
+/// As `sgi_gr2_scanout_rows`, on `c`; FAULT if the compose panics, which faults the engine.
+///
+/// # Safety
+/// `c` is a live composer, used by one thread at a time; `buf`, `w` and `hgt` as for `sgi_gr2_scanout_rows`.
+#[no_mangle]
+pub unsafe extern "C" fn sgi_gr2_composer_scanout_rows(c: *mut IrisGr2Composer, first: u32, end: u32, buf: *mut u32, cap: usize, w: *mut u32, hgt: *mut u32) -> c_int {
+    if c.is_null() || w.is_null() || hgt.is_null() || (buf.is_null() && cap != 0) {
+        return IRIS_ENGINE_ERROR;
+    }
+    let out = if cap == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(buf, cap) } };
+    unsafe { put_size((&mut *c).0.scanout_rows(first, end, out), cap, w, hgt) }
+}
+
+/// # Safety
+/// `c` is NULL or a composer no other call is using.
+#[no_mangle]
+pub unsafe extern "C" fn sgi_gr2_composer_free(c: *mut IrisGr2Composer) {
+    if !c.is_null() {
+        drop(unsafe { Box::from_raw(c) });
     }
 }

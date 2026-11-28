@@ -58,6 +58,27 @@ int sgi_gr2_take_damage(IrisEngine *h, uint32_t *runs, size_t cap, size_t *n);
 int sgi_gr2_scanout_rows(IrisEngine *h, uint32_t first, uint32_t end, uint32_t *buf, size_t cap, uint32_t *w,
                          uint32_t *hgt);
 
+/*
+ * A compose handle for sgi_gr2_composer_take_damage() and sgi_gr2_composer_scanout_rows(), which touch no engine
+ * state: they may run on another thread beside any call on h, without the big lock and without the one-call-at-a-time
+ * refusal. One thread at a time on c. Free it with sgi_gr2_composer_free, before h.
+ */
+typedef struct IrisGr2Composer IrisGr2Composer;
+
+IrisGr2Composer *sgi_gr2_composer_new(IrisEngine *h);
+
+/*
+ * As sgi_gr2_take_damage() and sgi_gr2_scanout_rows(), on c. Rows a take named that no scanout_rows has composed (a
+ * buffer too short, a skipped run, a FAULT) are named again by the next take, so the caller may drop a compose. The
+ * size is the one this call composed for: after a mode change it may differ from the caller's, which then shows the
+ * whole picture. Use these or the engine's two, not both. FAULT on a faulted engine, or on a panic, which faults it.
+ */
+int sgi_gr2_composer_take_damage(IrisGr2Composer *c, uint32_t *runs, size_t cap, size_t *n);
+int sgi_gr2_composer_scanout_rows(IrisGr2Composer *c, uint32_t first, uint32_t end, uint32_t *buf, size_t cap,
+                                  uint32_t *w, uint32_t *hgt);
+
+void sgi_gr2_composer_free(IrisGr2Composer *c);
+
 #ifdef __cplusplus
 }
 #endif
