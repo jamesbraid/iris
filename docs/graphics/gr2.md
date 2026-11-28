@@ -107,7 +107,7 @@ The display thread reads the frame buffer with no lock. Tearing is tolerated.
 ## Where drawing happens
 
 The interpreter is the reference. `draw_shaded_span` runs each pixel in order:
-clip, pattern, window-ID test, Z and stencil tests, colour with blend, then store.
+clip, pattern, window-ID test, Z and stencil tests, colour with blend, the logic op, the dither (RGB12), then store.
 The file header calls it generic and unoptimised.
 
 The span JIT (`re3_jit/`) compiles the same pipeline per shape. It is not in the
