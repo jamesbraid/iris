@@ -128,17 +128,15 @@ fn shaded_span_steps_colour() {
     assert_eq!(got, vec![10, 11, 12, 13]);
 }
 
-/// One RGB12 pixel at (1, 0), Bayer threshold 8, XOR over old nibbles 8, 3, 0 (first
-/// buffer) and 1, 0xa, 5 (second); blend 1 is ZERO/ZERO blending, which gives 0.
-fn xor_rgb12_pixel(draw_op: u32, dither: u32, blend: u32) -> u32 {
+/// One RGB12 pixel at (1, 0), Bayer threshold 8, over old nibbles 8, 3, 0 (first buffer)
+/// and 1, 0xa, 5 (second), colour 0xc3, 0x28, 0x7f, after `set` has written the mode.
+fn rgb12_pixel(draw_op: u32, set: impl FnOnce(&mut Re3)) -> u32 {
     let mut r = bare_re3();
     setup(&mut r);
     r.set_pixfmt(PIXFMT_RGB12);
-    r.set_blend(blend);
     r.vram[1] = 0x038 | 0x5a1 << 12;
+    set(&mut r);
     for (reg, v) in [
-        (RE3_LOGIC_OP, 6),
-        (RE3_DITHER_ON, dither),
         (RE3_RED_START, 0xc3 << 11),
         (RE3_GREEN_START, 0x28 << 11),
         (RE3_BLUE_START, 0x7f << 11),
@@ -151,6 +149,15 @@ fn xor_rgb12_pixel(draw_op: u32, dither: u32, blend: u32) -> u32 {
         r.write_reg(reg, v);
     }
     px(&r, 1, 0)
+}
+
+/// `rgb12_pixel` with XOR; blend 1 is ZERO/ZERO blending, which gives 0.
+fn xor_rgb12_pixel(draw_op: u32, dither: u32, blend: u32) -> u32 {
+    rgb12_pixel(draw_op, |r| {
+        r.set_blend(blend);
+        r.write_reg(RE3_LOGIC_OP, 6);
+        r.write_reg(RE3_DITHER_ON, dither);
+    })
 }
 
 /// XOR runs on the colour and each buffer's old value, then dithers: 0xc3 ^ 0x88 -> 4,
@@ -189,6 +196,139 @@ fn logic_op_wins_over_blend() {
     assert_eq!(blend_and_rop_pixel(6), 0x0f);
     assert_eq!(blend_and_rop_pixel(11), 0xff_fff0);
     assert_eq!(blend_and_rop_pixel(ROP_COPY), 0);
+}
+
+/// RE3_MODE, RE3_Z_FUNC and RE3_STENCIL_MODE once aliased WID_VALUE,
+/// HOST_PLANE and 0x26 (reg & 63).
+#[test]
+fn mode_registers_do_not_alias_the_low_file() {
+    let mut r = bare_re3();
+    for (reg, v) in [(RE3_WID_VALUE, 3), (RE3_HOST_PLANE, 7), (0x26, 1)] {
+        r.write_reg(reg, v);
+    }
+    r.write_reg(RE3_MODE, 0x20_0000);
+    r.write_reg(RE3_Z_FUNC, 0);
+    r.write_reg(RE3_STENCIL_MODE, 0);
+    assert_eq!((r.ctx.reg[RE3_WID_VALUE], r.ctx.reg[RE3_HOST_PLANE], r.ctx.reg[0x26]), (3, 7, 1));
+    r.write_reg(0x62, 0);
+    r.write_reg(0x7f, 0);
+    assert_eq!((r.ctx.reg[0x22], r.ctx.reg[0x3f]), (0, 0));
+}
+
+/// A SMOOTH span of 16 pixels at y = 0, Z 0x80, over a prefilled frame
+/// buffer and Z/stencil row. Returns both rows.
+fn smooth_row(r: &mut Re3) -> (Vec<u32>, Vec<u32>) {
+    for x in 0..16 {
+        r.vram[x] = 0x0030_6090 + x as u32 * 0x0001_0101;
+        r.zbuf[x] = (x as u32 & 15) << 24 | (0x40 + x as u32 * 8);
+    }
+    for (reg, v) in [
+        (RE3_RED_START, 0xe0 << 11),
+        (RE3_GREEN_START, 0x20 << 11),
+        (RE3_BLUE_START, 0x90 << 11),
+        (RE3_RED_STEP, 0x1f << 11 & 0x00ff_ffff),
+        (RE3_Z_START, 0x80),
+        (RE3_X_STEP, 1 << 14),
+        (RE3_SPAN_LEN, 16),
+        (RE3_DRAW_TRIGGER, DRAW_SMOOTH),
+    ] {
+        r.write_reg(reg, v);
+    }
+    (r.vram[..16].to_vec(), r.zbuf[..16].to_vec())
+}
+
+fn row_with(f: impl Fn(&mut Re3)) -> (Vec<u32>, Vec<u32>) {
+    let mut r = bare_re3();
+    setup(&mut r);
+    f(&mut r);
+    smooth_row(&mut r)
+}
+
+fn alpha_ramp(r: &mut Re3) {
+    r.ctx.a = 0x50 << 11;
+    r.ctx.da = 3 << 11;
+}
+
+/// A write at the inferred bits draws what the private operation does.
+#[test]
+fn blend_register_matches_private_op() {
+    let private = row_with(|r| {
+        alpha_ramp(r);
+        r.set_blend(1 | 4 << 1 | 5 << 4);
+    });
+    let register = row_with(|r| {
+        alpha_ramp(r);
+        r.write_reg(RE3_MODE, 1 << 21 | 4 << 4 | 5 << 7 | ROP_COPY);
+    });
+    assert_eq!(register, private);
+    assert_ne!(register, row_with(alpha_ramp), "the blend changes the row");
+}
+
+#[test]
+fn depth_func_register_matches_private_op() {
+    let on = 1 | 0x00ff_ffff << 8;
+    let private = row_with(|r| r.set_zctl(on | 4 << 1));
+    let register = row_with(|r| {
+        r.set_zctl(on);
+        r.write_reg(RE3_Z_FUNC, 4);
+    });
+    assert_eq!(register, private);
+    assert_ne!(register, row_with(|r| r.set_zctl(on | 7 << 1)), "ALWAYS draws differently");
+}
+
+/// Function 5, ops 1, 3 and 4, and a reference, mask and write mask that all differ.
+#[test]
+fn stencil_registers_match_private_op() {
+    let private = 1 | 5 << 1 | 5 << 4 | 0xd << 12 | 0xb << 20 | 1 << 28 | 3 << 32 | 4 << 36;
+    let mode = 1 << 23 | 5 << 4 | 5 | 0xd << 7 | 1 << 11 | 3 << 14 | 4 << 17;
+    let on = |r: &mut Re3| r.set_zctl(1 | 1 << 1 | 0x00ff_ffff << 8);
+    let want = row_with(|r| {
+        on(r);
+        r.set_stencil(private);
+    });
+    let got = row_with(|r| {
+        on(r);
+        r.write_reg(RE3_STENCIL_WMASK, 0xb);
+        r.write_reg(RE3_STENCIL_MODE, mode);
+    });
+    assert_eq!(got, want);
+    assert_ne!(got, row_with(on), "the stencil changes the rows");
+}
+
+/// The write mask is 4 bits whatever bits 22:20 of the mode word hold.
+#[test]
+fn stencil_write_mask_is_four_bits() {
+    let mut r = bare_re3();
+    for field in [0u32, 1, 7] {
+        r.write_reg(RE3_STENCIL_MODE, 1 << 23 | field << 20);
+        r.write_reg(RE3_STENCIL_WMASK, 0x1f5);
+        assert_eq!((r.ctx.stencil >> 20) & 0xff, 0x5, "field {field}");
+    }
+}
+
+/// RE3_MODE's logic op and dither bits land in the registers the pipeline
+/// reads: the cases of `rop_runs_before_dither_in_rgb12` through one write.
+#[test]
+fn mode_register_sets_logic_op_and_dither() {
+    for (dither, want) in [(1, 0x724 | 0x28c << 12), (0, 0x714 | 0x28d << 12)] {
+        let got = rgb12_pixel(DRAW_SMOOTH, |r| {
+            r.write_reg(RE3_MODE, dither << 19 | 6);
+        });
+        assert_eq!(got, want, "dither {dither}");
+    }
+}
+
+/// Blend factor codes above 5 draw as ONE and are logged once.
+#[test]
+fn blend_factor_codes_above_five_are_logged_once() {
+    let mut r = bare_re3();
+    r.write_reg(RE3_MODE, 1 << 21 | 5 << 4 | 5 << 7);
+    assert!(!r.blend_code_logged);
+    for mode in [6 << 4, 7 << 7] {
+        let mut r = bare_re3();
+        r.write_reg(RE3_MODE, 1 << 21 | mode);
+        assert!(r.blend_code_logged, "{mode:#x}");
+    }
 }
 
 #[test]
@@ -289,4 +429,23 @@ fn cpu_register_window_draws_and_reads_back() {
     w32(g, re3_reg(RE3_DRAW_TRIGGER), DRAW_HOST_READ);
     let got: Vec<u32> = (0..3).map(|_| r32(g, re3_reg(RE3_HOST_DATA))).collect();
     assert_eq!(got, vec![0, 5, 5]);
+}
+
+/// Registers above the CPU window arrive from HQ2 through the FIFO tagged RE3_SRC_HQ.
+#[test]
+fn queued_mode_registers_reach_the_decoder() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    let mode = 1 << 23 | 5 << 4 | 5 | 0xd << 7 | 1 << 11 | 3 << 14 | 4 << 17;
+    for (reg, val) in [(RE3_STENCIL_WMASK, 0xb), (RE3_STENCIL_MODE, mode), (RE3_Z_FUNC, 4), (RE3_MODE, 1 << 21 | 4 << 4 | 5 << 7 | 11)] {
+        while !g.re3_fifo.try_push(reg as u32 | RE3_SRC_HQ, val as u64) {
+            std::hint::spin_loop();
+        }
+    }
+    g.wake_re3();
+    g.wait_idle();
+    // SAFETY: the board is idle, so the RE3 thread is not writing.
+    let ctx = unsafe { &(*g.re3.get()).ctx };
+    let stencil = 1 | 5 << 1 | 5 << 4 | 0xd << 12 | 0xb << 20 | 1 << 28 | 3 << 32 | 4 << 36;
+    assert_eq!((ctx.stencil, (ctx.zctl >> 1) & 7, ctx.blend), (stencil, 4, 1 | 4 << 1 | 5 << 4));
+    assert_eq!(ctx.reg[RE3_LOGIC_OP], 11);
 }
