@@ -128,6 +128,42 @@ fn shaded_span_steps_colour() {
     assert_eq!(got, vec![10, 11, 12, 13]);
 }
 
+/// One RGB12 pixel at (1, 0), Bayer threshold 8, XOR over old nibbles 8, 3, 0 (first
+/// buffer) and 1, 0xa, 5 (second); blend 1 is ZERO/ZERO blending, which gives 0.
+fn xor_rgb12_pixel(draw_op: u32, dither: u32, blend: u32) -> u32 {
+    let mut r = bare_re3();
+    setup(&mut r);
+    r.set_pixfmt(PIXFMT_RGB12);
+    r.set_blend(blend);
+    r.vram[1] = 0x038 | 0x5a1 << 12;
+    for (reg, v) in [
+        (RE3_LOGIC_OP, 6),
+        (RE3_DITHER_ON, dither),
+        (RE3_RED_START, 0xc3 << 11),
+        (RE3_GREEN_START, 0x28 << 11),
+        (RE3_BLUE_START, 0x7f << 11),
+        (RE3_CUR_X, 1),
+        (RE3_CUR_Y, 0),
+        (RE3_X_STEP, 1 << 14),
+        (RE3_SPAN_LEN, 1),
+        (RE3_DRAW_TRIGGER, draw_op),
+    ] {
+        r.write_reg(reg, v);
+    }
+    px(&r, 1, 0)
+}
+
+/// XOR runs on the colour and each buffer's old value, then dithers: 0xc3 ^ 0x88 -> 4,
+/// 0x28 ^ 0x33 -> 2 (up), 0x7f -> 7; dithering first gives 3, 1, 7. FLAT agrees.
+#[test]
+fn rop_runs_before_dither_in_rgb12() {
+    let want = 0x724 | 0x28c << 12;
+    assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 1, 0), want);
+    assert_eq!(xor_rgb12_pixel(DRAW_FLAT_5, 1, 0), want);
+    assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 1, 1), 0x038 | 0x5a1 << 12, "blend, then XOR");
+    assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 0, 0), 0x714 | 0x28d << 12);
+}
+
 #[test]
 fn copy_rect_handles_overlap_both_ways() {
     let mut r = bare_re3();

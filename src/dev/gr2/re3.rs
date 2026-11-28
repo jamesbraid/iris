@@ -566,7 +566,7 @@ impl Re3 {
     /// 12-bit) index. 12-bit RGB packs 4:4:4 (R low, same convention as
     /// REX3 DRAWDEPTH 12) into both buffers, dithered 8 -> 4 bits with the
     /// REX3 4x4 Bayer matrix when DITHER_ON is set.
-    #[inline]
+    #[inline(always)]
     fn color(&self, x: i32, y: i32) -> u32 {
         let c = &self.ctx;
         if c.pixfmt == PIXFMT_CI12 {
@@ -590,6 +590,14 @@ impl Re3 {
         if c.blend & 1 == 0 || c.pixfmt == PIXFMT_CI12 || c.pixfmt == PIXFMT_CI8 {
             return self.color(x, y);
         }
+        self.pack(self.blend_rgb(off), x, y)
+    }
+
+    /// The iterator colour blended with the frame buffer at `off`, 8 bits
+    /// per channel (R in bits 7:0).
+    #[inline]
+    fn blend_rgb(&self, off: usize) -> u32 {
+        let c = &self.ctx;
         let ch = |v: i64| (v >> 11).clamp(0, 255) as u32;
         let s = [ch(c.r), ch(c.g), ch(c.b)];
         let a = ch(c.a);
@@ -611,7 +619,37 @@ impl Re3 {
             let v = (s[k] * factor(sf, k, d) + d[k] * factor(df, k, s) + 127) / 255;
             out |= v.min(255) << (8 * k);
         }
-        self.pack(out, x, y)
+        out
+    }
+
+    /// Dithered 12-bit RGB with a non-COPY logic op, where the op runs before the
+    /// dither; COPY gives the same pixels and keeps the cheaper path.
+    #[inline]
+    fn rop_before_dither(&self) -> bool {
+        let c = &self.ctx;
+        c.pixfmt == PIXFMT_RGB12 && c.reg[RE3_DITHER_ON] != 0 && c.reg[RE3_LOGIC_OP] & 0xf != ROP_COPY
+    }
+
+    /// The logic op on the 24-bit colour (blended if `blend`) and each 12-bit
+    /// buffer's expanded old value, then the dither and the masked write.
+    #[inline]
+    fn store_rgb12_dither(&mut self, off: usize, aux: u32, x: i32, y: i32, mask: u32, blend: bool) {
+        let c = &self.ctx;
+        let rgb = if blend {
+            self.blend_rgb(off)
+        } else {
+            let ch = |v: i64| (v >> 11).clamp(0, 255) as u32;
+            ch(c.r) | (ch(c.g) << 8) | (ch(c.b) << 16)
+        };
+        let op = c.reg[RE3_LOGIC_OP];
+        let dst = self.vram[off];
+        let half = |d12: u32| {
+            let d = ((d12 & 0xf) | ((d12 << 4) & 0xf00) | ((d12 << 8) & 0xf_0000)) * 17;
+            let v = rop(op, rgb, d) & 0x00ff_ffff;
+            crate::dev::bayer::rgb24_to_rgb12_dither(crate::dev::bayer::bayer_pack(v, x, y))
+        };
+        let v = (rop(op, aux, dst) & 0xff00_0000) | half(dst & 0xfff) | (half(dst >> 12 & 0xfff) << 12);
+        self.vram[off] = (dst & !mask) | (v & mask);
     }
 
     /// Frame-buffer colour at `off` as 8-bit R, G, B for blending. For 12-bit
@@ -635,7 +673,7 @@ impl Re3 {
 
     /// Pack an 8-bit-per-channel colour (R in bits 7:0) into the frame-buffer
     /// format selected by RE3_OP_PIXFMT.
-    #[inline]
+    #[inline(always)]
     fn pack(&self, rgb: u32, x: i32, y: i32) -> u32 {
         let c = &self.ctx;
         if c.pixfmt == PIXFMT_RGB12 {
@@ -802,6 +840,7 @@ impl Re3 {
 
     fn draw_shaded_span(&mut self) {
         let (aux, mask) = self.aux_and_mask();
+        let rop_first = self.rop_before_dither();
         let mut n = 0u32;
         while self.ctx.numpix > 0 {
             self.ctx.numpix -= 1;
@@ -810,8 +849,12 @@ impl Re3 {
             if self.clip(x, y) && self.pattern(x, n) {
                 let off = y as usize * FB_W + x as usize;
                 if self.wid_ok(DRAW_SMOOTH, off) && self.zs_test(off) {
-                    let c = self.color_blended(x, y, off);
-                    self.store(off, aux | c, mask);
+                    if rop_first {
+                        self.store_rgb12_dither(off, aux, x, y, mask, self.ctx.blend & 1 != 0);
+                    } else {
+                        let c = self.color_blended(x, y, off);
+                        self.store(off, aux | c, mask);
+                    }
                 }
             }
             self.step_iterators();
@@ -822,6 +865,16 @@ impl Re3 {
     /// Flat span: `numpix` consecutive pixels from (x, y). Colour steps once
     /// per `n` pixels.
     fn draw_flat_span(&mut self, n: u32) {
+        if self.rop_before_dither() {
+            self.flat_span::<true>(n);
+        } else {
+            self.flat_span::<false>(n);
+        }
+    }
+
+    /// `ROP_FIRST` is const so the common COPY loop carries no per-pixel test.
+    #[inline(always)]
+    fn flat_span<const ROP_FIRST: bool>(&mut self, n: u32) {
         let (aux, mask) = self.aux_and_mask();
         let x0 = (self.ctx.x >> 14) as i32;
         let y = (self.ctx.y >> 14) as i32;
@@ -834,8 +887,12 @@ impl Re3 {
             if self.clip(x, y) && self.pattern(x, i) {
                 let off = y as usize * FB_W + x as usize;
                 if self.wid_ok(DRAW_FLAT_5, off) {
-                    let c = if per_pixel { self.color(x, y) } else { c };
-                    self.store(off, aux | c, mask);
+                    if ROP_FIRST {
+                        self.store_rgb12_dither(off, aux, x, y, mask, false);
+                    } else {
+                        let c = if per_pixel { self.color(x, y) } else { c };
+                        self.store(off, aux | c, mask);
+                    }
                 }
             }
             if (i + 1) % n == 0 {
