@@ -862,11 +862,9 @@ impl Machine {
         if let Some(v) = &board.virtio { monitor.register_device(v.clone()); }
         if let Some(v) = &board.virtio_9p { monitor.register_device(v.clone()); }
         monitor.register_device(Arc::new(board.vino.clone()));
+        crate::devlog::set_guest_cycles(Some(cpu.cycles_ptr()));
         #[cfg(feature = "perfetto")]
-        {
-            crate::perfetto::set_guest_cycles(Some(cpu.cycles_ptr()));
-            monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
-        }
+        monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
         monitor.register_device(status.clone());
         monitor.register_device(crate::perf_monitor::PerfMonitor::new(
             cpu.running_flag(),
@@ -1544,8 +1542,7 @@ impl Drop for Machine {
             slot.lock().0 = MachineRef::null();
         }
         // The guest clock points into this Machine's CPU core.
-        #[cfg(feature = "perfetto")]
-        crate::perfetto::set_guest_cycles(None);
+        crate::devlog::set_guest_cycles(None);
         // The CPU, its compile pool and the device threads first: they reach
         // the core, the bus and the devices, which are freed once this returns.
         self.stop();

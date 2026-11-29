@@ -354,7 +354,7 @@ fn the_trace_records_cc_writes_ready_and_commands() {
         "Controller reset",
         "CSTS 0x1 -> 0x0",
     ] {
-        assert!(text.lines().any(|l| l.starts_with("[nvme] t=") && l.contains(want)), "{want:?} missing from:\n{text}");
+        assert!(text.lines().any(|l| l.contains("] t=") && l.contains(want)), "{want:?} missing from:\n{text}");
     }
 }
 

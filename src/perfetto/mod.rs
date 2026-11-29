@@ -180,21 +180,7 @@ pub fn set_categories(mask: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// The CPU's retired-instruction counter (`Hot::cycles`), or null before a
-/// machine wires it up.
-static GUEST_CYCLES: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
-
-/// Point the guest clock at the CPU's cycle counter. Pass `None` before the
-/// core goes away.
-pub fn set_guest_cycles(ptr: Option<crate::cpu::mips_core::CyclesPtr>) {
-    GUEST_CYCLES.store(ptr.map_or(std::ptr::null_mut(), |p| p.raw() as *mut u64), Ordering::Release);
-}
-
-#[inline(always)]
-pub(crate) fn guest_now() -> u64 {
-    let p = GUEST_CYCLES.load(Ordering::Relaxed);
-    if p.is_null() { 0 } else { unsafe { std::ptr::read_volatile(p) } }
-}
+use crate::devlog::guest_now;
 
 /// Host time in ns: CLOCK_BOOTTIME on Linux (Perfetto's default trace
 /// clock, so this file can be merged with a system trace); elsewhere ns since

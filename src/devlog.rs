@@ -3,7 +3,7 @@ use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault};
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use parking_lot::Mutex;
 use crate::config::MachineConfig;
 use crate::topology::{DevicePlacement, SlotPoints};
@@ -270,6 +270,32 @@ pub static DEVLOG: DevLog = DevLog { writers: Mutex::new(Vec::new()), file: Mute
 
 pub fn devlog() -> &'static DevLog { &DEVLOG }
 
+/// The first CPU's cycle counter, the clock every trace line carries; null until a machine wires it.
+static GUEST_CYCLES: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Point the guest clock at the CPU's counter. Pass `None` before the core goes away.
+pub fn set_guest_cycles(ptr: Option<crate::cpu::mips_core::CyclesPtr>) {
+    GUEST_CYCLES.store(ptr.map_or(std::ptr::null_mut(), |p| p.raw() as *mut u64), Ordering::Release);
+}
+
+#[inline(always)]
+pub(crate) fn guest_now() -> u64 {
+    let p = GUEST_CYCLES.load(Ordering::Relaxed);
+    if p.is_null() { 0 } else { unsafe { std::ptr::read_volatile(p) } }
+}
+
+/// A trace point's dotted name: `module.event`, or the module's alone.
+struct PointName(LogModule, u32);
+
+impl fmt::Display for PointName {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.0.events().get(self.1.trailing_zeros() as usize).filter(|_| self.1 != 0) {
+            Some(e) => write!(f, "{}.{e}", self.0.name()),
+            None => f.write_str(self.0.name()),
+        }
+    }
+}
+
 impl DevLog {
     /// Register a generic Write+Send sink (e.g. stderr for diagnostic runs).
     pub fn add_sink(&self, sink: DevLogWriter) {
@@ -367,15 +393,23 @@ impl DevLog {
         });
     }
 
-    /// Write a log message for a module that is on. Out of line, so the
-    /// formatting stays out of the hot function that logs.
+    /// `write_event` for a module-level line.
     #[cold]
     #[inline(never)]
     pub fn write(&self, m: LogModule, args: fmt::Arguments) {
+        self.write_event(m, 0, args)
+    }
+
+    /// Write a line for a module that is on, as `GUEST_CYCLES [module.event] text`, `ev` being the
+    /// event's `EVENTS` bit (0 for none). Out of line, so the formatting stays out of the caller.
+    #[cold]
+    #[inline(never)]
+    pub fn write_event(&self, m: LogModule, ev: u32, args: fmt::Arguments) {
+        let (at, point) = (guest_now(), PointName(m, ev));
         // The file takes priority over the monitor.
         if m.point().to_file.load(Ordering::Relaxed) {
             if let Some(f) = &mut *self.file.lock() {
-                f.line(format_args!("[{}] {}", m.name(), args));
+                f.line(format_args!("{at:>12} [{point}] {args}"));
                 return;
             }
         }
@@ -384,7 +418,7 @@ impl DevLog {
         // Broadcast to all connected monitor clients; prune dead connections.
         self.writers.lock().retain(|w| {
             let mut guard = w.lock();
-            write!(guard, "[{}] {}\n", m.name(), msg).is_ok() && guard.flush().is_ok()
+            write!(guard, "{at:>12} [{point}] {msg}\n").is_ok() && guard.flush().is_ok()
         });
     }
 }
@@ -410,12 +444,12 @@ pub fn devlog_on(m: LogModule, ev: u32) -> bool {
 // ── Macros ───────────────────────────────────────────────────────────────────
 
 /// Log to a module, or to one of its events (`dlog!(L1d, CACHE_LOG_MISS, ..)`). One relaxed
-/// load when off; output goes to the monitor clients or the module's file sink.
+/// load when off; a line carries the guest clock and the point's name.
 #[macro_export]
 macro_rules! dlog {
     ($mod:expr, $ev:ident, $($arg:tt)*) => {
         if $crate::devlog::devlog_on($mod, $ev) {
-            $crate::devlog::DEVLOG.write($mod, format_args!($($arg)*));
+            $crate::devlog::DEVLOG.write_event($mod, $ev, format_args!($($arg)*));
         }
     };
     ($mod:expr, $($arg:tt)*) => {
@@ -711,20 +745,24 @@ mod tests {
         assert_eq!(notice_due(("test", 1), ("read32", 0x1004u32)), Some(1));
     }
 
-    /// Two modules share one file, in order; an idle tail reaches it on `sync`, and a second path is refused.
+    /// Two modules share one file, in order, each line led by the guest clock and its point's name;
+    /// an idle tail reaches it on `sync`, and a second path is refused.
     #[test]
     fn modules_share_one_file() {
         let path = std::env::temp_dir().join(format!("devlog_{}.txt", std::process::id()));
         let path = path.to_str().unwrap();
         let dl = DevLog { writers: Mutex::new(Vec::new()), file: Mutex::new(None) };
-        dl.set_file(&[LogModule::Net, LogModule::Seeq], path).unwrap();
+        let clock: &'static u64 = Box::leak(Box::new(42));
+        set_guest_cycles(Some(crate::cpu::mips_core::CyclesPtr::new(clock)));
+        dl.set_file(&[LogModule::Net, LogModule::L1d], path).unwrap();
         dl.write(LogModule::Net, format_args!("a"));
-        dl.write(LogModule::Seeq, format_args!("b"));
+        dl.write_event(LogModule::L1d, event(LogModule::L1d.events(), "miss"), format_args!("b"));
         assert!(dl.set_file(&[LogModule::Net], "/nonexistent/x").unwrap_err().starts_with("log file is "));
         dl.sync();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "[net] a\n[seeq] b\n");
+        set_guest_cycles(None);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{:>12} [net] a\n{:>12} [l1d.miss] b\n", 42, 42));
         dl.clear_file(LogModule::Net);
-        dl.clear_file(LogModule::Seeq);
+        dl.clear_file(LogModule::L1d);
         let _ = std::fs::remove_file(path);
     }
 

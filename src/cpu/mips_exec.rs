@@ -5630,8 +5630,8 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
 
                     if !DEBUG && mips_log(MIPS_LOG_MEM) {
                         match res {
-                            Ok(val) => dlog_dev!(LogModule::Mips, "Uncached Read{}: PC={:016x} VA={:016x} PA={:016x} Val={:016x}", SIZE*8, self.core.pc, virt_addr, phys_addr, val),
-                            Err(_) => dlog_dev!(LogModule::Mips, "Uncached Read{}: PC={:016x} VA={:016x} PA={:016x} Error", SIZE*8, self.core.pc, virt_addr, phys_addr),
+                            Ok(val) => dlog_dev!(LogModule::Mips, MIPS_LOG_MEM, "Uncached Read{}: PC={:016x} VA={:016x} PA={:016x} Val={:016x}", SIZE*8, self.core.pc, virt_addr, phys_addr, val),
+                            Err(_) => dlog_dev!(LogModule::Mips, MIPS_LOG_MEM, "Uncached Read{}: PC={:016x} VA={:016x} PA={:016x} Error", SIZE*8, self.core.pc, virt_addr, phys_addr),
                         }
                     }
 
@@ -5762,7 +5762,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             status
         } else {
             if !DEBUG && mips_log(MIPS_LOG_MEM) {
-                dlog_dev!(LogModule::Mips, "Uncached Write{}: PC={:016x} VA={:016x} PA={:016x} Val={:016x}", SIZE*8, self.core.pc, virt_addr, phys_addr, val);
+                dlog_dev!(LogModule::Mips, MIPS_LOG_MEM, "Uncached Write{}: PC={:016x} VA={:016x} PA={:016x} Val={:016x}", SIZE*8, self.core.pc, virt_addr, phys_addr, val);
             }
             let ws = if !DEBUG && SIZE <= 2 {
                 // The bus sees the whole source register: Fuel PROM 6.210's
@@ -5841,7 +5841,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             status
         } else {
             if !DEBUG && mips_log(MIPS_LOG_MEM) {
-                dlog_dev!(LogModule::Mips, "Uncached Write64Masked: PC={:016x} VA={:016x} PA={:016x} Val={:016x} Mask={:016x}", self.core.pc, virt_addr, phys_addr, val, mask);
+                dlog_dev!(LogModule::Mips, MIPS_LOG_MEM, "Uncached Write64Masked: PC={:016x} VA={:016x} PA={:016x} Val={:016x} Mask={:016x}", self.core.pc, virt_addr, phys_addr, val, mask);
             }
             let ws = self.sysad.write64_masked(phys_addr, val, mask);
             if ws != BUS_OK && ws != BUS_BUSY && !DEBUG {
@@ -5890,7 +5890,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             self.core.write_gpr(rd_reg, rs_val);
         }
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU mov{} PC={:016x} cc{}={} taken={}",
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU mov{} PC={:016x} cc{}={} taken={}",
                 if tf { "t" } else { "f" }, self.core.pc, cc, cc_value, taken);
         }
         self.handle_exec_complete()
@@ -7792,7 +7792,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         // old ASID stays live. Cold path.
         self.nanotlb_invalidate();
 
-        if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, "TLBR: Read Index {}\n{}", index, self.tlb.format_entry(index)); }
+        if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, MIPS_LOG_TLB, "TLBR: Read Index {}\n{}", index, self.tlb.format_entry(index)); }
 
         EXEC_COMPLETE
     }
@@ -7859,7 +7859,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         // Flushes the nutlb too — the TLB it caches just changed.
         self.nanotlb_invalidate();
 
-        if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, "TLBWI: Write Index {}\n{}", index, self.tlb.format_entry(index)); }
+        if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, MIPS_LOG_TLB, "TLBWI: Write Index {}\n{}", index, self.tlb.format_entry(index)); }
 
         #[cfg(feature = "tlbcheck")]
         {
@@ -7887,7 +7887,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         self.note_tlb_write_conflict();
         self.nanotlb_invalidate();
 
-        if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, "TLBWR: Write Random Index {}\n{}", index, self.tlb.format_entry(index)); }
+        if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, MIPS_LOG_TLB, "TLBWR: Write Random Index {}\n{}", index, self.tlb.format_entry(index)); }
 
         #[cfg(feature = "tlbcheck")]
         {
@@ -7911,9 +7911,9 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         self.core.cp0_index = result;
 
         if (result & 0x80000000) != 0 {
-            if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, "TLBP: Probe VPN2={:07x} ASID={:02x} -> Miss", virt_addr >> 13, asid); }
+            if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, MIPS_LOG_TLB, "TLBP: Probe VPN2={:07x} ASID={:02x} -> Miss", virt_addr >> 13, asid); }
         } else {
-            if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, "TLBP: Probe VPN2={:07x} ASID={:02x} -> Hit Index {}", virt_addr >> 13, asid, result); }
+            if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, MIPS_LOG_TLB, "TLBP: Probe VPN2={:07x} ASID={:02x} -> Hit Index {}", virt_addr >> 13, asid, result); }
         }
 
         EXEC_COMPLETE
@@ -8563,7 +8563,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let ft_val = f32::from_bits(ft_bits);
         let result = fs_val / ft_val;
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU div.s PC={:016x} {} / {} = {}", self.core.pc, fs_val, ft_val, result);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU div.s PC={:016x} {} / {} = {}", self.core.pc, fs_val, ft_val, result);
         }
         let (flags, bits, denorm) = fpu_binop_finish_s(FUNCT_FDIV, fs_bits, ft_bits, result.to_bits());
         let write_w = self.fpr_write_w;
@@ -8692,7 +8692,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let fs_reg = d.rd as u32; let fd_reg = d.sa as u32;
         if mips_log(MIPS_LOG_FPU) {
             let fs_val = f32::from_bits((self.fpr_read_w)(&self.core, fs_reg));
-            dlog_dev!(LogModule::Mips, "FPU trunc.w.s PC={:016x} {}", self.core.pc, fs_val);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU trunc.w.s PC={:016x} {}", self.core.pc, fs_val);
         }
         self.fpu_cvt_to_int(fs_reg, fd_reg, false, false, RM_TOWARD_ZERO)
     }
@@ -8713,7 +8713,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let taken = cc_value == tf;
         self.fmov_s_if(taken, fs_reg, fd_reg);
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU fmov{}.s PC={:016x} cc{}={} taken={}",
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU fmov{}.s PC={:016x} cc{}={} taken={}",
                 if tf { "t" } else { "f" }, self.core.pc, cc, cc_value, taken);
         }
         self.handle_exec_complete()
@@ -8751,7 +8751,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let fs_val = f32::from_bits(fs_bits);
         let result = 1.0 / fs_val;
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU recip.s PC={:016x} 1 / {} = {}", self.core.pc, fs_val, result);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU recip.s PC={:016x} 1 / {} = {}", self.core.pc, fs_val, result);
         }
         let (flags, rbits, denorm) = fpu_fix_invalid_denorm_s(|| Self::fpu_arith_flags_div_s(1.0f32.to_bits(), fs_bits), result.to_bits(), [fs_bits]);
         let write_w = self.fpr_write_w;
@@ -8827,7 +8827,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let fs_reg = d.rd as u32; let fd_reg = d.sa as u32;
         if mips_log(MIPS_LOG_FPU) {
             let fs_val = f32::from_bits((self.fpr_read_w)(&self.core, fs_reg));
-            dlog_dev!(LogModule::Mips, "FPU cvt.w.s PC={:016x} {}", self.core.pc, fs_val);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU cvt.w.s PC={:016x} {}", self.core.pc, fs_val);
         }
         self.fpu_cvt_to_int(fs_reg, fd_reg, false, false, (self.core.fpu_fcsr & 0x3) as u8)
     }
@@ -8872,7 +8872,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let cc = (d.raw >> 8) & 0x7;
         self.core.set_fpu_cc(cc, cond);
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU c.{:x}.s PC={:016x} cc{}={} fs={} ft={}",
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU c.{:x}.s PC={:016x} cc{}={} fs={} ft={}",
                 funct_val, self.core.pc, cc, cond, fs_val, ft_val);
         }
         self.handle_exec_complete()
@@ -8919,7 +8919,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         if let Some(s) = self.fpu_check_denorm_operand_d(fs_val.to_bits()).or_else(|| self.fpu_check_denorm_operand_d(ft_val.to_bits())) { return s; }
         let result = fs_val / ft_val;
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU div.d PC={:016x} {} / {} = {}", self.core.pc, fs_val, ft_val, result);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU div.d PC={:016x} {} / {} = {}", self.core.pc, fs_val, ft_val, result);
         }
         let (flags, bits, denorm) = fpu_binop_finish_d(FUNCT_FDIV, fs_val.to_bits(), ft_val.to_bits(), result.to_bits());
         self.fpu_update_fcsr_full(flags, denorm, |exec, flush| write_d(&mut exec.core, fd_reg, if flush { if result.is_sign_negative() { -0.0 } else { 0.0 } } else { f64::from_bits(bits) }))
@@ -8983,7 +8983,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let fs_reg = d.rd as u32; let fd_reg = d.sa as u32;
         if mips_log(MIPS_LOG_FPU) {
             let fs_val = (self.fpr_read_d)(&self.core, fs_reg);
-            dlog_dev!(LogModule::Mips, "FPU trunc.w.d PC={:016x} {}", self.core.pc, fs_val);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU trunc.w.d PC={:016x} {}", self.core.pc, fs_val);
         }
         self.fpu_cvt_to_int(fs_reg, fd_reg, true, false, RM_TOWARD_ZERO)
     }
@@ -9008,7 +9008,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             write_d(&mut self.core, fd_reg, val);
         }
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU fmov{}.d PC={:016x} cc{}={} taken={}",
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU fmov{}.d PC={:016x} cc{}={} taken={}",
                 if tf { "t" } else { "f" }, self.core.pc, cc, cc_value, taken);
         }
         self.handle_exec_complete()
@@ -9040,7 +9040,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let fs_val = read_d(&self.core, fs_reg);
         let result = 1.0 / fs_val;
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU recip.d PC={:016x} 1 / {} = {}", self.core.pc, fs_val, result);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU recip.d PC={:016x} 1 / {} = {}", self.core.pc, fs_val, result);
         }
         let (flags, rbits, denorm) = fpu_fix_invalid_denorm_d(|| Self::fpu_arith_flags_div_d(1.0f64.to_bits(), fs_val.to_bits()), result.to_bits(), [fs_val.to_bits()]);
         self.fpu_update_fcsr_full(flags, denorm, |exec, flush| write_d(&mut exec.core, fd_reg, f64::from_bits(if flush { rbits & 0x8000_0000_0000_0000 } else { rbits })))
@@ -9068,7 +9068,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let fs_reg = d.rd as u32; let fd_reg = d.sa as u32;
         if mips_log(MIPS_LOG_FPU) {
             let fs_val = (self.fpr_read_d)(&self.core, fs_reg);
-            dlog_dev!(LogModule::Mips, "FPU cvt.w.d PC={:016x} {}", self.core.pc, fs_val);
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU cvt.w.d PC={:016x} {}", self.core.pc, fs_val);
         }
         self.fpu_cvt_to_int(fs_reg, fd_reg, true, false, (self.core.fpu_fcsr & 0x3) as u8)
     }
@@ -9112,7 +9112,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let cc = (d.raw >> 8) & 0x7;
         self.core.set_fpu_cc(cc, cond);
         if mips_log(MIPS_LOG_FPU) {
-            dlog_dev!(LogModule::Mips, "FPU c.{:x}.d PC={:016x} cc{}={} fs={} ft={}",
+            dlog_dev!(LogModule::Mips, MIPS_LOG_FPU, "FPU c.{:x}.d PC={:016x} cc{}={} fs={} ft={}",
                 funct_val, self.core.pc, cc, cond, fs_val, ft_val);
         }
         self.handle_exec_complete()

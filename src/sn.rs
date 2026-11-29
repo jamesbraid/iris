@@ -827,11 +827,9 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Machine
             monitor.register_device(device.clone());
         }
         // The guest timeline follows the first CPU's retired instructions.
+        crate::devlog::set_guest_cycles(Some(first.cycles_ptr()));
         #[cfg(feature = "perfetto")]
-        {
-            crate::perfetto::set_guest_cycles(Some(first.cycles_ptr()));
-            monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
-        }
+        monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
         let mut nat = None;
         let net = GatewayConfig::from_network(&cfg.network());
         if let Some(link) = Link::with_gateway(net.clone())? {
@@ -888,9 +886,6 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Worksta
         for c in self.cpus() {
             c.clone().as_device().stop();
         }
-        // The guest clock points into this machine's first CPU.
-        #[cfg(feature = "perfetto")]
-        crate::perfetto::set_guest_cycles(None);
         for d in self.io.devices.iter().rev() {
             d.stop();
         }
@@ -1059,6 +1054,8 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Drop fo
         if let Some(slot) = self.slot.take() {
             slot.lock().0 = MachineRef::null();
         }
+        // The guest clock points into this machine's first CPU.
+        crate::devlog::set_guest_cycles(None);
         self.stop();
         // The compile pool's workers read the node memory the machine frees.
         #[cfg(feature = "jitv2")]

@@ -627,6 +627,9 @@ of the Indy and Indigo2 modules (`net hpc3 seeq hal2 mc rex3 pdma vino dcb cmap
 scc gr2`, much of `ioc` and `mips`) and part of `odyssey`. The other modules log
 in every build.
 
+Each line starts with the guest clock, the first CPU's cycle count, and the point it
+came from: `    18204117 [l1d.miss] ...`. The count is 0 until a machine is running.
+
 | Command | Description |
 |---|---|
 | `log status` | Each module's state |

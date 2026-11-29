@@ -325,11 +325,9 @@ impl O2Machine {
             monitor.register_device(c);
         }
         monitor.register_device(Arc::new(O2Control::new(bus.clone())));
+        crate::devlog::set_guest_cycles(Some(cpu.cycles_ptr()));
         #[cfg(feature = "perfetto")]
-        {
-            crate::perfetto::set_guest_cycles(Some(cpu.cycles_ptr()));
-            monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
-        }
+        monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
         let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
 
         let (events, event_rx) = crate::traits::MachineEvents::channel(4);
@@ -535,9 +533,6 @@ impl O2Machine {
     pub fn stop(&mut self) {
         self.cpu.clone().as_device().stop();
         self.paused.store(true, Ordering::SeqCst);
-        // The guest clock points into this machine's CPU core.
-        #[cfg(feature = "perfetto")]
-        crate::perfetto::set_guest_cycles(None);
         // After the CPU, so nothing queues more; each finishes the command
         // it is running, so a snapshot finds none half done.
         for ctl in self.bus.scsi.lock().unwrap().iter() {
@@ -634,6 +629,8 @@ impl Drop for O2Machine {
         if let Some(slot) = self.controller_slot.take() {
             slot.lock().0 = MachineRef::null();
         }
+        // The guest clock points into this machine's CPU core.
+        crate::devlog::set_guest_cycles(None);
         // The CPU and its compile pool first: they reach the bus, which is
         // freed once this returns.
         self.cpu.clone().as_device().stop();

@@ -662,11 +662,9 @@ impl OctaneMachine {
         // `ps2 type` and friends: the keyboard and mouse from the monitor.
         monitor.register_device(ioc3.ps2());
         monitor.register_device(rad.clone());
+        crate::devlog::set_guest_cycles(Some(cpu.cycles_ptr()));
         #[cfg(feature = "perfetto")]
-        {
-            crate::perfetto::set_guest_cycles(Some(cpu.cycles_ptr()));
-            monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
-        }
+        monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
         heart.register_locks();
         xbow.register_locks();
         bridge.register_locks();
@@ -876,9 +874,6 @@ impl OctaneMachine {
         self.stop_cpus();
         self.stop_devices();
         self.timer_manager.clock().stop();
-        // The guest clock points into this machine's CPU core.
-        #[cfg(feature = "perfetto")]
-        crate::perfetto::set_guest_cycles(None);
         if self.lifecycle != crate::machine_state::GuestState::Idle {
             self.lifecycle = crate::machine_state::GuestState::Halted;
         }
@@ -1063,6 +1058,8 @@ impl Drop for OctaneMachine {
         if let Some(slot) = self.controller_slot.take() {
             slot.lock().0 = MachineRef::null();
         }
+        // The guest clock points into this machine's CPU core.
+        crate::devlog::set_guest_cycles(None);
         self.stop_cpus();
         // The compile pool's requests point into the memory freed below.
         #[cfg(feature = "jitv2")]
@@ -1926,6 +1923,21 @@ mod snapshot_tests {
             old.image.states.iter_mut().find(|s| s.0 == "octane").unwrap().1.as_table_mut().unwrap().remove("clock_ns");
             a.stop();
             assert!(a.apply_image(&old.image).unwrap_err().contains("clock_ns"));
+        }).unwrap().join().unwrap();
+    }
+
+    /// A stop and restart, as a reset or a snapshot does, keep the trace clock running.
+    #[test]
+    fn an_octane_traces_a_clock_after_stop_and_restart() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("trace-clock");
+            let prom = empty_prom(&dir);
+            let mut a = machine(&prom, &dir);
+            a.cpus[0].step_n_inline(1000).unwrap();
+            assert_ne!(crate::devlog::guest_now(), 0);
+            a.stop();
+            a.restart_peripherals();
+            assert_ne!(crate::devlog::guest_now(), 0, "the clock was lost");
         }).unwrap().join().unwrap();
     }
 

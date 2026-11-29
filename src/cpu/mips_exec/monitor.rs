@@ -374,7 +374,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> MipsCpu<T, C> {
                         let dis = mips_dis::disassemble(entry.instr, entry.pc, Some(&symbols));
                         let info = format!("{:#018x}{}: {:#010x} {}", entry.pc, sym_str, entry.instr, dis);
                         if insn_trace {
-                            dlog_dev!(LogModule::Mips, "{}", info);
+                            dlog_dev!(LogModule::Mips, MIPS_LOG_INSN, "{}", info);
                         }
                         if count.is_some() {
                             // Route through devlog writers so Exec: lines serialize with
