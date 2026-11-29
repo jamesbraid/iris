@@ -153,6 +153,10 @@ pub struct Gpu {
     /// Held shared across each queue submission by every `Gpu` on the device,
     /// and exclusively by whatever must see the queue still (`quiet_submits`).
     submit_gate: Arc<RwLock<()>>,
+    #[cfg(test)]
+    host_visible_calls: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    barriers_recorded: std::sync::atomic::AtomicU64,
 }
 
 /// The first error on a device, which stays, and the machine's reaction to
@@ -336,7 +340,7 @@ impl Uploads {
             if let Some(k) = (1..n).map(|d| (self.cur + d) % n).find(|&k| self.slots[k].mapped && !self.slots[k].used) {
                 self.cur = k;
             } else if self.slots.iter().any(|s| s.used) {
-                gpu.submit_locked(self, None);
+                gpu.submit_locked(self, None, false);
                 *bulk = true;
             } else if *bulk {
                 if let Err(e) = wait_for(&gpu.device, None) {
@@ -534,7 +538,7 @@ impl Gpu {
             host_import,
         };
         let uploads = Mutex::new(Uploads::new());
-        Ok(Arc::new(Gpu { instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, submit_gate: Arc::default() }))
+        Ok(Arc::new(Gpu { instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, submit_gate: Arc::default(), #[cfg(test)] host_visible_calls: Default::default(), #[cfg(test)] barriers_recorded: Default::default() }))
     }
 
     /// The first asynchronous error, if any. Kernels that misbehave are
@@ -593,13 +597,41 @@ impl Gpu {
             readback: Arc::clone(&self.readback),
             uploads: Mutex::new(Uploads::new()),
             submit_gate: Arc::clone(&self.submit_gate),
+            #[cfg(test)]
+            host_visible_calls: Default::default(),
+            #[cfg(test)]
+            barriers_recorded: Default::default(),
         })
     }
 
     /// Submit one command buffer, after the writes queued so far.
     pub fn submit(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        self.submit_with(encoder, false)
+    }
+
+    /// As `submit`, and the GPU's writes are visible to the host once the submission completes.
+    /// The barrier is a second command buffer: wgpu forbids raw commands in an encoder it recorded.
+    /// Without `Caps::host_import` it is `submit`.
+    pub fn submit_host_visible(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        #[cfg(test)]
+        self.host_visible_calls.fetch_add(1, Ordering::Relaxed);
+        self.submit_with(encoder, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_visible_submits(&self) -> u64 {
+        self.host_visible_calls.load(Ordering::Relaxed)
+    }
+
+    /// Barriers actually recorded and finished, as opposed to asked for.
+    #[cfg(test)]
+    pub(crate) fn host_barriers_recorded(&self) -> u64 {
+        self.barriers_recorded.load(Ordering::Relaxed)
+    }
+
+    fn submit_with(&self, encoder: wgpu::CommandEncoder, host_visible: bool) -> wgpu::SubmissionIndex {
         let mut u = self.uploads.lock();
-        let index = self.submit_locked(&mut u, Some(encoder));
+        let index = self.submit_locked(&mut u, Some(encoder), host_visible);
         drop(u);
         // The ring's slots come back as their maps complete, which a poll
         // reports.
@@ -609,7 +641,7 @@ impl Gpu {
 
     /// Submit the queued writes and then `encoder`; unmap the slots the
     /// writes used and map them again behind the submission.
-    fn submit_locked(&self, u: &mut Uploads, encoder: Option<wgpu::CommandEncoder>) -> wgpu::SubmissionIndex {
+    fn submit_locked(&self, u: &mut Uploads, encoder: Option<wgpu::CommandEncoder>, host_visible: bool) -> wgpu::SubmissionIndex {
         let up = u.encoder.take().map(|e| e.finish());
         for s in &mut u.slots {
             if s.used {
@@ -621,9 +653,10 @@ impl Gpu {
                 s.sent = true;
             }
         }
+        let barrier = if host_visible { self.host_read_barrier() } else { None };
         let index = {
             let _going = self.submit_gate.read();
-            self.queue.submit(up.into_iter().chain(encoder.map(|e| e.finish())))
+            self.queue.submit(up.into_iter().chain(encoder.map(|e| e.finish())).chain(barrier))
         };
         for s in &mut u.slots {
             if std::mem::take(&mut s.sent) {
@@ -640,6 +673,56 @@ impl Gpu {
             }
         }
         index
+    }
+
+    /// One global barrier from compute and transfer writes to host reads, in an encoder of its own.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn host_read_barrier(&self) -> Option<wgpu::CommandBuffer> {
+        use ash::vk;
+        type Vulkan = wgpu::hal::api::Vulkan;
+        self.caps.host_import?;
+        let mut enc = self.encoder("host-read barrier");
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        // SAFETY: the encoder is fresh and only touched through the raw API; its handle is not destroyed.
+        let recorded = unsafe {
+            self.device.as_hal::<Vulkan>().is_some_and(|device| {
+                enc.as_hal_mut::<Vulkan, _, _>(|e| {
+                    e.is_some_and(|e| {
+                        device.raw_device().cmd_pipeline_barrier(
+                            e.raw_handle(),
+                            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::HOST,
+                            vk::DependencyFlags::empty(),
+                            &barrier,
+                            &[],
+                            &[],
+                        );
+                        true
+                    })
+                })
+            })
+        };
+        self.finish_barrier(enc, recorded)
+    }
+
+    /// The barrier's command buffer, or a device fault when it could not be recorded.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn finish_barrier(&self, enc: wgpu::CommandEncoder, recorded: bool) -> Option<wgpu::CommandBuffer> {
+        if !recorded {
+            // Reads of imported memory would see stale bytes: a device fault, not something to skip.
+            self.fail("host-read barrier: no Vulkan command encoder");
+            return None;
+        }
+        #[cfg(test)]
+        self.barriers_recorded.fetch_add(1, Ordering::Relaxed);
+        Some(enc.finish())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn host_read_barrier(&self) -> Option<wgpu::CommandBuffer> {
+        None
     }
 
     /// Queue a write of `bytes` at `offset` of `target`, as
@@ -933,6 +1016,48 @@ pub(crate) mod import_tests {
         }
         let Some(off) = gpu(GpuOptions { host_import: false, ..GpuOptions::default() }) else { return };
         assert_eq!(off.caps.host_import, None);
+    }
+
+    #[test]
+    fn submit_host_visible_submits_in_order_after_writes() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let (src, dst) = (gpu.buffer("src", 64, usage), gpu.buffer("dst", 64, usage));
+        let bytes: Vec<u8> = (0..64).map(|i| i as u8 ^ 0x5a).collect();
+        gpu.write(&src, 0, &bytes);
+        let mut enc = gpu.encoder("copy");
+        enc.copy_buffer_to_buffer(&src, 0, &dst, 0, 64);
+        let done = gpu.submit_host_visible(enc);
+        gpu.wait(Some(done)).unwrap();
+        assert_eq!(gpu.read_vec(&dst, &[(0, 64)]).unwrap(), bytes);
+        gpu.check().unwrap();
+        assert_eq!(gpu.host_visible_submits(), 1);
+    }
+
+    /// The barrier is recorded exactly when the device can import, and not otherwise.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn the_barrier_is_recorded_only_on_a_device_that_imports() {
+        let Some(on) = gpu(GpuOptions::default()) else { return };
+        let done = on.submit_host_visible(on.encoder("empty"));
+        on.wait(Some(done)).unwrap();
+        assert_eq!(on.host_barriers_recorded(), u64::from(on.caps.host_import.is_some()));
+        let Some(off) = gpu(GpuOptions { host_import: false, ..GpuOptions::default() }) else { return };
+        let done = off.submit_host_visible(off.encoder("empty"));
+        off.wait(Some(done)).unwrap();
+        assert_eq!((off.host_visible_submits(), off.host_barriers_recorded()), (1, 0));
+        off.check().unwrap();
+    }
+
+    /// With no raw encoder to record into, the device fails: reads of imported memory would be stale.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn a_barrier_that_cannot_be_recorded_fails_the_device() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        gpu.check().unwrap();
+        assert!(gpu.finish_barrier(gpu.encoder("no raw encoder"), false).is_none());
+        assert!(gpu.check().unwrap_err().contains("host-read barrier"));
+        assert_eq!(gpu.host_barriers_recorded(), 0);
     }
 }
 
