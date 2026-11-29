@@ -23,5 +23,10 @@ shaped like the ones IRIX shows (kernel code polling ten lines with two idempote
 stores), and the interpreter against values worked out from the MIPS manual. No guest code is
 in the tree.
 
-`tests/surface.rs`, `tools/check-header` and `tests/c_abi.rs` hold the public surface to
-SPEC.md; the last also builds the static library and runs `c-test/c_test.c` (needs `cc`).
+- `tests/fuzz.rs` runs random loops on a separate, smaller simulator (`tests/common/sim.rs`)
+  and replays every park through an oracle that knows nothing of the proof: three passes in a
+  row must run the same instructions, hit no hazard, leave memory as it was and read only
+  listed inputs. `cargo test --release -p idle-detect --test fuzz -- --ignored` runs a million
+  loops; `FUZZ_CASES=N` sets the count.
+- `tests/surface.rs`, `tools/check-header` and `tests/c_abi.rs` hold the public surface to
+  SPEC.md; the last also builds the static library and runs `c-test/c_test.c` (needs `cc`).
