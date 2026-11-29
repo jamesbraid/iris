@@ -1,21 +1,22 @@
-//! Idle-loop detection for one emulated processor.
+//! Idle-loop detection for one emulated processor. `SPEC.md` is the interface.
 //!
-//! An emulated processor that waits in a loop costs a host core. This crate decides, from
-//! what the emulator already knows, whether the processor is in a loop that does nothing
-//! until memory or an interrupt changes, so the emulator may park it. It never sleeps,
-//! spawns or locks, and it takes no host time.
-//!
-//! The emulator calls [`Engine::nominate`] at each external interrupt and arms a
-//! breakpoint at the interrupted pc, the anchor, when it answers `true`.
+//! The emulator calls [`Engine::nominate`] at each external interrupt and arms a breakpoint
+//! at the anchor it names. At the anchor, [`Engine::prove`] runs one pass of the loop on an
+//! interpreter from the processor's own registers, against a read-only view of memory the
+//! machine's [`Policy`] gives it. If the pass comes back unchanged, the outcome is
+//! [`Outcome::Park`]: the words the processor is waiting on.
 #![no_std]
 #![forbid(unsafe_code)]
 
 mod config;
 mod engine;
+mod park;
 mod policy;
+mod proof;
 mod types;
 
 pub use config::Config;
-pub use engine::Engine;
+pub use engine::{Engine, Outcome};
+pub use park::Input;
 pub use policy::Policy;
-pub use types::Snapshot;
+pub use types::{AccessKind, Reason, Regs, Snapshot};

@@ -1,8 +1,23 @@
-//! The per-processor engine: which interrupts nominate a loop, and the back-off.
+//! The per-processor engine: which interrupts nominate a loop, the retries at the anchor,
+//! and the back-off.
 
 use crate::config::Config;
+use crate::park::Input;
 use crate::policy::Policy;
-use crate::types::Snapshot;
+use crate::proof::{prove_from_state, Words};
+use crate::types::{Reason, Regs, Snapshot};
+
+/// What the emulator does next after [`Engine::prove`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome<'a> {
+    /// Disarm and park the processor on these words: every aligned 8-byte word the pass
+    /// read, instruction words included, at least one. Valid until the next call on the engine.
+    Park(&'a [Input]),
+    /// Stay armed: try again the next time the processor reaches the anchor.
+    Retry(Reason),
+    /// Disarm and run on.
+    Stop(Reason),
+}
 
 /// One processor's detector. Thread-confined; nothing here locks or allocates.
 pub struct Engine {
@@ -11,6 +26,9 @@ pub struct Engine {
     skip: u32,
     /// The next `skip` after a refusal.
     next_skip: u32,
+    /// Proofs refused since the last nomination.
+    tries: u8,
+    words: Words,
 }
 
 impl Engine {
@@ -20,6 +38,8 @@ impl Engine {
             cfg,
             skip: 0,
             next_skip: 0,
+            tries: 0,
+            words: Words::new(),
         }
     }
 
@@ -33,7 +53,30 @@ impl Engine {
             self.skip -= 1;
             return false;
         }
-        pol.allow_park(s)
+        if !pol.allow_park(s) {
+            return false;
+        }
+        self.tries = 0;
+        true
+    }
+
+    /// The processor reached the armed anchor: `s.pc` is the anchor. Prove the loop from
+    /// its registers and `s`.
+    pub fn prove<P: Policy>(&mut self, pol: &P, regs: &Regs, s: &Snapshot) -> Outcome<'_> {
+        match prove_from_state(pol, &self.cfg, regs, s, &mut self.words) {
+            Ok(n) => {
+                self.next_skip = 0;
+                Outcome::Park(&self.words.inputs()[..n])
+            }
+            Err(r) => {
+                self.tries = self.tries.saturating_add(1);
+                if self.tries <= self.cfg.retries {
+                    return Outcome::Retry(r);
+                }
+                self.back_off();
+                Outcome::Stop(r)
+            }
+        }
     }
 
     /// The breakpoint armed after `nominate` was not hit: the processor took an exception

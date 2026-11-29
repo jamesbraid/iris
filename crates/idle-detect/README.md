@@ -1,0 +1,26 @@
+# idle-detect
+
+An emulated processor that waits in a loop costs a host core. This crate decides whether a
+processor is in a loop that does nothing until memory or an interrupt changes, so the emulator
+can park it. `no_std`, no dependencies, never sleeps, spawns, locks or allocates.
+
+[SPEC.md](SPEC.md) is the interface: the calls an emulator makes and in what order, what the
+machine must supply, the guarantees and non-guarantees, the refusal reasons and the API tables.
+The Rust API is `src/lib.rs`.
+
+## How the proof works
+
+`Engine::prove` runs one pass of the loop from the anchor on a small MIPS integer interpreter,
+reading memory through `Policy::word` and writing nothing. It parks when the pass comes back
+to the anchor with every register it read before writing unchanged, HI and LO unchanged, and
+every byte it stored holding what memory held before (or restored, on the processor's own
+stack). Everything it cannot judge is a refusal with a reason.
+
+## Tests
+
+`cargo nextest run -p idle-detect` runs the proof on synthetic loops, including an idle loop
+shaped like the ones IRIX shows (kernel code polling ten lines with two idempotent stack
+stores), and the interpreter against values worked out from the MIPS manual. No guest code is
+in the tree.
+
+`tests/surface.rs` holds the public surface to SPEC.md.

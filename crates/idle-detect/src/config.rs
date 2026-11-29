@@ -2,6 +2,10 @@
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// Instructions one pass may run before it is refused as not repeating.
+    pub max_insns: u32,
+    /// Stores may change and restore bytes only within this many bytes of sp at the anchor.
+    pub stack_window: u64,
     /// More proofs at later visits to the anchor after a refusal, before giving up.
     pub retries: u8,
     /// Kernel-mode interrupts to skip after the first refusal; doubles per further
@@ -14,6 +18,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            max_insns: 4096,
+            stack_window: 1024,
             retries: 8,
             backoff_min: 2,
             backoff_max: 64,

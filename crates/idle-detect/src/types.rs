@@ -1,4 +1,4 @@
-//! What the emulator tells the engine about a processor.
+//! What the emulator tells the engine about a processor, and why a proof refuses.
 
 /// A processor's state at one instruction, before any exception changes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,4 +19,137 @@ pub struct Snapshot {
     pub delay_slot: bool,
     /// A CP0 watch register or a debugger watchpoint is armed.
     pub watch: bool,
+}
+
+/// The registers a pass depends on at the anchor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Regs {
+    pub gpr: [u64; 32],
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// What a translated address is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessKind {
+    Fetch,
+    Load,
+    Store,
+}
+
+macro_rules! reasons {
+    ($($(#[$m:meta])* $v:ident $n:literal,)*) => {
+        /// Why a proof refused.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum Reason {
+            $($(#[$m])* $v,)*
+        }
+
+        impl Reason {
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Reason] = &[$(Reason::$v,)*];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Reason::$v => $n,)*
+                }
+            }
+        }
+    };
+}
+
+reasons! {
+    /// The processor is not in kernel mode.
+    UserMode "user-mode",
+    /// Status.IE is clear.
+    IeOff "ie-off",
+    /// Status.IM is zero, so no interrupt could end the wait.
+    MaskZero "mask-zero",
+    /// A line is pending, masked or not.
+    Pending "pending",
+    /// EXL or ERL is set.
+    ExceptionLevel "exception-level",
+    /// The anchor is a branch delay slot.
+    DelaySlot "delay-slot",
+    /// A watch register or watchpoint is armed.
+    Watch "watch",
+    /// The machine's policy said no.
+    Denied "denied",
+    /// The processor would take an exception on the access (TLB miss, clean page).
+    Fault "fault",
+    /// An uncached access.
+    Uncached "uncached",
+    /// A device, ROM, staged or otherwise not plain RAM.
+    Device "device",
+    /// k0 or k1 read before written.
+    K0K1 "k0k1",
+    Cp0Read "cp0-read",
+    Cp0Write "cp0-write",
+    Tlb "tlb",
+    Eret "eret",
+    Wait "wait",
+    /// SYSCALL, BREAK or a taken conditional trap.
+    Trap "trap",
+    /// Overflow, divide by zero, or the most negative value divided by -1.
+    ExceptionArithmetic "exception-arithmetic",
+    /// A misaligned address, or a pc that is not a multiple of 4.
+    ExceptionAddress "exception-address",
+    Fp "fp",
+    /// LWL, LWR and the other unaligned halves.
+    Unaligned "unaligned",
+    /// LL.
+    LoadLinked "load-linked",
+    StoreConditional "store-conditional",
+    CacheInstruction "cache-instruction",
+    /// An opcode the interpreter does not know, or a form the manual leaves undefined: a
+    /// branch or jump in a delay slot, JALR with rd == rs, a branch-and-link on r31.
+    UnknownInsn "unknown-insn",
+    /// The pass did not come back to the anchor in the instruction budget.
+    NoRepeat "no-repeat",
+    /// A register the pass read first came back different.
+    RegsDiffer "regs-differ",
+    /// A store left a byte changed at the end of the pass, or changed a byte outside the
+    /// stack window.
+    NotIdempotent "not-idempotent",
+    /// The pass touched more words than a park can list.
+    OverCapacity "over-capacity",
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reason;
+
+    #[test]
+    fn every_reason_is_in_the_spec_table_under_its_number() {
+        let spec = include_str!("../SPEC.md");
+        for (n, r) in Reason::ALL.iter().enumerate() {
+            assert_eq!(*r as usize, n);
+            let listed = spec.lines().any(|l| {
+                let mut c = l.split('|').map(str::trim).skip(1);
+                c.next().and_then(|x| x.parse().ok()) == Some(n)
+                    && c.next().map(|x| x.trim_matches('`')) == Some(r.name())
+            });
+            assert!(listed, "reason {n} is not in SPEC.md");
+        }
+        // The table has no row the enum lacks, and the API table states the same count.
+        let rows = spec
+            .lines()
+            .filter(|l| {
+                l.split('|')
+                    .nth(1)
+                    .is_some_and(|c| c.trim().parse::<usize>().is_ok())
+            })
+            .count();
+        assert_eq!(rows, Reason::ALL.len(), "reason table rows");
+        let stated = spec
+            .split("and the ")
+            .filter_map(|t| t.split_once(" variants of the table"))
+            .find_map(|(n, _)| n.parse::<usize>().ok());
+        assert_eq!(
+            stated,
+            Some(Reason::ALL.len()),
+            "variant count in the API table"
+        );
+    }
 }

@@ -1,0 +1,605 @@
+//! Proof from state: run one pass of the loop on a small interpreter, from the processor's
+//! registers at the anchor, against a read-only view of memory. Nothing is written.
+//!
+//! The pass is a fixed point when it comes back to the anchor with every register it read
+//! before writing it unchanged and every byte it stored holding what memory held before.
+//! The interpreter is deterministic, so from that state the processor repeats the pass until an
+//! input changes: every byte the pass read, instruction words included, is a park input.
+
+use core::cell::Cell;
+
+use crate::config::Config;
+use crate::park::{lanes, Input, MAX_INPUTS};
+use crate::policy::Policy;
+use crate::types::{AccessKind, Reason, Regs, Snapshot};
+
+const SLOTS: usize = 2 * MAX_INPUTS;
+
+/// Words touched by the pass, in first-touch order, found by hashing the address. It lives
+/// in the engine and is reused: `begin` starts a pass without clearing anything.
+pub(crate) struct Words {
+    /// The park's inputs as they build up: `mask` is the lanes read from memory, `img` their
+    /// image.
+    inp: [Input; MAX_INPUTS],
+    /// The lanes the pass stored, and the shadow image of what it stored.
+    stored: [u8; MAX_INPUTS],
+    shadow: [u64; MAX_INPUTS],
+    /// Hash slot to index in `inp`; a slot is in use only if its `stamp` is the current epoch.
+    at: [u16; SLOTS],
+    stamp: [u32; SLOTS],
+    epoch: u32,
+    n: usize,
+}
+
+impl Words {
+    pub(crate) fn new() -> Self {
+        Words {
+            inp: [Input::default(); MAX_INPUTS],
+            stored: [0; MAX_INPUTS],
+            shadow: [0; MAX_INPUTS],
+            at: [0; SLOTS],
+            stamp: [0; SLOTS],
+            epoch: 0,
+            n: 0,
+        }
+    }
+
+    /// The inputs built so far: the first `n` are meaningful after a parking pass.
+    pub(crate) fn inputs(&self) -> &[Input] {
+        &self.inp
+    }
+
+    /// Forget the last pass in constant time, so a pass refused at its first instruction
+    /// stays cheap.
+    fn begin(&mut self) {
+        self.n = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    fn slot(&mut self, w: u64) -> Result<usize, Reason> {
+        let mut h = ((w >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize & (SLOTS - 1);
+        loop {
+            if self.stamp[h] != self.epoch {
+                if self.n == MAX_INPUTS {
+                    return Err(Reason::OverCapacity);
+                }
+                self.stamp[h] = self.epoch;
+                self.at[h] = self.n as u16;
+                self.inp[self.n] = Input {
+                    word: w,
+                    ..Input::default()
+                };
+                self.stored[self.n] = 0;
+                self.n += 1;
+                return Ok(self.n - 1);
+            }
+            if self.inp[self.at[h] as usize].word == w {
+                return Ok(self.at[h] as usize);
+            }
+            h = (h + 1) & (SLOTS - 1);
+        }
+    }
+
+    /// Bytes `m` of word `w` as the pass sees them: its own stores first, then memory as
+    /// first read (later reads of the same byte see the same value).
+    fn get<P: Policy>(&mut self, pol: &P, w: u64, m: u8) -> Result<u64, Reason> {
+        let i = self.slot(w)?;
+        let e = &mut self.inp[i];
+        let need = m & !self.stored[i] & !e.mask;
+        if need != 0 {
+            let img = pol.word(w).ok_or(Reason::Device)?;
+            e.img = (e.img & !lanes(need)) | (img & lanes(need));
+            e.mask |= need;
+        }
+        let st = lanes(self.stored[i]);
+        Ok(((self.shadow[i] & st) | (e.img & !st)) & lanes(m))
+    }
+
+    /// Every stored byte holds what memory held before the pass.
+    fn clean(&self) -> bool {
+        (0..self.n).all(|i| (self.shadow[i] ^ self.inp[i].img) & lanes(self.stored[i]) == 0)
+    }
+
+    /// Store bytes `m` of `w`; true if one differs from what memory held before the pass.
+    fn put<P: Policy>(&mut self, pol: &P, w: u64, m: u8, val: u64) -> Result<bool, Reason> {
+        // The bytes' value before the pass is an input: the closure compares against it.
+        self.get(pol, w, m)?;
+        let i = self.slot(w)?;
+        self.shadow[i] = (self.shadow[i] & !lanes(m)) | (val & lanes(m));
+        self.stored[i] |= m;
+        Ok((self.inp[i].img ^ val) & lanes(m) != 0)
+    }
+}
+
+/// Byte lanes and image of an access of `size` at `pa` (no 8-byte crossing); the guest is
+/// big-endian, so the first byte in memory is the most significant.
+fn lanes_of(pa: u64, size: u8, val: u64) -> (u64, u8, u64) {
+    let off = (pa & 7) as u32;
+    let (mut m, mut img) = (0u8, 0u64);
+    for k in 0..size as u32 {
+        m |= 1 << (off + k);
+        img |= ((val >> (8 * (size as u32 - 1 - k))) & 0xff) << (8 * (off + k));
+    }
+    (pa & !7, m, img)
+}
+
+fn from_lanes(pa: u64, size: u8, img: u64) -> u64 {
+    let off = (pa & 7) as u32;
+    (0..size as u32).fold(0, |v, k| (v << 8) | ((img >> (8 * (off + k))) & 0xff))
+}
+
+fn sx32(v: u64) -> u64 {
+    v as u32 as i32 as i64 as u64
+}
+
+const K0: usize = 26;
+const K1: usize = 27;
+const SP: usize = 29;
+
+struct Cpu<'a, P: Policy> {
+    pol: &'a P,
+    r: [u64; 32],
+    hi: u64,
+    lo: u64,
+    m: &'a mut Words,
+    /// Registers the pass wrote, to refuse k0 and k1 read before written.
+    written: u32,
+    /// Registers read before the pass wrote them: with the inputs, all the pass depends on.
+    read_first: Cell<u32>,
+    /// sp at the anchor and the window around it where a store may change a byte and restore it.
+    sp: u64,
+    window: u64,
+}
+
+impl<P: Policy> Cpu<'_, P> {
+    fn reg(&self, i: usize) -> Result<u64, Reason> {
+        if self.written & (1 << i) == 0 {
+            if i == K0 || i == K1 {
+                return Err(Reason::K0K1);
+            }
+            self.read_first.set(self.read_first.get() | (1 << i));
+        }
+        Ok(self.r[i])
+    }
+
+    fn set(&mut self, i: usize, v: u64) {
+        if i != 0 {
+            self.r[i] = v;
+            self.written |= 1 << i;
+        }
+    }
+
+    /// The machine's translation, refused if it moves the access off its natural alignment:
+    /// the lane arithmetic below needs `pa` to share `va`'s offset.
+    fn translate(&self, va: u64, size: u8, kind: AccessKind) -> Result<u64, Reason> {
+        let pa = self.pol.translate(va, kind)?;
+        if pa & (size as u64 - 1) != 0 {
+            return Err(Reason::Device);
+        }
+        Ok(pa)
+    }
+
+    fn fetch(&mut self, pc: u64) -> Result<u32, Reason> {
+        if pc & 3 != 0 {
+            return Err(Reason::ExceptionAddress);
+        }
+        let pa = self.translate(pc, 4, AccessKind::Fetch)?;
+        let (w, m, _) = lanes_of(pa, 4, 0);
+        let img = self.m.get(self.pol, w, m)?;
+        Ok(from_lanes(pa, 4, img) as u32)
+    }
+
+    fn load(&mut self, va: u64, size: u8) -> Result<u64, Reason> {
+        if va & (size as u64 - 1) != 0 {
+            return Err(Reason::ExceptionAddress);
+        }
+        let pa = self.translate(va, size, AccessKind::Load)?;
+        let (w, m, _) = lanes_of(pa, size, 0);
+        Ok(from_lanes(pa, size, self.m.get(self.pol, w, m)?))
+    }
+
+    fn store(&mut self, va: u64, size: u8, val: u64) -> Result<(), Reason> {
+        if va & (size as u64 - 1) != 0 {
+            return Err(Reason::ExceptionAddress);
+        }
+        let pa = self.translate(va, size, AccessKind::Store)?;
+        let val = if size == 8 {
+            val
+        } else {
+            val & ((1u64 << (8 * size)) - 1)
+        };
+        let (w, m, img) = lanes_of(pa, size, val);
+        // A byte may change and come back only on this processor's own stack.
+        if self.m.put(self.pol, w, m, img)? && !self.in_window(va, size) {
+            return Err(Reason::NotIdempotent);
+        }
+        Ok(())
+    }
+
+    fn in_window(&self, va: u64, size: u8) -> bool {
+        let lo = self.sp.wrapping_sub(self.window);
+        let inside = |a: u64| a.wrapping_sub(lo) < self.window.saturating_mul(2);
+        inside(va) && inside(va.wrapping_add(size as u64 - 1))
+    }
+
+    /// One instruction at `pc`. Returns the branch target when it is a taken branch or
+    /// jump, `Some(npc + 4)` when a likely branch annuls its slot, and whether it branched.
+    fn step(&mut self, pc: u64, w: u32) -> Result<Flow, Reason> {
+        use Reason::*;
+        let op = w >> 26;
+        let (rs, rt, rd) = (
+            ((w >> 21) & 31) as usize,
+            ((w >> 16) & 31) as usize,
+            ((w >> 11) & 31) as usize,
+        );
+        let sa = (w >> 6) & 31;
+        let imm = (w & 0xffff) as i16 as i64 as u64;
+        let immu = (w & 0xffff) as u64;
+        let bt = pc.wrapping_add(4).wrapping_add(imm << 2);
+        let br = |taken: bool, likely: bool| -> Flow {
+            if taken {
+                Flow::Jump(bt)
+            } else if likely {
+                Flow::Annul
+            } else {
+                Flow::Branch
+            }
+        };
+        match op {
+            0 => {
+                let (x, y) = (self.reg(rs)?, self.reg(rt)?);
+                match w & 63 {
+                    0 => self.set(rd, sx32(((y as u32) << sa) as u64)),
+                    2 => self.set(rd, sx32(((y as u32) >> sa) as u64)),
+                    3 => self.set(rd, sx32((((y as u32) as i32) >> sa) as u64)),
+                    4 => self.set(rd, sx32(((y as u32) << (x & 31)) as u64)),
+                    6 => self.set(rd, sx32(((y as u32) >> (x & 31)) as u64)),
+                    7 => self.set(rd, sx32((((y as u32) as i32) >> (x & 31)) as u64)),
+                    8 => return Ok(Flow::Jump(x)),
+                    9 => {
+                        if rd == rs {
+                            return refuse(UnknownInsn);
+                        }
+                        self.set(rd, pc.wrapping_add(8));
+                        return Ok(Flow::Jump(x));
+                    }
+                    10 => {
+                        if y == 0 {
+                            self.set(rd, x)
+                        }
+                    }
+                    11 => {
+                        if y != 0 {
+                            self.set(rd, x)
+                        }
+                    }
+                    12 | 13 => return refuse(Trap),
+                    15 => {}
+                    16 => self.set(rd, self.hi),
+                    17 => self.hi = x,
+                    18 => self.set(rd, self.lo),
+                    19 => self.lo = x,
+                    20 => self.set(rd, y << (x & 63)),
+                    22 => self.set(rd, y >> (x & 63)),
+                    23 => self.set(rd, ((y as i64) >> (x & 63)) as u64),
+                    24 => {
+                        let p = (x as u32 as i32 as i64) * (y as u32 as i32 as i64);
+                        (self.lo, self.hi) = (sx32(p as u64), sx32((p >> 32) as u64));
+                    }
+                    25 => {
+                        let p = (x as u32 as u64) * (y as u32 as u64);
+                        (self.lo, self.hi) = (sx32(p), sx32(p >> 32));
+                    }
+                    26 | 27 | 30 | 31 => {
+                        // Divide by zero and overflow are unpredictable: refuse.
+                        let r = match w & 63 {
+                            26 => {
+                                let (n, d) = (x as u32 as i32, y as u32 as i32);
+                                n.checked_div(d)
+                                    .zip(n.checked_rem(d))
+                                    .map(|(q, m)| (sx32(q as u32 as u64), sx32(m as u32 as u64)))
+                            }
+                            27 => {
+                                let (n, d) = (x as u32, y as u32);
+                                n.checked_div(d)
+                                    .zip(n.checked_rem(d))
+                                    .map(|(q, m)| (sx32(q as u64), sx32(m as u64)))
+                            }
+                            30 => {
+                                let (n, d) = (x as i64, y as i64);
+                                n.checked_div(d)
+                                    .zip(n.checked_rem(d))
+                                    .map(|(q, m)| (q as u64, m as u64))
+                            }
+                            _ => x.checked_div(y).zip(x.checked_rem(y)),
+                        };
+                        let Some((q, m)) = r else {
+                            return refuse(ExceptionArithmetic);
+                        };
+                        (self.lo, self.hi) = (q, m);
+                    }
+                    28 => {
+                        let p = (x as i64 as i128) * (y as i64 as i128);
+                        (self.lo, self.hi) = (p as u64, (p >> 64) as u64);
+                    }
+                    29 => {
+                        let p = (x as u128) * (y as u128);
+                        (self.lo, self.hi) = (p as u64, (p >> 64) as u64);
+                    }
+                    32 => match (x as u32 as i32).checked_add(y as u32 as i32) {
+                        Some(s) => self.set(rd, s as i64 as u64),
+                        None => return refuse(ExceptionArithmetic),
+                    },
+                    33 => self.set(rd, sx32(x.wrapping_add(y))),
+                    34 => match (x as u32 as i32).checked_sub(y as u32 as i32) {
+                        Some(s) => self.set(rd, s as i64 as u64),
+                        None => return refuse(ExceptionArithmetic),
+                    },
+                    35 => self.set(rd, sx32(x.wrapping_sub(y))),
+                    36 => self.set(rd, x & y),
+                    37 => self.set(rd, x | y),
+                    38 => self.set(rd, x ^ y),
+                    39 => self.set(rd, !(x | y)),
+                    42 => self.set(rd, ((x as i64) < (y as i64)) as u64),
+                    43 => self.set(rd, (x < y) as u64),
+                    44 => match (x as i64).checked_add(y as i64) {
+                        Some(s) => self.set(rd, s as u64),
+                        None => return refuse(ExceptionArithmetic),
+                    },
+                    45 => self.set(rd, x.wrapping_add(y)),
+                    46 => match (x as i64).checked_sub(y as i64) {
+                        Some(s) => self.set(rd, s as u64),
+                        None => return refuse(ExceptionArithmetic),
+                    },
+                    47 => self.set(rd, x.wrapping_sub(y)),
+                    f @ (48..=52 | 54) => {
+                        let taken = match f {
+                            48 => (x as i64) >= (y as i64),
+                            49 => x >= y,
+                            50 => (x as i64) < (y as i64),
+                            51 => x < y,
+                            52 => x == y,
+                            _ => x != y,
+                        };
+                        if taken {
+                            return refuse(Trap);
+                        }
+                    }
+                    56 => self.set(rd, y << sa),
+                    58 => self.set(rd, y >> sa),
+                    59 => self.set(rd, ((y as i64) >> sa) as u64),
+                    60 => self.set(rd, y << (sa + 32)),
+                    62 => self.set(rd, y >> (sa + 32)),
+                    63 => self.set(rd, ((y as i64) >> (sa + 32)) as u64),
+                    _ => return refuse(UnknownInsn),
+                }
+            }
+            1 => {
+                let x = self.reg(rs)? as i64;
+                match rt {
+                    0..=3 => return Ok(br(if rt & 1 == 0 { x < 0 } else { x >= 0 }, rt >= 2)),
+                    16..=19 => {
+                        if rs == 31 {
+                            return refuse(UnknownInsn);
+                        }
+                        self.set(31, pc.wrapping_add(8));
+                        return Ok(br(if rt & 1 == 0 { x < 0 } else { x >= 0 }, rt >= 18));
+                    }
+                    8..=12 | 14 => {
+                        let (x, i) = (x, imm as i64);
+                        let taken = match rt {
+                            8 => x >= i,
+                            9 => (x as u64) >= imm,
+                            10 => x < i,
+                            11 => (x as u64) < imm,
+                            12 => x == i,
+                            _ => x != i,
+                        };
+                        if taken {
+                            return refuse(Trap);
+                        }
+                    }
+                    _ => return refuse(UnknownInsn),
+                }
+            }
+            2 | 3 => {
+                if op == 3 {
+                    self.set(31, pc.wrapping_add(8));
+                }
+                let t = (pc.wrapping_add(4) & !0x0fff_ffff) | ((w as u64 & 0x03ff_ffff) << 2);
+                return Ok(Flow::Jump(t));
+            }
+            4 | 5 | 20 | 21 => {
+                let eq = self.reg(rs)? == self.reg(rt)?;
+                return Ok(br(if op & 1 == 0 { eq } else { !eq }, op >= 20));
+            }
+            6 | 7 | 22 | 23 => {
+                let x = self.reg(rs)? as i64;
+                return Ok(br(if op & 1 == 0 { x <= 0 } else { x > 0 }, op >= 22));
+            }
+            8 => match (self.reg(rs)? as u32 as i32).checked_add(imm as i32) {
+                Some(s) => self.set(rt, s as i64 as u64),
+                None => return refuse(ExceptionArithmetic),
+            },
+            9 => self.set(rt, sx32(self.reg(rs)?.wrapping_add(imm))),
+            10 => self.set(rt, ((self.reg(rs)? as i64) < (imm as i64)) as u64),
+            11 => self.set(rt, (self.reg(rs)? < imm) as u64),
+            12 => self.set(rt, self.reg(rs)? & immu),
+            13 => self.set(rt, self.reg(rs)? | immu),
+            14 => self.set(rt, self.reg(rs)? ^ immu),
+            15 => self.set(rt, sx32(immu << 16)),
+            24 => match (self.reg(rs)? as i64).checked_add(imm as i64) {
+                Some(s) => self.set(rt, s as u64),
+                None => return refuse(ExceptionArithmetic),
+            },
+            25 => self.set(rt, self.reg(rs)?.wrapping_add(imm)),
+            32 | 33 | 35 | 36 | 37 | 39 | 55 => {
+                let size = match op {
+                    32 | 36 => 1,
+                    33 | 37 => 2,
+                    35 | 39 => 4,
+                    _ => 8,
+                };
+                let v = self.load(self.reg(rs)?.wrapping_add(imm), size)?;
+                let v = match op {
+                    32 => v as u8 as i8 as i64 as u64,
+                    33 => v as u16 as i16 as i64 as u64,
+                    35 => sx32(v),
+                    _ => v,
+                };
+                self.set(rt, v);
+            }
+            40 | 41 | 43 | 63 => {
+                let size = match op {
+                    40 => 1,
+                    41 => 2,
+                    43 => 4,
+                    _ => 8,
+                };
+                self.store(self.reg(rs)?.wrapping_add(imm), size, self.reg(rt)?)?;
+            }
+            51 => {}
+            16 => {
+                return refuse(match rs {
+                    0 | 1 => Cp0Read,
+                    4 | 5 => Cp0Write,
+                    _ => match w & 63 {
+                        1 | 2 | 6 | 8 => Tlb,
+                        24 => Eret,
+                        32 => Wait,
+                        _ => UnknownInsn,
+                    },
+                })
+            }
+            17..=19 | 49 | 50 | 53 | 54 | 57 | 58 | 61 | 62 => return refuse(Fp),
+            26 | 27 | 34 | 38 | 42 | 44 | 45 | 46 => return refuse(Unaligned),
+            48 | 52 => return refuse(LoadLinked),
+            56 | 60 => return refuse(StoreConditional),
+            47 => return refuse(CacheInstruction),
+            _ => return refuse(UnknownInsn),
+        }
+        Ok(Flow::Next)
+    }
+}
+
+fn refuse(r: Reason) -> Result<Flow, Reason> {
+    Err(r)
+}
+
+enum Flow {
+    Next,
+    /// A branch not taken: the slot runs, then the next instruction.
+    Branch,
+    /// A likely branch not taken: the slot is skipped.
+    Annul,
+    Jump(u64),
+}
+
+/// Prove the loop at `s.pc` from the state the processor has there: one pass that comes
+/// back to the anchor with the same live registers and every store idempotent. On success
+/// the park's inputs are the first `n` entries of `words`, `n` being the result.
+pub(crate) fn prove_from_state<P: Policy>(
+    pol: &P,
+    cfg: &Config,
+    regs: &Regs,
+    s: &Snapshot,
+    words: &mut Words,
+) -> Result<usize, Reason> {
+    let anchor = s.pc;
+    if !s.kernel {
+        return Err(Reason::UserMode);
+    } else if !s.ie {
+        return Err(Reason::IeOff);
+    } else if s.im == 0 {
+        return Err(Reason::MaskZero);
+    } else if s.pending != 0 {
+        return Err(Reason::Pending);
+    } else if s.exl || s.erl {
+        return Err(Reason::ExceptionLevel);
+    } else if s.delay_slot {
+        return Err(Reason::DelaySlot);
+    } else if s.watch {
+        return Err(Reason::Watch);
+    } else if !pol.allow_park(s) {
+        return Err(Reason::Denied);
+    }
+    words.begin();
+    let mut r = regs.gpr;
+    // Register zero reads as zero whatever the caller put there.
+    r[0] = 0;
+    let mut c = Cpu {
+        pol,
+        r,
+        hi: regs.hi,
+        lo: regs.lo,
+        m: words,
+        written: 1,
+        read_first: Cell::new(0),
+        sp: regs.gpr[SP],
+        window: cfg.stack_window,
+    };
+    let (mut pc, mut slot): (u64, Option<u64>) = (anchor, None);
+    for _ in 0..cfg.max_insns {
+        let w = c.fetch(pc)?;
+        let next = match (slot, c.step(pc, w)?) {
+            (Some(_), Flow::Jump(_) | Flow::Branch | Flow::Annul) => {
+                return Err(Reason::UnknownInsn)
+            }
+            (Some(t), Flow::Next) => {
+                slot = None;
+                t
+            }
+            (None, Flow::Next) => pc.wrapping_add(4),
+            (None, Flow::Branch) => {
+                slot = Some(pc.wrapping_add(8));
+                pc.wrapping_add(4)
+            }
+            (None, Flow::Jump(t)) => {
+                slot = Some(t);
+                pc.wrapping_add(4)
+            }
+            (None, Flow::Annul) => pc.wrapping_add(8),
+        };
+        pc = next;
+        if pc == anchor && slot.is_none() {
+            return close(&c, regs);
+        }
+    }
+    Err(Reason::NoRepeat)
+}
+
+/// The pass is back at the anchor: judge the state it came back in.
+fn close<P: Policy>(c: &Cpu<'_, P>, regs: &Regs) -> Result<usize, Reason> {
+    if !c.m.clean() {
+        return Err(Reason::NotIdempotent);
+    }
+    // Only registers the pass read before writing them decide its future.
+    let live = c.read_first.get();
+    let same = (1..32).all(|i| live & (1 << i) == 0 || c.r[i] == regs.gpr[i]);
+    if !same || c.hi != regs.hi || c.lo != regs.lo {
+        return Err(Reason::RegsDiffer);
+    }
+    Ok(c.m.n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Words;
+
+    #[test]
+    fn the_epoch_counter_wraps_without_reviving_old_slots() {
+        let mut w = Words::new();
+        w.begin();
+        w.slot(8).unwrap();
+        assert_eq!(w.n, 1);
+        w.epoch = u32::MAX;
+        w.begin();
+        assert_eq!(w.n, 0);
+        w.slot(8).unwrap();
+        assert_eq!(w.n, 1, "a slot from before the wrap came back to life");
+    }
+}
