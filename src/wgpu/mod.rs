@@ -66,6 +66,15 @@ pub mod library {
     /// halves, rounded as the host rounds (`shaders/f64.wgsl`; includes
     /// `WIDE`).
     pub const F64: Fragment = Fragment::new("f64.wgsl", include_str!("shaders/f64.wgsl"));
+    /// Byte-order maths for guest memory on host words
+    /// (`shaders/mem.wgsl`; needs `MEM_BIG_ENDIAN`).
+    pub const MEM: Fragment = Fragment::new("mem.wgsl", include_str!("shaders/mem.wgsl"));
+    /// Loads and stores on imported guest RAM, a binding array of slices
+    /// (`shaders/mem_imported.wgsl`; includes `MEM`).
+    pub const MEM_IMPORTED: Fragment = Fragment::new("mem_imported.wgsl", include_str!("shaders/mem_imported.wgsl"));
+    /// The same accessors over a plain word buffer
+    /// (`shaders/mem_buffer.wgsl`; includes `MEM`).
+    pub const MEM_BUFFER: Fragment = Fragment::new("mem_buffer.wgsl", include_str!("shaders/mem_buffer.wgsl"));
 }
 
 pub use batch::{ArchShaders, Batch, BatchPipelines, Full, SlotChanges};

@@ -68,15 +68,22 @@ impl Source {
 
     /// The assembled WGSL.
     pub fn text(&self) -> Result<String, String> {
+        let mut body = String::new();
+        let mut enables = Vec::new();
+        let mut included = Vec::new();
+        for f in &self.body {
+            self.splice(f.name, f.text, &mut body, &mut enables, &mut included, 0)?;
+        }
         let mut out = String::new();
+        // WGSL wants `enable` directives before any declaration.
+        for e in &enables {
+            let _ = writeln!(out, "{e}");
+        }
         for (name, value) in &self.defines {
             let ty = if value.ends_with('i') { "i32" } else { "u32" };
             let _ = writeln!(out, "const {name}: {ty} = {value};");
         }
-        let mut included = Vec::new();
-        for f in &self.body {
-            self.splice(f.name, f.text, &mut out, &mut included, 0)?;
-        }
+        out.push_str(&body);
         Ok(out)
     }
 
@@ -85,6 +92,7 @@ impl Source {
         name: &str,
         text: &str,
         out: &mut String,
+        enables: &mut Vec<String>,
         included: &mut Vec<String>,
         depth: usize,
     ) -> Result<(), String> {
@@ -103,8 +111,12 @@ impl Source {
                 let Some(body) = self.library.get(inc) else {
                     return Err(format!("{}: {name} includes unknown fragment {inc:?}", self.label));
                 };
-                self.splice(inc, body, out, included, depth + 1)?;
+                self.splice(inc, body, out, enables, included, depth + 1)?;
                 let _ = writeln!(out, "// ---- {name} (continued)");
+            } else if trimmed.starts_with("enable ") {
+                if !enables.iter().any(|e| e == trimmed) {
+                    enables.push(trimmed.to_owned());
+                }
             } else {
                 out.push_str(line);
                 out.push('\n');
@@ -197,6 +209,17 @@ mod tests {
         assert!(t.starts_with("const TILE_W: u32 = 8u;\n"));
         assert_eq!(t.matches("fn a()").count(), 1);
         assert!(t.contains("// ---- a.wgsl"));
+    }
+
+    #[test]
+    fn enable_directives_lead_the_module_once() {
+        let s = Source::new("t")
+            .define("N", 1)
+            .library(Fragment::new("a.wgsl", "enable wgpu_binding_array;\nfn a() {}"))
+            .body(Fragment::new("m.wgsl", "#include \"a.wgsl\"\nenable wgpu_binding_array;\nfn m() {}"));
+        let t = s.text().unwrap();
+        assert!(t.starts_with("enable wgpu_binding_array;\nconst N"));
+        assert_eq!(t.matches("enable ").count(), 1);
     }
 
     #[test]
