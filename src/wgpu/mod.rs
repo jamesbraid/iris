@@ -39,6 +39,7 @@
 pub mod batch;
 pub mod device;
 pub mod host;
+pub mod import;
 pub mod memory;
 #[cfg(feature = "present")]
 pub mod present;
@@ -72,6 +73,7 @@ pub use batch::{ArchShaders, Batch, BatchPipelines, Full, SlotChanges};
 pub use device::set_display;
 pub use device::{set_bind_group, Gpu, GpuOptions};
 pub use memory::GpuMemory;
+pub use import::ImportedMemory;
 #[cfg(feature = "present")]
 pub use present::{Frame, Placement, Presenter};
 // Used by the boards' scan-out kernels in iris, not by this crate.
