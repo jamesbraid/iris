@@ -819,7 +819,8 @@ pub(crate) fn register_system_controller(
     // The event thread goes through the same controller, which stops the
     // machine's threads before it changes machine state.
     if let Some(rx) = events {
-        std::thread::Builder::new().name("machine-events".to_string()).spawn(move || {
+        // A reset overflows a default thread's stack in a debug build.
+        std::thread::Builder::new().name("machine-events".to_string()).stack_size(256 << 20).spawn(move || {
             while let Ok(event) = rx.recv() {
                 match event {
                     MachineEvent::HardReset => {

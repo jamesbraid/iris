@@ -2480,6 +2480,33 @@ mod controller_lifetime_tests {
         drop(machine);
     }
 
+    /// A hard reset runs `Machine::reset` on the machine-events thread, whose
+    /// stack a debug build overflowed, aborting the process.
+    #[test]
+    fn a_hard_reset_event_runs_on_the_event_thread() {
+        // With a graphics head: stopping it is what outgrew the default stack.
+        let dir = crate::display_stop_tests::scratch("event-reset");
+        let nv = dir.to_path_buf();
+        let mut machine = crate::display_stop_tests::big_stack(move || {
+            let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+            nvram_in(&mut cfg, &nv);
+            cfg.headless = false;
+            Box::new(Machine::new(cfg))
+        });
+        machine.register_system_controller();
+        let slot = machine.machine_slot();
+        let running = || crate::workstation::with_machine_slot(&slot, |m| m.cpu_is_running()).unwrap();
+        assert!(!running());
+        machine.event_tx.send(crate::traits::MachineEvent::HardReset).unwrap();
+        // The event thread starts the CPU once the reset is done.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(running(), "the reset did not finish");
+        drop(machine);
+    }
+
     /// iris-gui drops a Machine on Stop while the monitor keeps its
     /// SystemController. Every command through that controller afterwards used
     /// to dereference freed memory (SIGSEGV in `save_snapshot`).
