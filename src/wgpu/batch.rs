@@ -7,7 +7,9 @@
 //! kernels read directly, runs the bin and raster kernels and empties the
 //! recorder. Those buffers come in a few sets made with the batch, used in
 //! turn and each reused once its submission completes; the buffers the
-//! kernels write are shared. Nothing is allocated per batch.
+//! kernels write are shared. Nothing is allocated per batch. A board whose
+//! kernels write memory the host reads in place asks for the host-read
+//! barrier on each flush with `set_host_visible_writes`.
 //!
 //! Buffer bindings: group 0 is the batch (`shaders/common.wgsl`); group 1
 //! is the records at binding 0 and the slots at binding 1; groups from 2
@@ -604,6 +606,8 @@ pub struct Batch<R: Pod, S: Pod> {
     /// counted only with `track_slot_changes`: it costs every primitive.
     pub slot_changes: SlotChanges,
     pub track_slot_changes: bool,
+    /// Submit flushes with the host-read barrier (`set_host_visible_writes`).
+    host_visible: bool,
     /// GPU times, with WGPU_BATCH_TIMING.
     pub timing: Option<Timing>,
     wait_stats: BatchWaitStats,
@@ -685,6 +689,7 @@ impl<R: Pod, S: Pod> Batch<R, S> {
             prims_total: 0,
             slot_changes: SlotChanges::default(),
             track_slot_changes: false,
+            host_visible: false,
             timing: if environment_timing { Timing::new(gpu) } else { None },
             wait_stats: BatchWaitStats::default(),
             #[cfg(test)]
@@ -825,6 +830,15 @@ impl<R: Pod, S: Pod> Batch<R, S> {
         }
         self.grid = grid;
         Ok(())
+    }
+
+    /// Make each flush's writes visible to the host's reads of imported memory.
+    pub fn set_host_visible_writes(&mut self, on: bool) {
+        self.host_visible = on;
+    }
+
+    pub fn host_visible_writes(&self) -> bool {
+        self.host_visible
     }
 
     pub fn is_empty(&self) -> bool {
@@ -974,7 +988,7 @@ impl<R: Pod, S: Pod> Batch<R, S> {
             }
         }
         set.done.store(false, Ordering::Release);
-        let submission = self.gpu.submit(enc);
+        let submission = if self.host_visible { self.gpu.submit_host_visible(enc) } else { self.gpu.submit(enc) };
         if let Some(t) = &mut self.timing {
             t.take(&self.gpu, submission.clone(), self.recording.records.len());
         }
@@ -1080,6 +1094,47 @@ mod recording_tests {
         let available = [(true, 12), (false, 9), (true, 11), (false, 10)];
         assert_eq!(choose_set(4, 0, cap, |i| available[i]), SetChoice::Free(2));
         assert_eq!(choose_set(4, 2, cap, |i| available[i]), SetChoice::Free(0));
+    }
+
+    #[test]
+    fn a_flush_asks_for_the_barrier_only_when_set() {
+        use super::super::device::{import_tests, GpuOptions};
+        let Some(gpu) = import_tests::gpu(GpuOptions::default()) else { return };
+        let layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("barrier test vram"),
+            entries: &[layout_entry(0, wgpu::BufferBindingType::Storage { read_only: false })],
+        });
+        let flat = Fragment::new("flat.wgsl", include_str!("tests/flat.wgsl"));
+        let pipelines = BatchPipelines::new(&gpu, &ArchShaders {
+            label: "barrier test",
+            raster: &[flat],
+            bin_accept: None,
+            library: &[Fragment::new("flat_vram.wgsl", include_str!("tests/flat_vram.wgsl"))],
+            defines: &[("WIDTH", 16), ("HEIGHT", 16), ("STRIDE", 16)],
+            layouts: &[&layout],
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        let vram = gpu.buffer("barrier test vram", 16 * 16 * 4, wgpu::BufferUsages::STORAGE);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("barrier test vram"),
+            layout: &layout,
+            entries: &[entry(0, &vram)],
+        });
+        let mut batch = Batch::<[u32; 8], [u32; 4]>::new(&gpu, &pipelines, TileGrid::new(16, 16), 1);
+        assert!(!batch.host_visible_writes());
+        let flush_one = |batch: &mut Batch<[u32; 8], [u32; 4]>| {
+            batch.slot([!0, 0, 0, 0]).unwrap();
+            batch.prim([0; 8], 0, 0, 1, 1).unwrap();
+            assert!(batch.flush(&pipelines, &[&group]).is_some());
+        };
+        flush_one(&mut batch);
+        assert_eq!((gpu.host_visible_submits(), gpu.host_barriers_recorded()), (0, 0));
+        batch.set_host_visible_writes(true);
+        assert!(batch.host_visible_writes());
+        flush_one(&mut batch);
+        assert_eq!(gpu.host_visible_submits(), 1);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        assert_eq!(gpu.host_barriers_recorded(), u64::from(gpu.caps.host_import.is_some()));
     }
 
     /// Drives REX3's flat fill, so it runs only inside iris.

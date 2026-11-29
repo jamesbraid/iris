@@ -20,7 +20,7 @@ struct Slot {
 
 @group(1) @binding(0) var<storage, read> recs: array<Rec>;
 @group(1) @binding(1) var<storage, read> slots: array<Slot>;
-@group(2) @binding(0) var<storage, read_write> vram: array<u32>;
+#include "flat_vram.wgsl"
 
 var<private> addr: u32;
 var<private> pixel: u32;
@@ -39,7 +39,7 @@ fn inside(e: i32, dx: i32, dy: i32) -> bool {
 fn arch_tile_begin(tile: u32, px: i32, py: i32, lane: u32) {
     in_target = px >= 0 && py >= 0 && u32(px) < WIDTH && u32(py) < HEIGHT;
     addr = u32(py) * STRIDE + u32(px);
-    pixel = select(0u, vram[addr], in_target);
+    pixel = select(0u, vram_load(addr), in_target);
 }
 
 fn arch_prim(p: u32, px: i32, py: i32, lane: u32) {
@@ -60,6 +60,6 @@ fn arch_prim(p: u32, px: i32, py: i32, lane: u32) {
 
 fn arch_tile_end(tile: u32, px: i32, py: i32, lane: u32) {
     if in_target {
-        vram[addr] = pixel;
+        vram_store(addr, pixel);
     }
 }
