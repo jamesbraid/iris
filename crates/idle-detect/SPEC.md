@@ -6,7 +6,8 @@ in a loop that does nothing until memory or an interrupt changes, so the emulato
 (halt) it and wake it when something changes. It never sleeps, spawns a thread, locks or reads
 a clock. It parks nothing itself: it answers, and the emulator acts.
 
-This file is the interface. The Rust API and the tests are checked against it (see [How the surface is checked](#how-the-surface-is-checked)). Every
+This file is the interface. The Rust API, the C header (`include/idle_detect.h`) and the tests
+are checked against it (see [How the surface is checked](#how-the-surface-is-checked)). Every
 name below except the crate name `idle-detect` is a working name awaiting the owner's approval.
 
 ## Guest assumptions
@@ -117,10 +118,14 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
   measured). A proof itself runs on the smallest thread stack (16 KiB, debug and release).
   Building an `Engine` moves it by value a few times and needed 64 to 96 KiB of stack in a debug
   build and 32 to 48 KiB in release (measured): build it on a thread with room, then box it.
+- Features, all off by default: `ffi` (the C interface; needs `std`; the only `unsafe` code)
+  and `header-check` (builds cbindgen for `tools/check-header`).
 
 ## Refusal reasons
 
-`Reason` is this list, in this order. `Reason::name` gives the name. New reasons are appended.
+`Reason` (Rust) and the reason number (C) are one list. Numbers are ABI: they never change and
+new reasons are appended. `idle_detect_reason_name` gives the name; an unknown number in a
+`translate` callback's `why` is `device`.
 
 | n | name | meaning |
 |---|------|---------|
@@ -131,7 +136,7 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
 | 4 | `exception-level` | EXL or ERL set |
 | 5 | `delay-slot` | the anchor is a branch delay slot |
 | 6 | `watch` | a watch register or debugger watchpoint is armed |
-| 7 | `denied` | the machine's `allow_park` said no |
+| 7 | `denied` | the machine's `allow_park` said no, or (C only) the call was refused: a NULL pointer, a header version mismatch, a re-entrant call |
 | 8 | `fault` | the access would take an exception (TLB miss, clean page) |
 | 9 | `uncached` | an uncached access |
 | 10 | `device` | device, ROM, staged line or otherwise not plain RAM |
@@ -157,8 +162,8 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
 
 ## API
 
-Nothing else is public. Stability: items follow the crate version (0.x: a breaking change bumps
-the minor version).
+Nothing else is public in a normal build. Stability: Rust items follow the crate version (0.x:
+a breaking change bumps the minor version); C items follow the ABI version.
 
 | Rust item | kind | members | purpose | stability |
 |---|---|---|---|---|
@@ -172,8 +177,62 @@ the minor version).
 | `Reason` | enum | `name` and the 30 variants of the table above | why a proof refused | 0.x |
 | `Input` | struct | `word`, `mask`, `img`, `differs` | one 8-byte word a park waits on | 0.x |
 
+| C item | kind | purpose | stability |
+|---|---|---|---|
+| `idle_detect_config_default` | function | fill an `IdleDetectConfig` with the defaults | ABI 1 |
+| `idle_detect_engine_new` | function | make an engine; NULL for another header version | ABI 1 |
+| `idle_detect_engine_free` | function | free it | ABI 1 |
+| `idle_detect_nominate` | function | `Engine::nominate` | ABI 1 |
+| `idle_detect_prove` | function | `Engine::prove`: `PARK`, `RETRY` or `STOP`, and a reason number | ABI 1 |
+| `idle_detect_park_inputs` | function | the last park's words, valid until the next call on the engine | ABI 1 |
+| `idle_detect_input_differs` | function | `Input::differs`; needs no engine | ABI 1 |
+| `idle_detect_breakpoint_not_hit` | function | `Engine::breakpoint_not_hit` | ABI 1 |
+| `idle_detect_reset` | function | `Engine::reset` | ABI 1 |
+| `idle_detect_reason_name` | function | NUL-terminated name of a reason number, or NULL | ABI 1 |
+| `IdleDetectEngine` | type | opaque engine | ABI 1 |
+| `IdleDetectConfig` | type | `Config`, led by the ABI version and its size | ABI 1 |
+| `IdleDetectPolicy` | type | `Policy` as callbacks and a `ctx`, led by the ABI version and its size | ABI 1 |
+| `IdleDetectSnapshot` | type | `Snapshot` | ABI 1 |
+| `IdleDetectRegs` | type | `Regs` | ABI 1 |
+| `IdleDetectInput` | type | `Input` | ABI 1 |
+| `IDLE_DETECT_ABI_VERSION` | macro | the version the header describes | ABI 1 |
+| `IDLE_DETECT_PARK` | macro | `prove` result 0 | ABI 1 |
+| `IDLE_DETECT_RETRY` | macro | `prove` result 1 | ABI 1 |
+| `IDLE_DETECT_STOP` | macro | `prove` result 2 | ABI 1 |
+| `IDLE_DETECT_FETCH` | macro | `translate` kind 0 | ABI 1 |
+| `IDLE_DETECT_LOAD` | macro | `translate` kind 1 | ABI 1 |
+| `IDLE_DETECT_STORE` | macro | `translate` kind 2 | ABI 1 |
+| `IDLE_DETECT_FAULT` | macro | reason 8, for `translate` to give | ABI 1 |
+| `IDLE_DETECT_UNCACHED` | macro | reason 9, for `translate` to give | ABI 1 |
+| `IDLE_DETECT_DEVICE` | macro | reason 10, for `translate` to give | ABI 1 |
+
+### C interface rules
+
+- One call at a time per engine; different engines are independent. A NULL `translate` or
+  `word` refuses everything; a NULL `allow_park` allows.
+- Pointer arguments must be non-NULL (`engine_free` accepts NULL). A NULL is answered as a
+  refusal and never dereferenced: `nominate` 0, `prove` `STOP` with reason `denied`,
+  `park_inputs` 0 with `*out` NULL. A call made on an engine from inside one of its own
+  callbacks, or from another thread while a call runs, is answered the same way and leaves
+  the engine alone. A panic in the library aborts in a `panic=abort` build and otherwise
+  disables that engine: every later call is refused. Free an engine only when no call on it
+  is running.
+- `idle_detect_engine_new` builds the 23 KB engine by value a few times before it is moved to
+  the heap: call it on a thread with 48 KiB of stack in a release build and 160 KiB in a debug
+  build (measured). Every other call needs far less (a proof runs on 16 KiB).
+- Structures the caller builds and keeps (`IdleDetectConfig`, `IdleDetectPolicy`) lead with
+  `abi_version` and `struct_size`. A mismatch makes `engine_new` return NULL, `nominate` return
+  0 and `prove` return `STOP` with reason `denied`. `IdleDetectSnapshot`, `IdleDetectRegs` and
+  `IdleDetectInput` carry no header: their layout is fixed for an ABI version.
+- **Versioning.** `IDLE_DETECT_ABI_VERSION` rises on any incompatible change: a field, a
+  signature, a macro value or a reason number moved or removed. Appending a reason or adding
+  a function does not. Code built against one version must not link another.
+
 ## How the surface is checked
 
-- `tests/surface.rs` builds the rustdoc of the crate and fails if its public items or their
-  public members differ from the table above.
+- `tests/surface.rs` builds the rustdoc of a default-features build and fails if its public
+  items or their public members differ from the Rust table.
+- `tools/check-header` compares the header with cbindgen's reading of `src/ffi.rs`, builds it
+  as C and C++, and fails if the names it declares differ from the C table.
+- `tests/c_abi.rs` builds the static library and runs `c-test/c_test.c` against it.
 - A unit test in `src/types.rs` fails if a reason's number or name differs from the reason table.

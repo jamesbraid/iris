@@ -6,7 +6,7 @@ can park it. `no_std`, no dependencies, never sleeps, spawns, locks or allocates
 
 [SPEC.md](SPEC.md) is the interface: the calls an emulator makes and in what order, what the
 machine must supply, the guarantees and non-guarantees, the refusal reasons and the API tables.
-The Rust API is `src/lib.rs`.
+The Rust API is `src/lib.rs`; the C interface is `include/idle_detect.h` (feature `ffi`).
 
 ## How the proof works
 
@@ -23,4 +23,5 @@ shaped like the ones IRIX shows (kernel code polling ten lines with two idempote
 stores), and the interpreter against values worked out from the MIPS manual. No guest code is
 in the tree.
 
-`tests/surface.rs` holds the public surface to SPEC.md.
+`tests/surface.rs`, `tools/check-header` and `tests/c_abi.rs` hold the public surface to
+SPEC.md; the last also builds the static library and runs `c-test/c_test.c` (needs `cc`).

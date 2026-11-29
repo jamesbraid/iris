@@ -1,0 +1,65 @@
+#!/bin/sh
+# Fails if include/idle_detect.h has drifted from src/ffi.rs: cbindgen's
+# declarations must equal the header's, the names it declares must be the ones
+# SPEC.md lists, and the header must compile as C and C++. Run it where cargo and
+# cbindgen's crate are available, e.g.
+#   iris-build --src TREE --update-lock -- crates/idle-detect/tools/check-header
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cargo run -q -p idle-detect --features header-check --example cbindgen_header > "$tmp/generated.h"
+python3 - include/idle_detect.h "$tmp/generated.h" SPEC.md <<'PY'
+import re, sys
+
+def decls(path):
+    s = open(path).read()
+    s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+    s = re.sub(r'//[^\n]*', '', s)
+    s = re.sub(r'#ifdef __cplusplus.*?#endif[^\n]*', '', s, flags=re.S)
+    out = set()
+    for m in re.finditer(r'^#define[ \t]+(\w+)[ \t]+(\S+)', s, flags=re.M):
+        out.add('#define %s %s' % m.groups())
+    s = re.sub(r'^#[^\n]*', '', s, flags=re.M)
+    s = s.replace('uintptr_t', 'size_t').replace('extern "C"', '')
+    # cbindgen's structs and unions carry no tag; the header's do.
+    s = re.sub(r'typedef (struct|union) \w+\s*\{', r'typedef \1 {', s)
+    for stmt in re.split(r';', s):
+        stmt = re.sub(r'\s+', ' ', stmt).strip()
+        stmt = re.sub(r'\s*([*(),{}\[\]])\s*', r'\1', stmt)
+        if stmt:
+            out.add(stmt)
+    return out
+
+def header_names(path):
+    s = open(path).read()
+    s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+    names = set(re.findall(r'^#define[ \t]+(IDLE_DETECT_\w+)', s, flags=re.M))
+    names.discard('IDLE_DETECT_H')
+    names |= set(re.findall(r'\b(idle_detect_\w+)\(', s))
+    names |= set(re.findall(r'\}\s*(IdleDetect\w+);', s))
+    names |= set(re.findall(r'typedef struct \w+ (IdleDetect\w+);', s))
+    return names
+
+def spec_names(path):
+    rows = re.findall(r'^\| `((?:idle_detect_|IdleDetect|IDLE_DETECT_)\w+)` \|', open(path).read(), flags=re.M)
+    return set(rows)
+
+want, got = decls(sys.argv[1]), decls(sys.argv[2])
+bad = sorted(want ^ got)
+for d in bad:
+    print(('header only: ' if d in want else 'cbindgen only: ') + d)
+h, sp = header_names(sys.argv[1]), spec_names(sys.argv[3])
+for n in sorted(h - sp):
+    print('header only, not in SPEC.md: ' + n)
+    bad.append(n)
+for n in sorted(sp - h):
+    print('SPEC.md only, not in header: ' + n)
+    bad.append(n)
+sys.exit(1 if bad else 0)
+PY
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsyntax-only -x c include/idle_detect.h
+if command -v "${CXX:-c++}" >/dev/null; then
+    ${CXX:-c++} -Wall -Wextra -Werror -fsyntax-only -x c++ include/idle_detect.h
+fi
+echo "include/idle_detect.h matches src/ffi.rs"

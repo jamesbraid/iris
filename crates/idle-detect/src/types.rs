@@ -47,13 +47,19 @@ macro_rules! reasons {
         }
 
         impl Reason {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "ffi"))]
             pub(crate) const ALL: &'static [Reason] = &[$(Reason::$v,)*];
 
-            pub fn name(self) -> &'static str {
+            /// The name with a NUL at the end, for the C interface.
+            pub(crate) fn name_nul(self) -> &'static str {
                 match self {
-                    $(Reason::$v => $n,)*
+                    $(Reason::$v => concat!($n, "\0"),)*
                 }
+            }
+
+            pub fn name(self) -> &'static str {
+                let s = self.name_nul();
+                &s[..s.len() - 1]
             }
         }
     };

@@ -5,11 +5,13 @@
 //! interpreter from the processor's own registers, against a read-only view of memory the
 //! machine's [`Policy`] gives it. If the pass comes back unchanged, the outcome is
 //! [`Outcome::Park`]: the words the processor is waiting on.
-#![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "ffi"), no_std)]
+#![cfg_attr(not(feature = "ffi"), forbid(unsafe_code))]
 
 mod config;
 mod engine;
+#[cfg(feature = "ffi")]
+mod ffi;
 mod park;
 mod policy;
 mod proof;
