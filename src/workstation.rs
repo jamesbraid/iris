@@ -752,6 +752,14 @@ pub fn set_process_exit_enabled(enabled: bool) {
 
 static PROCESS_EXIT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Hardware resets the guest has asked for (an Indy's MC SIN, an Octane's HEART
+/// soft reset), over the process. A reset the host asks for is not counted.
+pub fn guest_resets() -> u64 {
+    GUEST_RESETS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static GUEST_RESETS: AtomicU64 = AtomicU64::new(0);
+
 /// End the process. This is the only place machine and device code may call
 /// `std::process::exit`: it skips every Drop, which is where a copy-on-write
 /// overlay would otherwise write its sector record, so the caller has to hand
@@ -824,6 +832,7 @@ pub(crate) fn register_system_controller(
             while let Ok(event) = rx.recv() {
                 match event {
                     MachineEvent::HardReset => {
+                        GUEST_RESETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         let _ = ctrl.with_machine(|machine| {
                             println!("Machine: SIN hard reset");
                             machine.reset();
