@@ -3,6 +3,10 @@
 use super::*;
 use crate::dev::kona::back::raster::fog::Curve;
 use crate::dev::kona::back::raster::{DrawState, Smooth, SmoothPoint, SmoothPoly};
+use crate::dev::kona::back::store::layout::{wide, BufferConfig, Layout};
+use crate::dev::kona::back::store::Store;
+use crate::dev::kona::defs::pixel::*;
+use pixels::{Counts, Env, Out};
 use vertex::grid;
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -1303,4 +1307,101 @@ fn the_class_table_is_the_families_asked_in_order() {
     assert_eq!(class(QUERY_PENDING_ERROR), Class::Query);
     assert_eq!(class(BIND_2D_MIP_MAPPED_TEXTURE), Class::Texture);
     assert_eq!(class(SET_PIXEL_STORE_PARAMETER_INTEGER_FORM), Class::Pixel, "pixel state wins over the texture family that also lists it");
+}
+
+/// A double-buffered window of `bits` a component, 16 x 16 on a 64 x 48 store, with its draw state.
+fn pixel_window(bits: u32) -> (Store, Gl, DrawState) {
+    let layout = Layout::new(&BufferConfig::from_words(&[0, bits, 0, 1, 0, 0, 0, 0, 0, 0]), 0, 64).expect("a double-buffered layout");
+    let store = Store::new(64, 48);
+    layout.colour.clone().for_each(|w| store.cpu().ensure(w as usize));
+    let mut gl = Gl::default();
+    gl.configure(0, true, layout, 0);
+    gl.place([0, 0], Rect { x0: 0, y0: 0, x1: 16, y1: 16 }, 5, 0, false);
+    gl.pix.pos.valid = true;
+    // The window's dither is not what these tests look at.
+    gl.raster.dither = false;
+    let ds = gl.draw_state(Rect { x0: 0, y0: 0, x1: 64, y1: 48 });
+    (store, gl, ds)
+}
+
+/// A read of the `w` x `h` pixels at the origin, as the bytes of the reply.
+fn read_back(store: &Store, gl: &mut Gl, ds: DrawState, w: u32, h: u32, ty: u32) -> Vec<u8> {
+    let out = pixels::plane_command(gl, &mut Counts::default(), &Env { store, ds }, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[0, 0, w, h, FORMAT_RGBA, ty, 0]);
+    let Out::Reply(bytes) = out else { panic!("a read answers with a reply") };
+    bytes
+}
+
+/// Twelve-bit components of pixel `k`, the first few levels chosen to share a top byte.
+fn level12(k: usize) -> [u16; 4] {
+    [0x120 + k as u16, 0x121 + k as u16, 0x800 + 3 * k as u16, 0xfff - k as u16]
+}
+
+/// The 16-bit component nearest a 12-bit one.
+fn as16(c: u16) -> u16 {
+    ((c as u32 * 65535 + 2047) / 4095) as u16
+}
+
+#[test]
+fn a_clear_of_a_wide_window_carries_its_twelve_bit_colour() {
+    let mut r = Rig::new();
+    let layout = Layout::new(&BufferConfig::from_words(&[0, 12, 0, 1, 0, 0, 0, 0, 0, 0]), 0, 64).expect("a 12-bit layout");
+    r.gl.configure(0, true, layout, 0);
+    r.cmd(SET_COLOUR_CLEAR_VALUE, &bits(&[0.0, 0.5, 1.0, 1.0]));
+    r.cmd(CLEAR_SELECTED_BUFFERS, &[gl::COLOR_BUFFER_BIT]);
+    let c = r.clears[0].colour12.expect("a wide target is cleared in 12 bits");
+    assert_eq!((c[0], c[2], c[3]), (0, 4095, 4095));
+    assert_eq!(c[1], wide::from_fragment(vertex::colour13(0.5) as u32));
+    let mut plain = Rig::new();
+    plain.cmd(CLEAR_SELECTED_BUFFERS, &[gl::COLOR_BUFFER_BIT]);
+    assert_eq!(plain.clears[0].colour12, None, "an 8-bit window clears as it did");
+}
+
+#[test]
+fn rgba16_data_drawn_into_a_wide_window_reads_back_to_the_codec_rounding() {
+    let (store, mut gl, ds) = pixel_window(12);
+    let (w, h) = (4usize, 2usize);
+    let want: Vec<[u16; 4]> = (0..w * h).map(level12).collect();
+    let bytes: Vec<u8> = want.iter().flatten().flat_map(|&c| as16(c).to_be_bytes()).collect();
+    let hdr = [w as u32, h as u32, FORMAT_RGBA, TYPE_UNSIGNED_SHORT, 0, 0, 0, 0];
+    pixels::draw(&mut gl, &mut Counts::default(), &Env { store: &store, ds }, &hdr, &bytes);
+    let got = read_back(&store, &mut gl, ds, w as u32, h as u32, TYPE_UNSIGNED_SHORT);
+    let got: Vec<u16> = got.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])).collect();
+    assert_eq!(got.len(), w * h * 4);
+    for (k, c) in want.iter().flatten().enumerate() {
+        // 12 to 13 bits rounds to nearest: at most half a 13-bit step, 4 in 16-bit units.
+        assert!(got[k].abs_diff(as16(*c)) <= 4, "component {k}: wrote {} read {}", as16(*c), got[k]);
+    }
+    // Neighbouring 12-bit levels share an 8-bit top byte and stay apart.
+    assert_ne!(got[0], got[1]);
+    assert_eq!(got[0] >> 8, got[1] >> 8, "the first two levels share a top byte");
+}
+
+#[test]
+fn a_copy_between_the_buffers_of_a_wide_window_keeps_all_twelve_bits() {
+    let (store, mut gl, ds) = pixel_window(12);
+    let base = ds.colour_base as usize;
+    let (w, h) = (4usize, 2usize);
+    for k in 0..w * h {
+        // SAFETY: inside the 64 x 48 store the window was made on.
+        unsafe { wide::store_at(store.cpu(), base, 0, (k / w) * 64 + k % w, level12(k)) };
+    }
+    gl.pix.read = Some(1);
+    (gl.pix.pos.x, gl.pix.pos.y) = (8.0, 8.0);
+    pixels::plane_command(&mut gl, &mut Counts::default(), &Env { store: &store, ds }, COPY_PIXEL_RECTANGLE_WITHIN_FRAME_BUFFER, &[0, 0, w as u32, h as u32, 0, COPY_COLOUR, 0]);
+    for k in 0..w * h {
+        // SAFETY: as above.
+        let (src, dst) = unsafe { (wide::load_at(store.cpu(), base, 0, (k / w) * 64 + k % w), wide::load_at(store.cpu(), base, 1, (8 + k / w) * 64 + 8 + k % w)) };
+        assert_eq!((src, dst), (level12(k), level12(k)), "pixel {k}");
+    }
+}
+
+#[test]
+fn a_read_of_an_eight_bit_window_is_the_bytes_of_its_word() {
+    let (store, mut gl, ds) = pixel_window(8);
+    let words = [0x80ff_4020u32, 0x0102_0304];
+    let array = store.cpu().array(ds.colour[0] as usize).expect("the back word");
+    // SAFETY: two pixels at the origin of the store.
+    words.iter().enumerate().for_each(|(i, &v)| unsafe { array.store(i, v) });
+    let got = read_back(&store, &mut gl, ds, 2, 1, TYPE_UNSIGNED_BYTE);
+    assert_eq!(got, [0xff, 0x40, 0x20, 0x80, 0x02, 0x03, 0x04, 0x01]);
 }

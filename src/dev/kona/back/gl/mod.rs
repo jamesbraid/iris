@@ -60,6 +60,7 @@ pub mod texture;
 pub mod vertex;
 
 use crate::dev::gl::math;
+use crate::dev::kona::back::store::layout::wide;
 use crate::dev::kona::defs::{gl, *};
 use crate::dev::gl::vertex::{Clip, MAX_POLY};
 use super::raster::{ClearReq, Prims, Rect, SmoothPoint, SmoothPoly, WVertex};
@@ -345,7 +346,8 @@ impl GlPath {
         prims.clears.push(ClearReq {
             rect: ds.clip,
             colour: (mask & gl::COLOR_BUFFER_BIT != 0).then(|| if gl.ci.is_some() { gl.index_word(gl.clear_index) } else { colour_word(gl.clear_colour) }),
-            colour12: None,
+            // A 12-bit window is cleared from the 13-bit clear colour, not the 8-bit word.
+            colour12: (mask & gl::COLOR_BUFFER_BIT != 0 && ds.colour_wide).then(|| gl.clear_colour.map(|c| wide::from_fragment(colour13(c) as u32))),
             depth: (mask & gl::DEPTH_BUFFER_BIT != 0).then(|| depth32(gl.clear_depth)),
             stencil: (mask & gl::STENCIL_BUFFER_BIT != 0).then_some(gl.clear_stencil as u8),
             colour_mask: ds.colour_mask,

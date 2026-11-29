@@ -58,6 +58,7 @@ use crate::dev::gl::math;
 use crate::dev::kona::back::raster::ops::{blend_add, ownership_plane, to8, unpack_colour, BlendEq, BlendFactor, FULL};
 use crate::dev::kona::back::raster::pixel::Planes;
 use crate::dev::kona::back::raster::DrawState;
+use crate::dev::kona::back::store::layout::wide;
 use crate::dev::kona::back::store::{Store, StoreOp, WordArray, DID_PLANE};
 use crate::dev::kona::defs::pixel::*;
 use crate::dev::kona::defs::*;
@@ -354,6 +355,8 @@ enum Miss {
     Data,
     Clip,
     Colour,
+    /// A 12-bit window: the fast path packs one 8-bit word a buffer.
+    Wide,
 }
 
 impl Counts {
@@ -1081,14 +1084,22 @@ fn components8(w: u32) -> [f32; 4] {
     [w >> 16 & 0xff, w >> 8 & 0xff, w & 0xff, w >> 24 & 0xff].map(|v| v as f32 / 255.0)
 }
 
-/// The colour word a read or accumulation takes its pixels from.
+/// The colour word a read or accumulation takes its pixels from; a 12-bit window's buffer number.
 fn read_word(gl: &Gl, ds: &DrawState) -> Option<usize> {
     let l = gl.layout.as_ref()?;
     let mask = gl.pix.read.unwrap_or(if gl.double { 2 } else { 1 });
     let shown = if gl.double { gl.shown as u32 } else { 0 };
-    let word = if mask & 1 != 0 { l.colour.start + shown } else { l.colour.start + 1 - shown };
-    let _ = ds;
+    let side = if mask & 1 != 0 { shown } else { 1 - shown };
+    if ds.colour_wide {
+        return (wide::words(side as usize).end <= (l.colour.end - l.colour.start) as usize).then_some(side as usize);
+    }
+    let word = l.colour.start + side;
     (word < l.colour.end).then_some(word as usize)
+}
+
+/// A 12-bit window's pixel components as fragment colours in 0 to 1, from its stored 12 bits.
+fn components12(rgba: [u16; 4]) -> [f32; 4] {
+    rgba.map(|c| wide::to_fragment(c) as f32 / FULL as f32)
 }
 
 impl Pixels {
@@ -1212,11 +1223,34 @@ const REFUSED_READ_REPLY: usize = 0x4000 - 8;
 
 /// The rectangle of the read buffer, as an image of `kind`. Pixels outside the window read zero.
 /// None for a rectangle of more than `MAX_CAPTURE_PIXELS`.
+/// A read of a 12-bit window's colour, each component from its 12 stored bits.
+fn capture_wide(gl: &Gl, canvas: &Canvas<'_>, x: i32, y: i32, w: usize, h: usize) -> Image {
+    let ds = &canvas.ds;
+    let (cpu, base, buffer) = (canvas.store.cpu(), ds.colour_base as usize, read_word(gl, ds));
+    if let Some(b) = buffer {
+        wide::words(b).for_each(|k| canvas.store.observe(base + k, ds.clip));
+    }
+    let mut col = Vec::with_capacity(w * h);
+    for j in 0..h {
+        for i in 0..w {
+            col.push(match (canvas.at(x as i64 + i as i64, y as i64 + j as i64), buffer) {
+                // SAFETY: `at` found the index inside the clip rectangle, inside the screen.
+                (Some(a), Some(b)) => components12(unsafe { wide::load_at(cpu, base, b, a) }),
+                _ => [0.0; 4],
+            });
+        }
+    }
+    Image { w, h, plane: Plane::Colour(col) }
+}
+
 fn capture(gl: &Gl, canvas: &Canvas<'_>, x: i32, y: i32, w: usize, h: usize, kind: u32) -> Option<Image> {
     if w as u64 * h as u64 > MAX_CAPTURE_PIXELS {
         return None;
     }
     let ds = &canvas.ds;
+    if kind == COPY_COLOUR && ds.colour_wide {
+        return Some(capture_wide(gl, canvas, x, y, w, h));
+    }
     // A multisampled window's depth and stencil are in its samples; a read takes the first.
     if let Some(ms) = &ds.samples {
         for (first, n) in [ms.depth, ms.stencil] {
@@ -1503,7 +1537,7 @@ fn plain_plan<'a>(gl: &Gl, env: &Env<'a>, h: &Header, rec: &Record, bytes: &[u8]
     let over = b.enabled && (b.src, b.dst, b.eq) == (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendEq::Add);
     let fragment_ops = ds.ownership.is_some() || ds.samples.is_some() || ds.alpha.enabled || (ds.stencil.enabled && ds.stencil_bits != 0) || ds.depth_test || (b.enabled && !over) || ds.logic.is_some() || ds.colour_mask != [true; 4];
     let identity = p.suspended || (!p.map_colour && p.scale == [1.0; 4] && p.bias == [0.0; 4]);
-    let miss = [(fragment_ops, Miss::Fragment), (!identity, Miss::Transfer), (p.zoom != [1.0; 2], Miss::Zoom), (!p.pos.valid, Miss::Position)];
+    let miss = [(ds.colour_wide, Miss::Wide), (fragment_ops, Miss::Fragment), (!identity, Miss::Transfer), (p.zoom != [1.0; 2], Miss::Zoom), (!p.pos.valid, Miss::Position)];
     if let Some(&(_, m)) = miss.iter().find(|m| m.0) {
         return Err(m);
     }
@@ -1696,7 +1730,10 @@ pub(in crate::dev::kona::back) fn accumulate_cpu(store: &Store, ds: &DrawState, 
     let canvas = Canvas::new(store, *ds);
     let mut fragments = 0;
     let words: Vec<WordArray<'_>> = accumulation.filter_map(|w| store.cpu().array(w as usize)).collect();
-    let colour = colour.and_then(|w| store.cpu().array(w));
+    // A 12-bit window's `colour` is a buffer number, read through `wide`.
+    let is_wide = ds.colour_wide;
+    let buffer = if is_wide { colour } else { None };
+    let colour = if is_wide { None } else { colour.and_then(|w| store.cpu().array(w)) };
     let ds = &canvas.ds;
     let r = ds.clip;
     for y in r.y0..r.y1 {
@@ -1711,7 +1748,12 @@ pub(in crate::dev::kona::back) fn accumulate_cpu(store: &Store, ds: &DrawState, 
                 }
             };
             // SAFETY: as above.
-            let src = colour.map_or([0.0; 4], |a| components8(unsafe { a.load(index) }));
+            let src = if is_wide {
+                // SAFETY: as above.
+                buffer.map_or([0.0; 4], |b| components12(unsafe { wide::load_at(store.cpu(), ds.colour_base as usize, b, index) }))
+            } else {
+                colour.map_or([0.0; 4], |a| components8(unsafe { a.load(index) }))
+            };
             for &(op, v) in passes {
                 match op {
                     ACCUM | ACCUM_LOAD => (0..words.len().min(4)).for_each(|k| put(k, if op == ACCUM { get(k) } else { 0.0 } + v * src[k])),
@@ -1721,7 +1763,15 @@ pub(in crate::dev::kona::back) fn accumulate_cpu(store: &Store, ds: &DrawState, 
                         // Return: the accumulated colour times the value, to the draw buffers under the colour mask.
                         let out = [0, 1, 2, 3].map(|k| (get(k) * v).clamp(0.0, 1.0));
                         for &w in &ds.colour[..ds.colours as usize] {
-                            if let Some(a) = store.cpu().array(w as usize) {
+                            if is_wide {
+                                let (base, b) = (ds.colour_base as usize, w as usize);
+                                // SAFETY: as above.
+                                let old = unsafe { wide::load_at(store.cpu(), base, b, index) };
+                                let new = out.map(|v| wide::from_fragment(colour13(v) as u32));
+                                let kept = std::array::from_fn(|k| if ds.colour_mask[k] { new[k] } else { old[k] });
+                                // SAFETY: as above.
+                                unsafe { wide::store_at(store.cpu(), base, b, index, kept) };
+                            } else if let Some(a) = store.cpu().array(w as usize) {
                                 // SAFETY: as above.
                                 let old = unsafe { a.load(index) };
                                 let keep = (!ds.colour_mask[0] as u32 * 0xff) << 16 | (!ds.colour_mask[1] as u32 * 0xff) << 8 | (!ds.colour_mask[2] as u32 * 0xff) | (!ds.colour_mask[3] as u32 * 0xff) << 24;

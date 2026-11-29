@@ -36,8 +36,12 @@ pub fn f(bits: u32) -> f32 {
 /// writes no colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Target {
+    /// Words, or, when `wide`, buffer numbers counted from the word `base`.
     pub colour: [u32; 2],
     pub colours: u8,
+    /// A 12-bit window: 48 bits a buffer, not a word.
+    pub wide: bool,
+    pub base: u32,
     /// The depth word and the bits of depth in it; 0 bits: no depth plane.
     pub depth_word: u32,
     pub depth_bits: u32,
@@ -1076,8 +1080,11 @@ impl Gl {
             // One word a buffer: the first is shown at start-up, and a swap flips
             // which; the front buffer is the one shown, the back the other.
             let shown = if self.double { self.shown as u32 } else { 0 };
-            for (bit, word) in [(1u32, l.colour.start + shown), (2, l.colour.start + 1 - shown)] {
-                if mask & bit != 0 && word < l.colour.end && (bit == 1 || self.double) {
+            // A 12-bit window's targets are buffer numbers in the 48-bit string, not words.
+            let first = if l.wide { 0 } else { l.colour.start };
+            (t.wide, t.base) = (l.wide, if l.wide { l.colour.start } else { 0 });
+            for (bit, word) in [(1u32, first + shown), (2, first + 1 - shown)] {
+                if mask & bit != 0 && (l.wide || word < l.colour.end) && (bit == 1 || self.double) {
                     t.colour[t.colours as usize] = word;
                     t.colours += 1;
                 }
@@ -1132,8 +1139,8 @@ impl Gl {
                 viewport,
                 colour: t.colour,
                 colours: t.colours,
-                colour_wide: false,
-                colour_base: 0,
+                colour_wide: t.wide,
+                colour_base: t.base,
                 depth_word: t.depth_word,
                 depth_bits: t.depth_bits,
                 depth_test: r.depth_test,
@@ -1304,5 +1311,31 @@ mod tests {
         late.place([0, 0], Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, 5, 1, false);
         late.retarget();
         assert_eq!(late.raster.target.colour[0], MAIN_COLOUR_WORD);
+    }
+
+    /// A 12-bit window targets buffer numbers of the 48-bit string; an 8-bit one's targets stay words.
+    #[test]
+    fn a_wide_window_targets_buffer_numbers() {
+        use crate::dev::kona::back::store::layout::{BufferConfig, Layout};
+        let screen = Rect { x0: 0, y0: 0, x1: 8, y1: 8 };
+        let wide = Layout::new(&BufferConfig::from_words(&[0, 12, 0, 1, 0, 0, 24, 0, 0, 0]), 0, 64).expect("a 12-bit layout");
+        let mut g = Gl::default();
+        g.configure(0, true, wide.clone(), 0);
+        g.place([0, 0], screen, 5, 0, false);
+        let ds = g.draw_state(screen);
+        assert_eq!((ds.colours, ds.colour[0], ds.colour_wide, ds.colour_base), (1, 1, true, wide.colour.start), "bank 0 shown: buffer 1");
+        g.swapped(5, 1);
+        g.retarget();
+        assert_eq!(g.raster.target.colour[0], 0, "bank 1 shown: buffer 0");
+        g.draw = Some(3);
+        g.retarget();
+        assert_eq!((g.raster.target.colours, g.raster.target.colour), (2, [1, 0]), "front then back");
+
+        let plain = Layout::new(&BufferConfig::from_words(&[0, 8, 0, 1, 0, 0, 24, 0, 0, 0]), 0, 64).expect("an 8-bit layout");
+        let mut h = Gl::default();
+        h.configure(0, true, plain.clone(), 0);
+        h.place([0, 0], screen, 5, 0, false);
+        let ds = h.draw_state(screen);
+        assert_eq!((ds.colour[0], ds.colour_wide, ds.colour_base), (plain.colour.start + 1, false, 0));
     }
 }
