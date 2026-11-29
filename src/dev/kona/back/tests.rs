@@ -146,10 +146,11 @@ fn run(b: &mut KonaBackend, args: &[&str]) -> (bool, String) {
 fn a_buffer_configuration_gets_a_layout_or_a_counted_refusal() {
     let mut b = backend();
     assert!(run(&mut b, &["status"]).1.contains("layouts           0 made"));
-    b.buffer_config(&[0, 10, 0, 1, 0, 4, 24, 8, 25, 0]);
-    b.buffer_config(&[0, 8, 0, 0, 0, 2, 0, 0, 0, 0]);
-    b.buffer_config(&[0, 8, 0]);
-    b.buffer_config(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let area = (1280, 1024);
+    b.buffer_config(&[0, 10, 0, 1, 0, 4, 24, 8, 25, 0], area);
+    b.buffer_config(&[0, 8, 0, 0, 0, 2, 0, 0, 0, 0], area);
+    b.buffer_config(&[0, 8, 0], area);
+    b.buffer_config(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0], area);
     let text = run(&mut b, &["status"]).1;
     assert!(text.contains("layouts           1 made"), "{text}");
     assert!(text.contains("refused         2 x not 10 words"), "{text}");
@@ -1204,14 +1205,44 @@ fn a_frame_buffer_set_up_sets_the_managed_area_within_the_store() {
     let (host, mut core) = crate::dev::kona::tests::bare(&TestHost::new(), cfg);
     let mut set = |b: &mut KonaBackend, data: &[u32]| {
         b.job(&mut BackPort { core: &mut core, host: &host }, Job::Video { command: VIDEO_SETUP_FRAME_BUFFER, data });
-        (b.pixel_depth(), core.managed)
+        (b.pixel_depth(), core.managed, core.pixel_depth)
     };
     use store::layout::Depth::*;
-    assert_eq!(set(&mut b, &[1280, 1024, u32::MAX]), (Some(Large), (1280, 1024)), "two managers hold Large pixels at 1280 x 1024");
-    assert_eq!(set(&mut b, &[1920, 1200, 2]), (Some(Large), (1280, 1024)), "Large is deeper than 1920 x 1200 holds: refused");
-    assert_eq!(set(&mut b, &[2048, 1120, 0]), (Some(Large), (1280, 1024)), "past the store: refused");
-    assert_eq!(set(&mut b, &[1920, 1200, 1]), (Some(Medium), (1920, 1200)));
-    assert_eq!(set(&mut b, &[1920, 1200, u32::MAX]), (Some(Medium), (1920, 1200)));
+    assert_eq!(set(&mut b, &[1280, 1024, u32::MAX]), (Some(Medium), (1280, 1024), Medium), "-1 is Medium where it fits");
+    assert_eq!(set(&mut b, &[1280, 1024, u32::MAX - 1]), (Some(Large), (1280, 1024), Large), "two managers hold Large pixels at 1280 x 1024");
+    assert_eq!(set(&mut b, &[1920, 1200, 2]), (Some(Large), (1280, 1024), Large), "Large is deeper than 1920 x 1200 holds: refused");
+    assert_eq!(set(&mut b, &[2048, 1120, 0]), (Some(Large), (1280, 1024), Large), "past the store: refused");
+    assert_eq!(set(&mut b, &[1920, 1200, 1]), (Some(Medium), (1920, 1200), Medium));
+    assert_eq!(set(&mut b, &[1920, 1200, u32::MAX]), (Some(Medium), (1920, 1200), Medium));
+}
+
+/// A store sized for 1920 x 1200 powers up at 1280 x 1024, where one manager reports Medium; a set-up to the
+/// full store drops it to Small, and a configured Medium is refused at that store.
+#[test]
+fn the_reported_depth_follows_the_live_area_not_the_store() {
+    use crate::dev::kona::ident::Product;
+    use store::layout::Depth::*;
+    let cfg = KonaConfig { managed: (1920, 1200), ..KonaConfig::new(Product::Ir3, 1).unwrap() };
+    let mut b = KonaBackend::new(cfg);
+    let (host, mut core) = crate::dev::kona::tests::bare(&TestHost::new(), cfg);
+    assert_eq!((core.managed, core.pixel_depth), ((1280, 1024), Medium), "the power-up block");
+    b.job(&mut BackPort { core: &mut core, host: &host }, Job::Video { command: VIDEO_SETUP_FRAME_BUFFER, data: &[1920, 1200, u32::MAX] });
+    assert_eq!((core.managed, core.pixel_depth), ((1920, 1200), Small));
+    assert!(cfg.with_pixel_depth("medium").is_err());
+}
+
+/// A layout is bounded by the live area's words a pixel, not the store's: the 12-bit double-buffered visual
+/// with 32-bit depth, 8-bit stencil and accumulation takes 10 words, which 1280 x 1024 holds and 1920 x 1200 does not.
+#[test]
+fn a_layout_is_bounded_by_the_live_area() {
+    use crate::dev::kona::ident::Product;
+    let cfg = KonaConfig { managed: (1920, 1200), ..KonaConfig::new(Product::Ir3, 1).unwrap() };
+    let mut b = KonaBackend::new(cfg);
+    let args = [0, 12, 0, 1, 0, 0, 32, 8, 32, 0];
+    b.buffer_config(&args, (1280, 1024));
+    assert_eq!((b.layouts, b.last_layout.as_ref().map(|l| (l.words(), l.wide))), (1, Some((10, true))));
+    b.buffer_config(&args, (1920, 1200));
+    assert_eq!((b.layouts, b.refused[Refusal::OverBudget as usize]), (1, 1));
 }
 
 /// The channels are part of the saved small state: what the video setters left comes back from a snapshot

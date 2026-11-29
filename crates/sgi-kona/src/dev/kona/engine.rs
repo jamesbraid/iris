@@ -60,8 +60,10 @@ use crate::SharedGpu;
 /// The version of the state `save` writes. Version 1 held only a stream between commands;
 /// 2 adds the commands a guest has part way and the credits they owe; 3 the swaps latched for
 /// the next frame; 4 keeps the credits held and parked by source; 5 whether the display option board's
-/// channel exists; 6 the registers the adaptor reset writes; 7 the display-bus words written. A load takes all seven.
-pub const STATE_VERSION: u32 = 7;
+/// channel exists; 6 the registers the adaptor reset writes; 7 the display-bus words written; 8 the pixel depth,
+/// the frame-buffer set-up's depth and the histogram state, which sit mid-stream. A load takes 8 only: earlier
+/// states misparse, and a state loads only into the build that saved it.
+pub const STATE_VERSION: u32 = 8;
 
 /// Stores `quiesce` and `wait_idle` run between looks at the clock.
 const SLICE: usize = 1 << 12;
@@ -1631,6 +1633,9 @@ impl<M: HostMem> BoardEngine for KonaEngine<M> {
         let meta: Meta = postcard::from_bytes(&first.bytes).map_err(|e| bad(format!("meta: {e}")))?;
         if !(1..=STATE_VERSION).contains(&meta.version) {
             return Err(bad(format!("state version {} is not 1 to {STATE_VERSION}", meta.version)));
+        }
+        if meta.version < 8 {
+            return Err(bad(format!("state version {} predates the pixel depth and histogram state of version 8 and cannot be loaded", meta.version)));
         }
         let open = meta.version >= 2;
         let swaps = meta.version >= 3;

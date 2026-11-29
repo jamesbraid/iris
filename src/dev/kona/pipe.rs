@@ -22,6 +22,7 @@ use super::flash::{Action as FlashAction, Flash, FlashOp};
 use super::frame::{tables, Packet, Port, Step, FrameTables, MAX_ARGS};
 use super::front::Host;
 use super::ident::{self, KonaConfig};
+use super::back::store::layout::Depth;
 use super::back::KonaBackend;
 use super::job::{BackPort, ContextEvent, Grammar, Job, Reply};
 use crate::devlog::LogModule;
@@ -301,6 +302,8 @@ pub(super) struct Core {
     pub failed: Option<String>,
 
     pub managed: (u32, u32),
+    /// The pixel depth the last frame-buffer set-up left, which the configuration request reports.
+    pub pixel_depth: Depth,
 
     pub map_ram: Box<[u32]>,
     pub flash: Flash,
@@ -354,7 +357,8 @@ impl Core {
             current: None,
             context_page_pending: false,
             failed: None,
-            managed: (1280, 1024),
+            managed: ident::POWER_UP_AREA,
+            pixel_depth: cfg.reported_depth(None, ident::POWER_UP_AREA),
             map_ram: vec![0u32; MAPRAM_ENTRIES].into_boxed_slice(),
             flash,
             dma: Dma::new(),
@@ -416,7 +420,7 @@ impl Core {
     /// are the build's. A loaded stream starts with every framer idle.
     pub(super) fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { cfg: _, tables: _, input: _, saved: _, kernel: _, dma_fifo: _, kernel_input: _, kernel_privileged: _, suspended_owner: _, gl_grammar: _, swapin: _, return_page: _, reason_page: _, reason_unread: _, reason_posted: _, reason_queue: _, contexts: _, context_count: _, current: _, context_page_pending: _, failed: _, managed: _, map_ram: _, flash: _, dma: _, dma_fault: _, port_addr: _, icu_control: _, arm_low: _, arm_high: _, load_open: _, load_count: _, load_sections: _, load_record: _, indirect_select: _, packets: _ } = self;
+        let Self { cfg: _, tables: _, input: _, saved: _, kernel: _, dma_fifo: _, kernel_input: _, kernel_privileged: _, suspended_owner: _, gl_grammar: _, swapin: _, return_page: _, reason_page: _, reason_unread: _, reason_posted: _, reason_queue: _, contexts: _, context_count: _, current: _, context_page_pending: _, failed: _, managed: _, pixel_depth: _, map_ram: _, flash: _, dma: _, dma_fault: _, port_addr: _, icu_control: _, arm_low: _, arm_high: _, load_open: _, load_count: _, load_sections: _, load_record: _, indirect_select: _, packets: _ } = self;
         self.input.visit(s);
         s.len(self.saved.len());
         let t = self.tables;
@@ -466,6 +470,9 @@ impl Core {
         }
         s.u32(&mut self.managed.0);
         s.u32(&mut self.managed.1);
+        let mut depth = self.pixel_depth.code();
+        s.u32(&mut depth);
+        self.pixel_depth = Depth::from_code(depth).unwrap_or(self.pixel_depth);
         s.u32s(&mut self.map_ram);
         self.flash.visit(s);
         self.dma.visit(s);
@@ -519,7 +526,8 @@ impl Core {
         self.current = None;
         self.context_page_pending = false;
         self.failed = None;
-        self.managed = (1280, 1024);
+        self.managed = ident::POWER_UP_AREA;
+        self.pixel_depth = self.cfg.reported_depth(None, ident::POWER_UP_AREA);
         self.map_ram.fill(0);
         self.dma.reset();
         self.dma_fault = false;
@@ -1131,7 +1139,7 @@ impl Core {
             CONTEXT_DEACTIVATE => self.context_deactivate(h, be, a[0]),
             SET_UP_OUTPUT_DMA_FOR_HOST_READ => self.register_return_page(h, a[0], a[1]),
             QUERY_BOARD_CONFIGURATION_BLOCK => {
-                let block = ident::config_block(&self.cfg, self.managed.0, self.managed.1);
+                let block = ident::config_block(&self.cfg, self.managed.0, self.managed.1, self.pixel_depth);
                 self.post_return(h, p.selector, ident::CONFIG_OFFSET, &block);
             }
             EEPROM_OPERATION => {
@@ -1695,6 +1703,21 @@ mod tests {
         assert!(core.post_return(&h, 0x1ec, 8, &[1, 2, 3, 4]));
         assert_eq!(t.bytes(0x1008, 4), [1, 2, 3, 4]);
         assert_eq!(t.word(0x1000), 1);
+    }
+
+    /// The X server's depth word is only echoed: it names no depth and moves neither the area nor the
+    /// reported depth. Its init-register defaults have no source, so nothing else happens.
+    #[test]
+    fn an_x_initialise_depth_word_is_echoed_and_changes_nothing() {
+        let (t, h, mut core) = rig();
+        let mut be = KonaBackend::new(KonaConfig::default());
+        core.return_page = Some(0x1000);
+        let before = (core.pixel_depth, core.managed);
+        for w in [WINDOW_SYSTEM_CONTEXT_INITIALISE, 1280, 1024, 0xffff_ffff] {
+            core.kernel_word(&h, &mut be, w);
+        }
+        assert_eq!([t.word(0x1008), t.word(0x100c), t.word(0x1010)], [1280, 1024, 0xffff_ffff]);
+        assert_eq!((core.pixel_depth, core.managed), before);
     }
 
     #[test]

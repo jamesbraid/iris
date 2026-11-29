@@ -36,7 +36,8 @@ typedef struct IrisKonaConfig {
     const char *geometry;       /* "ge14-4", "ge14-2" or "ge16-4", as the product takes them */
     const char *rm_type;        /* "rm7" or "rm9": the product's, or refused */
     const char *display;        /* "dg5-8" or "dg5-2" */
-    const char *pixel_depth;    /* "small" or "medium"; NULL is small */
+    const char *pixel_depth;    /* "small", "medium", "large" or "extra-large", which the raster managers must hold at the
+                                   managed area; NULL or "" leaves the depth to the firmware's set-up */
     uint32_t texture_mb;        /* 0 or the product's texture per raster manager, in MB */
     uint32_t channels;          /* 0 or the display generator's channel count */
     uint32_t ktown2;            /* the Onyx 3400's Ktown2 is fitted: it allows four raster managers */

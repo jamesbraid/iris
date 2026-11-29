@@ -456,7 +456,7 @@ impl Gl {
         let mut has_layout = self.layout.is_some();
         s.bool(&mut has_layout);
         if s.loading() {
-            self.layout = has_layout.then(|| crate::dev::kona::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, last: 0 });
+            self.layout = has_layout.then(|| crate::dev::kona::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, last: 0, wide: false });
         }
         if let Some(l) = &mut self.layout {
             for r in [&mut l.colour, &mut l.depth, &mut l.stencil, &mut l.multisample, &mut l.accumulation] {
@@ -464,6 +464,7 @@ impl Gl {
                 s.u32(&mut r.end);
             }
             s.u32(&mut l.last);
+            s.bool(&mut l.wide);
         }
         s.bool(&mut self.double);
         s.i32s(&mut self.origin);

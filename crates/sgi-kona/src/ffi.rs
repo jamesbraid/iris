@@ -146,8 +146,11 @@ fn pipe_config(c: &IrisKonaConfig) -> Result<KonaConfig, String> {
     if c.flags & 1 != 0 {
         cfg = cfg.with_option_slave();
     }
+    let mut cfg = cfg.with_display(text(c.display)?, c.channels)?;
+    if c.managed_width != 0 && c.managed_height != 0 {
+        cfg.managed = (c.managed_width, c.managed_height);
+    }
     let mut cfg = cfg
-        .with_display(text(c.display)?, c.channels)?
         .with_pixel_depth(text(c.pixel_depth)?)?
         .in_slot(byte(c.identity_index, "identity index")?)?
         .with_host_widget(byte(c.host_widget, "host widget")?)?
@@ -160,9 +163,6 @@ fn pipe_config(c: &IrisKonaConfig) -> Result<KonaConfig, String> {
         cfg = cfg.with_geometry_serial(c.geometry_serial)?;
     }
     cfg.probe = c.probe;
-    if c.managed_width != 0 && c.managed_height != 0 {
-        cfg.managed = (c.managed_width, c.managed_height);
-    }
     Ok(cfg)
 }
 

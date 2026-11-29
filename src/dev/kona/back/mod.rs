@@ -52,7 +52,7 @@ use crate::gfx_display::GfxDisplay;
 use display::screen::Display;
 use display::tables::Tables;
 use display::{ColourMap, Compositor};
-use store::layout::{words_per_rm, BufferConfig, Depth, Layout, Refusal};
+use store::layout::{Budget, BufferConfig, Depth, Layout, Refusal};
 use textport::Textport;
 use context::Contexts;
 use draw::RasterCounts;
@@ -363,7 +363,7 @@ impl KonaBackend {
             regions: RegionCounts::default(),
             dac_cursor_loads: 0,
             dac_cursor_refused: 0,
-            channels: display::channels::Channels::new(cfg.rm_count).with_pixel_words(words_per_rm(cfg.product)).with_count(cfg.display_board().channels as usize).with_option_mask(cfg.option_mask()),
+            channels: display::channels::Channels::new(cfg.rm_count).with_budget(Budget::of(cfg.product)).with_count(cfg.display_board().channels as usize).with_option_mask(cfg.option_mask()),
             option: display::option::OptionBoard::new(cfg.option_mask()),
             tex_counts: Default::default(),
             pix_counts: Default::default(),
@@ -404,7 +404,7 @@ impl KonaBackend {
     /// A buffer configuration: lay its planes out in a pixel's words, within
     /// the host's budget, or count why not. The token layer will keep the
     /// layout per context; until then the last one is shown by `kona status`.
-    fn buffer_config(&mut self, args: &[u32]) {
+    fn buffer_config(&mut self, args: &[u32], area: (u32, u32)) {
         let Ok(words) = <&[u32; BufferConfig::WORDS]>::try_from(args) else {
             self.malformed += 1;
             if !std::mem::replace(&mut self.malformed_logged, true) {
@@ -413,7 +413,7 @@ impl KonaBackend {
             return;
         };
         let config = BufferConfig::from_words(words);
-        match Layout::new(&config, 0, self.cfg.record_words()) {
+        match Layout::new(&config, 0, self.cfg.record_words_at(area)) {
             Ok(l) => {
                 self.layouts += 1;
                 self.pending_config = Some((config.level, config.double_buffer, l.clone(), config.samples));
@@ -1565,12 +1565,19 @@ impl KonaBackend {
                 if frame != self.cfg.managed {
                     crate::dlog!(LogModule::Kona, "kona: the combination set a managed area of {}x{}; the board keeps {}x{}", frame.0, frame.1, self.cfg.managed.0, self.cfg.managed.1);
                 }
-                port.set_managed_size(self.cfg.managed.0, self.cfg.managed.1)
+                port.set_managed_size(self.cfg.managed.0, self.cfg.managed.1);
+                port.set_pixel_depth(self.cfg.reported_depth(self.channels.depth, self.cfg.managed));
             }
             Job::Command { grammar: Grammar::Gl, selector: CONFIGURE_FRAME_BUFFER_LAYOUT, args, .. } => {
-                self.buffer_config(args);
+                self.buffer_config(args, port.managed());
                 if let Some((level, double, layout, samples)) = self.pending_config.take() {
-                    self.contexts.select(port.context()).gl.configure(level, double, layout, samples);
+                    let wide = layout.wide;
+                    let gl = &mut self.contexts.select(port.context()).gl;
+                    gl.configure(level, double, layout, samples);
+                    // A level above 0 leaves the target alone, so it leaves the window's flag alone too.
+                    if level == 0 && (gl.display_id as usize) < display::tables::IDS {
+                        self.tables.lock().set_wide(gl.display_id, wide);
+                    }
                 }
             }
             Job::Command { grammar: Grammar::Gl, selector: DRAW_TEXELS_INTO_TEXTURE_MEMORY, args, .. } => return self.texel_draw(port, args),
@@ -1674,6 +1681,10 @@ impl KonaBackend {
                             let gl = &mut self.contexts.select(port.context()).gl;
                             gl.place([signed(a[0]), signed(a[1])], clip, a[9], shown, a[10] != 0);
                             gl.set_index_window(shift);
+                            // Only a context with a layout speaks for the window: the X server's has none.
+                            if let (Some(l), true) = (&gl.layout, (a[9] as usize) < display::tables::IDS) {
+                                self.tables.lock().set_wide(a[9], l.wide);
+                            }
                         }
                     }
                     (WINDOW_READ_CLIP_SET_UP, a) if a.len() == 3 => self.contexts.select(port.context()).gl.move_to(a[0] as u16 as i16 as i32, a[1] as u16 as i16 as i32),
@@ -1805,8 +1816,9 @@ impl KonaBackend {
                 } else {
                     self.channels.set(command, data);
                 }
-                if let Some(((width, height), _)) = self.channels.take_frame() {
+                if let Some(((width, height), depth)) = self.channels.take_frame() {
                     port.set_managed_size(width, height);
+                    port.set_pixel_depth(self.cfg.reported_depth(Some(depth), (width, height)));
                 }
                 let option = self.channels.option_index();
                 let blanked = command == VIDEO_CHANNEL_BLANKING && data.get(1).is_some_and(|&b| b != 0);

@@ -147,6 +147,16 @@ impl BackPort<'_> {
         self.core.managed = (width, height);
     }
 
+    /// The managed area now live: what the last set-up applied, 1280x1024 at power-up.
+    pub fn managed(&self) -> (u32, u32) {
+        self.core.managed
+    }
+
+    /// The pixel depth the last frame-buffer set-up left, which the configuration request reports.
+    pub fn set_pixel_depth(&mut self, depth: crate::dev::kona::back::store::layout::Depth) {
+        self.core.pixel_depth = depth;
+    }
+
     /// Whether a return page is registered.
     pub fn return_page_valid(&self) -> bool {
         self.core.return_page.is_some()

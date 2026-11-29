@@ -19,6 +19,7 @@
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
+use super::back::store::layout::{depth_for_word, depth_within, Budget, Depth};
 use super::defs::*;
 use crate::dev::w1::sgi::BoardRecord;
 use crate::dev::w1::{slot, Bus, Ds2502};
@@ -181,24 +182,8 @@ impl GeometrySpec {
     }
 }
 
-/// How much of a pixel the pipe keeps: what the configuration block reports and the X server
-/// chooses its visuals by. Large and Extra-Large are not modelled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PixelDepth {
-    #[default]
-    Small,
-    Medium,
-}
-
-impl PixelDepth {
-    /// The pixel bytes the X server's check wants of the raster managers' budget.
-    fn need(self) -> u64 {
-        match self {
-            PixelDepth::Small => 8,
-            PixelDepth::Medium => 16,
-        }
-    }
-}
+/// The managed area a pipe powers up with, before a frame-buffer set-up changes it.
+pub const POWER_UP_AREA: (u32, u32) = (1280, 1024);
 
 /// The board a pipe's host link ends in, which decides how many raster managers it holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -458,7 +443,9 @@ pub struct KonaConfig {
     pub geometry: Option<Geometry>,
     /// The display generator; None is the DG5-8, or the DG5-2 behind a host board.
     pub display: Option<DisplayBoard>,
-    pub pixel_depth: PixelDepth,
+    /// The pixel depth the pipe presents whatever a set-up asks; None leaves it to the firmware's own
+    /// frame-buffer set-up (`default_depth`).
+    pub pixel_depth: Option<Depth>,
     pub host_board: HostBoard,
     /// The pipe slot whose records the Ktown's serial follows, when this pipe shares a Ktown
     /// with another's slot; None is its own slot.
@@ -616,26 +603,51 @@ impl KonaConfig {
         Ok(self)
     }
 
-    /// `small` or `medium`, or empty for small. Refused when the raster managers' pixel memory
-    /// cannot hold it, by the X server's own rule.
+    /// `small`, `medium`, `large` or `extra-large`, or empty to leave the depth to the firmware's
+    /// set-up. Refused when the raster managers' pixel memory cannot hold it at the managed area.
     pub fn with_pixel_depth(mut self, name: &str) -> Result<Self, String> {
         self.pixel_depth = match name {
-            "" | "small" => PixelDepth::Small,
-            "medium" => PixelDepth::Medium,
-            other => return Err(format!("kona: pixel-depth {other:?} is not modelled; the model presents small or medium")),
+            "" => None,
+            "small" => Some(Depth::Small),
+            "medium" => Some(Depth::Medium),
+            "large" => Some(Depth::Large),
+            "extra-large" => Some(Depth::ExtraLarge),
+            other => return Err(format!("kona: pixel-depth {other:?} is not a depth: small, medium, large or extra-large")),
         };
         self.depth_fits()?;
         Ok(self)
     }
 
-    /// The X server's rule: raster managers times 20,971,520 over the managed area's height and
-    /// its width rounded up to 160 must be at least 8 pixel bytes for Small and 16 for Medium.
+    /// The firmware's budget rule: the depth must be within what the raster managers hold at the
+    /// managed area.
     fn depth_fits(&self) -> Result<(), String> {
-        let area = self.managed.1 as u64 * (self.managed.0 as u64).div_ceil(160) * 160;
-        if area != 0 && (self.rm_count as u64 * 20_971_520 / area) < self.pixel_depth.need() {
-            return Err(format!("kona: pixel-depth {:?} needs more pixel memory than {} raster managers hold at {}x{}", self.pixel_depth, self.rm_count, self.managed.0, self.managed.1));
+        let Some(depth) = self.pixel_depth else { return Ok(()) };
+        let (w, h) = self.managed;
+        if depth_within(self.budget(), self.rm_count, w, h).is_some_and(|held| held < depth) {
+            return Err(format!("kona: pixel-depth {depth:?} needs more pixel memory than {} raster managers hold at {w}x{h}", self.rm_count));
         }
         Ok(())
+    }
+
+    fn budget(&self) -> Budget {
+        Budget::of(self.product)
+    }
+
+    /// What the firmware's set-up word -1 gives at the power-up area, when no depth is configured. The rule
+    /// is inferred: the deskside capture reads Medium at one and two managers, the IR4 capture names its depth.
+    pub fn default_depth(&self) -> Depth {
+        self.depth_at(POWER_UP_AREA)
+    }
+
+    fn depth_at(&self, (w, h): (u32, u32)) -> Depth {
+        depth_for_word(self.budget(), self.rm_count, w, h, u32::MAX).map_or(Depth::Small, |(d, _)| d)
+    }
+
+    /// The depth a set-up of `chosen` leaves the pipe reporting at the live `area`: the configured one,
+    /// else the set-up's held to what the area holds, else the -1 word's choice there.
+    pub(super) fn reported_depth(&self, chosen: Option<Depth>, area: (u32, u32)) -> Depth {
+        let held = depth_within(self.budget(), self.rm_count, area.0, area.1).unwrap_or(Depth::Small);
+        self.pixel_depth.unwrap_or_else(|| chosen.map_or_else(|| self.depth_at(area), |d| d.min(held)))
     }
 
     /// The geometry board the pipe has. Behind a Ktown2 (the IP35 hosts) the GE16-4 is the -002 part.
@@ -708,7 +720,12 @@ impl KonaConfig {
 
     /// The most words a pixel's record may take at the managed size.
     pub fn record_words(&self) -> u32 {
-        super::back::store::layout::record_words(self.rm_count, self.managed.0, self.managed.1)
+        self.record_words_at(self.managed)
+    }
+
+    /// The most words a pixel's record may take at the live `area`, which a set-up can shrink below the store.
+    pub(super) fn record_words_at(&self, (w, h): (u32, u32)) -> u32 {
+        super::back::store::layout::record_words(self.budget(), self.rm_count, w, h)
     }
 
     /// Texture memory on each raster manager's texture board, in bytes.
@@ -723,7 +740,7 @@ impl KonaConfig {
 
 impl Default for KonaConfig {
     fn default() -> Self {
-        KonaConfig { product: Product::Ir2, rm_count: 2, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32, geometry: None, display: None, pixel_depth: PixelDepth::Small, host_board: HostBoard::Deskside, shared_identity: None, geometry_serial: None, option_slave: false }
+        KonaConfig { product: Product::Ir2, rm_count: 2, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32, geometry: None, display: None, pixel_depth: None, host_board: HostBoard::Deskside, shared_identity: None, geometry_serial: None, option_slave: false }
     }
 }
 
@@ -914,9 +931,9 @@ fn pools(cfg: &KonaConfig) -> [Pool; 4] {
 
 /// The configuration block the pipe answers a configuration request with:
 /// every field at the offset the driver's board report reads it from.
-/// `width` and `height` are the managed area's, 1280x1024 until a video
-/// format combination sets up another.
-pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8> {
+/// `width`, `height` and `depth` are the managed area's and the pixel depth the last frame-buffer
+/// set-up left.
+pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32, depth: Depth) -> Vec<u8> {
     let mut b = vec![0u8; CONFIG_SIZE];
     let base = cfg.base();
     let spec = cfg.spec();
@@ -938,7 +955,7 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8>
     put(&mut b, CFG_OCCUPANCY, geometry.occupancy);
     put(&mut b, CFG_WIDTH, width);
     put(&mut b, CFG_HEIGHT, height);
-    put(&mut b, CFG_PIXEL_DEPTH, cfg.pixel_depth as u32);
+    put(&mut b, CFG_PIXEL_DEPTH, depth.code());
 
     for (i, p) in pools(cfg).iter().enumerate() {
         let at = CFG_POOLS + 0x1c * i;
@@ -1014,7 +1031,7 @@ pub(in crate::dev::kona) mod tests {
         assert!(KonaConfig::ir2(1).unwrap().with_rm_count(4).is_err(), "a deskside holds two");
         for board in [HostBoard::Ktown, HostBoard::Ktown2] {
             let cfg = KonaConfig::new(Product::Ir3, 1).unwrap().with_host_board(board).with_rm_count(4).unwrap();
-            let block = config_block(&cfg, 1280, 1024);
+            let block = config_block(&cfg, 1280, 1024, Depth::Small);
             assert_eq!((word(&block, CFG_RMS), word(&block, CFG_ACTIVE_RMS)), (4, 4));
             for i in 0..4 {
                 assert_eq!((word(&block, CFG_RM_PRESENT + 8 * i), word(&block, CFG_RM_TEXTURE + 8 * i), word(&block, CFG_RM_CHIPS + 0x8c * i)), (1, 4, IR3_RASTER_WORD), "raster manager {i}");
@@ -1029,7 +1046,7 @@ pub(in crate::dev::kona) mod tests {
     #[test]
     fn the_geometry_board_is_an_input_the_product_limits() {
         let cfg = KonaConfig::ir2(1).unwrap().with_geometry("ge14-2").unwrap();
-        let block = config_block(&cfg, 1280, 1024);
+        let block = config_block(&cfg, 1280, 1024, Depth::Small);
         assert_eq!((word(&block, CFG_ENGINES), word(&block, CFG_ACTIVE_ENGINES), word(&block, CFG_OCCUPANCY)), (2, 2, 3));
         assert_eq!(word(&block, CFG_POOLS + 0x1c * 2 + 8), 2, "one copy of the geometry class per engine");
         assert_eq!(cfg.geometry_spec().board.part, "030-1051-002");
@@ -1048,7 +1065,7 @@ pub(in crate::dev::kona) mod tests {
     #[test]
     fn the_display_board_sets_its_channels_gamma_and_identity() {
         let cfg = KonaConfig::ir2(1).unwrap().with_display("dg5-2", 2).unwrap();
-        let block = config_block(&cfg, 1280, 1024);
+        let block = config_block(&cfg, 1280, 1024, Depth::Small);
         assert_eq!((word(&block, CFG_CHANNELS), word(&block, CFG_DG_CHANNEL_COUNT), word(&block, CFG_GAMMA)), (2, 2, 0));
         assert_eq!(word(&block, CFG_TRAILING_WORD), DG5_2.word());
         assert_eq!(word(&block, CFG_DG_CHANNELS + 4 * 2), 0, "no word for a third channel");
@@ -1072,17 +1089,52 @@ pub(in crate::dev::kona) mod tests {
         assert!(KonaConfig::new(Product::Ir3, 1).unwrap().with_texture_mb(256).is_ok());
     }
 
-    /// Medium pixels need sixteen pixel bytes of the raster managers' memory at 1280x1024, which
-    /// one manager has; a bigger managed area needs more managers.
+    /// The depth word is what the set-up left, up to Extra-Large, and a configured depth must fit the raster
+    /// managers at the managed area.
     #[test]
     fn the_pixel_depth_is_reported_and_must_fit_the_raster_managers() {
+        let depth = |cfg: &KonaConfig, d| word(&config_block(cfg, 1280, 1024, cfg.reported_depth(d, POWER_UP_AREA)), CFG_PIXEL_DEPTH);
         let cfg = KonaConfig::ir2(1).unwrap().with_pixel_depth("medium").unwrap();
-        assert_eq!(word(&config_block(&cfg, 1280, 1024), CFG_PIXEL_DEPTH), 1);
-        assert_eq!(word(&config_block(&KonaConfig::ir2(1).unwrap(), 1280, 1024), CFG_PIXEL_DEPTH), 0);
+        assert_eq!(depth(&cfg, None), 1);
+        assert_eq!(depth(&cfg, Some(Depth::Small)), 1, "a configured depth outranks a set-up");
+        for (rms, large) in [(1, false), (2, true), (4, true)] {
+            let cfg = KonaConfig::ir2(1).unwrap().with_host_board(HostBoard::Ktown2).with_rm_count(rms).unwrap();
+            assert_eq!(cfg.with_pixel_depth("large").is_ok(), large, "{rms} managers");
+            assert_eq!(cfg.with_pixel_depth("extra-large").is_ok(), rms == 4, "{rms} managers");
+        }
         let mut big = KonaConfig::ir2(1).unwrap();
         big.managed = (1920, 1200);
         assert!(big.with_pixel_depth("medium").is_err(), "one manager cannot hold medium pixels at 1920x1200");
-        assert!(KonaConfig::ir2(1).unwrap().with_pixel_depth("large").is_err());
+        assert!(KonaConfig::ir2(1).unwrap().with_pixel_depth("huge").is_err());
+    }
+
+    /// With no depth configured the firmware's -1 decides: Medium wherever Medium fits the live area, and the
+    /// power-up block is read at the power-up area whatever the store holds.
+    #[test]
+    fn an_unconfigured_depth_follows_the_firmware_set_up_for_one_two_and_four_managers() {
+        let at = |rms, w, h| {
+            let mut cfg = KonaConfig::new(Product::Ir3, 1).unwrap().with_host_board(HostBoard::Ktown2).with_rm_count(rms).unwrap();
+            cfg.managed = (w, h);
+            cfg
+        };
+        for rms in [1, 2, 4] {
+            let cfg = at(rms, 1280, 1024);
+            assert_eq!(cfg.default_depth(), Depth::Medium, "{rms} managers");
+            assert_eq!(word(&config_block(&cfg, 1280, 1024, cfg.reported_depth(None, POWER_UP_AREA)), CFG_PIXEL_DEPTH), 1);
+        }
+        // A store sized for 1920x1200 still powers up at 1280x1024, which one manager holds as Medium.
+        let big = at(1, 1920, 1200);
+        assert_eq!(big.default_depth(), Depth::Medium);
+        assert_eq!(big.reported_depth(None, (1920, 1200)), Depth::Small, "a set-up to the full store");
+        assert_eq!(big.reported_depth(Some(Depth::Small), (1920, 1200)), Depth::Small);
+        assert_eq!(at(2, 1920, 1200).reported_depth(None, (1920, 1200)), Depth::Medium);
+        assert!(big.with_pixel_depth("medium").is_err(), "a configured depth must fit the store");
+        // A set-up that names a deeper depth is held to what the live area holds.
+        assert_eq!(at(1, 1920, 1200).reported_depth(Some(Depth::Large), (1920, 1200)), Depth::Small);
+        assert_eq!(at(2, 1280, 1024).reported_depth(Some(Depth::Large), (1280, 1024)), Depth::Large);
+        assert_eq!(at(4, 1280, 1024).reported_depth(Some(Depth::ExtraLarge), (1280, 1024)), Depth::ExtraLarge);
+        // A configured depth is what the pipe powers up reporting.
+        assert_eq!(at(2, 1280, 1024).with_pixel_depth("large").unwrap().reported_depth(None, POWER_UP_AREA), Depth::Large);
     }
 
     #[test]
@@ -1103,12 +1155,12 @@ pub(in crate::dev::kona) mod tests {
     }
 
     /// The block the pipe builds is the deskside's byte for byte, for two
-    /// raster managers and for one. The files hold the fixed bytes.
+    /// raster managers and for one. The files hold the fixed bytes, with the Medium depth word the deskside capture reports.
     #[test]
     fn the_configuration_block_matches_the_deskside_layout() {
         for (rms, want) in [(2, include_str!("tests/data/config-ir2-2rm.hex")), (1, include_str!("tests/data/config-ir2-1rm.hex"))] {
             let cfg = KonaConfig::ir2(rms).unwrap();
-            let block = config_block(&cfg, 1280, 1024);
+            let block = config_block(&cfg, 1280, 1024, cfg.reported_depth(None, POWER_UP_AREA));
             let want = parse_hex(want);
             assert_eq!(block.len(), want.len());
             if let Some(i) = (0..block.len()).step_by(4).find(|&i| block[i..i + 4] != want[i..i + 4]) {
@@ -1142,7 +1194,7 @@ pub(in crate::dev::kona) mod tests {
 
     #[test]
     fn the_managed_size_is_reported() {
-        let block = config_block(&KonaConfig::default(), 640, 480);
+        let block = config_block(&KonaConfig::default(), 640, 480, Depth::Small);
         assert_eq!(u32::from_be_bytes(block[0x84..0x88].try_into().unwrap()), 640);
         assert_eq!(u32::from_be_bytes(block[0x88..0x8c].try_into().unwrap()), 480);
     }

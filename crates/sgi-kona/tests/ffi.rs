@@ -100,6 +100,13 @@ fn the_boards_are_inputs_and_what_a_product_cannot_have_is_refused() {
     assert!(builds(&two), "a two-engine geometry board and medium pixels");
     two.geometry = ge16_4.as_ptr();
     assert!(!builds(&two), "the InfiniteReality2 takes the GE14 boards");
+    // Large pixels need 32 budget words: two managers hold them at 1280 x 1024, one at 1920 x 1200 does not.
+    let large = c("large");
+    let mut deep = config(ir3.as_ptr());
+    (deep.ktown2, deep.rm_count, deep.display, deep.channels, deep.texture_mb, deep.pixel_depth) = (1, 2, dg5_2.as_ptr(), 2, 256, large.as_ptr());
+    assert!(builds(&deep), "large pixels in two managers on a Ktown2 host");
+    (deep.rm_count, deep.managed_width, deep.managed_height) = (1, 1920, 1200);
+    assert!(!builds(&deep), "one manager cannot hold large pixels at 1920 x 1200");
     let mut one = config(ir2.as_ptr());
     one.rm_type = rm9.as_ptr();
     assert!(!builds(&one), "the raster manager type is the product's");

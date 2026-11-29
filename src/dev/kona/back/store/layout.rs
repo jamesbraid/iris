@@ -135,9 +135,32 @@ const CLASSES: [u32; 5] = [64, 32, 16, 8, 4];
 pub const IR3_WORDS_PER_RM: u64 = 5 << 22;
 pub const IR4_WORDS_PER_RM: u64 = 5 << 27;
 
-/// The budget in 32-bit words for `rm_count` raster managers.
-fn budget_words(rm_count: u32) -> u64 {
-    IR3_WORDS_PER_RM * rm_count as u64
+/// How a board set's firmware turns raster managers and a managed area into words a pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Budget {
+    /// Managers times 5 * 2^22, over the pixels.
+    Ir3,
+    /// Managers times 2^23 over the pixels, in whole units, times 80. Divide-first is inferred from the
+    /// product's per-manager constant alone; no source states the order.
+    Ir4,
+}
+
+impl Budget {
+    pub fn of(product: Product) -> Budget {
+        match product {
+            Product::Ir2 | Product::Ir2e | Product::Ir3 => Budget::Ir3,
+            Product::Ir4 => Budget::Ir4,
+        }
+    }
+
+    /// The words a pixel gets at the area, or `None` for an empty one.
+    pub fn quotient(self, rm_count: u32, width: u32, height: u32) -> Option<u64> {
+        let (pixels, rms) = (managed_pixels(width, height), rm_count as u64);
+        (pixels != 0).then(|| match self {
+            Budget::Ir3 => IR3_WORDS_PER_RM * rms / pixels,
+            Budget::Ir4 => (rms * (IR4_WORDS_PER_RM / 80) / pixels) * 80,
+        })
+    }
 }
 
 /// The managed area's pixels as the host counts them.
@@ -147,21 +170,9 @@ fn managed_pixels(width: u32, height: u32) -> u64 {
 
 /// The words a pixel's record may take, or 0 when the budget gives less than the
 /// smallest class (which the hardware documents do not cover).
-pub fn record_words(rm_count: u32, width: u32, height: u32) -> u32 {
-    let pixels = managed_pixels(width, height);
-    if pixels == 0 {
-        return 0;
-    }
-    let quotient = budget_words(rm_count) / pixels;
+pub fn record_words(budget: Budget, rm_count: u32, width: u32, height: u32) -> u32 {
+    let quotient = budget.quotient(rm_count, width, height).unwrap_or(0);
     CLASSES.into_iter().find(|&c| quotient >= c as u64).unwrap_or(0)
-}
-
-/// The budget a raster manager of `product` adds. Exhaustive, so a new product has to name its own.
-pub fn words_per_rm(product: Product) -> u64 {
-    match product {
-        Product::Ir2 | Product::Ir2e | Product::Ir3 => IR3_WORDS_PER_RM,
-        Product::Ir4 => IR4_WORDS_PER_RM,
-    }
 }
 
 /// The area as the loader allocates it: width up to a multiple of 160, height up to 8, with no
@@ -171,7 +182,7 @@ pub fn allocation(width: u32, height: u32) -> Option<(u32, u32)> {
     (width != 0 && height != 0 && w <= u16::MAX as u32 && h <= u16::MAX as u32).then_some((w, h))
 }
 
-/// A pixel depth, code 0 to 3: 8, 16, 32 or 64 budget words a pixel (software expectation).
+/// A pixel depth, code 0 to 3: 8, 16, 32 or 64 budget words a pixel (established).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Depth {
     Small,
@@ -197,12 +208,25 @@ impl Depth {
     }
 }
 
-/// The deepest depth `rm_count` managers of `words_per_rm` hold at the area, or `None` when not
+/// The deepest depth `rm_count` managers hold at the area, or `None` when not
 /// even Small fits. The host's resolver (log2 of this quotient, 3 to 7, to codes 0 to 3) names it
 /// when a request names none.
-pub fn depth_within(words_per_rm: u64, rm_count: u32, width: u32, height: u32) -> Option<Depth> {
-    let quotient = (words_per_rm * rm_count as u64).checked_div(managed_pixels(width, height))?;
+pub fn depth_within(budget: Budget, rm_count: u32, width: u32, height: u32) -> Option<Depth> {
+    let quotient = budget.quotient(rm_count, width, height)?;
     Depth::ALL.into_iter().rev().find(|d| quotient >= d.words())
+}
+
+/// The depth a frame-buffer set-up's depth word names, within what the budget holds. 0 to 3 name a
+/// depth, which the set-up uses even when it does not fit (and raises the error flag: the `bool`).
+/// -1 takes Medium when the budget holds it and Small otherwise; -2 and any other value take the
+/// deepest that fits (inferred from the deskside capture: Medium at one and two managers at 1280x1024).
+pub fn depth_for_word(budget: Budget, rm_count: u32, width: u32, height: u32, word: u32) -> Option<(Depth, bool)> {
+    let deepest = depth_within(budget, rm_count, width, height)?;
+    Some(match Depth::from_code(word) {
+        Some(named) => (named, named > deepest),
+        None if word == u32::MAX => (deepest.min(Depth::Medium), false),
+        None => (deepest, false),
+    })
 }
 
 /// A window's planes as word ranges in a pixel's record.
@@ -215,6 +239,9 @@ pub struct Layout {
     pub accumulation: Range<u32>,
     /// The last word the window uses.
     pub last: u32,
+    /// A 12-bit colour window at level 0: its colour words are a 48-bit string per buffer, which
+    /// the display cannot tell from its tables.
+    pub wide: bool,
 }
 
 impl Layout {
@@ -296,7 +323,7 @@ impl Layout {
         let accumulation = multisample.end..multisample.end + accum_words;
 
         let last = accumulation.end - 1;
-        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, last };
+        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, last, wide: wide && cfg.level == 0 };
         if layout.words() > bound {
             return Err(Refusal::OverBudget);
         }
@@ -311,11 +338,11 @@ mod tests {
     /// The worked case: one raster manager, 1280 x 1024, 16 words, 512 bits.
     #[test]
     fn one_raster_manager_at_1280_by_1024_is_sixteen_words() {
-        assert_eq!(budget_words(1), 20_971_520);
+        assert_eq!(IR3_WORDS_PER_RM, 20_971_520);
         assert_eq!(managed_pixels(1280, 1024), 1_310_720);
-        assert_eq!(record_words(1, 1280, 1024), 16);
-        assert_eq!(record_words(2, 1280, 1024), 32);
-        assert_eq!(record_words(4, 1280, 1024), 64);
+        assert_eq!(record_words(Budget::Ir3, 1, 1280, 1024), 16);
+        assert_eq!(record_words(Budget::Ir3, 2, 1280, 1024), 32);
+        assert_eq!(record_words(Budget::Ir3, 4, 1280, 1024), 64);
     }
 
     /// The width rounds up to a multiple of 160 before the division, and a
@@ -327,10 +354,10 @@ mod tests {
         assert_eq!(managed_pixels(1920, 1080), 1920 * 1080);
         assert_eq!(managed_pixels(1921, 1080), 2080 * 1080);
         // 2048 rounds up to 2080: 20,971,520 / 4,259,840 = 4.9, the 4-word class.
-        assert_eq!(record_words(1, 2048, 2048), 4);
+        assert_eq!(record_words(Budget::Ir3, 1, 2048, 2048), 4);
         // 1920 x 1200: 20,971,520 / 2,304,000 = 9, so the 8-word class.
-        assert_eq!(record_words(1, 1920, 1200), 8);
-        assert_eq!(record_words(1, 0, 1024), 0);
+        assert_eq!(record_words(Budget::Ir3, 1, 1920, 1200), 8);
+        assert_eq!(record_words(Budget::Ir3, 1, 0, 1024), 0);
     }
 
     #[test]
@@ -349,17 +376,43 @@ mod tests {
     #[test]
     fn the_budget_chooses_the_depth_by_area_and_raster_managers() {
         use Depth::*;
-        let ir3 = words_per_rm(Product::Ir3);
-        assert_eq!(ir3, IR3_WORDS_PER_RM);
-        let at = |per_rm, w, h| [1, 2, 4].map(|rms| depth_within(per_rm, rms, w, h));
-        assert_eq!(at(ir3, 1280, 1024), [Some(Medium), Some(Large), Some(ExtraLarge)]);
-        assert_eq!(at(ir3, 1920, 1200), [Some(Small), Some(Medium), Some(Large)]);
-        assert_eq!(at(ir3, 2048, 1120), [Some(Small), Some(Medium), Some(Large)], "2080 x 1120 counted");
-        assert_eq!(at(IR4_WORDS_PER_RM, 1280, 1024), [Some(ExtraLarge); 3]);
-        assert_eq!(at(IR4_WORDS_PER_RM, 1920, 1200), [Some(ExtraLarge); 3]);
-        assert_eq!(at(IR4_WORDS_PER_RM, 2048, 1120), [Some(ExtraLarge); 3]);
-        assert_eq!(depth_within(ir3, 1, 4096, 4096), None, "under 8 words a pixel");
-        assert_eq!(depth_within(ir3, 1, 0, 1024), None);
+        let at = |b, w, h| [1, 2, 4].map(|rms| depth_within(b, rms, w, h));
+        assert_eq!(Budget::of(Product::Ir3), Budget::Ir3);
+        assert_eq!(at(Budget::Ir3, 1280, 1024), [Some(Medium), Some(Large), Some(ExtraLarge)]);
+        assert_eq!(at(Budget::Ir3, 1920, 1200), [Some(Small), Some(Medium), Some(Large)]);
+        assert_eq!(at(Budget::Ir3, 2048, 1120), [Some(Small), Some(Medium), Some(Large)], "2080 x 1120 counted");
+        assert_eq!(at(Budget::Ir4, 1280, 1024), [Some(ExtraLarge); 3]);
+        assert_eq!(at(Budget::Ir4, 1920, 1200), [Some(ExtraLarge); 3]);
+        assert_eq!(at(Budget::Ir4, 2048, 1120), [Some(ExtraLarge); 3]);
+        assert_eq!(depth_within(Budget::Ir3, 1, 4096, 4096), None, "under 8 words a pixel");
+        assert_eq!(depth_within(Budget::Ir3, 1, 0, 1024), None);
+    }
+
+    /// The IR4's firmware divides before it multiplies by 80, so its quotient moves in steps of 80.
+    #[test]
+    fn the_ir4_budget_steps_by_eighty_words() {
+        assert_eq!(Budget::Ir4.quotient(1, 1280, 1024), Some(6 * 80));
+        assert_eq!(Budget::Ir4.quotient(1, 4096, 4096), Some(0), "less than one unit a pixel");
+        assert_eq!(depth_within(Budget::Ir4, 1, 4096, 4096), None);
+        assert_eq!(depth_within(Budget::Ir4, 4, 4096, 4096), Some(Depth::ExtraLarge));
+    }
+
+    /// Word -1 takes Medium or Small, -2 and the rest the deepest that fits, and a named depth the
+    /// budget cannot hold is flagged.
+    #[test]
+    fn the_depth_word_names_a_depth_or_asks_the_budget() {
+        use Depth::*;
+        let word = |rms, w, h, d| depth_for_word(Budget::Ir3, rms, w, h, d);
+        let m1 = u32::MAX;
+        assert_eq!(word(1, 1280, 1024, m1), Some((Medium, false)), "16 words a pixel is Medium");
+        assert_eq!(word(2, 1280, 1024, m1), Some((Medium, false)), "-1 never goes past Medium");
+        assert_eq!(word(4, 1280, 1024, m1), Some((Medium, false)));
+        assert_eq!(word(1, 1920, 1200, m1), Some((Small, false)), "9 words: Small");
+        assert_eq!(word(2, 1280, 1024, m1 - 1), Some((Large, false)), "-2 takes the deepest");
+        assert_eq!(word(2, 1280, 1024, 99), Some((Large, false)), "any other value too");
+        assert_eq!(word(2, 1280, 1024, 3), Some((ExtraLarge, true)), "named deeper than 32 words");
+        assert_eq!(word(1, 1280, 1024, 0), Some((Small, false)), "a shallower named depth is allowed");
+        assert_eq!(word(1, 4096, 4096, m1), None);
     }
 
     #[test]
@@ -411,6 +464,18 @@ mod tests {
         // With no depth, the 1-bit stencil takes the word.
         let l = Layout::new(&cfg([0, 8, 0, 0, 0, 0, 0, 1, 0, 0]), 0, 16).unwrap();
         assert_eq!((l.colour.clone(), l.depth.clone()), (1..2, 2..3));
+    }
+
+    /// The 12-bit double-buffered visual with 32-bit depth, 8-bit stencil and accumulation is the
+    /// one wide layout the model draws; 8-bit and 16-bit layouts are not wide.
+    #[test]
+    fn a_twelve_bit_layout_is_wide() {
+        let l = Layout::new(&cfg([0, 12, 0, 1, 0, 0, 32, 8, 32, 0]), 0, 16).unwrap();
+        assert_eq!((l.colour.len(), l.accumulation.len(), l.words(), l.wide), (3, 4, 10, true));
+        for colour_bits in [0, 8, 16] {
+            assert!(!Layout::new(&cfg([0, colour_bits, 0, 1, 0, 0, 24, 0, 0, 0]), 0, 16).unwrap().wide, "{colour_bits} bits");
+        }
+        assert!(!Layout::new(&cfg([1, 12, 0, 0, 0, 0, 0, 0, 0, 0]), 0, 16).unwrap().wide, "an overlay is never wide");
     }
 
     #[test]
