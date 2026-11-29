@@ -26,6 +26,8 @@ cargo test --release [--features jitv2] --test cpu_tests -- --ignored   # judged
 emulator for the engine you name and compares the failing tests with
 `cpu-tests/expected-failures.txt` (see [Strict TAP](#strict-tap)).
 
+Graphics engine frame rate: see [Frame-rate bench](docs/graphics/README.md#frame-rate-bench).
+
 **`bench/`** — how fast is this build, and is it still right after ten million
 of them? 46 kernels covering integer, FPU, the cache hierarchy, image and video
 editing inner loops, compression, and the emulator-only paths (TLB refill,
