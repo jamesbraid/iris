@@ -1,0 +1,12 @@
+[package]
+name = "idle-detect"
+version = "0.1.0"
+edition = "2021"
+description = "Idle-loop detection for an emulated processor: nominate a loop at an interrupt, prove it repeats from the processor's own state, and say what a parked processor waits on"
+license = "BSD-3-Clause"
+publish = false
+
+[lib]
+doctest = false
+
+[features]

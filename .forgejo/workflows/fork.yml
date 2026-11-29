@@ -88,7 +88,7 @@ jobs:
         mkdir consumer && cd consumer
         {
           printf '[package]\nname = "consumer"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n[dependencies]\n'
-          for c in sgi-engine sgi-gl-math sgi-gpu-core sgi-gr2 sgi-kona sgi-mgras sgi-odyssey; do
+          for c in idle-detect sgi-engine sgi-gl-math sgi-gpu-core sgi-gr2 sgi-kona sgi-mgras sgi-odyssey; do
             printf '%s = { path = "../iris/crates/%s" }\n' "$c" "$c"
           done
         } > Cargo.toml
