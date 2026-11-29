@@ -86,7 +86,7 @@ it forever.
 
 **[DEV]** below marks commands that need a `developer` build. Most are
 accepted in every build but do nothing without the feature; `si`, the CPU's
-`trace start|stop|status`, `block`, `draw` and `jitcheck` (which also needs
+`trace start|stop|status`, `draw` and `jitcheck` (which also needs
 `jitv2`) are not registered at all without it and answer "Unknown command".
 
 ## Command reference
@@ -420,7 +420,7 @@ in the `irix-gfx-loop` skill (`clanker/skills/irix-gfx-loop/SKILL.md`).
 | `rex1`, `vc21`, `xmap1`, `cmap1`, `bt4451`, `dcb1`, `disp1` | The Newport commands above on the second head (a `newport` entry at `gio0`): `vc21 status`, `rex1 status`. The first head then also answers to `rex0`, `vc20` and so on; the plain names always mean the first head |
 | `disp status` / `disp debug <on\|off>` | Display timing and framebuffer state |
 | `disp compositor <gl\|sw>` | Switch between the GL and software compositor |
-| `block debug <on\|off>` | Block/span draw logging to `block.log` **[DEV]** |
+| `log rex3 on` | In a developer build, each draw's mode, coordinates and colours, and the HOSTRW words that feed it **[DEV]** |
 | `draw debug <on\|off>` | Draw a debug overlay on the framebuffer **[DEV]** |
 
 Build with `--features rex-dirty-upload` to make Newport framebuffer snapshot
