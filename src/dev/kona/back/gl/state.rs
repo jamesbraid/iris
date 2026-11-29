@@ -1131,6 +1131,8 @@ impl Gl {
                 viewport,
                 colour: t.colour,
                 colours: t.colours,
+                colour_wide: false,
+                colour_base: 0,
                 depth_word: t.depth_word,
                 depth_bits: t.depth_bits,
                 depth_test: r.depth_test,

@@ -101,6 +101,8 @@ pub struct ClearReq {
     pub rect: Rect,
     /// The colour word to write, `0xAARRGGBB` from the clear colour, or None.
     pub colour: Option<u32>,
+    /// The 12-bit RGBA to write in a 12-bit window (`DrawState::colour_wide`), which ignores `colour`.
+    pub colour12: Option<[u16; 4]>,
     /// The depth fraction to write, or None.
     pub depth: Option<u32>,
     /// The stencil value to write, or None.
@@ -114,7 +116,7 @@ pub struct ClearReq {
 
 impl Default for ClearReq {
     fn default() -> Self {
-        ClearReq { rect: Rect::default(), colour: None, depth: None, stencil: None, colour_mask: [true; 4], depth_mask: true, stencil_mask: 0xff }
+        ClearReq { rect: Rect::default(), colour: None, colour12: None, depth: None, stencil: None, colour_mask: [true; 4], depth_mask: true, stencil_mask: 0xff }
     }
 }
 
@@ -181,6 +183,10 @@ pub struct DrawState {
     /// The colour words of the buffers drawn to, and how many.
     pub colour: [u32; 2],
     pub colours: u8,
+    /// A 12-bit window: each `colour[i]` is then a buffer number (0 to 3) in the 48-bit string whose first
+    /// word is `colour_base` (`store::layout::wide`), not a word. 8-bit windows leave both at their defaults.
+    pub colour_wide: bool,
+    pub colour_base: u32,
     /// The depth word and the bits of depth in it; 0 bits: no depth plane.
     pub depth_word: u32,
     pub depth_bits: u32,
@@ -237,6 +243,8 @@ impl Default for DrawState {
             viewport: Rect::default(),
             colour: [0; 2],
             colours: 0,
+            colour_wide: false,
+            colour_base: 0,
             depth_word: 0,
             depth_bits: 0,
             depth_test: false,

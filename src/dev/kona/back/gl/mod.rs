@@ -345,6 +345,7 @@ impl GlPath {
         prims.clears.push(ClearReq {
             rect: ds.clip,
             colour: (mask & gl::COLOR_BUFFER_BIT != 0).then(|| if gl.ci.is_some() { gl.index_word(gl.clear_index) } else { colour_word(gl.clear_colour) }),
+            colour12: None,
             depth: (mask & gl::DEPTH_BUFFER_BIT != 0).then(|| depth32(gl.clear_depth)),
             stencil: (mask & gl::STENCIL_BUFFER_BIT != 0).then_some(gl.clear_stencil as u8),
             colour_mask: ds.colour_mask,

@@ -30,6 +30,7 @@ use crate::dev::kona::back::tiles::RasterJob;
 use super::texel::{environment, sample, sample3, sample_enhanced, TexDesc};
 use super::{DrawState, Rect};
 use crate::dev::kona::back::store::texture::TextureStore;
+use crate::dev::kona::back::store::layout::wide;
 use crate::dev::kona::back::store::{PixelStore, WordArray, DID_PLANE};
 
 use super::ops::{blend, blend_add, ownership_plane, pack_colour, to8, unpack_colour};
@@ -73,6 +74,8 @@ pub struct Planes<'a> {
     depth: Option<WordArray<'a>>,
     stencil: Option<WordArray<'a>>,
     colour: [Option<WordArray<'a>>; 2],
+    /// A 12-bit window's colour words (`ds.colour` then holds buffer numbers); `colour` is empty.
+    wide: wide::Arrays<'a>,
     /// A multisampled window's sample storage; its depth and stencil are here, not above.
     samples: Option<SampleArrays<'a>>,
 }
@@ -116,32 +119,43 @@ impl<'a> Planes<'a> {
     pub fn new(store: &'a PixelStore, ds: &DrawState) -> Planes<'a> {
         let colours = &ds.colour[..ds.colours as usize];
         let run = |(first, n): (u32, u32)| (first..first + n).map(|w| store.array(w as usize).expect("allocated by set-up")).collect::<Vec<_>>();
-        let samples = ds.samples.as_ref().map(|m| SampleArrays { colour: run(m.colour), depth: run(m.depth), stencil: run(m.stencil) });
+        // A 12-bit window is single-sample: no layout gives it samples.
+        let samples = ds.samples.as_ref().filter(|_| !ds.colour_wide).map(|m| SampleArrays { colour: run(m.colour), depth: run(m.depth), stencil: run(m.stencil) });
         let plain = samples.is_none();
         Planes {
             depth: (plain && ds.depth_bits != 0).then(|| store.array(ds.depth_word as usize).expect("allocated by set-up")),
             stencil: (plain && ds.stencil_bits != 0 && ds.stencil.enabled).then(|| store.array(ds.stencil_word as usize).expect("allocated by set-up")),
-            colour: [colours.first().map(|&w| store.array(w as usize).expect("allocated")), colours.get(1).map(|&w| store.array(w as usize).expect("allocated"))],
+            colour: if ds.colour_wide { [None, None] } else { [colours.first().map(|&w| store.array(w as usize).expect("allocated")), colours.get(1).map(|&w| store.array(w as usize).expect("allocated"))] },
+            wide: if ds.colour_wide { wide::resolve(store, ds.colour_base as usize) } else { [None; wide::SPAN] },
             samples,
         }
     }
 
-    /// `shade_with` for a caller that reads the draw's blend equation per fragment (a pixel transfer).
+    /// `shade_with` for a caller that reads the draw's blend equation per fragment (a pixel transfer),
+    /// in a 12-bit window or not. The triangle loops choose once per job and do not come through here.
     #[inline(always)]
     pub fn shade(&self, ds: &DrawState, index: usize, src: [u32; 4], z: u32) {
-        self.shade_with::<false>(ds, index, src, z)
+        if ds.colour_wide {
+            self.shade_with::<false, true>(ds, index, src, z)
+        } else {
+            self.shade_with::<false, false>(ds, index, src, z)
+        }
     }
 
     /// `shade_samples_with` for a caller that reads the draw's blend equation per fragment.
     #[inline(always)]
     pub fn shade_samples(&self, ds: &DrawState, index: usize, src: [u32; 4], z_at: impl Fn(usize) -> u32, covered: u32) {
+        if ds.colour_wide {
+            return self.shade_with::<false, true>(ds, index, src, z_at(0));
+        }
         self.shade_samples_with::<false>(ds, index, src, z_at, covered)
     }
 
     /// One fragment at plane index `index`, through the tests and writes that come after
     /// ownership and the stipples: alpha, stencil, depth, blend, logic operation, colour mask.
+    /// `WIDE`: the window is 12-bit (`ds.colour_wide`), chosen once per job.
     #[inline(always)]
-    pub fn shade_with<const ADD: bool>(&self, ds: &DrawState, index: usize, src: [u32; 4], z: u32) {
+    pub fn shade_with<const ADD: bool, const WIDE: bool>(&self, ds: &DrawState, index: usize, src: [u32; 4], z: u32) {
         let all = [true; 4];
         let (depth, arrays) = (&self.depth, &self.colour);
         let test = ds.depth_test && depth.is_some();
@@ -176,6 +190,15 @@ impl<'a> Planes<'a> {
         if let (Some(d), true, true) = (depth, ds.depth_test, ds.depth_mask) {
             // SAFETY: as above.
             unsafe { d.store(index, z) };
+        }
+        if WIDE {
+            for &b in &ds.colour[..ds.colours as usize] {
+                // SAFETY: as above; set-up allocated the words.
+                let old = if reads_dst { unsafe { wide::load_in(&self.wide, b as usize, index) } } else { [0; 4] };
+                // SAFETY: as above.
+                unsafe { wide::store_in(&self.wide, b as usize, index, colour_out_wide(ds, src, old)) };
+            }
+            return;
         }
         for a in arrays.iter().flatten() {
             // SAFETY: as above.
@@ -323,6 +346,21 @@ fn colour_out<const ADD: bool>(ds: &DrawState, src: [u32; 4], old: u32) -> u32 {
     word
 }
 
+/// `colour_out` for a 12-bit window: the destination is widened to 13 bits for the blend and the result
+/// narrowed (nearest, the model's own). The logic operation and the mask act on the 12-bit values.
+#[inline(always)]
+fn colour_out_wide(ds: &DrawState, src: [u32; 4], old: [u16; 4]) -> [u16; 4] {
+    let mut c = src;
+    if ds.blend.enabled {
+        c = blend(src, old.map(wide::to_fragment), ds.blend.src, ds.blend.dst, ds.blend.eq, ds.blend.constant);
+    }
+    let mut out = c.map(wide::from_fragment);
+    if let Some(op) = ds.logic {
+        out = std::array::from_fn(|k| (op.apply(out[k] as u32, old[k] as u32) & wide::MAX12) as u16);
+    }
+    std::array::from_fn(|k| if ds.colour_mask[k] { out[k] } else { old[k] })
+}
+
 /// The samples of pixel (`x`, `y`) inside the triangle, as bits: each at its offset in eighths from the
 /// pixel's corner, on the edges' own grid.
 #[inline(always)]
@@ -346,6 +384,14 @@ pub fn run(store: &PixelStore, job: &RasterJob, ds: &DrawState, clip: Rect) {
     if r.is_empty() {
         return;
     }
+    // A 12-bit window is single-sample: no layout gives it samples.
+    let single;
+    let ds = if ds.colour_wide && ds.samples.is_some() {
+        single = DrawState { samples: None, ..*ds };
+        &single
+    } else {
+        ds
+    };
     let colours = &ds.colour[..ds.colours as usize];
     let pitch = store.width() as usize;
     let all = [true; 4];
@@ -359,7 +405,11 @@ pub fn run(store: &PixelStore, job: &RasterJob, ds: &DrawState, clip: Rect) {
     match job {
         RasterJob::Clear(c) => {
             let q = &c.req;
-            if let (Some(word), true) = (q.colour, !colours.is_empty()) {
+            if ds.colour_wide {
+                if let (Some(rgba), true) = (q.colour12, !colours.is_empty()) {
+                    clear_wide(store, ds, r, pitch, rgba, q.colour_mask, &owns);
+                }
+            } else if let (Some(word), true) = (q.colour, !colours.is_empty()) {
                 for &w in colours {
                     let a = store.array(w as usize).expect("allocated by set-up");
                     for y in r.y0..r.y1 {
@@ -425,34 +475,64 @@ pub fn run(store: &PixelStore, job: &RasterJob, ds: &DrawState, clip: Rect) {
             // code for either in it.
             let plain = ds.samples.is_none() && if job.line { ds.line_stipple.is_none() } else { ds.polygon_stipple.is_none() };
             macro_rules! go {
-                ($fog:expr, $add:expr) => {
+                ($fog:expr, $add:expr, $wide:expr) => {
                     match (aa, tex, plain) {
-                        (false, Kind::Plain, false) => run_tri::<{ $fog }, false, false, { $add }, Plain>(store, job, ds, r, pitch, &owns),
-                        (true, Kind::Plain, false) => run_tri::<{ $fog }, true, false, { $add }, Plain>(store, job, ds, r, pitch, &owns),
-                        (false, Kind::Volume, false) => run_tri::<{ $fog }, false, false, { $add }, Volume>(store, job, ds, r, pitch, &owns),
-                        (true, Kind::Volume, false) => run_tri::<{ $fog }, true, false, { $add }, Volume>(store, job, ds, r, pitch, &owns),
-                        (false, Kind::Enhanced, false) => run_tri::<{ $fog }, false, false, { $add }, Enhanced>(store, job, ds, r, pitch, &owns),
-                        (true, Kind::Enhanced, false) => run_tri::<{ $fog }, true, false, { $add }, Enhanced>(store, job, ds, r, pitch, &owns),
-                        (false, Kind::Plain, true) => run_tri::<{ $fog }, false, true, { $add }, Plain>(store, job, ds, r, pitch, &owns),
-                        (true, Kind::Plain, true) => run_tri::<{ $fog }, true, true, { $add }, Plain>(store, job, ds, r, pitch, &owns),
-                        (false, Kind::Volume, true) => run_tri::<{ $fog }, false, true, { $add }, Volume>(store, job, ds, r, pitch, &owns),
-                        (true, Kind::Volume, true) => run_tri::<{ $fog }, true, true, { $add }, Volume>(store, job, ds, r, pitch, &owns),
-                        (false, Kind::Enhanced, true) => run_tri::<{ $fog }, false, true, { $add }, Enhanced>(store, job, ds, r, pitch, &owns),
-                        (true, Kind::Enhanced, true) => run_tri::<{ $fog }, true, true, { $add }, Enhanced>(store, job, ds, r, pitch, &owns),
+                        (false, Kind::Plain, false) => run_tri::<{ $fog }, false, false, { $add }, { $wide }, Plain>(store, job, ds, r, pitch, &owns),
+                        (true, Kind::Plain, false) => run_tri::<{ $fog }, true, false, { $add }, { $wide }, Plain>(store, job, ds, r, pitch, &owns),
+                        (false, Kind::Volume, false) => run_tri::<{ $fog }, false, false, { $add }, { $wide }, Volume>(store, job, ds, r, pitch, &owns),
+                        (true, Kind::Volume, false) => run_tri::<{ $fog }, true, false, { $add }, { $wide }, Volume>(store, job, ds, r, pitch, &owns),
+                        (false, Kind::Enhanced, false) => run_tri::<{ $fog }, false, false, { $add }, { $wide }, Enhanced>(store, job, ds, r, pitch, &owns),
+                        (true, Kind::Enhanced, false) => run_tri::<{ $fog }, true, false, { $add }, { $wide }, Enhanced>(store, job, ds, r, pitch, &owns),
+                        (false, Kind::Plain, true) => run_tri::<{ $fog }, false, true, { $add }, { $wide }, Plain>(store, job, ds, r, pitch, &owns),
+                        (true, Kind::Plain, true) => run_tri::<{ $fog }, true, true, { $add }, { $wide }, Plain>(store, job, ds, r, pitch, &owns),
+                        (false, Kind::Volume, true) => run_tri::<{ $fog }, false, true, { $add }, { $wide }, Volume>(store, job, ds, r, pitch, &owns),
+                        (true, Kind::Volume, true) => run_tri::<{ $fog }, true, true, { $add }, { $wide }, Volume>(store, job, ds, r, pitch, &owns),
+                        (false, Kind::Enhanced, true) => run_tri::<{ $fog }, false, true, { $add }, { $wide }, Enhanced>(store, job, ds, r, pitch, &owns),
+                        (true, Kind::Enhanced, true) => run_tri::<{ $fog }, true, true, { $add }, { $wide }, Enhanced>(store, job, ds, r, pitch, &owns),
                     }
                 };
             }
             // The blend equation too: a draw that adds, or does not blend, runs the loop that reads no equation.
             let add = !ds.blend.enabled || ds.blend.eq == super::ops::BlendEq::Add;
+            // A 12-bit window reads the blend equation per fragment, which halves the loops it needs.
+            if ds.colour_wide {
+                match super::fog::curve_of(ds) {
+                    0 => go!(0, false, true),
+                    super::fog::LINEAR => go!(super::fog::LINEAR, false, true),
+                    super::fog::EXP => go!(super::fog::EXP, false, true),
+                    _ => go!(super::fog::EXP2, false, true),
+                }
+                return;
+            }
             match (super::fog::curve_of(ds), add) {
-                (0, true) => go!(0, true),
-                (0, false) => go!(0, false),
-                (super::fog::LINEAR, true) => go!(super::fog::LINEAR, true),
-                (super::fog::LINEAR, false) => go!(super::fog::LINEAR, false),
-                (super::fog::EXP, true) => go!(super::fog::EXP, true),
-                (super::fog::EXP, false) => go!(super::fog::EXP, false),
-                (_, true) => go!(super::fog::EXP2, true),
-                (_, false) => go!(super::fog::EXP2, false),
+                (0, true) => go!(0, true, false),
+                (0, false) => go!(0, false, false),
+                (super::fog::LINEAR, true) => go!(super::fog::LINEAR, true, false),
+                (super::fog::LINEAR, false) => go!(super::fog::LINEAR, false, false),
+                (super::fog::EXP, true) => go!(super::fog::EXP, true, false),
+                (super::fog::EXP, false) => go!(super::fog::EXP, false, false),
+                (_, true) => go!(super::fog::EXP2, true, false),
+                (_, false) => go!(super::fog::EXP2, false, false),
+            }
+        }
+    }
+}
+
+/// A clear of the 12-bit window's buffers over `r` to `rgba`, under the clear's colour mask.
+fn clear_wide(store: &PixelStore, ds: &DrawState, r: Rect, pitch: usize, rgba: [u16; 4], mask: [bool; 4], owns: &impl Fn(usize) -> bool) {
+    let arrays = wide::resolve(store, ds.colour_base as usize);
+    for &b in &ds.colour[..ds.colours as usize] {
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let i = y as usize * pitch + x as usize;
+                if !owns(i) {
+                    continue;
+                }
+                // SAFETY: the rectangle is inside the screen, which the arrays cover; set-up allocated the words.
+                unsafe {
+                    let old = if mask == [true; 4] { rgba } else { wide::load_in(&arrays, b as usize, i) };
+                    wide::store_in(&arrays, b as usize, i, std::array::from_fn(|k| if mask[k] { rgba[k] } else { old[k] }));
+                }
             }
         }
     }
@@ -505,8 +585,8 @@ impl Sampler for Enhanced {
 
 /// The triangle `job`, in the pixels of `r`, with fog of curve `FOG` (0: none; `fog::LINEAR`,
 /// `fog::EXP`, `fog::EXP2`), with coverage (`AA`) when it is a triangle of a smoothed primitive,
-/// without multisampling or a stipple when `PLAIN`, and sampling a texture with `S`.
-fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, S: Sampler>(store: &PixelStore, job: &TriJob, ds: &DrawState, r: Rect, pitch: usize, owns: &impl Fn(usize) -> bool) {
+/// without multisampling or a stipple when `PLAIN`, in a 12-bit window when `WIDE`, and sampling a texture with `S`.
+fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, const WIDE: bool, S: Sampler>(store: &PixelStore, job: &TriJob, ds: &DrawState, r: Rect, pitch: usize, owns: &impl Fn(usize) -> bool) {
     let t = &job.tri;
     let planes = Planes::new(store, ds);
     // Quads aligned to even screen coordinates, clipped to the rectangle: the
@@ -626,11 +706,11 @@ fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, S:
                 }
                 let (i, j) = ((x - t.origin[0]) as i64, (y - t.origin[1]) as i64);
                 if PLAIN {
-                    planes.shade_with::<ADD>(ds, index, src, depth_at(t, i, j));
+                    planes.shade_with::<ADD, WIDE>(ds, index, src, depth_at(t, i, j));
                     continue;
                 }
                 match &ds.samples {
-                    None => planes.shade_with::<ADD>(ds, index, src, depth_at(t, i, j)),
+                    None => planes.shade_with::<ADD, WIDE>(ds, index, src, depth_at(t, i, j)),
                     // A multisampled fragment keeps the samples the sample mask and alpha-to-mask leave it,
                     // shaded once and written to each, at the depth of the sample.
                     Some(ms) => {
@@ -648,5 +728,112 @@ fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, S:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dev::kona::back::raster::ops::BlendFactor;
+    use crate::dev::kona::back::raster::{BlendState, ClearReq};
+    use crate::dev::kona::back::tiles::ClearJob;
+
+    const BASE: u32 = 4;
+    const FULL: Rect = Rect { x0: 0, y0: 0, x1: 4, y1: 3 };
+
+    fn store() -> PixelStore {
+        let s = PixelStore::new(4, 3);
+        (BASE as usize..BASE as usize + 6).for_each(|w| s.ensure(w));
+        s
+    }
+
+    /// A 12-bit window over words from `BASE` drawing to `buffers`.
+    fn state(buffers: &[u32]) -> DrawState {
+        let mut colour = [0; 2];
+        colour[..buffers.len()].copy_from_slice(buffers);
+        DrawState { clip: FULL, viewport: FULL, colour, colours: buffers.len() as u8, colour_wide: true, colour_base: BASE, ..DrawState::default() }
+    }
+
+    fn read(s: &PixelStore, buffer: usize, index: usize) -> [u16; 4] {
+        // SAFETY: `index` is inside the 4 x 3 arrays.
+        unsafe { wide::load_at(s, BASE as usize, buffer, index) }
+    }
+
+    /// Every 12-bit value, with blend off, reads back as written, and only its own buffer changes.
+    #[test]
+    fn a_fragment_writes_every_12_bit_value_exactly() {
+        let (s, ds) = (store(), state(&[1]));
+        let planes = Planes::new(&s, &ds);
+        for v in 0..=wide::MAX12 as u16 {
+            let rgba = [v, 4095 - v, v ^ 0x555, v.rotate_left(3) & 0xfff];
+            planes.shade(&ds, 5, rgba.map(wide::to_fragment), 0);
+            assert_eq!(read(&s, 1, 5), rgba, "{v}");
+        }
+        assert_eq!((read(&s, 0, 5), read(&s, 1, 4)), ([0; 4], [0; 4]));
+    }
+
+    /// 50% source alpha over a 12-bit destination matches the arithmetic on exact values to within 2:
+    /// one step from widening the destination, one from narrowing the result (the codec rounds to nearest).
+    #[test]
+    fn a_half_blend_matches_the_exact_arithmetic_within_the_codecs_rounding() {
+        let (s, mut ds) = (store(), state(&[0]));
+        ds.blend = BlendState { enabled: true, src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, ..BlendState::default() };
+        let dst = [0u16, 4095, 2000, 3000];
+        // SAFETY: index 7 is inside the arrays.
+        unsafe { wide::store_at(&s, BASE as usize, 0, 7, dst) };
+        let src = [8191, 0, 8191, 4096];
+        Planes::new(&s, &ds).shade(&ds, 7, src, 0);
+        let a = 4096.0 / 8191.0;
+        for (k, got) in read(&s, 0, 7).into_iter().enumerate() {
+            let exact = wide::from_fragment(src[k]) as f64 * a + dst[k] as f64 * (1.0 - a);
+            assert!((got as f64 - exact).abs() <= 2.0, "component {k}: {got} against {exact}");
+        }
+    }
+
+    /// A clear to a 12-bit colour fills buffer 1 under the rectangle and leaves buffer 0 and the
+    /// pixels outside it bit-identical; the colour mask keeps a component.
+    #[test]
+    fn a_clear_fills_one_buffer_and_nothing_else() {
+        let (s, mut ds) = (store(), state(&[1]));
+        ds.clip = Rect { x0: 0, y0: 0, x1: 2, y1: 3 };
+        // SAFETY (stores and loads): every index is inside the 4 x 3 arrays.
+        (0..12).for_each(|i| unsafe {
+            wide::store_at(&s, BASE as usize, 0, i, [0x111 * (i as u16 % 15), 0xfff, 0x0f0, 0x123]);
+            wide::store_at(&s, BASE as usize, 1, i, [0x2a5, 0x5a2, 0xa52, 0x25a]);
+        });
+        let word = |s: &PixelStore, w: usize| (0..12).map(|i| s.read(i % 4, i / 4, BASE as usize + w)).collect::<Vec<_>>();
+        let before: Vec<_> = (0..6).map(|w| word(&s, w)).collect();
+        let c = [0xabc, 0x123, 0xfed, 0x456];
+        let clear = |req: ClearReq| run(&s, &RasterJob::Clear(ClearJob { req, state: 0 }), &ds, ds.clip);
+        clear(ClearReq { rect: ds.clip, colour12: Some(c), ..Default::default() });
+        for i in 0..12 {
+            let inside = i % 4 < 2;
+            assert_eq!(read(&s, 1, i), if inside { c } else { [0x2a5, 0x5a2, 0xa52, 0x25a] }, "pixel {i}");
+            assert_eq!(read(&s, 0, i), [0x111 * (i as u16 % 15), 0xfff, 0x0f0, 0x123], "buffer 0 of pixel {i}");
+        }
+        // Buffer 1 is the low half of word 1 and all of word 2: nothing else moved.
+        for w in [0, 3, 4, 5] {
+            assert_eq!(word(&s, w), before[w], "word {w}");
+        }
+        assert!(word(&s, 1).iter().zip(&before[1]).all(|(a, b)| a >> 16 == b >> 16));
+        clear(ClearReq { rect: ds.clip, colour12: Some([0, 0, 0, 0]), colour_mask: [true, false, true, true], ..Default::default() });
+        assert_eq!(read(&s, 1, 0), [0, 0x123, 0, 0]);
+    }
+
+    /// An 8-bit state writes the one packed word as before: a half blend over an old word and a plain write.
+    #[test]
+    fn an_8_bit_state_still_writes_one_packed_word() {
+        let s = PixelStore::new(4, 3);
+        s.ensure(1);
+        let ds = DrawState { clip: FULL, viewport: FULL, colour: [1, 0], colours: 1, ..DrawState::default() };
+        let planes = Planes::new(&s, &ds);
+        assert!(planes.wide.iter().all(Option::is_none));
+        let src = [8191, 4096, 0, 8191];
+        planes.shade(&ds, 2, src, 0);
+        assert_eq!(s.read(2, 0, 1), pack_colour(src));
+        let ds = DrawState { blend: BlendState { enabled: true, src: BlendFactor::One, dst: BlendFactor::One, ..BlendState::default() }, ..ds };
+        let (old, add) = (s.read(2, 0, 1), [100, 100, 100, 0]);
+        planes.shade(&ds, 2, add, 0);
+        assert_eq!(s.read(2, 0, 1), pack_colour(blend_add(add, unpack_colour(old), BlendFactor::One, BlendFactor::One, [0; 4])));
     }
 }

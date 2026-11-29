@@ -3,6 +3,7 @@
 
 use super::raster::setup::Shape;
 use super::raster::{self, Prims};
+use super::store::layout::wide;
 use super::store::{self, Store, StoreOp};
 use super::tiles::{ClearJob, RasterJob, Tiles};
 use std::sync::Arc;
@@ -28,7 +29,14 @@ pub struct RasterCounts {
 
 /// Allocate the arrays a job writes, before a worker can see it.
 pub fn arrays(store: &Store, ds: &raster::DrawState) {
-    ds.colour[..ds.colours as usize].iter().for_each(|&w| store.cpu().ensure(w as usize));
+    if ds.colour_wide {
+        // A buffer number, not a word: the words its 48 bits reach from the string's first.
+        for &b in &ds.colour[..ds.colours as usize] {
+            wide::words(b as usize).for_each(|k| store.cpu().ensure(ds.colour_base as usize + k));
+        }
+    } else {
+        ds.colour[..ds.colours as usize].iter().for_each(|&w| store.cpu().ensure(w as usize));
+    }
     if ds.depth_bits != 0 {
         store.cpu().ensure(ds.depth_word as usize);
     }
@@ -132,10 +140,12 @@ pub fn flush(prims: &mut Prims, b: &mut Sink<'_>) {
         }
         for c in &taken.clears {
             let mut req = *c;
-            req.colour = req.colour.filter(|_| ds.colours != 0);
+            // A 12-bit window clears from `colour12`; an 8-bit one from `colour`.
+            req.colour = req.colour.filter(|_| ds.colours != 0 && !ds.colour_wide);
+            req.colour12 = req.colour12.filter(|_| ds.colours != 0 && ds.colour_wide);
             req.depth = req.depth.filter(|_| ds.depth_bits != 0);
             req.stencil = req.stencil.filter(|_| ds.stencil_bits != 0);
-            if req.rect.is_empty() || (req.colour.is_none() && req.depth.is_none() && req.stencil.is_none()) {
+            if req.rect.is_empty() || (req.colour.is_none() && req.colour12.is_none() && req.depth.is_none() && req.stencil.is_none()) {
                 b.counts.off_target += 1;
                 continue;
             }

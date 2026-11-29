@@ -136,6 +136,10 @@ pub struct PixelStore {
     damage_rows: Box<[AtomicU64]>,
     /// What cuts a pixel rectangle into bands for the tile workers, while there are workers.
     bands: parking_lot::RwLock<Option<std::sync::Arc<Banding>>>,
+    /// Stops the machine with a message, on the GPU arm (set by `Store::with_gpu`): an op the GPU cannot run
+    /// is a device fault, never a CPU draw.
+    #[cfg(feature = "wgpu")]
+    fault: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl PixelStore {
@@ -148,7 +152,20 @@ impl PixelStore {
 
     /// A store whose texture memory is `tex`: a product's own size.
     pub fn with_texture(width: u32, height: u32, tex: texture::TextureStore) -> PixelStore {
-        PixelStore { width: width as usize, height: height as usize, slots: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())), tex, touched: AtomicBool::new(true), damage_all: AtomicBool::new(true), damage_rows: (0..height.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(), bands: Default::default() }
+        PixelStore { width: width as usize, height: height as usize, slots: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())), tex, touched: AtomicBool::new(true), damage_all: AtomicBool::new(true), damage_rows: (0..height.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(), bands: Default::default(), #[cfg(feature = "wgpu")] fault: Default::default() }
+    }
+
+    /// Raise `msg` as a device fault, if a handler is set (the GPU arm sets one).
+    #[cfg(feature = "wgpu")]
+    pub fn raise(&self, msg: &str) {
+        if let Some(f) = self.fault.get() {
+            f(msg);
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub fn on_fault(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.fault.set(Box::new(f));
     }
 
     pub fn set_bands(&self, b: Option<std::sync::Arc<Banding>>) {

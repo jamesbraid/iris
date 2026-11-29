@@ -356,6 +356,7 @@ fn rand_clear(r: &mut Lcg, w: u32, h: u32) -> ClearReq {
     ClearReq {
         rect: Rect { x0, y0, x1: x0 + 1 + r.range(0, 60), y1: y0 + 1 + r.range(0, 40) },
         colour: r.coin(2).then(|| r.next()),
+        colour12: None,
         depth: r.coin(2).then(|| r.next() & 0xffff_ff00),
         stencil: r.coin(2).then(|| r.next() as u8),
         colour_mask: [!r.coin(4), !r.coin(4), !r.coin(4), !r.coin(4)],

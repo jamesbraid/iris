@@ -13,7 +13,10 @@
 //! `observe` is what makes a region of it current. Ops the GPU kernels do not run yet run on the
 //! mirror and are put back (see `back::gpu`).
 
-use super::PixelStore;
+use super::layout::wide;
+use super::{PixelStore, WordArray, DID_PLANE};
+use crate::dev::kona::back::raster::ops::ownership_plane;
+use crate::dev::kona::defs::pixel::{ACCUM, ACCUM_ADD, ACCUM_LOAD, ACCUM_MULT};
 use crate::dev::kona::back::gl::pixels as gl_pixels;
 use crate::dev::kona::back::raster::setup::TriJob;
 use crate::dev::kona::back::raster::{pixel, ClearReq, DrawState, Rect};
@@ -59,7 +62,8 @@ pub enum StoreOp<'a> {
     /// checked that the words fit. `rect` is source and destination corners (sx, sy, dx, dy).
     XCopy { plan: &'a Plan<'a>, setup: &'a Setup, rect: [i64; 4], spans: &'a mut Vec<(i64, i64)>, row: &'a mut Vec<u32> },
     /// One accumulation operation over the window the draw state names, as `passes` (an operation
-    /// and its value each). `colour` is the word the operation reads its source from.
+    /// and its value each). `colour` is the word the operation reads its source from, or under
+    /// `ds.colour_wide` the buffer number (as `ds.colour` holds them).
     Accumulate { ds: &'a DrawState, accumulation: Range<u32>, colour: Option<usize>, passes: &'a [(u32, f32)] },
     /// glClear of the accumulation words: word `first + k` goes to `values[k]` (float bits), under
     /// ownership and the clip rectangle.
@@ -96,7 +100,11 @@ impl Store {
     /// A store with `tex` as its texture memory whose planes live on `gpu`.
     #[cfg(feature = "wgpu")]
     pub fn with_gpu(gpu: std::sync::Arc<crate::wgpu::Gpu>, width: u32, height: u32, tex: super::texture::TextureStore) -> Result<Store, String> {
-        super::super::gpu::GpuStore::new(gpu, width, height, tex).map(Store::Gpu)
+        let device = gpu.clone();
+        super::super::gpu::GpuStore::new(gpu, width, height, tex).map(|g| {
+            g.mirror().on_fault(move |m| device.fail(m));
+            Store::Gpu(g)
+        })
     }
 
     /// A store for tests.
@@ -255,6 +263,11 @@ impl Store {
             #[cfg(feature = "wgpu")]
             Store::Gpu(g) => {
                 use super::super::gpu::Route;
+                if wide_op(&op) {
+                    // The GPU kernels write 8-bit colour words; a 12-bit window is a fault, not a CPU draw.
+                    g.mirror().raise("kona: a 12-bit window is not supported on the GPU arm");
+                    return Applied::default();
+                }
                 match g.route(&op) {
                     Route::Done => Applied::default(),
                     Route::Counted(fragments) => Applied { fragments },
@@ -304,7 +317,9 @@ impl Store {
                     mark(s, r);
                 }
             }
-            StoreOp::Accumulate { ds, accumulation, colour, passes } => done.fragments = gl_pixels::accumulate_cpu(self, ds, accumulation, colour, passes),
+            StoreOp::Accumulate { ds, accumulation, colour, passes } => {
+                done.fragments = if ds.colour_wide { accumulate_wide(s, ds, accumulation, colour, passes) } else { gl_pixels::accumulate_cpu(self, ds, accumulation, colour, passes) }
+            }
             StoreOp::ClearAccumulation { ds, first, values } => done.fragments = gl_pixels::clear_accumulation_cpu(self, ds, first, values),
             StoreOp::Frags { ds, x0, y0, w, h, kind, data } => {
                 done.fragments = match s.bands().and_then(|b| b.frags(ds, x0, y0, w, h, kind, data)) {
@@ -338,6 +353,64 @@ impl std::ops::Deref for Store {
     fn deref(&self) -> &PixelStore {
         self.observe_all();
         self.cpu()
+    }
+}
+
+/// `gl_pixels::accumulate_cpu` for a 12-bit window: the source is buffer `colour` and a return goes to the
+/// draw buffers, both as 12-bit components over `ds.colour_base`. The four accumulation words are a
+/// component each, alpha last (one a layout lacks reads 1.0 and is not written).
+fn accumulate_wide(s: &PixelStore, ds: &DrawState, accumulation: Range<u32>, colour: Option<usize>, passes: &[(u32, f32)]) -> u64 {
+    accumulation.clone().for_each(|w| s.ensure(w as usize));
+    let words: Vec<WordArray<'_>> = accumulation.filter_map(|w| s.array(w as usize)).collect();
+    let arrays = wide::resolve(s, ds.colour_base as usize);
+    let did = ds.ownership.is_some().then(|| s.array(DID_PLANE)).flatten();
+    let (pitch, r, max) = (s.width() as usize, ds.clip, wide::MAX12 as f32);
+    let mut fragments = 0;
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let index = y as usize * pitch + x as usize;
+            // SAFETY: the pixel is inside the clip rectangle, inside the screen.
+            if ds.ownership.as_ref().is_some_and(|o| !o.owns(ownership_plane(did.as_ref().map_or(0, |d| unsafe { d.load(index) })))) {
+                continue;
+            }
+            // SAFETY: as above, for the words and the colour buffers.
+            let get = |k: usize| words.get(k).map_or(1.0, |a| f32::from_bits(unsafe { a.load(index) }));
+            let put = |k: usize, v: f32| {
+                if let Some(a) = words.get(k) {
+                    // SAFETY: as above.
+                    unsafe { a.store(index, v.to_bits()) };
+                }
+            };
+            let src = colour.map_or([0.0; 4], |b| unsafe { wide::load_in(&arrays, b, index) }.map(|c| c as f32 / max));
+            for &(op, v) in passes {
+                match op {
+                    ACCUM | ACCUM_LOAD => (0..words.len().min(4)).for_each(|k| put(k, if op == ACCUM { get(k) } else { 0.0 } + v * src[k])),
+                    ACCUM_MULT => (0..words.len()).for_each(|k| put(k, get(k) * v)),
+                    ACCUM_ADD => (0..words.len()).for_each(|k| put(k, get(k) + v)),
+                    _ => {
+                        let out = [0, 1, 2, 3].map(|k| ((get(k) * v).clamp(0.0, 1.0) * max + 0.5) as u16);
+                        for &b in &ds.colour[..ds.colours as usize] {
+                            // SAFETY: as above; the draw's set-up allocated the words.
+                            unsafe {
+                                let old = wide::load_in(&arrays, b as usize, index);
+                                wide::store_in(&arrays, b as usize, index, std::array::from_fn(|k| if ds.colour_mask[k] { out[k] } else { old[k] }));
+                            }
+                        }
+                    }
+                }
+            }
+            fragments += 1;
+        }
+    }
+    fragments
+}
+
+/// Whether `op` runs under a draw state for a 12-bit window.
+#[cfg(feature = "wgpu")]
+fn wide_op(op: &StoreOp<'_>) -> bool {
+    match op {
+        StoreOp::Tri { ds, .. } | StoreOp::Clear { ds, .. } | StoreOp::Accumulate { ds, .. } | StoreOp::ClearAccumulation { ds, .. } | StoreOp::Frags { ds, .. } => ds.colour_wide,
+        _ => false,
     }
 }
 
@@ -408,5 +481,33 @@ fn bitmap(s: &PixelStore, plane: usize, x0: i64, y0: i64, width: u32, height: u3
     }
     if lo < hi {
         s.touch_rows(y0.clamp(0, h) as i32, (y0 + height as i64).clamp(0, h) as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dev::kona::defs::pixel::ACCUM_RETURN;
+
+    /// Accumulating a 12-bit buffer and returning it into the other buffer gives back what was
+    /// drawn, with alpha in the fourth accumulation word and the source buffer untouched.
+    #[test]
+    fn a_12_bit_accumulation_returns_what_was_drawn() {
+        let store = Store::new(4, 3);
+        let s = store.cpu();
+        (4..10).chain(20..24).for_each(|w| s.ensure(w));
+        let c = [0xabc, 0x123, 0xfed, 0x456];
+        let full = Rect { x0: 0, y0: 0, x1: 4, y1: 3 };
+        // SAFETY: every index is inside the 4 x 3 arrays.
+        (0..12).for_each(|i| unsafe { wide::store_at(s, 4, 0, i, c) });
+        let ds = DrawState { clip: full, viewport: full, colour: [1, 0], colours: 1, colour_wide: true, colour_base: 4, ..DrawState::default() };
+        let passes = [(ACCUM_LOAD, 1.0), (ACCUM_RETURN, 1.0)];
+        let done = store.apply(StoreOp::Accumulate { ds: &ds, accumulation: 20..24, colour: Some(0), passes: &passes });
+        assert_eq!(done.fragments, 12);
+        for i in 0..12 {
+            // SAFETY: as above.
+            assert_eq!(unsafe { (wide::load_at(s, 4, 1, i), wide::load_at(s, 4, 0, i)) }, (c, c), "pixel {i}");
+        }
+        assert_eq!(s.read(1, 1, 23), (c[3] as f32 / wide::MAX12 as f32).to_bits());
     }
 }

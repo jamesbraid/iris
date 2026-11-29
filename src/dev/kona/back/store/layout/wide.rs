@@ -5,6 +5,7 @@
 //! conversion is approximated (nearest). X clients see 8 bits a component on these visuals while GL
 //! sees 12 (established, reason unknown), so the X view is the top byte of each field.
 
+use crate::dev::kona::back::store::{PixelStore, WordArray, POSITIONS};
 use std::ops::Range;
 
 /// Bits a buffer takes.
@@ -44,6 +45,76 @@ pub fn store(colour: &mut [u32], buffer: usize, rgba: [u16; 4]) {
     if let Some(next) = colour.get_mut(first + 1) {
         *next = pair as u32;
     }
+}
+
+/// Words of the string the four buffers of a window reach.
+pub const SPAN: usize = 6;
+
+/// A window's colour words resolved once for a job: word `k` of the string at `[k]`, None while
+/// its array is unallocated (it reads zero).
+pub type Arrays<'a> = [Option<WordArray<'a>>; SPAN];
+
+/// The arrays of the window whose string starts at word position `base`.
+pub fn resolve(store: &PixelStore, base: usize) -> Arrays<'_> {
+    std::array::from_fn(|k| if base + k < POSITIONS { store.array(base + k) } else { None })
+}
+
+/// Buffer `buffer` (0 to 3) of the pixel at `index`.
+///
+/// # Safety
+///
+/// As `WordArray::load`: `index` is inside the arrays.
+pub unsafe fn load_in(a: &Arrays<'_>, buffer: usize, index: usize) -> [u16; 4] {
+    debug_assert!(buffer < 4);
+    let mut w = [0u32; SPAN];
+    for k in words(buffer) {
+        // SAFETY: the caller's.
+        w[k] = a[k].as_ref().map_or(0, |a| unsafe { a.load(index) });
+    }
+    load(&w, buffer)
+}
+
+/// Store `rgba` as buffer `buffer` (0 to 3) of the pixel at `index`, leaving the rest of its words.
+///
+/// # Safety
+///
+/// As `WordArray::store`; the arrays of `words(buffer)` are allocated (a draw's set-up does it).
+pub unsafe fn store_in(a: &Arrays<'_>, buffer: usize, index: usize, rgba: [u16; 4]) {
+    debug_assert!(buffer < 4);
+    let mut w = [0u32; SPAN];
+    for k in words(buffer) {
+        // SAFETY: the caller's.
+        w[k] = a[k].as_ref().map_or(0, |a| unsafe { a.load(index) });
+    }
+    store(&mut w, buffer, rgba);
+    for k in words(buffer) {
+        debug_assert!(a[k].is_some(), "colour word {k} of a wide window is not allocated");
+        if let Some(a) = &a[k] {
+            // SAFETY: the caller's.
+            unsafe { a.store(index, w[k]) };
+        }
+    }
+}
+
+/// `load_in` for one pixel, resolving the arrays of the string from word position `base`. An absent
+/// array reads zero. `index` is row * pitch + column.
+///
+/// # Safety
+///
+/// As `load_in`.
+pub unsafe fn load_at(store: &PixelStore, base: usize, buffer: usize, index: usize) -> [u16; 4] {
+    // SAFETY: the caller's.
+    unsafe { load_in(&resolve(store, base), buffer, index) }
+}
+
+/// `store_in` for one pixel; the caller has ensured the words `base + words(buffer)`.
+///
+/// # Safety
+///
+/// As `store_in`.
+pub unsafe fn store_at(store: &PixelStore, base: usize, buffer: usize, index: usize, rgba: [u16; 4]) {
+    // SAFETY: the caller's.
+    unsafe { store_in(&resolve(store, base), buffer, index, rgba) }
 }
 
 /// A fragment's 13-bit component as a 12-bit one, rounded to nearest.
@@ -116,5 +187,22 @@ mod tests {
         for b in 0..=255u8 {
             assert_eq!(narrow8(widen8(b)), b);
         }
+    }
+
+    /// A pixel's buffers sit at `base`, a neighbour's words stay as they were, and an absent array reads zero.
+    #[test]
+    fn a_buffer_reads_and_writes_by_pixel_index() {
+        let s = PixelStore::new(4, 2);
+        // SAFETY (all loads and stores): the indices are inside the 4 x 2 arrays.
+        assert_eq!(unsafe { load_at(&s, 3, 1, 5) }, [0; 4]);
+        (3..9).for_each(|w| s.ensure(w));
+        let (a, b) = ([0xabc, 0x123, 0xfed, 0x456], [0x111, 0x222, 0x333, 0x444]);
+        unsafe {
+            store_at(&s, 3, 0, 5, a);
+            store_at(&s, 3, 1, 5, b);
+        }
+        assert_eq!(unsafe { (load_at(&s, 3, 0, 5), load_at(&s, 3, 1, 5)) }, (a, b));
+        assert_eq!(s.read(1, 1, 3), 0xabc1_23fe, "the string starts at word position `base`");
+        assert_eq!(unsafe { load_at(&s, 3, 1, 4) }, [0; 4]);
     }
 }
