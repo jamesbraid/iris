@@ -62,9 +62,10 @@
 
 use crate::dev::kona::defs::*;
 use super::gc::{Gc, Status, Target};
-use super::state::XState;
+use super::state::{skipped_wide, WideView, XState};
 use super::fill::{apply, Plan, Refused};
 use crate::dev::kona::back::raster::{Rect, Surface};
+use crate::dev::kona::back::store::layout::{wide, MAIN_COLOUR_WORD};
 use crate::dev::kona::back::store::{Store, StoreOp};
 
 pub const X_PIXEL_SETUP: u32 = WINDOW_SYSTEM_PIXEL_PATH_SET_UP;
@@ -166,6 +167,8 @@ pub struct PixelCounts {
     /// post no completion.
     pub bracket_refused: u64,
     pub bracket_unposted: u64,
+    /// Pixels of 12-bit windows a transfer could not draw: all of those on a GPU store, the non-RGB forms' elsewhere.
+    pub wide_skipped: u64,
 }
 
 /// How a transfer ended.
@@ -178,6 +181,8 @@ enum Verdict {
     Context,
     Target,
     Destination,
+    /// Drawn except for this many pixels of 12-bit windows, which are counted.
+    Skipped(u64),
 }
 
 /// A transfer's state, one per context.
@@ -249,6 +254,7 @@ impl Pixel {
             Verdict::Context => self.counts.bad_context += 1,
             Verdict::Target => self.counts.other_target += 1,
             Verdict::Destination => self.counts.bad_destination += 1,
+            Verdict::Skipped(n) => self.counts.wide_skipped += skipped_wide(n, "an X pixel transfer"),
         }
     }
 }
@@ -553,6 +559,38 @@ pub(in crate::dev::kona::back) fn draw_by_op(p: &Plan<'_>, kind: u8, c: &Conv, g
     }
 }
 
+/// An image write that reaches 12-bit windows (CPU store): their pixels take X's 8 bits a component in
+/// colour buffer 0, the rest as `draw_by_op`. A non-RGB target's pixels there are counted, not drawn.
+#[allow(clippy::too_many_arguments, reason = "the write, its plan and what the 12-bit pixels came to")]
+fn image_wide(store: &Store, p: &Plan<'_>, kind: u8, c: &Conv, g: &Geo, words: &[u32], spans: &mut Vec<(i64, i64)>, pad: &mut Vec<u32>, w: &WideView<'_>, hit: u64) -> Verdict {
+    if store.is_gpu() {
+        return Verdict::Skipped(hit);
+    }
+    if p.needs {
+        let (mask, mut ok) = (p.gc.width_mask, true);
+        // SAFETY: the walk clips to the bounds, which are inside the managed area.
+        walk_kind(p, kind, c, g, words, spans, pad, |i, _| ok &= w.is_wide(i) || unsafe { p.array.load(i) } <= mask);
+        if !ok {
+            return Verdict::Destination;
+        }
+    }
+    let (rgb, buffer, gc, mut skipped) = (p.gc.target == Target::MainRgb8, p.word() - MAIN_COLOUR_WORD as usize, &p.gc, 0);
+    walk_kind(p, kind, c, g, words, spans, pad, |i, src| {
+        if !w.is_wide(i) {
+            // SAFETY: as above.
+            unsafe { p.array.store(i, gc.apply(src, if p.needs { p.array.load(i) } else { 0 })) };
+        } else if rgb {
+            w.write8(buffer, i, gc.apply(src, if p.needs { w.read8(buffer, i) } else { 0 }));
+        } else {
+            skipped += 1;
+        }
+    });
+    if let Some(r) = image_rect(p, g) {
+        store.cpu().touch_rows(r.y0, r.y1);
+    }
+    if skipped > 0 { Verdict::Skipped(skipped) } else { Verdict::Done }
+}
+
 /// The store pixels an image can reach: its box cut to the plan's bounds; None when none of it lands.
 pub(in crate::dev::kona::back) fn image_rect(p: &Plan<'_>, g: &Geo) -> Option<Rect> {
     let (xa, xb) = (g.x.max(p.bounds.x1), (g.x + g.width).min(p.bounds.x2));
@@ -608,7 +646,7 @@ pub(in crate::dev::kona::back) fn copy_rect(plan: &Plan<'_>, s: &Setup, rect @ [
 
 /// Whether a copy is allowed: every source word, and every destination word a write reads, must fit
 /// the target. A check of the words before anything is written.
-fn copy_fits(plan: &Plan<'_>, [sx, sy, dx, dy]: [i64; 4], (i0, i1, j0, j1): (i64, i64, i64, i64)) -> bool {
+fn copy_fits(plan: &Plan<'_>, [sx, sy, dx, dy]: [i64; 4], (i0, i1, j0, j1): (i64, i64, i64, i64), skip: impl Fn(usize) -> bool) -> bool {
     let array = plan.array;
     let pitch = plan.pitch;
     let top = plan.height - 1;
@@ -617,7 +655,7 @@ fn copy_fits(plan: &Plan<'_>, [sx, sy, dx, dy]: [i64; 4], (i0, i1, j0, j1): (i64
         let sbase = (top - (sy + j)) as usize * pitch;
         for i in i0..i1 {
             // SAFETY: the rectangle is inside the managed area; i0..i1 and j0..j1 clip it.
-            if unsafe { array.load(sbase + (sx + i) as usize) } > mask {
+            if !skip(sbase + (sx + i) as usize) && unsafe { array.load(sbase + (sx + i) as usize) } > mask {
                 return false;
             }
         }
@@ -627,7 +665,7 @@ fn copy_fits(plan: &Plan<'_>, [sx, sy, dx, dy]: [i64; 4], (i0, i1, j0, j1): (i64
             let dbase = (top - (dy + j)) as usize * pitch;
             for i in i0..i1 {
                 // SAFETY: as above.
-                if unsafe { array.load(dbase + (dx + i) as usize) } > mask {
+                if !skip(dbase + (dx + i) as usize) && unsafe { array.load(dbase + (dx + i) as usize) } > mask {
                     return false;
                 }
             }
@@ -639,17 +677,70 @@ fn copy_fits(plan: &Plan<'_>, [sx, sy, dx, dy]: [i64; 4], (i0, i1, j0, j1): (i64
 /// Copy `s.width` x `s.height` pixels from (`sx`, `sy`) to (`dx`, `dy`) under
 /// the plan's context, clipped. The words are checked first (`copy_fits`); the rows are
 /// written by the store (`copy_write`).
-fn copy_rows(store: &Store, plan: &Plan<'_>, s: &Setup, rect: [i64; 4], spans: &mut Vec<(i64, i64)>, row: &mut Vec<u32>) -> Verdict {
+fn copy_rows(store: &Store, plan: &Plan<'_>, s: &Setup, rect: [i64; 4], spans: &mut Vec<(i64, i64)>, row: &mut Vec<u32>, wide: Option<&WideView<'_>>) -> Verdict {
     let Some(extent) = copy_extent(plan, s, rect) else { return Verdict::Done };
+    if let Some(w) = wide {
+        let [sx, sy, dx, dy] = rect;
+        let (i0, i1, j0, j1) = extent;
+        let hit = w.count_in(plan.store_rect((sx + i0, sy + j0, sx + i1, sy + j1))) + w.count_in(plan.store_rect((dx + i0, dy + j0, dx + i1, dy + j1)));
+        if hit > 0 {
+            return copy_wide(store, plan, s, rect, extent, spans, w, hit);
+        }
+    }
     // A store that holds the words elsewhere checks them where they are, as part of the copy;
     // otherwise they are read here, current first.
     if !store.takes_copy(plan.word(), plan.clip_list().len()) {
         store.observe(plan.word(), plan.bounds_rect());
-        if !copy_fits(plan, rect, extent) {
+        if !copy_fits(plan, rect, extent, |_| false) {
             return Verdict::Destination;
         }
     }
     store.apply(StoreOp::XCopy { plan, setup: s, rect, spans, row });
+    Verdict::Copied
+}
+
+/// A copy that reaches 12-bit windows (CPU store, 24-bit RGB). A plain copy between 12-bit pixels moves all
+/// 12 bits; any other operation or mask works on the 8 bits X sees (approximated: no source says which).
+#[allow(clippy::too_many_arguments, reason = "the copy, its clipped extent and the 12-bit pixels it reaches")]
+fn copy_wide(store: &Store, plan: &Plan<'_>, s: &Setup, rect @ [sx, sy, dx, dy]: [i64; 4], extent @ (i0, i1, j0, j1): (i64, i64, i64, i64), spans: &mut Vec<(i64, i64)>, w: &WideView<'_>, hit: u64) -> Verdict {
+    if store.is_gpu() || plan.gc.target != Target::MainRgb8 {
+        return Verdict::Skipped(hit);
+    }
+    if !copy_fits(plan, rect, extent, |i| w.is_wide(i)) {
+        return Verdict::Destination;
+    }
+    let (array, pitch, top, gc) = (plan.array, plan.pitch, plan.height - 1, &plan.gc);
+    let buffer = plan.word() - MAIN_COLOUR_WORD as usize;
+    let word8 = |p: [u16; 4]| (wide::narrow8(p[0]) as u32) << 16 | (wide::narrow8(p[1]) as u32) << 8 | wide::narrow8(p[2]) as u32;
+    let widen_word = |v: u32| [wide::widen8((v >> 16) as u8), wide::widen8((v >> 8) as u8), wide::widen8(v as u8), 0];
+    let mut staged: Vec<[u16; 4]> = Vec::with_capacity((i1 - i0) as usize);
+    for k in j0..j1 {
+        let j = if dy > sy { j1 - 1 - (k - j0) } else { k };
+        let (sbase, dbase) = ((top - (sy + j)) as usize * pitch, (top - (dy + j)) as usize * pitch);
+        staged.clear();
+        staged.extend((i0..i1).map(|i| {
+            let at = sbase + (sx + i) as usize;
+            // SAFETY: the rectangle is inside the managed area; i0..i1 and j0..j1 clip it.
+            if w.is_wide(at) { w.read12(buffer, at) } else { widen_word(unsafe { array.load(at) }) }
+        }));
+        plan.row_spans(dy + j, dx + i0, dx + i1, spans);
+        for &(a, c) in spans.iter() {
+            for x in a..c {
+                let (d, px) = (dbase + x as usize, staged[(x - dx - i0) as usize]);
+                if !w.is_wide(d) {
+                    // SAFETY: the spans are inside the bounds, which are inside the managed area.
+                    unsafe { array.store(d, gc.apply(word8(px), array.load(d))) };
+                } else if gc.gx == 3 && !plan.needs {
+                    w.write12(buffer, d, [px[0], px[1], px[2], w.read12(buffer, d)[3]]);
+                } else {
+                    w.write8(buffer, d, gc.apply(word8(px), w.read8(buffer, d)));
+                }
+            }
+        }
+    }
+    if let Some(r) = copy_rect(plan, s, rect) {
+        store.cpu().touch_rows(r.y0, r.y1);
+    }
     Verdict::Copied
 }
 
@@ -837,21 +928,27 @@ impl XState {
         let mut pad = std::mem::take(&mut self.pixel.row);
         let verdict = match Plan::with_gc(self, surface, gc, stipple) {
             Ok(Some(plan)) => {
-                let b = plan.bounds;
-                let fits = !plan.needs || surface.store().settle(&plan, None, std::iter::once((b.x1, b.y1, b.x2, b.y2))) || {
-                    let mut ok = true;
-                    let mask = plan.gc.width_mask;
-                    walk_kind(&plan, kind, &conv, &geo, words, &mut spans, &mut pad, |i, _| {
-                        // SAFETY: the walk clips to the bounds, which are inside the managed area.
-                        ok &= unsafe { plan.array.load(i) } <= mask;
-                    });
-                    ok
-                };
-                if fits {
-                    surface.store().apply(StoreOp::XImage { plan: &plan, kind, conv: &conv, geo: &geo, words, spans: &mut spans, pad: &mut pad });
-                    Verdict::Done
+                let wide = self.wide_view(surface.store(), plan.gc.target);
+                let hit = wide.as_ref().map_or(0, |w| image_rect(&plan, &geo).map_or(0, |r| w.count_in(r)));
+                if let (Some(w), true) = (&wide, hit > 0) {
+                    image_wide(surface.store(), &plan, kind, &conv, &geo, words, &mut spans, &mut pad, w, hit)
                 } else {
-                    Verdict::Destination
+                    let b = plan.bounds;
+                    let fits = !plan.needs || surface.store().settle(&plan, None, std::iter::once((b.x1, b.y1, b.x2, b.y2))) || {
+                        let mut ok = true;
+                        let mask = plan.gc.width_mask;
+                        walk_kind(&plan, kind, &conv, &geo, words, &mut spans, &mut pad, |i, _| {
+                            // SAFETY: the walk clips to the bounds, which are inside the managed area.
+                            ok &= unsafe { plan.array.load(i) } <= mask;
+                        });
+                        ok
+                    };
+                    if fits {
+                        surface.store().apply(StoreOp::XImage { plan: &plan, kind, conv: &conv, geo: &geo, words, spans: &mut spans, pad: &mut pad });
+                        Verdict::Done
+                    } else {
+                        Verdict::Destination
+                    }
                 }
             }
             Ok(None) => Verdict::Done,
@@ -1013,6 +1110,21 @@ impl XState {
         let array = surface.array();
         let limit = if rgb { 0xff_ffff } else { 0xffff };
         let at = |c: i64, r: i64| (sh as i64 - 1 - y - r) as usize * array.pitch() + (x + c) as usize;
+        // Pixels of 12-bit windows are read as X sees them, the top byte of each component, staged
+        // as the 24-bit words a plain read finds. None (the usual case) reads the plane as it is.
+        let store = surface.store();
+        let staged: Option<Vec<u32>> = self.wide_view(store, Target::MainRgb8).filter(|_| rgb).and_then(|w| {
+            let rect = Rect { x0: x as i32, y0: (sh as i64 - y - height) as i32, x1: (x + width) as i32, y1: (sh as i64 - y) as i32 };
+            (w.count_in(rect) > 0).then(|| {
+                (MAIN_COLOUR_WORD as usize..MAIN_COLOUR_WORD as usize + 6).for_each(|word| store.observe(word, rect));
+                // SAFETY: the rectangle is inside the managed area.
+                (0..height).flat_map(|r| (0..width).map(move |c| (r, c))).map(|(r, c)| if w.is_wide(at(c, r)) { w.read8(0, at(c, r)) } else { unsafe { array.load(at(c, r)) } }).collect()
+            })
+        });
+        if let Some(v) = &staged {
+            return read_reply(|r| (r * width) as usize, |i| v[i], (width, height, pitch, bytes), limit);
+        }
+        // The plain read keeps its own loop: sharing `read_reply` measured a third slower here.
         // Every source is checked before any of the reply is made.
         for r in 0..height {
             for c in 0..width {
@@ -1079,7 +1191,10 @@ impl XState {
         }
         let (mut spans, mut row) = (std::mem::take(&mut self.spans), std::mem::take(&mut self.pixel.row));
         let verdict = match Plan::with_gc(self, surface, gc, None) {
-            Ok(Some(plan)) => copy_rows(surface.store(), &plan, &s, [sx as i32 as i64, sy as i32 as i64, dx as i32 as i64, dy as i32 as i64], &mut spans, &mut row),
+            Ok(Some(plan)) => {
+                let wide = self.wide_view(surface.store(), plan.gc.target);
+                copy_rows(surface.store(), &plan, &s, [sx as i32 as i64, sy as i32 as i64, dx as i32 as i64, dy as i32 as i64], &mut spans, &mut row, wide.as_ref())
+            }
             Ok(None) => Verdict::Done,
             Err(Refused::Target) => Verdict::Target,
             Err(_) => Verdict::Context,
@@ -1119,7 +1234,8 @@ impl XState {
                         if back {
                             plan.word = (crate::dev::kona::back::store::layout::MAIN_COLOUR_WORD as usize) + 1;
                         }
-                        copy_rows(surface.store(), &plan, s, rect, &mut spans, &mut row)
+                        let wide = self.wide_view(surface.store(), plan.gc.target);
+                        copy_rows(surface.store(), &plan, s, rect, &mut spans, &mut row, wide.as_ref())
                     }
                     None => Verdict::Done,
                 }
@@ -1149,6 +1265,37 @@ impl XState {
             self.pixel.counts.short += 1;
         }
     }
+}
+
+/// The reply to a pixel read of `(width, height, pitch, bytes)`: row `r` starts at `row(r)` and `load`
+/// gives the word at an index. Every source is checked against `limit` before any of the reply is made.
+fn read_reply(row: impl Fn(i64) -> usize, load: impl Fn(usize) -> u32, (width, height, pitch, bytes): (i64, i64, usize, usize), limit: u32) -> Result<Vec<u8>, &'static str> {
+    for r in 0..height {
+        let base = row(r);
+        for c in 0..width as usize {
+            if load(base + c) > limit {
+                return Err("source is not main-plane colour");
+            }
+        }
+    }
+    let mut data = vec![0u8; pitch * height as usize];
+    macro_rules! rows {
+        ($b:literal, $pack:expr) => {
+            for r in 0..height {
+                let (out, base) = (&mut data[r as usize * pitch..(r as usize + 1) * pitch], row(r));
+                for (c, px) in out.chunks_exact_mut($b).enumerate() {
+                    let word = load(base + c);
+                    $pack(word, px);
+                }
+            }
+        };
+    }
+    match bytes {
+        4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&word.to_be_bytes())),
+        2 => rows!(2, |word: u32, px: &mut [u8]| px.copy_from_slice(&(((word >> 4) & 0xfff) as u16).to_be_bytes())),
+        _ => rows!(1, |word: u32, px: &mut [u8]| px[0] = (word >> 8) as u8),
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -1590,4 +1737,52 @@ mod tests {
         x.feed_start(&[0x1c0, 0x9000, 16, 16, 0, 0], true);
         assert_eq!(x.feed_finish(&[0x100, 0]), None);
     }
+    /// Display ID 5 is a 12-bit window; flag the pixel at X coordinates (`px`, `py`) as in it.
+    fn wide_pixel(x: &mut XState, s: &Store, px: u32, py: u32) {
+        use crate::dev::kona::back::display::tables::Tables;
+        let mut t = Tables::default();
+        t.set_wide(5, true);
+        x.set_wide_ids(t.wide_ids());
+        s.write(px, 31 - py, crate::dev::kona::back::store::DID_PLANE, 5 << 2);
+    }
+
+    fn load12(s: &Store, px: u32, py: u32) -> [u16; 4] {
+        // SAFETY: the pixel is inside the 32 x 32 area.
+        unsafe { wide::load_at(s, MAIN_COLOUR_WORD as usize, 0, (31 - py as usize) * 32 + px as usize) }
+    }
+
+    /// An RGB image writes a 12-bit window's pixel as the widened bytes, the pixel beside it as a word, and a
+    /// read narrows the 12-bit pixel back to its top bytes.
+    #[test]
+    fn an_rgb_image_and_read_see_eight_bits_of_a_wide_window() {
+        let (mut x, s) = rig(&RGB);
+        wide_pixel(&mut x, &s, 3, 3);
+        write(&mut x, &s, [0, 2, 2, 8, 2, 1, 0], (3, 3), &[0x01ff_8040, 0xaa11_2233]);
+        assert_eq!(load12(&s, 3, 3)[..3], [0xfff, 0x808, 0x404]);
+        assert_eq!(at(&s, 4, 3), 0x11_2233);
+        let mut gc = [0u32; 13];
+        gc[6..].copy_from_slice(&[0x2804, 0x60001, 1, 6, 8, 0, 0]);
+        x.command(0x129, &gc);
+        cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 2, 1, 0]);
+        assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[3, 3]), Next::Return(vec![0, 0xff, 0x80, 0x40, 0, 0x11, 0x22, 0x33]));
+        assert_eq!(x.pixel_counts().reads_refused, 0);
+    }
+
+    /// A plain copy between 12-bit pixels moves the 12 bits; from one to an 8-bit pixel it moves the top bytes.
+    #[test]
+    fn a_copy_moves_a_wide_pixel_whole_and_narrows_it_into_an_eight_bit_one() {
+        let (mut x, s) = rig(&RGB);
+        wide_pixel(&mut x, &s, 0, 0);
+        wide_pixel(&mut x, &s, 5, 0);
+        (0..3).for_each(|k| s.ensure(MAIN_COLOUR_WORD as usize + k));
+        // SAFETY: the pixel is inside the 32 x 32 area.
+        unsafe { wide::store_at(&s, MAIN_COLOUR_WORD as usize, 0, 31 * 32, [0xabc, 0x123, 0xdef, 0x777]) };
+        cmd(&mut x, &s, X_PIXEL_SETUP, &[1, 2, 2, 0, 1, 1, 0]);
+        cmd(&mut x, &s, X_PIXEL_COPY, &[0, 0, 5, 0]);
+        cmd(&mut x, &s, X_PIXEL_COPY, &[0, 0, 8, 0]);
+        assert_eq!(load12(&s, 5, 0)[..3], [0xabc, 0x123, 0xdef]);
+        assert_eq!(at(&s, 8, 0), 0xab_12_de);
+        assert_eq!(x.pixel_counts().wide_skipped, 0);
+    }
+
 }

@@ -83,10 +83,11 @@
 
 use crate::dev::kona::defs::*;
 use super::gc::{Gc, Target};
+use super::state::{skipped_wide, WideView};
 use crate::dev::kona::back::raster::ops::LogicOp;
 use super::state::XState;
 use crate::dev::kona::back::raster::{Rect, Surface};
-use crate::dev::kona::back::store::{StoreOp, WordArray, DID_PLANE, OVERLAY0_PLANE, OVERLAY1_PLANE, POPUP_PLANE};
+use crate::dev::kona::back::store::{Store, StoreOp, WordArray, DID_PLANE, OVERLAY0_PLANE, OVERLAY1_PLANE, POPUP_PLANE};
 
 /// The data tokens, 0x141 to 0x14b: how many words each carries.
 const DATA: [(u32, usize); 8] = [(WINDOW_SYSTEM_1_WORD_DATA_PRELOAD, 1), (WINDOW_SYSTEM_2_WORD_DATA_PRELOAD, 2), (WINDOW_SYSTEM_3_WORD_DATA_PRELOAD, 3), (WINDOW_SYSTEM_4_WORD_DATA_PRELOAD, 4), (WINDOW_SYSTEM_5_WORD_DATA_PRELOAD, 5), (WINDOW_SYSTEM_6_WORD_DATA_PRELOAD, 6), (WINDOW_SYSTEM_8_WORD_DATA_PRELOAD, 8), (WINDOW_SYSTEM_10_WORD_DATA_PRELOAD, 10)];
@@ -107,6 +108,8 @@ pub struct FillCounts {
     /// Tokens whose word count is not what they carry: a span token whose
     /// count disagrees with its length, a data token of the wrong size.
     pub malformed: u64,
+    /// Pixels of 12-bit windows a request could not draw: all of them on a GPU store, the non-RGB targets' elsewhere.
+    pub wide_skipped: u64,
 }
 
 /// Whether `selector` is a data token, and its word count.
@@ -371,7 +374,7 @@ impl<'a> Plan<'a> {
 
     /// Whether every pixel this box would change holds a word the
     /// target can take: only a fill that reads its destination can fail.
-    fn destination_in_range(&self, b: Box4, spans: &mut Vec<(i64, i64)>) -> bool {
+    fn destination_in_range(&self, b: Box4, spans: &mut Vec<(i64, i64)>, skip: impl Fn(usize) -> bool) -> bool {
         let Some((x1, y1, x2, y2)) = self.clip(b) else { return true };
         for y in y1..y2 {
             self.row_spans(y, x1, x2, spans);
@@ -387,7 +390,7 @@ impl<'a> Plan<'a> {
                     if col == width {
                         col = 0;
                     }
-                    if !set && !self.gc.opaque_or_tiled {
+                    if !set && !self.gc.opaque_or_tiled || skip(base + x as usize) {
                         continue;
                     }
                     // SAFETY: the box is inside the bounds, which are inside the managed area.
@@ -482,10 +485,49 @@ pub(in crate::dev::kona::back) fn draw(p: &Plan<'_>, b: Box4, spans: &mut Vec<(i
     }
 }
 
+/// `rows` for a box that reaches 12-bit windows: a 12-bit pixel is read and written as X's 8 bits a
+/// component in colour buffer `buffer`. Returns the 12-bit pixels of a non-RGB target, left undrawn.
+fn rows_wide(p: &Plan<'_>, b: Box4, spans: &mut Vec<(i64, i64)>, w: &WideView<'_>, buffer: usize) -> u64 {
+    let (x1, y1, x2, y2) = b;
+    let (gc, rgb) = (&p.gc, p.gc.target == Target::MainRgb8);
+    let mut skipped = 0;
+    for y in y1..y2 {
+        p.row_spans(y, x1, x2, spans);
+        let base = (p.height - 1 - y) as usize * p.pitch;
+        for &(a, c) in spans.iter() {
+            let (mut bits, mut width, mut col) = (0, 1, 0);
+            if let Some(s) = &p.stipple {
+                (bits, width, col) = p.stipple_start(s, y, a);
+            }
+            for x in a..c {
+                let set = p.stipple.is_none() || bits & (0x8000_0000 >> col) != 0;
+                col += 1;
+                if col == width {
+                    col = 0;
+                }
+                if !set && !gc.opaque_or_tiled {
+                    continue;
+                }
+                let (i, src) = (base + x as usize, if set { gc.foreground } else { gc.background });
+                if !w.is_wide(i) {
+                    // SAFETY: the box is inside the bounds, which are inside the managed area.
+                    unsafe { p.array.store(i, gc.apply(src, if p.needs { p.array.load(i) } else { 0 })) };
+                } else if rgb {
+                    w.write8(buffer, i, gc.apply(src, if p.needs { w.read8(buffer, i) } else { 0 }));
+                } else {
+                    skipped += 1;
+                }
+            }
+        }
+    }
+    skipped
+}
+
 /// What a request did: boxes drawn, and why it was refused if it was.
 struct Outcome {
     drawn: u64,
     refused: Option<Refused>,
+    skipped: u64,
 }
 
 impl XState {
@@ -501,16 +543,22 @@ impl XState {
     fn request(&self, surface: &Surface<'_>, boxes: impl Iterator<Item = Box4> + Clone, background: bool, spans: &mut Vec<(i64, i64)>) -> Outcome {
         let plan = match if background { Plan::background(self, surface) } else { Plan::new(self, surface) } {
             Ok(Some(plan)) => plan,
-            Ok(None) => return Outcome { drawn: 0, refused: None },
-            Err(why) => return Outcome { drawn: 0, refused: Some(why) },
+            Ok(None) => return Outcome { drawn: 0, refused: None, skipped: 0 },
+            Err(why) => return Outcome { drawn: 0, refused: Some(why), skipped: 0 },
         };
         let back = plan.second();
         let store = surface.store();
+        if let Some(w) = self.wide_view(store, plan.gc.target) {
+            let hit: u64 = boxes.clone().filter_map(|b| plan.clip(b)).map(|b| w.count_in(plan.store_rect(b))).sum();
+            if hit > 0 {
+                return self.request_wide(store, &plan, back.as_ref(), boxes, spans, &w, hit);
+            }
+        }
         // The check reads the destination words. A store that keeps them elsewhere answers it from
         // what its writers could have stored where the boxes lie, or brings those words up to date first.
         let proven = plan.needs && store.settle(&plan, back.as_ref(), boxes.clone().filter_map(|b| plan.clip(b)));
-        if plan.needs && !proven && !boxes.clone().all(|b| plan.destination_in_range(b, spans) && back.as_ref().is_none_or(|p| p.destination_in_range(b, spans))) {
-            return Outcome { drawn: 0, refused: Some(Refused::Destination) };
+        if plan.needs && !proven && !boxes.clone().all(|b| plan.destination_in_range(b, spans, |_| false) && back.as_ref().is_none_or(|p| p.destination_in_range(b, spans, |_| false))) {
+            return Outcome { drawn: 0, refused: Some(Refused::Destination), skipped: 0 };
         }
         let mut drawn = 0;
         for b in boxes {
@@ -522,7 +570,33 @@ impl XState {
                 drawn += 1;
             }
         }
-        Outcome { drawn, refused: None }
+        Outcome { drawn, refused: None, skipped: 0 }
+    }
+
+    /// A request with `hit` pixels in 12-bit windows. A GPU store draws 8-bit words only, so it draws
+    /// nothing of the request; the CPU store draws the 12-bit pixels as `rows_wide` says and the rest as `rows`.
+    #[allow(clippy::too_many_arguments, reason = "the request, its plans and what the 12-bit pixels came to")]
+    fn request_wide(&self, store: &Store, plan: &Plan<'_>, back: Option<&Plan<'_>>, boxes: impl Iterator<Item = Box4> + Clone, spans: &mut Vec<(i64, i64)>, w: &WideView<'_>, hit: u64) -> Outcome {
+        if store.is_gpu() {
+            return Outcome { drawn: 0, refused: None, skipped: hit };
+        }
+        let fits = |p: &Plan<'_>, b, spans: &mut Vec<(i64, i64)>| p.destination_in_range(b, spans, |i| w.is_wide(i));
+        if plan.needs && !boxes.clone().all(|b| fits(plan, b, spans) && back.is_none_or(|p| fits(p, b, spans))) {
+            return Outcome { drawn: 0, refused: Some(Refused::Destination), skipped: 0 };
+        }
+        let (mut drawn, mut skipped) = (0, 0);
+        for b in boxes {
+            if let Some(b) = plan.clip(b) {
+                skipped += rows_wide(plan, b, spans, w, 0);
+                if let Some(p) = back {
+                    skipped += rows_wide(p, b, spans, w, 1);
+                }
+                let r = plan.store_rect(b);
+                store.cpu().touch_rows(r.y0, r.y1);
+                drawn += 1;
+            }
+        }
+        Outcome { drawn, refused: None, skipped }
     }
 
     /// Run `boxes` and count the outcome. The spans buffer is kept between
@@ -532,6 +606,7 @@ impl XState {
         let out = self.request(surface, boxes, background, &mut spans);
         self.spans = spans;
         self.fills.drawn += out.drawn;
+        self.fills.wide_skipped += skipped_wide(out.skipped, "an X fill");
         match out.refused {
             Some(Refused::Context) => self.fills.bad_context += 1,
             Some(Refused::Target) => self.fills.other_target += 1,
@@ -1238,4 +1313,53 @@ mod tests {
         assert_eq!(data_words(0x14b), Some(10));
         assert_eq!(data_words(0x145), None);
     }
+    /// A solid fill that crosses a 12-bit window stores the widened 8-bit components there, in both
+    /// buffers of the two-buffer form, and the plain word beside it.
+    #[test]
+    fn a_fill_over_a_wide_window_stores_the_widened_components() {
+        use crate::dev::kona::back::display::tables::Tables;
+        use crate::dev::kona::back::store::layout::{wide, MAIN_COLOUR_WORD};
+        let (mut x, s) = rig();
+        let d = Surface::new(&s, 1);
+        let both = [0x56540, 0x42ae_9ffe, 0, 0x1ffe, 0xff_ffff, 0xff_ffff, 4, 3, 1, 6, 0, 0, 0];
+        let colour = Gc::decode_for_fill(&both).unwrap().foreground;
+        assert_ne!(colour, 0);
+        x.command(0x129, &both);
+        let mut t = Tables::default();
+        t.set_wide(5, true);
+        x.set_wide_ids(t.wide_ids());
+        for (px, py) in (2..5).flat_map(|x| (3..7).map(move |y| (x, y))) {
+            s.write(px, 31 - py, DID_PLANE, 5 << 2);
+        }
+        x.draw_command(&d, FILL_BOXES_TWO_CORNERS, &[pack(0, 3), pack(8, 7)]);
+        let want = [(colour >> 16) as u8, (colour >> 8) as u8, colour as u8].map(wide::widen8);
+        let px = |buffer: usize, x: u32, y: u32| {
+            // SAFETY: the pixel is inside the 32 x 32 area.
+            unsafe { wide::load_at(&s, MAIN_COLOUR_WORD as usize, buffer, (31 - y as usize) * 32 + x as usize) }
+        };
+        for buffer in 0..2 {
+            assert_eq!(px(buffer, 3, 4)[..3], want, "buffer {buffer}");
+        }
+        assert_eq!((at(&s, 0, 4), at(&s, 5, 4), at(&s, 7, 6)), (colour, colour, colour), "the 8-bit pixels beside it");
+        assert_eq!((x.fills.drawn, x.fills.wide_skipped), (1, 0));
+        // Un-flagged, the same pixels are drawn as words.
+        x.set_wide_ids(Default::default());
+        x.draw_command(&d, FILL_BOXES_TWO_CORNERS, &[pack(2, 3), pack(5, 7)]);
+        assert_eq!(at(&s, 3, 4), colour);
+    }
+
+    /// A fill whose context is not 24-bit RGB leaves a 12-bit window's pixels alone and counts them.
+    #[test]
+    fn an_index_fill_over_a_wide_window_is_counted_and_draws_nothing_there() {
+        use crate::dev::kona::back::display::tables::Tables;
+        let (mut x, s) = rig();
+        let d = Surface::new(&s, 1);
+        let mut t = Tables::default();
+        t.set_wide(5, true);
+        x.set_wide_ids(t.wide_ids());
+        s.write(3, 31 - 4, DID_PLANE, 5 << 2);
+        x.draw_command(&d, FILL_BOXES_TWO_CORNERS, &[pack(2, 3), pack(5, 7)]);
+        assert_eq!((x.fills.wide_skipped, at(&s, 3, 4), at(&s, 2, 4)), (1, 0, 0x5a00));
+    }
+
 }

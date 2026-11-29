@@ -115,6 +115,27 @@ struct Cursor {
     rows: [u32; 256],
 }
 
+/// The display IDs whose windows hold 12-bit colour, one bit an ID. The tables cannot tell them from
+/// 8-bit direct-colour windows, so the context's layout flags them (`Tables::set_wide`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WideIds(u128);
+
+const _: () = assert!(IDS <= 128);
+
+impl WideIds {
+    pub fn any(&self) -> bool {
+        self.0 != 0
+    }
+
+    pub fn is_wide(&self, id: usize) -> bool {
+        id < IDS && self.0 >> id & 1 != 0
+    }
+
+    fn set(&mut self, id: usize, wide: bool) {
+        self.0 = if wide { self.0 | 1 << id } else { self.0 & !(1 << id) };
+    }
+}
+
 /// What a frame reads: the tables, through the gamma RAM, ready to index.
 #[derive(Clone, Debug)]
 pub struct Baked {
@@ -126,6 +147,10 @@ pub struct Baked {
     /// channel with red low, in `cmap`, the cursor's colours and this table in place of `lut`.
     wide: bool,
     lut_wide: [[u16; 256]; 3],
+    /// The 12-bit gamma RAM by channel (red, green, blue), 12 bits in and out, made only while some window
+    /// is 12-bit (`WideIds::any`).
+    gamma12: Option<Arc<[[u16; 4096]; 3]>>,
+    wide_ids: WideIds,
     windows: [Window; IDS],
     default: bool,
     /// Some popup or overlay window is decoded, so a frame has layers to compose.
@@ -158,6 +183,8 @@ pub struct Tables {
     /// buffer each ID's swaps last showed.
     mode: [u32; IDS],
     bank: [u8; IDS],
+    /// The IDs whose windows are 12-bit.
+    wide: WideIds,
     /// The cursor: its glyph memory, which glyph, whether it shows, and where.
     cursor_ram: Vec<u32>,
     cursor_mode: u32,
@@ -183,13 +210,14 @@ impl Default for Tables {
             did: [None; IDS],
             mode: [0; IDS],
             bank: [0; IDS],
+            wide: WideIds::default(),
             cursor_ram: vec![0; CURSOR_WORDS],
             cursor_mode: 0,
             cursor_at: 0,
             cursor_pos: 0,
             dac: Dac::default(),
             blank: false,
-            baked: Arc::new(Baked { cmap: vec![BLACK; ENTRIES], lut: [[0; 256]; 3], wide: false, lut_wide: [[0; 256]; 3], windows: [Window::Textport; IDS], default: true, layers: false, cursor: None, dac_cursor: None, blank: false }),
+            baked: Arc::new(Baked { cmap: vec![BLACK; ENTRIES], lut: [[0; 256]; 3], wide: false, lut_wide: [[0; 256]; 3], gamma12: None, wide_ids: WideIds::default(), windows: [Window::Textport; IDS], default: true, layers: false, cursor: None, dac_cursor: None, blank: false }),
             dropped: 0,
         };
         t.rebake_all();
@@ -222,7 +250,7 @@ impl Tables {
     /// is the pixel store's chunks'.
     pub fn visit<S: crate::dev::kona::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { raw: _, gamma: _, gamma_loaded: _, xmap_index: _, channel0: _, did: _, mode: _, bank: _, cursor_ram: _, cursor_mode: _, cursor_at: _, cursor_pos: _, dac: _, blank: _, baked: _, dropped: _ } = self;
+        let Self { raw: _, gamma: _, gamma_loaded: _, xmap_index: _, channel0: _, did: _, mode: _, bank: _, wide: _, cursor_ram: _, cursor_mode: _, cursor_at: _, cursor_pos: _, dac: _, blank: _, baked: _, dropped: _ } = self;
         s.vec_u32(&mut self.raw);
         s.bool(&mut self.gamma_loaded);
         if self.gamma_loaded {
@@ -248,6 +276,10 @@ impl Tables {
         s.u32(&mut self.cursor_at);
         s.u32(&mut self.cursor_pos);
         self.dac.visit(s);
+        let (mut lo, mut hi) = (self.wide.0 as u64, (self.wide.0 >> 64) as u64);
+        s.u64(&mut lo);
+        s.u64(&mut hi);
+        self.wide = WideIds((hi as u128) << 64 | lo as u128);
         // `blank` is not saved: the back end derives it from the channels it restores.
         if s.loading() {
             if self.raw.len() != ENTRIES || self.gamma.len() != GAMMA_ENTRIES {
@@ -344,7 +376,42 @@ impl Tables {
             }
         }
         Arc::make_mut(&mut self.baked).lut = lut;
+        self.rebake_gamma12();
         self.rebake_cursor();
+    }
+
+    /// The 12-bit-in gamma table, built only while a window is 12-bit; with none the snapshot holds nothing.
+    fn rebake_gamma12(&mut self) {
+        let table = self.wide.any().then(|| {
+            let t: [[u16; 4096]; 3] = std::array::from_fn(|ch| std::array::from_fn(|v| self.gamma12(ch, v as u32) as u16));
+            Arc::new(t)
+        });
+        Arc::make_mut(&mut self.baked).gamma12 = table;
+    }
+
+    /// Flag display ID `display_id`'s window as 12-bit (or not). Its pixels are then read as 48-bit
+    /// buffers, through the 12-bit gamma RAM, where an 8-bit direct window's are one word.
+    pub fn set_wide(&mut self, display_id: u32, wide: bool) {
+        let id = display_id as usize;
+        if id >= IDS || self.wide.is_wide(id) == wide {
+            return;
+        }
+        let was = self.wide.any();
+        self.wide.set(id, wide);
+        Arc::make_mut(&mut self.baked).wide_ids = self.wide;
+        if was != self.wide.any() {
+            self.rebake_gamma12();
+        }
+    }
+
+    /// Whether any window is 12-bit. O(1).
+    pub fn any_wide(&self) -> bool {
+        self.wide.any()
+    }
+
+    /// The 12-bit IDs, for the draw paths to test a pixel's ID against.
+    pub fn wide_ids(&self) -> WideIds {
+        self.wide
     }
 
     /// The cursor's glyph memory, for a snapshot.
@@ -415,6 +482,7 @@ impl Tables {
     }
 
     fn rebake_all(&mut self) {
+        Arc::make_mut(&mut self.baked).wide_ids = self.wide;
         for id in 0..IDS {
             self.set_window(id);
         }
@@ -683,6 +751,30 @@ impl Baked {
         self.windows[id]
     }
 
+    /// Whether any window is 12-bit, so a frame reads those pixels from 48-bit buffers.
+    pub fn has_wide_windows(&self) -> bool {
+        self.wide_ids.any()
+    }
+
+    /// Whether display ID `id`'s window is 12-bit.
+    pub fn is_wide_window(&self, id: usize) -> bool {
+        self.wide_ids.is_wide(id)
+    }
+
+    /// A 12-bit direct-colour pixel (red, green, blue) through the 12-bit gamma RAM, as the frame shows
+    /// it: the top byte of the gamma output, or in a wide set its top ten bits (`x2b10g10r10`).
+    pub fn direct12(&self, rgba: [u16; 4]) -> u32 {
+        let Some(t) = &self.gamma12 else {
+            return self.direct((rgba[0] as u32 >> 4) << 16 | (rgba[1] as u32 >> 4) << 8 | rgba[2] as u32 >> 4);
+        };
+        let out = |ch: usize| t[ch][(rgba[ch] & 0xfff) as usize] as u32;
+        if self.wide {
+            (out(2) >> 2) << 20 | (out(1) >> 2) << 10 | out(0) >> 2
+        } else {
+            BLACK | narrow(out(2)) << 16 | narrow(out(1)) << 8 | narrow(out(0))
+        }
+    }
+
     /// Whether a popup or an overlay is decoded, so a frame has layers to compose.
     pub fn has_layers(&self) -> bool {
         self.layers
@@ -854,6 +946,45 @@ mod tests {
         t.reset();
         assert!(t.snapshot().is_default());
         assert_eq!(t.describe(), Tables::default().describe());
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::*;
+
+    /// The 12-bit gamma table exists only while a window is 12-bit, and `set_wide(.., false)` drops it.
+    #[test]
+    fn the_twelve_bit_gamma_table_is_built_only_for_a_wide_window() {
+        let mut t = Tables::default();
+        assert!(!t.any_wide() && t.snapshot().gamma12.is_none() && !t.snapshot().has_wide_windows());
+        t.load_gamma(0, &[1, 2]);
+        assert!(t.snapshot().gamma12.is_none(), "a gamma load with no wide window builds nothing");
+        t.set_wide(5, true);
+        t.set_wide(9, true);
+        assert!(t.any_wide() && t.snapshot().is_wide_window(5) && !t.snapshot().is_wide_window(6));
+        assert!(t.snapshot().gamma12.is_some());
+        // Red entry 0xabc maps to 0x123: the narrow frame keeps its top byte, the wide frame its top ten bits.
+        t.load_gamma(0xabc, &[0x123]);
+        assert_eq!(t.snapshot().direct12([0xabc, 0, 0, 0]), BLACK | 0x12);
+        assert_eq!(t.baked_wide().direct12([0xabc, 0, 0, 0]), 0x123 >> 2);
+        t.set_wide(5, false);
+        assert!(t.any_wide() && t.snapshot().gamma12.is_some(), "another window is still wide");
+        t.set_wide(9, false);
+        assert!(!t.any_wide() && t.snapshot().gamma12.is_none() && !t.snapshot().has_wide_windows());
+        t.set_wide(200, true);
+        assert!(!t.any_wide(), "an ID past the table is ignored");
+    }
+
+    /// With no gamma load the RAM is the identity, and a reset clears the flags.
+    #[test]
+    fn a_wide_pixel_passes_the_identity_gamma_and_reset_clears_the_flags() {
+        let mut t = Tables::default();
+        t.set_wide(1, true);
+        assert_eq!(t.snapshot().direct12([0xabc, 0x123, 0xfff, 0]), 0xffff_12ab);
+        assert_eq!(t.baked_wide().direct12([0xabc, 0x123, 0xfff, 0]), 0x3ff << 20 | 0x48 << 10 | 0x2af);
+        t.reset();
+        assert!(!t.any_wide() && t.snapshot().gamma12.is_none());
     }
 }
 

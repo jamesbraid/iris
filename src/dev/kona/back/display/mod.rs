@@ -68,6 +68,7 @@ pub mod scanout;
 pub mod screen;
 pub mod tables;
 
+use super::store::layout::{wide, MAIN_COLOUR_WORD};
 use super::store::{PixelStore, Store, DID_PLANE};
 use crate::display::{Composed, Want};
 use super::raster::Rect;
@@ -191,6 +192,8 @@ pub fn compose_rows(store: &PixelStore, word: usize, map: &ColourMap, tables: &B
     }
     let (colour, back, did) = (store.array(word), store.array(word + 1), store.array(DID_PLANE));
     let pitch = store.width() as usize;
+    // Decided once for the frame; with no 12-bit window the 8-bit direct loop below is all there is.
+    let any_wide = tables.has_wide_windows();
     let id_at = |at: usize| -> usize {
         // SAFETY: `at` is inside the managed area, which the array covers.
         did.as_ref().map_or(0, |d| ((unsafe { d.load(at) } >> 2) & 0x3f) as usize)
@@ -218,6 +221,13 @@ pub fn compose_rows(store: &PixelStore, word: usize, map: &ColourMap, tables: &B
                 Window::Index12 { base } => {
                     let t = tables.index12(base);
                     (x..end).for_each(|i| row[i] = t[(word_at(i) >> 4) as usize & 0xfff]);
+                }
+                Window::Direct { bank } if any_wide && tables.is_wide_window(id) => {
+                    // A 12-bit window: the shown buffer's 48 bits through the 12-bit gamma RAM.
+                    (x..end).for_each(|i| {
+                        // SAFETY: `src + i` is inside the managed area.
+                        row[i] = tables.direct12(unsafe { wide::load_at(store, MAIN_COLOUR_WORD as usize, bank as usize, src + i) });
+                    })
                 }
                 Window::Direct { bank } => {
                     // The buffer the window's swaps last showed.
@@ -759,4 +769,66 @@ mod tests {
         compose_default(&s, 1, &m, &mut b, 3);
         assert_eq!(a, b);
     }
+    /// The window of display ID 5 is 12-bit: a ramp of every 12-bit value composes to its top byte in the
+    /// 8-bit frame and to 1024 distinct values (the top ten bits) in the wide one.
+    #[test]
+    fn a_twelve_bit_ramp_composes_to_the_top_byte_and_the_top_ten_bits() {
+        let s = Store::new(64, 64);
+        let mut t = Tables::default();
+        t.load_mode(5, 4);
+        t.set_wide(5, true);
+        (0..3).for_each(|k| s.ensure(MAIN_COLOUR_WORD as usize + k));
+        for row in 0..64u32 {
+            for col in 0..64u32 {
+                let v = (row * 64 + col) as u16;
+                s.write(col, row, DID_PLANE, 5 << 2);
+                // SAFETY: the index is inside the 64 x 64 area.
+                unsafe { wide::store_at(&s, MAIN_COLOUR_WORD as usize, 0, (row * 64 + col) as usize, [v, v, v, 0xfff]) };
+            }
+        }
+        let m = ColourMap::default();
+        let (mut narrow, mut ten) = (vec![0u32; 64 * 64], vec![0u32; 64 * 64]);
+        compose(&s, 1, &m, &t.snapshot(), &mut narrow, 64);
+        compose(&s, 1, &m, &t.baked_wide(), &mut ten, 64);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let v = ((63 - y) * 64 + x) as u32;
+                let b = v >> 4;
+                assert_eq!(narrow[y * 64 + x], 0xff00_0000 | b << 16 | b << 8 | b, "({x}, {y}) value {v}");
+                let w = v >> 2;
+                assert_eq!(ten[y * 64 + x], w << 20 | w << 10 | w, "({x}, {y}) value {v}");
+            }
+        }
+        assert_eq!(ten.iter().map(|p| p & 0x3ff).collect::<std::collections::BTreeSet<_>>().len(), 1024);
+    }
+
+    /// A 12-bit window beside an 8-bit direct one: the 8-bit window composes as it did, and
+    /// un-flagging the first returns it to the 8-bit path.
+    #[test]
+    fn an_eight_bit_window_beside_a_wide_one_composes_as_before() {
+        let s = Store::new(4, 1);
+        let mut t = Tables::default();
+        t.load_mode(5, 4);
+        t.load_mode(3, 4);
+        for x in 0..4u32 {
+            s.write(x, 0, DID_PLANE, if x < 2 { 5 } else { 3 } << 2);
+            s.write(x, 0, 1, 0x00_aa_bb_cc);
+        }
+        // SAFETY: the index is inside the 4 x 1 area.
+        unsafe { wide::store_at(&s, MAIN_COLOUR_WORD as usize, 0, 0, [0xabc, 0x123, 0xfff, 0]) };
+        let frame = |t: &Tables| {
+            let mut out = vec![0u32; 4];
+            compose(&s, 1, &ColourMap::default(), &t.snapshot(), &mut out, 4);
+            out
+        };
+        let before = frame(&t);
+        t.set_wide(5, true);
+        let out = frame(&t);
+        assert_eq!(out[0], 0xffff_12ab, "12-bit: the top byte of 0xabc, 0x123, 0xfff");
+        assert_eq!(out[2..], before[2..], "the 8-bit window is as it was");
+        assert_eq!(out[2], 0xffcc_bbaa);
+        t.set_wide(5, false);
+        assert_eq!(frame(&t), before, "no wide window: the 8-bit path again");
+    }
+
 }

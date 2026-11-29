@@ -25,7 +25,11 @@
 //! model keeps at most 64 clip rectangles, its own bound.
 
 use crate::dev::kona::defs::*;
-use super::gc::{Gc, Status};
+use super::gc::{Gc, Status, Target};
+use crate::dev::kona::back::display::tables::WideIds;
+use crate::dev::kona::back::raster::Rect;
+use crate::dev::kona::back::store::layout::{wide, MAIN_COLOUR_WORD};
+use crate::dev::kona::back::store::{PixelStore, Store, WordArray, DID_PLANE};
 
 
 /// Clip rectangles the model keeps.
@@ -67,12 +71,77 @@ pub struct XState {
     pub runs_dropped: u64,
     /// State commands taken: zero for a copy that was only ever selected.
     pub loads: u64,
+    /// The display IDs whose windows are 12-bit, set by the back end before a draw; not saved (it is
+    /// the display tables' state).
+    pub(super) wide: WideIds,
 }
 
 impl Default for XState {
     fn default() -> Self {
-        XState { gc: [0; GC_WORDS], position: [0; 4], clip: Vec::new(), scissor: None, clip_run: Vec::new(), run: Vec::new(), boxes: Vec::new(), spans: Vec::new(), fills: Default::default(), stipple: Default::default(), pixel: Default::default(), clips_refused: 0, runs_dropped: 0, loads: 0 }
+        XState { gc: [0; GC_WORDS], position: [0; 4], clip: Vec::new(), scissor: None, clip_run: Vec::new(), run: Vec::new(), boxes: Vec::new(), spans: Vec::new(), fills: Default::default(), stipple: Default::default(), pixel: Default::default(), clips_refused: 0, runs_dropped: 0, loads: 0, wide: Default::default() }
     }
+}
+
+/// The pixels of one draw that lie in 12-bit windows. X sees 8 bits a component there (established, reason
+/// unknown): the top byte on a read, `widen8` on a write, alpha untouched.
+#[derive(Clone, Copy)]
+pub(super) struct WideView<'a> {
+    ids: WideIds,
+    did: WordArray<'a>,
+    store: &'a PixelStore,
+}
+
+impl WideView<'_> {
+    /// Whether the pixel at store index `i` (row * pitch + column) is in a 12-bit window.
+    pub(super) fn is_wide(&self, i: usize) -> bool {
+        // SAFETY: `i` is inside the managed area, which the ID plane covers.
+        self.ids.is_wide(((unsafe { self.did.load(i) } >> 2) & 0x3f) as usize)
+    }
+
+    /// The 12-bit pixels in the store rectangle `r`, clipped to the managed area.
+    pub(super) fn count_in(&self, r: Rect) -> u64 {
+        let (w, h) = (self.store.width() as i32, self.store.height() as i32);
+        let pitch = self.did.pitch();
+        let mut n = 0;
+        for y in r.y0.max(0)..r.y1.min(h) {
+            n += (r.x0.max(0)..r.x1.min(w)).filter(|&x| self.is_wide(y as usize * pitch + x as usize)).count() as u64;
+        }
+        n
+    }
+
+    /// Buffer `buffer`'s pixel as X reads it, `0x00RRGGBB`.
+    pub(super) fn read8(&self, buffer: usize, i: usize) -> u32 {
+        // SAFETY: `i` is inside the managed area.
+        let p = unsafe { wide::load_at(self.store, MAIN_COLOUR_WORD as usize, buffer, i) };
+        (wide::narrow8(p[0]) as u32) << 16 | (wide::narrow8(p[1]) as u32) << 8 | wide::narrow8(p[2]) as u32
+    }
+
+    /// Store X's `0x00RRGGBB` as buffer `buffer`'s components, widened.
+    pub(super) fn write8(&self, buffer: usize, i: usize, word: u32) {
+        let mut p = self.read12(buffer, i);
+        [p[0], p[1], p[2]] = [16, 8, 0].map(|s| wide::widen8((word >> s) as u8));
+        self.write12(buffer, i, p);
+    }
+
+    pub(super) fn read12(&self, buffer: usize, i: usize) -> [u16; 4] {
+        // SAFETY: as `read8`.
+        unsafe { wide::load_at(self.store, MAIN_COLOUR_WORD as usize, buffer, i) }
+    }
+
+    pub(super) fn write12(&self, buffer: usize, i: usize, rgba: [u16; 4]) {
+        // X can reach a 12-bit window before any GL draw has allocated the words past the first.
+        wide::words(buffer).for_each(|k| self.store.ensure(MAIN_COLOUR_WORD as usize + k));
+        // SAFETY: as `read8`; the words are ensured.
+        unsafe { wide::store_at(self.store, MAIN_COLOUR_WORD as usize, buffer, i, rgba) }
+    }
+}
+
+/// Log `n` pixels a draw left alone in 12-bit windows it cannot write, and give `n` back to count.
+pub(super) fn skipped_wide(n: u64, what: &str) -> u64 {
+    if n > 0 {
+        crate::dlog!(crate::devlog::LogModule::Kona, "kona: {what} left {n} pixels of 12-bit windows undrawn");
+    }
+    n
 }
 
 /// Whether `selector` only loads X server state, which draws nothing and changes nothing the display shows.
@@ -101,7 +170,7 @@ impl XState {
     /// buffers and the refused counts are not saved.
     pub fn visit<S: crate::dev::kona::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { gc: _, position: _, clip: _, scissor: _, clip_run: _, run: _, boxes: _, spans: _, fills: _, stipple: _, pixel: _, clips_refused: _, runs_dropped: _, loads: _ } = self;
+        let Self { gc: _, position: _, clip: _, scissor: _, clip_run: _, run: _, boxes: _, spans: _, fills: _, stipple: _, pixel: _, clips_refused: _, runs_dropped: _, loads: _, wide: _ } = self;
         s.u32s(&mut self.gc);
         s.u32s(&mut self.position);
         let n = s.len(self.clip.len());
@@ -129,6 +198,24 @@ impl XState {
     /// Power-on state.
     pub fn reset(&mut self) {
         *self = XState::default();
+    }
+
+    /// Tell the draw paths which display IDs are 12-bit windows (`Tables::wide_ids`). With none they take
+    /// the 8-bit paths unchanged.
+    pub fn set_wide_ids(&mut self, ids: WideIds) {
+        self.wide = ids;
+    }
+
+    /// The 12-bit windows' pixels in `store`, for a draw onto `target`; None when no window is 12-bit
+    /// (the usual case, one compare) or `target` is not the main colour. A GPU store is brought up to date
+    /// in the ID plane first.
+    pub(super) fn wide_view<'a>(&self, store: &'a Store, target: Target) -> Option<WideView<'a>> {
+        if !self.wide.any() || !matches!(target, Target::MainCi8 | Target::MainIndex16 | Target::MainRgb8) {
+            return None;
+        }
+        let s = store.cpu();
+        store.observe(DID_PLANE, Rect { x0: 0, y0: 0, x1: s.width() as i32, y1: s.height() as i32 });
+        Some(WideView { ids: self.wide, did: s.array(DID_PLANE)?, store: s })
     }
 
     /// The graphics context as last loaded, decoded for a fill.
