@@ -3,6 +3,7 @@
 //! the same arithmetic. They need a GPU (or lavapipe) and skip without
 //! one.
 
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use super::shader::Fragment;
 use super::tiles::{TileGrid, MAX_PRIMS};
 
 mod softfloat;
+mod mem;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -75,6 +77,49 @@ fn gpu() -> Option<Arc<Gpu>> {
             eprintln!("skipped: {e}");
             None
         }
+    }
+}
+
+/// Skip a test for `why`, which fails it instead under `IRIS_REQUIRE_GPU=1`.
+fn skip(why: &str) {
+    if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
+        panic!("{why}");
+    }
+    eprintln!("skipped: {why}");
+}
+
+/// A zeroed, aligned host allocation the GPU imports.
+struct HostBuf {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+impl HostBuf {
+    fn new(len: usize, align: usize) -> HostBuf {
+        let layout = Layout::from_size_align(len, align).unwrap();
+        let ptr = unsafe { alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "allocating {len} bytes");
+        HostBuf { ptr, layout }
+    }
+
+    fn word(&self, i: usize) -> u32 {
+        assert!(i * 4 < self.layout.size());
+        unsafe { (self.ptr as *const u32).add(i).read_volatile() }
+    }
+
+    fn set_word(&self, i: usize, v: u32) {
+        assert!(i * 4 < self.layout.size());
+        unsafe { (self.ptr as *mut u32).add(i).write_volatile(v) }
+    }
+
+    fn words(&self) -> Vec<u32> {
+        (0..self.layout.size() / 4).map(|i| self.word(i)).collect()
+    }
+}
+
+impl Drop for HostBuf {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr, self.layout) }
     }
 }
 
