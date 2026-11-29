@@ -54,6 +54,7 @@ struct Slot {
 }
 
 const FLAT: Fragment = Fragment::new("flat.wgsl", include_str!("flat.wgsl"));
+const FLAT_VRAM: Fragment = Fragment::new("flat_vram.wgsl", include_str!("flat_vram.wgsl"));
 
 struct Board {
     gpu: Arc<Gpu>,
@@ -99,7 +100,7 @@ impl Board {
                 label: "flat",
                 raster: &[FLAT],
                 bin_accept: None,
-                library: &[],
+                library: &[FLAT_VRAM],
                 defines: &[("WIDTH", width), ("HEIGHT", height), ("STRIDE", stride)],
                 layouts: &[&layout],
             },
