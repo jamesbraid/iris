@@ -51,6 +51,9 @@ pub struct GpuOptions {
     /// Prefer a software adapter (lavapipe, SwiftShader) when one exists:
     /// what CI runs the goldens on.
     pub software: bool,
+    /// Open a Vulkan device that can import host memory (`Caps::host_import`)
+    /// when the adapter allows it.
+    pub host_import: bool,
 }
 
 impl Default for GpuOptions {
@@ -60,9 +63,30 @@ impl Default for GpuOptions {
             high_performance: true,
             optional_features: true,
             software: false,
+            host_import: true,
         }
     }
 }
+
+/// What a device opened for host-memory import can do: guest RAM is imported
+/// as `slice_bytes` buffers and bound as one array of at most `max_slices`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostImport {
+    /// `minImportedHostPointerAlignment`: an imported pointer and length are multiples of it.
+    pub alignment: u64,
+    /// The largest power of two one storage binding and one buffer can hold.
+    pub slice_bytes: u64,
+    /// The binding-array length the device was opened with.
+    pub max_slices: u32,
+}
+
+/// All three are needed for a storage-buffer array indexed by a shader value.
+const IMPORT_FEATURES: wgpu::Features = wgpu::Features::BUFFER_BINDING_ARRAY
+    .union(wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY)
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+
+/// The array length asked for at open, before the RAM size is known: 4096 slices cover any RAM.
+const IMPORT_MAX_SLICES: u32 = 4096;
 
 /// What the device turned out to have, for logs and for kernels that
 /// branch on it.
@@ -79,13 +103,15 @@ pub struct Caps {
     pub int64: bool,
     pub int64_atomic_min_max: bool,
     pub timestamps: bool,
+    /// Set when the device was opened to import host memory.
+    pub host_import: Option<HostImport>,
 }
 
 impl fmt::Display for Caps {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:?} {} ({:?}, {}) storage {} MiB buffer {} MiB groups {} subgroups {} int64 {} int64-atomics {} timestamps {}",
+            "{:?} {} ({:?}, {}) storage {} MiB buffer {} MiB groups {} subgroups {} int64 {} int64-atomics {} timestamps {} host-import {}",
             self.backend,
             self.adapter,
             self.device_type,
@@ -97,6 +123,10 @@ impl fmt::Display for Caps {
             self.int64,
             self.int64_atomic_min_max,
             self.timestamps,
+            match &self.host_import {
+                Some(h) => format!("{} MiB x {}", h.slice_bytes >> 20, h.max_slices),
+                None => "none".into(),
+            },
         )
     }
 }
@@ -459,7 +489,7 @@ impl Gpu {
         required.max_compute_invocations_per_workgroup = limits.max_compute_invocations_per_workgroup;
         required.max_compute_workgroup_storage_size = limits.max_compute_workgroup_storage_size;
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let desc = wgpu::DeviceDescriptor {
             label: Some("IRIS wgpu raster"),
             required_features: features,
             required_limits: required,
@@ -469,8 +499,11 @@ impl Gpu {
             // get blocks of their own either way.
             memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(32 << 20) },
             ..Default::default()
-        }))
-        .map_err(|e| format!("request device on {}: {e}", info.name))?;
+        };
+        let ((device, queue), host_import) = match opts.host_import.then(|| open_importing(&adapter, &desc)).flatten() {
+            Some((dq, h)) => (dq, Some(h)),
+            None => (pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("request device on {}: {e}", info.name))?, None),
+        };
 
         let failure = Arc::new(Failure { failed: AtomicBool::new(false), error: Mutex::new(None), adapter: info.name.clone(), fatal });
         let sink = Arc::clone(&failure);
@@ -498,6 +531,7 @@ impl Gpu {
             int64: features.contains(wgpu::Features::SHADER_INT64),
             int64_atomic_min_max: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX),
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            host_import,
         };
         let uploads = Mutex::new(Uploads::new());
         Ok(Arc::new(Gpu { instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, submit_gate: Arc::default() }))
@@ -767,6 +801,75 @@ impl Gpu {
     }
 }
 
+/// A device opened from `desc` that can import host memory, or None to open the plain one: the
+/// adapter cannot, or the open failed (logged).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn open_importing(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -> Option<((wgpu::Device, wgpu::Queue), HostImport)> {
+    let plan = import_plan(adapter)?;
+    match open_with_extension(adapter, desc, &plan) {
+        Ok(dq) => Some((dq, plan)),
+        Err(e) => {
+            log::warn!("wgpu: no host-memory import on {}: {e}", adapter.get_info().name);
+            None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn open_importing(_adapter: &wgpu::Adapter, _desc: &wgpu::DeviceDescriptor<'_>) -> Option<((wgpu::Device, wgpu::Queue), HostImport)> {
+    None
+}
+
+/// What the adapter can import, from its features, limits and Vulkan properties.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn import_plan(adapter: &wgpu::Adapter) -> Option<HostImport> {
+    use ash::vk;
+    let limits = adapter.limits();
+    if !adapter.features().contains(IMPORT_FEATURES) || limits.max_binding_array_elements_per_shader_stage == 0 {
+        return None;
+    }
+    // SAFETY: only reads the physical device's properties.
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let shared = hal.shared_instance();
+    if !hal.physical_device_capabilities().supports_extension(vk::EXT_EXTERNAL_MEMORY_HOST_NAME) || shared.instance_api_version() < vk::API_VERSION_1_1 {
+        return None;
+    }
+    let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    {
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+        // SAFETY: the instance is 1.1 or later and `props` chains a struct of the extension checked above.
+        unsafe { shared.raw_instance().get_physical_device_properties2(hal.raw_physical_device(), &mut props) };
+    }
+    let alignment = host.min_imported_host_pointer_alignment;
+    let most = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+    if !alignment.is_power_of_two() || most == 0 {
+        return None;
+    }
+    let slice_bytes = 1u64 << most.ilog2();
+    (slice_bytes >= alignment).then_some(HostImport { alignment, slice_bytes, max_slices: limits.max_binding_array_elements_per_shader_stage.min(IMPORT_MAX_SLICES) })
+}
+
+/// Open the device through wgpu-hal with `VK_EXT_external_memory_host` on, which `request_device` cannot do.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn open_with_extension(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>, plan: &HostImport) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let mut desc = desc.clone();
+    desc.required_features |= IMPORT_FEATURES;
+    desc.required_limits.max_binding_array_elements_per_shader_stage = plan.max_slices;
+    // SAFETY: the adapter is a Vulkan one (`import_plan`) and the features and limits are ones it reported.
+    let open = unsafe {
+        let hal = adapter.as_hal::<wgpu::hal::api::Vulkan>().ok_or("not a Vulkan adapter")?;
+        hal.open_with_callback(
+            desc.required_features,
+            &desc.required_limits,
+            &desc.memory_hints,
+            Some(Box::new(|args| args.extensions.push(ash::vk::EXT_EXTERNAL_MEMORY_HOST_NAME))),
+        )
+        .map_err(|e| format!("open device: {e:?}"))?
+    };
+    // SAFETY: `open` came from this adapter with the features in `desc`.
+    unsafe { adapter.create_device_from_hal(open, &desc) }.map_err(|e| format!("create device: {e}"))
+}
+
 fn candidates(backend: &str) -> Result<Vec<(&'static str, wgpu::Backends)>, String> {
     Ok(match backend {
         "vulkan" => vec![("vulkan", wgpu::Backends::VULKAN)],
@@ -796,6 +899,40 @@ mod failure_tests {
         failure.set("wgpu error: later".into());
         assert_eq!(*told.lock(), ["RTX 4090: wgpu device lost (Unknown): gone"]);
         assert_eq!(failure.error.lock().as_deref(), Some("wgpu device lost (Unknown): gone"), "the stored error is the device's text");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod import_tests {
+    use super::*;
+
+    /// None when there is no GPU, unless `IRIS_REQUIRE_GPU=1`, which fails instead.
+    pub(crate) fn gpu(opts: GpuOptions) -> Option<Arc<Gpu>> {
+        let opts = GpuOptions { software: opts.software || std::env::var_os("SGI_GPU_TEST_SOFTWARE").is_some_and(|v| v == "1"), ..opts };
+        match Gpu::standalone(&opts) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
+                    panic!("no GPU: {e}");
+                }
+                eprintln!("skipped: {e}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn caps_report_import_consistently() {
+        let Some(on) = gpu(GpuOptions::default()) else { return };
+        if let Some(h) = on.caps.host_import {
+            assert!(h.alignment.is_power_of_two() && h.slice_bytes.is_power_of_two());
+            assert!(h.slice_bytes >= h.alignment);
+            assert!(h.slice_bytes <= on.caps.max_storage_binding && h.slice_bytes <= on.caps.max_buffer);
+            assert!((1..=4096).contains(&h.max_slices));
+            assert!(on.caps.to_string().contains("host-import"));
+        }
+        let Some(off) = gpu(GpuOptions { host_import: false, ..GpuOptions::default() }) else { return };
+        assert_eq!(off.caps.host_import, None);
     }
 }
 
