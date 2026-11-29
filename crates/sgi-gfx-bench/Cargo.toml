@@ -1,0 +1,22 @@
+[package]
+name = "sgi-gfx-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Frames a second of every graphics engine on a fixed command stream, CPU and GPU, with no guest and no QEMU"
+publish = false
+
+[[bin]]
+name = "gfx-bench"
+path = "src/main.rs"
+
+[dependencies]
+sgi-engine = { path = "../sgi-engine" }
+sgi-gpu-core = { path = "../sgi-gpu-core", default-features = false }
+sgi-mgras = { path = "../sgi-mgras" }
+sgi-odyssey = { path = "../sgi-odyssey" }
+sgi-kona = { path = "../sgi-kona" }
+sgi-gr2 = { path = "../sgi-gr2" }
+parking_lot = "0.12"
+
+[dev-dependencies]
+sgi-engine = { path = "../sgi-engine", features = ["mock"] }
