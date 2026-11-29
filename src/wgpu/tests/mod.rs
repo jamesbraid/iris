@@ -16,6 +16,7 @@ use super::memory::GpuMemory;
 use super::shader::Fragment;
 use super::tiles::{TileGrid, MAX_PRIMS};
 
+mod import;
 mod softfloat;
 mod mem;
 
