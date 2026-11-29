@@ -64,13 +64,18 @@ pub struct Rig {
 impl Rig {
     /// A pipe of configuration `cfg` on the CPU.
     pub fn new(cfg: KonaConfig) -> Rig {
+        Rig::on(cfg, None)
+    }
+
+    /// As `new`, drawing and composing on `gpu`.
+    pub fn on(cfg: KonaConfig, gpu: Option<crate::SharedGpu>) -> Rig {
         let ram = Arc::new(Ram(Mutex::new(vec![0; RAM])));
         let host = Host::new(Front::new(&cfg), ram.clone(), ram.clone());
         let mut core = Core::new(cfg, Flash::fresh());
         core.current = Some(0);
         core.return_page = Some(RETURN_PAGE);
         core.reason_page = Some(REASON_PAGE);
-        Rig { back: KonaBackend::with_gpu(cfg, None).expect("a CPU back end"), host, core, ram }
+        Rig { back: KonaBackend::with_gpu(cfg, gpu).expect("a back end"), host, core, ram }
     }
 
     /// One job through the back end.
