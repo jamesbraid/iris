@@ -142,6 +142,32 @@ Solid arrows are queues. Dotted arrows are reads of board memory, mostly unlocke
 - **`GfxDisplay`** (`src/gfx_display.rs`) is how the window, VNC and screenshots see the boards.
 - **Each board has a monitor command** to show state, read pixels and take screenshots. Newport, IMPACT, VPro and O2 have a recorder for command streams, which lets them be tested without a guest. Express has no recorder; it replays captured HQ2 traces, and InfiniteReality replays recordings made elsewhere. The annotated traces, and the Newport and O2 recorders, need a build with the `gputrace` feature, which `developer` turns on. The IMPACT and VPro recorders work in every build.
 
+## Frame-rate bench
+
+`gfx-bench` prints frames a second and frame-time p50 and p99 for one frame of each engine (MGRAS, VPro, KONA, GR2): on the CPU path and on each GPU path that opens, against a 60 fps target. It needs no guest and no QEMU. The numbers are model throughput on the host, not hardware measurements.
+
+```sh
+cargo run --release -p sgi-gfx-bench -- [--engine NAME]... [--paths cpu|gpu|sw|all] [--backend auto|vulkan|metal|dx12] [--secs N] [--quick] [--json] [--target-fps N] [--require]
+```
+
+Run it in release; a debug build prints a warning. `gpu` is the hardware adapter and `sw` the software one (lavapipe, llvmpipe) when the host has it; a path that does not open prints a `gfx-bench:` note and no row. A GPU row never falls back to a CPU draw: a failed lend or scan-out is a fault. With `--require` the exit status is 1 when a row misses the target; a fault or a bad argument exits 2. `--quick` runs two frames per row, as a smoke run. `--engine` takes `mgras`, `odyssey` (or `vpro`), `kona` and `gr2`.
+
+| Engine | Workload | The frame |
+|---|---|---|
+| mgras | `smoke player 720x486 rgba8` | Smoke 5.0's six host DMA strips of a 720x486 picture on the Octane MXI board |
+| mgras | `drawpixels 720x486 rgba8` | one `glDrawPixels` of the same picture, one host DMA |
+| mgras | `replay gl sphere swap`, `replay gl clock swap (ssi)`, `replay gl rect write`, `replay x root and icon`, `replay x text` | one pass over a recorded command stream; command-rate probes, not application frames |
+| odyssey | `flame player 720x486 on 1920x1200` | the Flame 9 player picture by pixel DMA on a 1920x1200 desktop |
+| odyssey | `flame play picture 648x540`, `hd play picture 1920x1080` | the same, other picture sizes |
+| kona | `inferno player 720x486 blend`, `inferno player 1280x1024 blend` | a blended RGBA `glDrawPixels` |
+| gr2 | `x desktop redraw 1280x1024` | an X desktop of boxes and text |
+
+`fps` counts the whole frame, compose included. `draw p50` is the drawing before the compose. `compose` says `lent` (the frame stays on the GPU and is waited on) or `copied` (a host copy). The p99 needs about 100 frames to mean anything, so raise `--secs` for slow rows.
+
+The bench reuses the recordings and `tests/support` of `sgi-mgras`, the support `Rig` of `sgi-gr2` and the `Rig` of `sgi-kona`. The ignored benches stay and time what they always did: `bench_draw_pixels` and `bench_smoke_frame` (MGRAS, `src/dev/mgras/mgras_tests.rs`), `bench_draw_pixels` (KONA, `src/dev/kona/back/tests.rs`), `bench_gl_smooth_triangles` (GR2, `src/dev/gr2/hq2_tests.rs`) and `crates/sgi-gr2/tests/park_bench.rs`.
+
+It does not measure a real guest, an engine's threaded mode (rows run inline), or the shell's overhead. It has been built and run on Linux only; the code uses no Unix-only API, but Windows and macOS have not been run.
+
 ## Adding a board
 
 The newer boards follow this pattern. It is not a rule.
