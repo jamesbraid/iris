@@ -2647,6 +2647,24 @@ mod tests {
                    "EPC must point at the branch, i.e. fault_pc - 4");
     }
 
+    /// `log mips.exc` writes one line per exception with its name, PC, Cause, EPC and BadVAddr.
+    #[cfg(feature = "developer")]
+    #[test]
+    fn test_exception_trace_names_cause_epc_and_badvaddr() {
+        use crate::cpu::mips_core::{MipsCore, deliver_exception_at};
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        crate::devlog::devlog().add_sink(seen.clone());
+        crate::devlog::devlog().select("mips.exc", true).unwrap();
+        let mut core = MipsCore::new();
+        core.cp0_badvaddr = 0x1234_5000;
+        deliver_exception_at(&mut core, exec_exception(crate::cpu::mips_exec::EXC_TLBL), 0xFFFF_FFFF_8000_1004, true);
+        crate::devlog::devlog().select("mips.exc", false).unwrap();
+        let log = String::from_utf8(seen.lock().clone()).unwrap();
+        assert!(log.contains("[mips.exc] TLBL pc=0xffffffff80001004"), "{log}");
+        assert!(log.contains("epc=0xffffffff80001000 badvaddr=0x0000000012345000"), "{log}");
+    }
+
     /// A Cache Error goes to the uncached vector (0xA000_0100, or 0xBFC0_0300
     /// under BEV) with ERL and ErrorEPC, and changes nothing else: Cause, EPC
     /// and EXL keep whatever they held (R4000 UM ch. 5, VR5000 UM 7.3.9).

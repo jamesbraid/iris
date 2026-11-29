@@ -514,6 +514,12 @@ macro_rules! dlog_dev {
 
 // ── Device impl for monitor `log` command ────────────────────────────────────
 
+/// A PC given to `log mips.insn range`: a 32-bit address with bit 31 set is sign-extended, as the CPU holds it.
+fn insn_addr(arg: &str) -> Result<u64, String> {
+    let a = crate::exp::eval_const_expr(arg)?;
+    Ok(if (0x8000_0000..=0xFFFF_FFFF).contains(&a) { a as u32 as i32 as u64 } else { a })
+}
+
 /// The monitor's `log` command, over the global log state.
 pub struct LogDevice;
 
@@ -529,7 +535,7 @@ impl Device for LogDevice {
             .map(|m| format!("\n             {} events: {}", m.name(), m.events().join(" "))).collect();
         vec![(
             "log".to_string(),
-            format!("[DEV] log <points> <on|off>  |  log <points> file <path|off>  |  log status\n\
+            format!("[DEV] log <points> <on|off>  |  log <points> file <path|off>  |  log mips.insn range <first> <last>  |  log status\n\
              \x20             points: comma-separated globs over module.event, a bare module for all its events,\n\
              \x20             all for everything, a leading - to remove: heart,l1d.*,-l1d.hit\n\
              \x20             a slot (scsi0/t1, xio15/pci0/2) selects its devices' modules; shared ones whole\n\
@@ -560,7 +566,12 @@ impl Device for LogDevice {
 
         let arg2 = args.get(2).copied().unwrap_or("");
         match args.get(1).copied().unwrap_or("") {
-            "on" => { dl.enable(arg0)?; }
+            "on" => {
+                if parse(arg0)?.iter().any(|&(m, b)| m == LogModule::Mips && b & crate::cpu::mips_exec::MIPS_LOG_INSN != 0) {
+                    crate::cpu::mips_exec::set_insn_window(0, u64::MAX);
+                }
+                dl.enable(arg0)?;
+            }
             "off" => { dl.select(arg0, false)?; }
             "file" if arg2 == "off" || arg2.is_empty() => {
                 for (m, _) in parse(arg0)? { dl.clear_file(m); }
@@ -570,7 +581,17 @@ impl Device for LogDevice {
                 dl.set_file(&mods, arg2)?;
                 dl.select(arg0, true)?;
             }
-            _ => return Err("Usage: log <points> <on|off|file <path|off>>  |  log status".to_string()),
+            "range" => {
+                let arg3 = args.get(3).copied().unwrap_or("");
+                if parse(arg0)? != [(LogModule::Mips, crate::cpu::mips_exec::MIPS_LOG_INSN)] {
+                    return Err("range limits mips.insn only".to_string());
+                }
+                let (first, last) = (insn_addr(arg2)?, insn_addr(arg3)?);
+                if first > last { return Err("range: first is above last".to_string()); }
+                dl.enable(arg0)?;
+                crate::cpu::mips_exec::set_insn_window(first, last);
+            }
+            _ => return Err("Usage: log <points> <on|off|file <path|off>|range FIRST LAST>  |  log status".to_string()),
         }
         writeln!(writer, "log {}", args.join(" ")).map_err(|e| e.to_string())?;
         Ok(())
@@ -743,6 +764,33 @@ mod tests {
         let said: Vec<u64> = (0..10).filter_map(|_| notice_due(("test", 1), ("read32", 0x1000u32))).collect();
         assert_eq!(said, [1, 2, 3, 4, 8]);
         assert_eq!(notice_due(("test", 1), ("read32", 0x1004u32)), Some(1));
+    }
+
+    /// `range` limits `mips.insn` to a PC window (a 32-bit address sign-extended), `on` lifts it,
+    /// and neither another point nor an empty window takes one. Only a developer build prints them.
+    #[test]
+    fn range_limits_mips_insn_to_a_pc_window() {
+        use crate::cpu::mips_exec::{in_insn_window, MIPS_LOG_INSN};
+        let run = |args: &[&str]| LogDevice.execute_command("log", args, Box::new(std::io::sink()));
+        assert!(run(&["heart", "range", "0", "1"]).unwrap_err().contains("mips.insn only"));
+        assert!(run(&["mips.insn", "range", "0x20", "0x10"]).is_err());
+        assert!(run(&["mips.insn", "range", "0x20"]).is_err());
+        if !cfg!(feature = "developer") {
+            assert!(run(&["mips.insn", "range", "0x20", "0x30"]).unwrap_err().contains("developer"));
+            return;
+        }
+        run(&["mips.insn", "range", "0x80001000", "0x80001fff"]).unwrap();
+        assert!(devlog_on(LogModule::Mips, MIPS_LOG_INSN));
+        assert!(in_insn_window(0xFFFF_FFFF_8000_1000) && in_insn_window(0xFFFF_FFFF_8000_1FFF));
+        assert!(!in_insn_window(0xFFFF_FFFF_8000_0FFC) && !in_insn_window(0xFFFF_FFFF_8000_2000));
+        let path = std::env::temp_dir().join(format!("devlog_range_{}.txt", std::process::id()));
+        run(&["mips.insn", "file", path.to_str().unwrap()]).unwrap();
+        assert!(!in_insn_window(0xFFFF_FFFF_8000_2000), "a file command keeps the window");
+        run(&["mips.insn", "file", "off"]).unwrap();
+        let _ = std::fs::remove_file(path);
+        run(&["mips.insn", "on"]).unwrap();
+        assert!(in_insn_window(0xFFFF_FFFF_8000_2000));
+        run(&["mips.insn", "off"]).unwrap();
     }
 
     /// Two modules share one file, in order, each line led by the guest clock and its point's name;

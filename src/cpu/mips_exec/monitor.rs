@@ -220,26 +220,7 @@ pub(super) fn decode_cause(val: u32) -> String {
     }
 
     let exc = (val >> CAUSE_EXCCODE_SHIFT) & 0x1F;
-    let exc_name = match exc {
-        EXC_INT => "INT",
-        EXC_MOD => "MOD",
-        EXC_TLBL => "TLBL",
-        EXC_TLBS => "TLBS",
-        EXC_ADEL => "ADEL",
-        EXC_ADES => "ADES",
-        EXC_IBE => "IBE",
-        EXC_DBE => "DBE",
-        EXC_SYS => "SYS",
-        EXC_BP => "BP",
-        EXC_RI => "RI",
-        EXC_CPU => "CPU",
-        EXC_OV => "OV",
-        EXC_TR => "TR",
-        EXC_FPE => "FPE",
-        EXC_WATCH => "WATCH",
-        _ => "?",
-    };
-    s.push_str(&format!(" Exc:{:02x}({})", exc, exc_name));
+    s.push_str(&format!(" Exc:{:02x}({})", exc, exc_name(exc)));
 
     s
 }
@@ -369,17 +350,20 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> MipsCpu<T, C> {
                 let insn_trace = mips_log(MIPS_LOG_INSN);
                 if insn_trace || count.is_some() {
                     if let Some(entry) = exec.traceback.get_last(1).into_iter().next() {
-                        let symbols = exec.symbols.lock();
-                        let sym_str = format_pc_symbol(entry.pc, &symbols);
-                        let dis = mips_dis::disassemble(entry.instr, entry.pc, Some(&symbols));
-                        let info = format!("{:#018x}{}: {:#010x} {}", entry.pc, sym_str, entry.instr, dis);
-                        if insn_trace {
-                            dlog_dev!(LogModule::Mips, MIPS_LOG_INSN, "{}", info);
-                        }
-                        if count.is_some() {
-                            // Route through devlog writers so Exec: lines serialize with
-                            // cache/device dlog output on the same TCP socket.
-                            crate::dlog_unconditional!("Exec: {}", info);
+                        let insn_trace = insn_trace && in_insn_window(entry.pc);
+                        if insn_trace || count.is_some() {
+                            let symbols = exec.symbols.lock();
+                            let sym_str = format_pc_symbol(entry.pc, &symbols);
+                            let dis = mips_dis::disassemble(entry.instr, entry.pc, Some(&symbols));
+                            let info = format!("{:#018x}{}: {:#010x} {}", entry.pc, sym_str, entry.instr, dis);
+                            if insn_trace {
+                                dlog_dev!(LogModule::Mips, MIPS_LOG_INSN, "{}", info);
+                            }
+                            if count.is_some() {
+                                // Route through devlog writers so Exec: lines serialize with
+                                // cache/device dlog output on the same TCP socket.
+                                crate::dlog_unconditional!("Exec: {}", info);
+                            }
                         }
                     } else if insn_trace {
                         writeln!(writer, "PC: {:016x} (Fetch failed)", exec.core.pc).unwrap();

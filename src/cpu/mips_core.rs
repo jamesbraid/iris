@@ -2574,6 +2574,8 @@ pub fn deliver_exception(core: &mut MipsCore, status: u32) {
 /// Both are ignored when `Status.EXL` was already set (a nested exception
 /// leaves EPC/BD untouched), same as before.
 pub fn deliver_exception_at(core: &mut MipsCore, status: u32, fault_pc: u64, bd: bool) {
+    #[cfg(feature = "developer")]
+    use {crate::cpu::mips_exec::{exc_name, MIPS_LOG_EXC}, crate::devlog::LogModule};
     const EXEC_IS_TLB_REFILL: u32 = 1 << 28;
     const EXEC_IS_XTLB_REFILL: u32 = 1 << 29;
     const EXEC_IS_CACHE_ERR: u32 = 1 << 30;
@@ -2587,6 +2589,7 @@ pub fn deliver_exception_at(core: &mut MipsCore, status: u32, fault_pc: u64, bd:
         let base = if core.cp0_status & STATUS_BEV != 0 { 0xFFFFFFFF_BFC00200u64 } else { 0xFFFFFFFF_A0000000u64 };
         core.pc = base + 0x100;
         core.in_delay_slot = false;
+        crate::dlog_dev!(LogModule::Mips, MIPS_LOG_EXC, "cache error pc={fault_pc:#018x} errorepc={:#018x}", core.cp0_errorepc);
         return;
     }
 
@@ -2620,6 +2623,8 @@ pub fn deliver_exception_at(core: &mut MipsCore, status: u32, fault_pc: u64, bd:
     };
 
     core.pc = vector_base + offset;
+    crate::dlog_dev!(LogModule::Mips, MIPS_LOG_EXC, "{} pc={fault_pc:#018x} cause={:#010x} epc={:#018x} badvaddr={:#018x}",
+        exc_name((cause & CAUSE_EXCCODE_MASK) >> CAUSE_EXCCODE_SHIFT), cause, core.cp0_epc, core.cp0_badvaddr);
 
     // A vector is a region entry, but only the 32-bit refill vector sits on
     // a page's word 0, the one landing a page crossing marks as compile-

@@ -18,13 +18,26 @@ use std::time::Duration;
 use crate::exp::{self, Expr, RegTarget};
 use crate::snapshot::{get_field, u64_slice_to_toml, load_u64_slice, toml_u64, toml_u32, toml_bool, hex_u64, hex_u32};
 
-/// The `mips.*` trace points: per-instruction disassembly, TLB ops, uncached accesses and FP
-/// operands and results.
-pub const EVENTS: &[&str] = &["insn", "tlb", "mem", "fpu"];
+/// The `mips.*` trace points: per-instruction disassembly, TLB ops, uncached accesses, FP
+/// operands and results, and each exception taken.
+pub const EVENTS: &[&str] = &["insn", "tlb", "mem", "fpu", "exc"];
 pub const MIPS_LOG_INSN: u32 = event(EVENTS, "insn");
 pub const MIPS_LOG_TLB:  u32 = event(EVENTS, "tlb");
 pub const MIPS_LOG_MEM:  u32 = event(EVENTS, "mem");
 pub const MIPS_LOG_FPU:  u32 = event(EVENTS, "fpu");
+pub const MIPS_LOG_EXC:  u32 = event(EVENTS, "exc");
+
+/// The PCs `mips.insn` prints, first to last inclusive; all of them until `log mips.insn range`.
+static INSN_WINDOW: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(u64::MAX));
+
+pub fn set_insn_window(first: u64, last: u64) {
+    INSN_WINDOW.0.store(first, Ordering::Relaxed);
+    INSN_WINDOW.1.store(last, Ordering::Relaxed);
+}
+
+pub(crate) fn in_insn_window(pc: u64) -> bool {
+    (INSN_WINDOW.0.load(Ordering::Relaxed)..=INSN_WINDOW.1.load(Ordering::Relaxed)).contains(&pc)
+}
 
 #[cfg(feature = "developer")]
 #[inline(always)]
@@ -87,6 +100,15 @@ pub const EXC_CPU: u32 = 11;      // Coprocessor Unusable exception
 pub const EXC_OV: u32 = 12;       // Arithmetic Overflow exception
 pub const EXC_TR: u32 = 13;       // Trap exception
 pub const EXC_FPE: u32 = 15;      // Floating point exception
+
+pub fn exc_name(code: u32) -> &'static str {
+    match code {
+        EXC_INT => "INT", EXC_MOD => "MOD", EXC_TLBL => "TLBL", EXC_TLBS => "TLBS", EXC_ADEL => "ADEL",
+        EXC_ADES => "ADES", EXC_IBE => "IBE", EXC_DBE => "DBE", EXC_SYS => "SYS", EXC_BP => "BP",
+        EXC_RI => "RI", EXC_CPU => "CPU", EXC_OV => "OV", EXC_TR => "TR", EXC_FPE => "FPE",
+        EXC_WATCH => "WATCH", _ => "?",
+    }
+}
 
 // FCSR (FPU Control/Status Register, CP1 reg 31) bit fields
 const FCSR_CI: u32 = 0x00001000;  // Cause: inexact
@@ -4820,7 +4842,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     fn reserved_instruction(&self, d: &DecodedInstr) -> ExecStatus {
         let symbols = self.symbols.lock();
         let sym_str = format_pc_symbol(self.core.pc, &symbols);
-        dlog_dev!(LogModule::Mips, "Reserved instruction at {:016x}{}: {:08x} {}", self.core.pc, sym_str, d.raw, mips_dis::disassemble(d.raw, self.core.pc, Some(&symbols)));
+        dlog_dev!(LogModule::Mips, MIPS_LOG_EXC, "Reserved instruction at {:016x}{}: {:08x} {}", self.core.pc, sym_str, d.raw, mips_dis::disassemble(d.raw, self.core.pc, Some(&symbols)));
         #[cfg(feature = "instr_stats")]
         eprintln!("[instr_stats] Reserved/illegal instruction at {:016x}{}: {:08x} {}",
             self.core.pc, sym_str, d.raw, mips_dis::disassemble(d.raw, self.core.pc, Some(&symbols)));
@@ -8185,7 +8207,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             };
 
             let ksu = (st >> STATUS_KSU_SHIFT) & 0x3;
-            dlog_dev!(LogModule::Mips,
+            dlog_dev!(LogModule::Mips, MIPS_LOG_EXC,
                 "CpU: coprocessor {} unusable at {:016x}{}: {} {}\n                       Status={:08x} [CU1={} CU0={} EXL={} ERL={} IE={} KSU={}] priv={:?} -> {}",
                 ce, pc, sym_str, raw_str, dis,
                 st,

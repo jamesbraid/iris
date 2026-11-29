@@ -634,6 +634,7 @@ came from: `    18204117 [l1d.miss] ...`. The count is 0 until a machine is runn
 |---|---|
 | `log status` | Each module's state |
 | `log <points> <on\|off>` | Enable / disable |
+| `log mips.insn range <first> <last>` | Turn on `mips.insn` for PCs in that window only |
 | `log <points> file <path\|off>` | Send those modules' log to a file instead of the monitor; one file at a time, shared by every module sent to it (`log all file off` closes it). The file is written out on `log status`, on stop, exit and panic, and when it closes; a killed process loses what was still buffered |
 
 `<points>` is comma-separated globs over `module.event`, where a bare module is
@@ -659,6 +660,11 @@ and register, then at each power of two with a count.
 `log mips.tlb on` prints each TLBR, TLBWI, TLBWR and TLBP **[DEV]**.
 `log mips.insn on` prints every instruction `run` and
 `step` execute (`log mips file <path>` writes them to a file instead) **[DEV]**.
+`log mips.insn range FIRST LAST` prints only those whose PC is in the window, both ends inclusive
+(`log mips.insn range 0x80001000 0x80001fff`); a 32-bit address with bit 31 set is sign-extended,
+and `log mips.insn on` lifts the window **[DEV]**.
+`log mips.exc on` prints each exception as it is taken, with its PC, Cause, EPC and BadVAddr, and carries on
+(`exception` stops instead); BadVAddr is meaningful only for address and TLB exceptions **[DEV]**.
 A device's trace is its module: `log ps2 on`, `log scsi on`, `log rtc on`.
 `log net` traces packets, `log ioc` the 8254 timer and the IOC3's unimplemented registers, and `log phys` accesses
 that reach the black hole or a bus-error region and, in a developer build,
@@ -688,7 +694,7 @@ answers. `o2audio` logs the O2's audio register accesses and codec writes. `mc` 
 transfer (mode, block shape, the µTLB, each chunk, the host time it took) in every build,
 and in a developer build the rest of the memory controller.
 Events: `pdma` — one per HPC3 channel, `hal0`..`hal7`, `scsi0`, `scsi1`,
-`enet0`, `enet1`; `mips` — `insn tlb mem fpu`; `l1i`/`l1d`/`l2c` — `hit
+`enet0`, `enet1`; `mips` — `insn tlb mem fpu exc`; `l1i`/`l1d`/`l2c` — `hit
 miss op`; `nvme` — `state admin regs io` ([docs/nvme.md](docs/nvme.md#tracing)).
 `bedrock` covers the devices of the Bedrock node (Fuel, Tezro, Origin 3200,
 Onyx 3000), `l1` their L1 system controller and `usb` the OHCI USB controller. `ice1724` logs the Tezro's audio
