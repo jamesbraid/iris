@@ -175,3 +175,177 @@ pub fn idle_loop(lines: usize) -> Vec<u32> {
     c.extend([beq(T3, ZERO, back), nop(), brk()]);
     c
 }
+
+/// One loop, one state and the answer the proof must give: a refusal, or a park that lists
+/// the words in `lists`.
+pub struct Case {
+    pub name: String,
+    pub flat: Flat,
+    pub regs: Regs,
+    pub snap: Snapshot,
+    pub want: Option<Reason>,
+    pub lists: Vec<u64>,
+}
+
+/// Every refusal the proof has, once, and the parks that sit beside them.
+pub fn cases() -> Vec<Case> {
+    let mut v = vec![];
+    let mut push = |name: &str, flat: Flat, regs: Regs, snap: Snapshot, want: Option<Reason>| {
+        let name = name.to_string();
+        v.push(Case {
+            name,
+            flat,
+            regs,
+            snap,
+            want,
+            lists: vec![],
+        });
+    };
+    let looped = |insn: u32| flat(&[insn, beq(ZERO, ZERO, -2), nop()]);
+    let mut r = regs();
+    r.gpr[T0 as usize] = 0x7fff_ffff;
+    let refused = [
+        (mfc0(T0, 9), Reason::Cp0Read),
+        (mtc0(T0, 12), Reason::Cp0Write),
+        (ll(T0, A0, 0), Reason::LoadLinked),
+        (sc(T0, A0, 0), Reason::StoreConditional),
+        (cache(0, A0, 0), Reason::CacheInstruction),
+        (tlbp(), Reason::Tlb),
+        (eret(), Reason::Eret),
+        (wait(), Reason::Wait),
+        (syscall(), Reason::Trap),
+        (brk(), Reason::Trap),
+        (teq(ZERO, ZERO), Reason::Trap),
+        (lwc1(0, A0, 0), Reason::Fp),
+        (lwl(T0, A0, 0), Reason::Unaligned),
+        (lw(T0, A0, 2), Reason::ExceptionAddress),
+        (lh(T0, A0, 0), Reason::ExceptionAddress),
+        (sd(T0, A0, 1), Reason::ExceptionAddress),
+        (add(T0, T0, T0), Reason::ExceptionArithmetic),
+        (addi(T0, T0, 1), Reason::ExceptionArithmetic),
+        (div(T0, ZERO), Reason::ExceptionArithmetic),
+        (0x7000_0000, Reason::UnknownInsn),
+        (mult(A0, T0), Reason::RegsDiffer),
+    ];
+    for (insn, why) in refused {
+        let mut rr = r;
+        rr.gpr[A0 as usize] = 3;
+        push(
+            &format!("{insn:#010x}"),
+            looped(insn),
+            rr,
+            snap(),
+            Some(why),
+        );
+    }
+    type Gate = (fn(&mut Snapshot), Reason);
+    let gates: [Gate; 7] = [
+        (|s| s.kernel = false, Reason::UserMode),
+        (|s| s.ie = false, Reason::IeOff),
+        (|s| s.im = 0, Reason::MaskZero),
+        (|s| s.pending = 0x04, Reason::Pending),
+        (|s| s.exl = true, Reason::ExceptionLevel),
+        (|s| s.delay_slot = true, Reason::DelaySlot),
+        (|s| s.watch = true, Reason::Watch),
+    ];
+    for (apply, why) in gates {
+        let mut s = snap();
+        apply(&mut s);
+        push(
+            &format!("gate {why:?}"),
+            flat(&idle_loop(3)),
+            regs(),
+            s,
+            Some(why),
+        );
+    }
+    let mut held = flat(&idle_loop(3));
+    held.hold = true;
+    push("hold", held, regs(), snap(), Some(Reason::Denied));
+    push("idle loop", flat(&idle_loop(10)), regs(), snap(), None);
+
+    // k0 read before written, a counter, a changing store, a branch in a delay slot.
+    let k0 = flat(&[lw(T0, A0, 0), beq(T0, K0, -2), nop()]);
+    push("k0 read", k0, regs(), snap(), Some(Reason::K0K1));
+    let counter = flat(&[addiu(T0, T0, 1), beq(ZERO, ZERO, -2), nop()]);
+    push("counter", counter, regs(), snap(), Some(Reason::RegsDiffer));
+    let mut change = flat(&[lw(T0, A0, 0), sw(T1, A0, 8), beq(T0, ZERO, -3), nop()]);
+    change.put(FLAGS + 8, 5, 4);
+    let mut rr = regs();
+    rr.gpr[T1 as usize] = 6;
+    push(
+        "changing store",
+        change,
+        rr,
+        snap(),
+        Some(Reason::NotIdempotent),
+    );
+    let slot = flat(&[beq(ZERO, ZERO, 1), beq(ZERO, ZERO, -3), nop()]);
+    push(
+        "branch in a slot",
+        slot,
+        regs(),
+        snap(),
+        Some(Reason::UnknownInsn),
+    );
+
+    // A byte that changes and comes back: fine on the stack, refused anywhere else.
+    for (off, want) in [
+        (0, None),
+        (1020, None),
+        (-1024, None),
+        (1024, Some(Reason::NotIdempotent)),
+    ] {
+        let mut f = flat(&[
+            lw(T0, A0, 0),
+            lw(T1, SP, off),
+            sw(T2, SP, off),
+            sw(T1, SP, off),
+            beq(T0, ZERO, -5),
+            nop(),
+        ]);
+        f.put(STACK + 4, 9, 4);
+        let mut rr = regs();
+        rr.gpr[T2 as usize] = 7;
+        push(
+            &format!("save and restore at sp{off:+}"),
+            f,
+            rr,
+            snap(),
+            want,
+        );
+    }
+
+    // What the park must list: the stored word, which the proof read to compare.
+    let mut f = flat(&idle_loop(2));
+    f.put(STACK + 8, 0x1111, 4);
+    v.push(Case {
+        name: "stored word listed".into(),
+        flat: f,
+        regs: regs(),
+        snap: snap(),
+        want: None,
+        lists: vec![STACK + 8, FLAGS],
+    });
+    v
+}
+
+/// The names of the cases the proof answers wrongly.
+pub fn wrong_answers() -> Vec<String> {
+    let mut bad = vec![];
+    for c in cases() {
+        let got = prove_with(&c.flat, &cfg(), &c.regs, &c.snap);
+        let ok = match (&got, c.want) {
+            (Err(r), Some(w)) => *r == w,
+            (Ok(p), None) => c
+                .lists
+                .iter()
+                .all(|w| p.inputs().iter().any(|i| i.word == *w && i.mask != 0)),
+            _ => false,
+        };
+        if !ok {
+            bad.push(c.name);
+        }
+    }
+    bad
+}

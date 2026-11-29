@@ -9,6 +9,7 @@
 use core::cell::Cell;
 
 use crate::config::Config;
+use crate::mutate::{on, Mutant};
 use crate::park::{lanes, Input, MAX_INPUTS};
 use crate::policy::Policy;
 use crate::types::{AccessKind, Reason, Regs, Snapshot};
@@ -41,6 +42,13 @@ impl Words {
             stamp: [0; SLOTS],
             epoch: 0,
             n: 0,
+        }
+    }
+
+    /// Test hook: leave the lanes the pass only stored to out of the first `n` inputs.
+    fn forget_store_lanes(&mut self, n: usize) {
+        for i in 0..n {
+            self.inp[i].mask &= !self.stored[i];
         }
     }
 
@@ -158,7 +166,7 @@ struct Cpu<'a, P: Policy> {
 impl<P: Policy> Cpu<'_, P> {
     fn reg(&self, i: usize) -> Result<u64, Reason> {
         if self.written & (1 << i) == 0 {
-            if i == K0 || i == K1 {
+            if (i == K0 || i == K1) && !on(Mutant::Allow(Reason::K0K1)) {
                 return Err(Reason::K0K1);
             }
             self.read_first.set(self.read_first.get() | (1 << i));
@@ -214,7 +222,8 @@ impl<P: Policy> Cpu<'_, P> {
         };
         let (w, m, img) = lanes_of(pa, size, val);
         // A byte may change and come back only on this processor's own stack.
-        if self.m.put(self.pol, w, m, img)? && !self.in_window(va, size) {
+        let changed = self.m.put(self.pol, w, m, img)?;
+        if changed && !self.in_window(va, size) && !on(Mutant::SkipStackWindow) {
             return Err(Reason::NotIdempotent);
         }
         Ok(())
@@ -487,6 +496,9 @@ impl<P: Policy> Cpu<'_, P> {
 }
 
 fn refuse(r: Reason) -> Result<Flow, Reason> {
+    if on(Mutant::Allow(r)) {
+        return Ok(Flow::Next);
+    }
     Err(r)
 }
 
@@ -497,6 +509,28 @@ enum Flow {
     /// A likely branch not taken: the slot is skipped.
     Annul,
     Jump(u64),
+}
+
+/// The state the machine reports must be one where a wait for an interrupt is possible.
+/// The machine is asked last, and only about a state that passed the rest.
+fn gate<P: Policy>(pol: &P, s: &Snapshot) -> Result<(), Reason> {
+    let refusals = [
+        (!s.kernel, Reason::UserMode),
+        (!s.ie, Reason::IeOff),
+        (s.im == 0, Reason::MaskZero),
+        (s.pending != 0, Reason::Pending),
+        (s.exl || s.erl, Reason::ExceptionLevel),
+        (s.delay_slot, Reason::DelaySlot),
+        (s.watch, Reason::Watch),
+    ];
+    match refusals
+        .into_iter()
+        .find(|&(no, why)| no && !on(Mutant::Allow(why)))
+    {
+        Some((_, why)) => Err(why),
+        None if !pol.allow_park(s) && !on(Mutant::Allow(Reason::Denied)) => Err(Reason::Denied),
+        None => Ok(()),
+    }
 }
 
 /// Prove the loop at `s.pc` from the state the processor has there: one pass that comes
@@ -510,23 +544,7 @@ pub(crate) fn prove_from_state<P: Policy>(
     words: &mut Words,
 ) -> Result<usize, Reason> {
     let anchor = s.pc;
-    if !s.kernel {
-        return Err(Reason::UserMode);
-    } else if !s.ie {
-        return Err(Reason::IeOff);
-    } else if s.im == 0 {
-        return Err(Reason::MaskZero);
-    } else if s.pending != 0 {
-        return Err(Reason::Pending);
-    } else if s.exl || s.erl {
-        return Err(Reason::ExceptionLevel);
-    } else if s.delay_slot {
-        return Err(Reason::DelaySlot);
-    } else if s.watch {
-        return Err(Reason::Watch);
-    } else if !pol.allow_park(s) {
-        return Err(Reason::Denied);
-    }
+    gate(pol, s)?;
     words.begin();
     let mut r = regs.gpr;
     // Register zero reads as zero whatever the caller put there.
@@ -566,7 +584,11 @@ pub(crate) fn prove_from_state<P: Policy>(
         };
         pc = next;
         if pc == anchor && slot.is_none() {
-            return close(&c, regs);
+            let n = close(&c, regs)?;
+            if on(Mutant::SkipStoreInputs) {
+                c.m.forget_store_lanes(n);
+            }
+            return Ok(n);
         }
     }
     Err(Reason::NoRepeat)
@@ -574,13 +596,16 @@ pub(crate) fn prove_from_state<P: Policy>(
 
 /// The pass is back at the anchor: judge the state it came back in.
 fn close<P: Policy>(c: &Cpu<'_, P>, regs: &Regs) -> Result<usize, Reason> {
-    if !c.m.clean() {
+    if !c.m.clean() && !on(Mutant::SkipCleanCheck) {
         return Err(Reason::NotIdempotent);
     }
     // Only registers the pass read before writing them decide its future.
     let live = c.read_first.get();
     let same = (1..32).all(|i| live & (1 << i) == 0 || c.r[i] == regs.gpr[i]);
-    if !same || c.hi != regs.hi || c.lo != regs.lo {
+    if !same && !on(Mutant::SkipRegsCheck) {
+        return Err(Reason::RegsDiffer);
+    }
+    if (c.hi != regs.hi || c.lo != regs.lo) && !on(Mutant::SkipHiLoCheck) {
         return Err(Reason::RegsDiffer);
     }
     Ok(c.m.n)

@@ -12,6 +12,8 @@ doctest = false
 [features]
 # The C interface (src/ffi.rs, include/idle_detect.h): the crate's only unsafe code, and std.
 ffi = []
+# Test-only: lets a thread weaken one refusal at a time, to show the tests notice (needs std).
+mutate = []
 # `tools/check-header`: cbindgen compares the C header with src/ffi.rs.
 header-check = ["ffi", "dep:cbindgen"]
 
@@ -19,7 +21,11 @@ header-check = ["ffi", "dep:cbindgen"]
 cbindgen = { version = "0.29", optional = true, default-features = false }
 
 [dev-dependencies]
-idle-detect = { path = ".", features = ["ffi"] }
+idle-detect = { path = ".", features = ["ffi", "mutate"] }
+
+[[test]]
+name = "mutation"
+required-features = ["mutate"]
 
 [[example]]
 name = "cbindgen_header"

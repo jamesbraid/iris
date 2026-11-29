@@ -9,7 +9,7 @@ use super::oracle::{check, SimPolicy};
 use super::prove_with;
 use super::sim::{Machine, KSEG0, KSEG1};
 use super::{CODE, FLAGS, STACK};
-use idle_detect::Config;
+use idle_detect::{test_hooks as mutate, Config};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -348,7 +348,10 @@ pub fn cases() -> u64 {
         .unwrap_or(20_000)
 }
 
-fn run_range(lo: u64, hi: u64) -> Tally {
+fn run_range(lo: u64, hi: u64, mutant: Option<mutate::Mutant>) -> Tally {
+    #[cfg(feature = "mutate")]
+    mutate::set(mutant);
+    let _ = mutant;
     let mut t = Tally::default();
     for s in lo..hi {
         run_one(s, &mut t);
@@ -369,8 +372,8 @@ fn merge(a: &mut Tally, b: Tally) {
     a.first_bad = a.first_bad.or(b.first_bad);
 }
 
-/// `n` cases from seed `base` on every core.
-pub fn run_parallel(n: u64, base: u64) -> Tally {
+/// `n` cases from seed `base` on every core, with `mutant` weakened in each thread.
+pub fn run_parallel(n: u64, base: u64, mutant: Option<mutate::Mutant>) -> Tally {
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(32) as u64;
@@ -379,7 +382,7 @@ pub fn run_parallel(n: u64, base: u64) -> Tally {
         .map(|k| {
             let lo = base + k * per;
             let hi = (lo + per).min(base + n);
-            std::thread::spawn(move || run_range(lo, hi))
+            std::thread::spawn(move || run_range(lo, hi, mutant))
         })
         .collect();
     let mut t = Tally::default();

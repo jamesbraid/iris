@@ -118,8 +118,11 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
   measured). A proof itself runs on the smallest thread stack (16 KiB, debug and release).
   Building an `Engine` moves it by value a few times and needed 64 to 96 KiB of stack in a debug
   build and 32 to 48 KiB in release (measured): build it on a thread with room, then box it.
-- Features, all off by default: `ffi` (the C interface; needs `std`; the only `unsafe` code)
-  and `header-check` (builds cbindgen for `tools/check-header`).
+- Features, all off by default: `ffi` (the C interface; needs `std`; the only `unsafe` code),
+  `mutate` (test-only fault injection in a `#[doc(hidden)]` module, not part of the API),
+  `header-check` (builds cbindgen for `tools/check-header`). A consumer's default or `ffi`
+  build does not enable `mutate`: only this crate's own test build turns it on, through a
+  dev-dependency on itself.
 
 ## Refusal reasons
 

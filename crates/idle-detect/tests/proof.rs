@@ -4,7 +4,7 @@ mod common;
 
 use common::asm::*;
 use common::*;
-use idle_detect::{AccessKind, Config, Policy, Reason, Regs, Snapshot};
+use idle_detect::{AccessKind, Config, Policy, Reason, Regs};
 
 fn refusal(f: &Flat, r: &Regs) -> Reason {
     prove(f, r).expect_err("expected a refusal")
@@ -27,15 +27,6 @@ fn a_wait_with_an_idempotent_store_parks_on_every_word_it_touched() {
     // The two words holding the instructions, the polled word and the stored word.
     assert_eq!(words, [CODE, CODE + 8, FLAGS, FLAGS + 8]);
     assert!(!p.stale(|w| f.word(w).unwrap()));
-}
-
-#[test]
-fn a_store_that_changes_memory_refuses() {
-    let mut f = flat(&wait_loop());
-    f.put(FLAGS + 8, 5, 4);
-    let mut r = regs();
-    r.gpr[T1 as usize] = 6;
-    assert_eq!(refusal(&f, &r), Reason::NotIdempotent);
 }
 
 #[test]
@@ -69,42 +60,15 @@ fn only_one_visit_to_the_anchor_is_judged() {
 }
 
 #[test]
+fn every_refusal_gets_its_reason_and_every_park_its_inputs() {
+    assert_eq!(wrong_answers(), Vec::<String>::new());
+}
+
+#[test]
 fn a_register_written_before_it_is_read_may_differ() {
     // t0 is loaded each pass and t1 is scratch: neither decides the next pass.
     let f = flat(&[lw(T0, A0, 0), addiu(T1, T0, 1), beq(T0, ZERO, -3), nop()]);
     assert!(prove(&f, &regs()).is_ok());
-}
-
-#[test]
-fn a_refused_instruction_names_its_reason() {
-    let cases = [
-        (mfc0(T0, 9), Reason::Cp0Read),
-        (mtc0(T0, 12), Reason::Cp0Write),
-        (ll(T0, A0, 0), Reason::LoadLinked),
-        (sc(T0, A0, 0), Reason::StoreConditional),
-        (cache(0, A0, 0), Reason::CacheInstruction),
-        (tlbp(), Reason::Tlb),
-        (eret(), Reason::Eret),
-        (wait(), Reason::Wait),
-        (syscall(), Reason::Trap),
-        (brk(), Reason::Trap),
-        (teq(ZERO, ZERO), Reason::Trap),
-        (lwc1(0, A0, 0), Reason::Fp),
-        (lwl(T0, A0, 0), Reason::Unaligned),
-        (lw(T0, A0, 2), Reason::ExceptionAddress),
-        (lh(T0, A0, 1), Reason::ExceptionAddress),
-        (sd(T0, A0, 4), Reason::ExceptionAddress),
-        (add(T0, T0, T0), Reason::ExceptionArithmetic),
-        (addi(T0, T0, 1), Reason::ExceptionArithmetic),
-        (div(T0, ZERO), Reason::ExceptionArithmetic),
-        (0x7000_0000, Reason::UnknownInsn),
-    ];
-    for (insn, why) in cases {
-        let mut r = regs();
-        r.gpr[T0 as usize] = 0x7fff_ffff;
-        let f = flat(&[insn, beq(ZERO, ZERO, -2), nop()]);
-        assert_eq!(refusal(&f, &r), why, "{insn:#010x}");
-    }
 }
 
 #[test]
@@ -114,18 +78,10 @@ fn a_prefetch_and_a_sync_are_not_refused() {
 }
 
 #[test]
-fn k0_and_k1_may_be_scratch_but_not_an_input() {
+fn k0_and_k1_may_be_scratch() {
     let mut ok = flat(&[addiu(K0, ZERO, 1), lw(T0, A0, 0), beq(T0, K0, -3), nop()]);
     ok.put(FLAGS, 1, 4);
     assert!(prove(&ok, &regs()).is_ok());
-    let bad = flat(&[lw(T0, A0, 0), beq(T0, K0, -2), nop()]);
-    assert_eq!(refusal(&bad, &regs()), Reason::K0K1);
-}
-
-#[test]
-fn a_branch_in_a_delay_slot_refuses() {
-    let f = flat(&[beq(ZERO, ZERO, 1), beq(ZERO, ZERO, -3), nop()]);
-    assert_eq!(refusal(&f, &regs()), Reason::UnknownInsn);
 }
 
 #[test]
@@ -134,30 +90,6 @@ fn a_likely_branch_not_taken_skips_its_slot() {
     let mut f = flat(&[beql(A0, ZERO, 1), sw(S0, SP, 0), beq(ZERO, ZERO, -3), nop()]);
     f.put(STACK, 0, 4);
     assert!(prove(&f, &regs()).is_ok());
-}
-
-#[test]
-fn the_state_the_machine_reports_is_gated_first() {
-    let f = flat(&idle_loop(3));
-    type Gate = (fn(&mut Snapshot), Reason);
-    let gates: [Gate; 7] = [
-        (|s| s.kernel = false, Reason::UserMode),
-        (|s| s.ie = false, Reason::IeOff),
-        (|s| s.im = 0, Reason::MaskZero),
-        (|s| s.pending = 0x04, Reason::Pending),
-        (|s| s.exl = true, Reason::ExceptionLevel),
-        (|s| s.delay_slot = true, Reason::DelaySlot),
-        (|s| s.watch = true, Reason::Watch),
-    ];
-    for (apply, why) in gates {
-        let mut s = snap();
-        apply(&mut s);
-        let e = prove_with(&f, &cfg(), &regs(), &s);
-        assert_eq!(e.err(), Some(why));
-    }
-    let mut held = flat(&idle_loop(3));
-    held.hold = true;
-    assert_eq!(refusal(&held, &regs()), Reason::Denied);
 }
 
 #[test]
@@ -188,41 +120,6 @@ fn a_store_is_translated_as_a_store() {
     assert!(kinds.contains(&(KSEG0 + STACK + 8, AccessKind::Store)));
     assert!(kinds.contains(&(anchor(), AccessKind::Fetch)));
     assert!(kinds.contains(&(KSEG0 + FLAGS, AccessKind::Load)));
-}
-
-// lw t0,0(a0); lw t1,off(sp); sw t2,off(sp); sw t1,off(sp); beq t0,zero,loop; nop
-fn save_overwrite_restore(off: i32) -> Vec<u32> {
-    vec![
-        lw(T0, A0, 0),
-        lw(T1, SP, off),
-        sw(T2, SP, off),
-        sw(T1, SP, off),
-        beq(T0, ZERO, -5),
-        nop(),
-    ]
-}
-
-#[test]
-fn a_byte_may_change_and_come_back_only_within_the_stack_window() {
-    // The window is sp-1024 up to sp+1024. A word at either edge is inside, one past is not.
-    for (off, inside) in [
-        (0, true),
-        (1020, true),
-        (-1024, true),
-        (1024, false),
-        (-1028, false),
-    ] {
-        let mut f = flat(&save_overwrite_restore(off));
-        f.put(STACK + 4, 9, 4);
-        let mut r = regs();
-        r.gpr[T2 as usize] = 7;
-        let got = prove(&f, &r);
-        if inside {
-            assert!(got.is_ok(), "offset {off}");
-        } else {
-            assert_eq!(got.err(), Some(Reason::NotIdempotent), "offset {off}");
-        }
-    }
 }
 
 #[test]

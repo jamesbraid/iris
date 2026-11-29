@@ -12,6 +12,7 @@ use std::ffi::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::mutate::{on, Mutant};
 use crate::{AccessKind, Config, Engine, Input, Outcome, Policy, Reason, Regs, Snapshot};
 
 pub const IDLE_DETECT_ABI_VERSION: u32 = 1;
@@ -132,7 +133,12 @@ unsafe fn guard<R: Copy>(
     let r = if st.broken {
         refused
     } else {
-        match catch_unwind(AssertUnwindSafe(|| f(&mut *st))) {
+        match catch_unwind(AssertUnwindSafe(|| {
+            if on(Mutant::PanicInGuard) {
+                panic!("injected");
+            }
+            f(&mut *st)
+        })) {
             Ok(r) => r,
             Err(_) => {
                 st.broken = true;
@@ -404,6 +410,48 @@ mod tests {
         assert_eq!(IDLE_DETECT_FETCH, AccessKind::Fetch as u32);
         assert_eq!(IDLE_DETECT_LOAD, AccessKind::Load as u32);
         assert_eq!(IDLE_DETECT_STORE, AccessKind::Store as u32);
+    }
+
+    #[cfg(feature = "mutate")]
+    #[test]
+    fn a_panic_disables_the_engine_and_every_later_call_is_refused() {
+        unsafe extern "C" fn no_word(_: *mut c_void, _: u64, _: *mut u64) -> u8 {
+            0
+        }
+        let kernel = IdleDetectSnapshot {
+            pc: 0x1000,
+            kernel: 1,
+            ie: 1,
+            im: 0x80,
+            pending: 0,
+            exl: 0,
+            erl: 0,
+            delay_slot: 0,
+            watch: 0,
+        };
+        let policy = IdleDetectPolicy {
+            abi_version: IDLE_DETECT_ABI_VERSION,
+            struct_size: size_of::<IdleDetectPolicy>() as u32,
+            ctx: std::ptr::null_mut(),
+            translate: None,
+            word: Some(no_word),
+            allow_park: None,
+        };
+        let mut cfg = std::mem::MaybeUninit::uninit();
+        unsafe {
+            idle_detect_config_default(cfg.as_mut_ptr());
+            let e = idle_detect_engine_new(cfg.as_ptr());
+            assert_eq!(idle_detect_nominate(e, &policy, &kernel), 1);
+            crate::mutate::set(Some(Mutant::PanicInGuard));
+            assert_eq!(
+                idle_detect_nominate(e, &policy, &kernel),
+                0,
+                "the panicking call"
+            );
+            crate::mutate::set(None);
+            assert_eq!(idle_detect_nominate(e, &policy, &kernel), 0, "a later call");
+            idle_detect_engine_free(e);
+        }
     }
 
     #[test]

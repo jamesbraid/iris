@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Change src/proof.rs and src/engine.rs one line at a time and require the tests to notice.
+
+Run where cargo and nextest are available, with the crate's tree at the working directory's
+root, e.g.
+    iris-build --src TREE -- python3 crates/idle-detect/tools/mutate [NAME-PREFIX ...]
+Each mutant is a (name, file, old text, new text) row: the old text must occur exactly once,
+so a refactor that moves it fails loudly instead of skipping. Exits 1 if any mutant survives.
+This is separate from tests/mutation.rs, which weakens the refusals through hooks; here the
+interpreter's own arithmetic, branches, links, alignment and window are changed in the source.
+"""
+import re
+import subprocess
+import sys
+
+CRATE = "crates/idle-detect/src/"
+
+# (name, file, old, new)
+MUTANTS = [
+    ("slt compares unsigned", "proof.rs", "42 => self.set(rd, ((x as i64) < (y as i64)) as u64)", "42 => self.set(rd, (x < y) as u64)"),
+    ("likely branch skips nothing", "proof.rs", "(None, Flow::Annul) => pc.wrapping_add(8),", "(None, Flow::Annul) => pc.wrapping_add(4),"),
+    ("branch not taken runs its slot twice", "proof.rs", "slot = Some(pc.wrapping_add(8));\n                pc.wrapping_add(4)", "slot = Some(pc.wrapping_add(4));\n                pc.wrapping_add(4)"),
+    ("lh zero-extends", "proof.rs", "33 => v as u16 as i16 as i64 as u64,", "33 => v as u16 as u64,"),
+    ("lb zero-extends", "proof.rs", "32 => v as u8 as i8 as i64 as u64,", "32 => v as u8 as u64,"),
+    ("closure drops LO", "proof.rs", "(c.hi != regs.hi || c.lo != regs.lo)", "(c.hi != regs.hi)"),
+    ("closure drops HI", "proof.rs", "(c.hi != regs.hi || c.lo != regs.lo)", "(c.lo != regs.lo)"),
+    ("add wraps", "proof.rs", "32 => match (x as u32 as i32).checked_add(y as u32 as i32) {\n                        Some(s) => self.set(rd, s as i64 as u64),\n                        None => return refuse(ExceptionArithmetic),\n                    },", "32 => self.set(rd, sx32(x.wrapping_add(y))),"),
+    ("addi wraps", "proof.rs", "8 => match (self.reg(rs)? as u32 as i32).checked_add(imm as i32) {\n                Some(s) => self.set(rt, s as i64 as u64),\n                None => return refuse(ExceptionArithmetic),\n            },", "8 => self.set(rt, sx32(self.reg(rs)?.wrapping_add(imm))),"),
+    ("window upper bound off by one", "proof.rs", "a.wrapping_sub(lo) < self.window.saturating_mul(2)", "a.wrapping_sub(lo) <= self.window.saturating_mul(2)"),
+    ("window checks only the start of an access", "proof.rs", "inside(va) && inside(va.wrapping_add(size as u64 - 1))", "inside(va)"),
+    ("window lower bound off by one", "proof.rs", "let lo = self.sp.wrapping_sub(self.window);", "let lo = self.sp.wrapping_sub(self.window + 1);"),
+    ("load after store sees old memory", "proof.rs", "Ok(((self.shadow[i] & st) | (e.img & !st)) & lanes(m))", "Ok(e.img & lanes(m))"),
+    ("jal links pc+4", "proof.rs", "if op == 3 {\n                    self.set(31, pc.wrapping_add(8));", "if op == 3 {\n                    self.set(31, pc.wrapping_add(4));"),
+    ("clean uses any", "proof.rs", "(0..self.n).all(|i| (self.shadow[i] ^ self.inp[i].img) & lanes(self.stored[i]) == 0)", "(0..self.n).any(|i| (self.shadow[i] ^ self.inp[i].img) & lanes(self.stored[i]) == 0)"),
+    ("closure skips r31", "proof.rs", "(1..32).all(|i| live", "(1..31).all(|i| live"),
+    ("closure compares registers not read first", "proof.rs", "live & (1 << i) == 0 || c.r[i]", "c.r[i]"),
+    ("movz and movn swapped", "proof.rs", "10 => {\n                        if y == 0 {", "10 => {\n                        if y != 0 {"),
+    ("sltiu compares signed", "proof.rs", "11 => self.set(rt, (self.reg(rs)? < imm) as u64),", "11 => self.set(rt, ((self.reg(rs)? as i64) < (imm as i64)) as u64),"),
+    ("multu high word not sign-extended", "proof.rs", "(self.lo, self.hi) = (sx32(p), sx32(p >> 32));", "(self.lo, self.hi) = (sx32(p), p >> 32);"),
+    ("srl is arithmetic", "proof.rs", "2 => self.set(rd, sx32(((y as u32) >> sa) as u64)),", "2 => self.set(rd, sx32((((y as u32) as i32) >> sa) as u64)),"),
+    ("fetched words are not inputs", "proof.rs", "let img = self.m.get(self.pol, w, m)?;\n        Ok(from_lanes(pa, 4, img) as u32)", "let img = self.m.get(self.pol, w, m)?;\n        let i = self.m.slot(w)?;\n        self.m.inp[i].mask = 0;\n        Ok(from_lanes(pa, 4, img) as u32)"),
+    ("branch in a delay slot allowed", "proof.rs", "(Some(_), Flow::Jump(_) | Flow::Branch | Flow::Annul) => {\n                return Err(Reason::UnknownInsn)\n            }", "(Some(_), Flow::Jump(_) | Flow::Branch | Flow::Annul) => {\n                slot = None;\n                pc.wrapping_add(4)\n            }"),
+    ("over capacity truncates", "proof.rs", "if self.n == MAX_INPUTS {\n                    return Err(Reason::OverCapacity);\n                }", "if self.n == MAX_INPUTS {\n                    return Ok(MAX_INPUTS - 1);\n                }"),
+    ("halfword load needs only byte alignment", "proof.rs", "if va & (size as u64 - 1) != 0 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Load)?;", "if va & (size as u64 - 1) != 0 && size != 2 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Load)?;"),
+    ("teq trap inverted", "proof.rs", "52 => x == y,", "52 => x != y,"),
+    ("jalr links pc+4", "proof.rs", "self.set(rd, pc.wrapping_add(8));\n                        return Ok(Flow::Jump(x));", "self.set(rd, pc.wrapping_add(4));\n                        return Ok(Flow::Jump(x));"),
+    ("bgezal links pc+4", "proof.rs", "self.set(31, pc.wrapping_add(8));\n                        return Ok(br(", "self.set(31, pc.wrapping_add(4));\n                        return Ok(br("),
+    ("lw zero-extends", "proof.rs", "35 => sx32(v),", "35 => v,"),
+    ("store translated as a load", "proof.rs", "self.translate(va, size, AccessKind::Store)?", "self.translate(va, size, AccessKind::Load)?"),
+    ("fetch translated as a load", "proof.rs", "self.translate(pc, 4, AccessKind::Fetch)?", "self.translate(pc, 4, AccessKind::Load)?"),
+    ("misaligned pc not refused", "proof.rs", "if pc & 3 != 0 {\n            return Err(Reason::ExceptionAddress);\n        }", "if false {\n            return Err(Reason::ExceptionAddress);\n        }"),
+    ("budget of one instruction too many", "proof.rs", "for _ in 0..cfg.max_insns {", "for _ in 0..cfg.max_insns + 1 {"),
+    ("sd needs only word alignment", "proof.rs", "if va & (size as u64 - 1) != 0 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Store)?", "if va & (size.min(4) as u64 - 1) != 0 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Store)?"),
+    ("blez and bgtz conditions changed", "proof.rs", "return Ok(br(if op & 1 == 0 { x <= 0 } else { x > 0 }, op >= 22));", "return Ok(br(if op & 1 == 0 { x < 0 } else { x > 0 }, op >= 22));"),
+    ("stored words are not inputs", "proof.rs", "self.get(pol, w, m)?;\n        let i = self.slot(w)?;", "let i = self.slot(w)?;"),
+    ("clean ignores the high lanes", "proof.rs", "& lanes(self.stored[i]) == 0)", "& lanes(self.stored[i]) & 0x0000_ffff_ffff_ffff == 0)"),
+    ("daddiu zero-extends its immediate", "proof.rs", "25 => self.set(rt, self.reg(rs)?.wrapping_add(imm)),", "25 => self.set(rt, self.reg(rs)?.wrapping_add(immu)),"),
+    ("translation may move the low address bits", "proof.rs", "if pa & (size as u64 - 1) != 0 {\n            return Err(Reason::Device);\n        }", "if false {\n            return Err(Reason::Device);\n        }"),
+    ("window doubles without saturating", "proof.rs", "self.window.saturating_mul(2)", "2 * self.window"),
+    ("window end adds without wrapping", "proof.rs", "va.wrapping_add(size as u64 - 1)", "va + size as u64 - 1"),
+    ("register zero trusted", "proof.rs", "    r[0] = 0;\n", ""),
+    ("epoch wrap keeps old slots", "proof.rs", "            self.stamp.fill(0);\n", ""),
+    ("failed prove keeps the old park", "ffi.rs", "st.park = (std::ptr::null(), 0);\n        if !policy_ok(p) {", "if !policy_ok(p) {"),
+    ("reset keeps the old park", "ffi.rs", "st.park = (std::ptr::null(), 0);\n        st.e.reset();", "st.e.reset();"),
+    ("engine_new ignores struct_size", "ffi.rs", "|| c.struct_size as usize != size_of::<IdleDetectConfig>()", ""),
+    ("a broken engine is used again", "ffi.rs", "let r = if st.broken {", "let r = if false {"),
+    ("retries off by one", "engine.rs", "if self.tries <= self.cfg.retries {", "if self.tries < self.cfg.retries {"),
+    ("park does not clear the back-off", "engine.rs", "self.next_skip = 0;\n                Outcome::Park", "Outcome::Park"),
+    ("user mode interrupt consumes the skip", "engine.rs", "        if !s.kernel || !s.ie || s.im == 0 || s.exl || s.erl {\n            return false;\n        }\n        if self.skip > 0 {\n            self.skip -= 1;\n            return false;\n        }", "        if self.skip > 0 {\n            self.skip -= 1;\n            return false;\n        }\n        if !s.kernel || !s.ie || s.im == 0 || s.exl || s.erl {\n            return false;\n        }"),
+    ("back-off not clamped to its maximum", "engine.rs", ".clamp(c.backoff_min, c.backoff_max);", ".max(c.backoff_min);"),
+    ("reset keeps the current skip", "engine.rs", "pub fn reset(&mut self) {\n        self.skip = 0;", "pub fn reset(&mut self) {"),
+    ("nominate ignores allow_park", "engine.rs", "if !pol.allow_park(s) {\n            return false;\n        }\n        self.tries = 0;", "self.tries = 0;"),
+    ("nominate keeps the old tries", "engine.rs", "self.tries = 0;\n        true", "true"),
+    ("back-off maximum below minimum kept", "engine.rs", "cfg.backoff_max = cfg.backoff_max.max(cfg.backoff_min);\n", ""),
+]
+
+
+def run_tests():
+    r = subprocess.run(
+        "cargo nextest run -p idle-detect --profile ci --no-fail-fast 2>&1",
+        shell=True, capture_output=True, text=True,
+    )
+    out = r.stdout
+    if "error[" in out or "could not compile" in out:
+        return "compile error", out[-1500:]
+    failed = sorted(
+        {l.split()[-1] for l in out.splitlines() if re.match(r"\s*(FAIL|SIGABRT|SIGSEGV) \[", l)}
+    )
+    if r.returncode == 0:
+        return "SURVIVED", ""
+    if not failed:
+        # A nonzero exit with no failing test named is the harness breaking, not a catch.
+        return "harness failure", out[-1500:]
+    return "caught: " + ", ".join(failed), ""
+
+
+def main():
+    only = sys.argv[1:]
+    originals = {}
+    survived = bad = n = 0
+    try:
+        for name, f, old, new in MUTANTS:
+            if only and not any(name.startswith(o) for o in only):
+                continue
+            path = CRATE + f
+            if path not in originals:
+                originals[path] = open(path).read()
+            src = originals[path]
+            if src.count(old) != 1:
+                print(f"PATTERN COUNT {src.count(old)}: {name}")
+                bad += 1
+                continue
+            n += 1
+            open(path, "w").write(src.replace(old, new))
+            verdict, detail = run_tests()
+            open(path, "w").write(src)
+            print(f"{name:<48} {verdict}", flush=True)
+            if verdict == "SURVIVED":
+                survived += 1
+            elif verdict in ("compile error", "harness failure"):
+                print(detail)
+                bad += 1
+    finally:
+        for path, src in originals.items():
+            open(path, "w").write(src)
+    print(f"{n} mutants run, {survived} survived, {bad} could not be applied")
+    sys.exit(1 if survived or bad else 0)
+
+
+main()
