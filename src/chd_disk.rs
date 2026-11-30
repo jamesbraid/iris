@@ -293,6 +293,19 @@ fn open_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Arc<
     Ok((chd, parent, file))
 }
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let src = CString::new(src.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let dst = CString::new(dst.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let result = unsafe {
+        libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if result == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Create an empty uncompressed diff over `parent_path` and open it. The diff
 /// is built under another name and renamed into place once it is on the
 /// disk, so a crash never leaves a half-made diff where the next start would
@@ -324,8 +337,13 @@ fn create_diff(parent_path: &Path, diff_path: &Path, exclusive: bool) -> io::Res
     let placed = built.and_then(|()| {
         fsync_path(&tmp)?;
         if exclusive {
-            std::fs::hard_link(&tmp, diff_path)?;
-            std::fs::remove_file(&tmp)?;
+            #[cfg(target_os = "android")]
+            rename_noreplace(&tmp, diff_path)?;
+            #[cfg(not(target_os = "android"))]
+            {
+                std::fs::hard_link(&tmp, diff_path)?;
+                std::fs::remove_file(&tmp)?;
+            }
         } else {
             std::fs::rename(&tmp, diff_path)?;
         }
@@ -871,6 +889,23 @@ mod tests {
     use libchdman_rs::hd::{create_from_reader, HdCreateOptions};
     use libchdman_rs::{Chd, CHD_CODEC_ZLIB};
     use std::io::Cursor;
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn rename_noreplace_keeps_existing_destination() {
+        let dir = crate::test_temp::TempPath::dir("chd-rename");
+        let source = dir.join("diff.new");
+        let dest = dir.join("diff");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&dest, b"existing").unwrap();
+        assert_eq!(rename_noreplace(&source, &dest).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing");
+        std::fs::remove_file(&dest).unwrap();
+        rename_noreplace(&source, &dest).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+    }
 
     /// End-to-end: a compressed base gets a write via its diff, and flatten folds
     /// the write back into the (still-compressed) base, removing the diff.
