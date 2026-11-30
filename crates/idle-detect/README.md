@@ -38,7 +38,10 @@ in the tree.
 - `tests/mutation.rs` (feature `mutate`) weakens each refusal in turn and checks that the case
   table or the fuzz fails.
 - `tests/stock.rs` has the stock-kernel rules on loops shaped like Linux's pass: each accepted
-  form and each refused form with its reason.
+  form, each refused form and its reason, and a capture of such a loop (from the simulator, in
+  the idle-trace format) replayed through the engine.
+- `examples/replay_trace.rs` runs the engine on a real idle-trace capture
+  (`cargo run --release -p idle-detect --example replay_trace -- TRACE`).
 - `tools/mutate` changes the interpreter's source one line at a time (arithmetic, branches,
   link values, alignment, the stack window, the closure, Status, LL/SC, the counter tracking,
   the back-off) and fails if any leaves the tests green. It takes a while, so it is not part of

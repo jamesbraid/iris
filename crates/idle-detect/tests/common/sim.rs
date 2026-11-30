@@ -31,6 +31,8 @@ pub struct Machine {
     pub ip: u8,
     /// The open LL: address and size, and whether another access came between.
     pub link: Option<(u64, u8, bool)>,
+    /// The branch-likely just executed was not taken: its delay slot is skipped.
+    annul: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +66,7 @@ impl Machine {
             mem: vec![0; MEM],
             ip: 0,
             link: None,
+            annul: false,
         };
         m.cp0[12] = ST_IE | 0xff00; // kernel, interrupts on, all lines unmasked
         m
@@ -170,11 +173,16 @@ impl Machine {
         s.word = w;
         let slot = self.delay.take();
         let pc = self.pc;
+        self.annul = false;
         self.exec(w, &mut s);
         if s.excepted {
             return s;
         }
-        self.pc = slot.unwrap_or(pc + 4);
+        self.pc = if self.annul {
+            pc + 8
+        } else {
+            slot.unwrap_or(pc + 4)
+        };
         self.gpr[0] = 0;
         s
     }
@@ -264,6 +272,14 @@ impl Machine {
             }
             4 => branch(self, g[rs] == g[rt], imm),
             5 => branch(self, g[rs] != g[rt], imm),
+            20 | 21 => {
+                let taken = (g[rs] == g[rt]) == (op == 20);
+                if taken {
+                    branch(self, true, imm);
+                } else {
+                    self.annul = true;
+                }
+            }
             6 => branch(self, (g[rs] as i64) <= 0, imm),
             7 => branch(self, (g[rs] as i64) > 0, imm),
             9 => self.gpr[rt] = sx32(g[rs].wrapping_add(imm)),

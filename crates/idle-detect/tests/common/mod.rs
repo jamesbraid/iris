@@ -5,6 +5,7 @@ pub mod asm;
 pub mod fuzz;
 pub mod oracle;
 pub mod sim;
+pub mod trace;
 
 use asm::*;
 use idle_detect::{AccessKind, Config, Engine, Input, Outcome, Policy, Reason, Regs, Snapshot};

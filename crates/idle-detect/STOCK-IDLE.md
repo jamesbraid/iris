@@ -170,6 +170,27 @@ value: a different mechanism, not built.
 - **Run the pass until it leaves and measure.** No guarantee and a host core spent, which is
   the problem.
 
+## Result on the captured words
+
+`examples/replay_trace.rs` reads an idle-trace capture, rebuilds memory from its accesses, and
+runs the engine at every block start with interrupts on, under each rule set. On the 25
+captured passes (230 anchors: 10 block starts with IE on, 23 passes with the memory seen):
+
+| Rules | Parks | Refusal |
+|---|---|---|
+| default | 0 | `not-idempotent` (the lock) |
+| `transient_stores` only | 0 | `not-idempotent` (the counters) |
+| `counters` only | 0 | `not-idempotent` (the lock) |
+| both | 230 | |
+
+The park lists 605 input words (519 of instructions). Planting a different counter value in
+each of the three counter words leaves all 230 parks; setting the flag the loop polls
+(`need_resched`) makes none: the pass leaves the captured path and the proof refuses `device`
+where it reaches bytes the capture does not hold. The same replay on the
+OpenBSD capture is unchanged (190 of 193 anchors park under the default rules; 3 refuse
+`device` where the capture lacks the bytes). The nohlt capture has no anchor with interrupts
+on at a block start in this format, so it was not replayed here.
+
 ## What the machine glue must do
 
 - Fill `Snapshot::status` from the processor's Status register on every `nominate` and

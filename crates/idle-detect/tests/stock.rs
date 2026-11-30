@@ -6,6 +6,7 @@ mod common;
 
 use common::asm::*;
 use common::sim::Machine;
+use common::trace;
 use common::*;
 use idle_detect::{Config, Policy, Reason, Regs, Snapshot};
 
@@ -807,4 +808,102 @@ fn a_comparison_of_a_counter_reaching_a_branch_refuses() {
     let c = looped(&[bump(A2), vec![slt(T0, T2, S0), bne(T0, ZERO, 1), nop()]]);
     let f = with_counter(&c, 7);
     assert_eq!(go_with(&f, &all()).err(), Some(Reason::CounterFlow));
+}
+
+/// Run the pass on the simulator for `passes - 1` whole passes and write it in the idle-trace
+/// format: a block per instruction with its registers, word and data accesses.
+fn trace_of(code: &[u32], passes: usize) -> String {
+    let mut m = Machine::new();
+    m.load_code(CODE, code);
+    m.gpr[A0 as usize] = KSEG0 + FLAGS;
+    m.gpr[A1 as usize] = KSEG0 + LOCK;
+    m.gpr[A2 as usize] = KSEG0 + CTR;
+    m.gpr[SP as usize] = KSEG0 + STACK;
+    let mut out = String::from("idle-trace 1\n");
+    let mut steps = 0;
+    let mut starts = 0;
+    while starts < passes {
+        if m.pc == KSEG0 + CODE && m.delay.is_none() {
+            starts += 1;
+        }
+        let pa = m.translate(m.pc).unwrap().0;
+        let w = m.read_mem(pa, 4) as u32;
+        let regs: Vec<String> = m.gpr.iter().map(|v| format!("{v:#x}")).collect();
+        // A delay slot is never the start of a block.
+        if m.delay.is_none() {
+            out += &format!("B {:#x} {pa:#x} 8 k\n", m.pc);
+            out += &format!(
+                "G {} {:#x} {:#x} {:#x}\n",
+                regs.join(" "),
+                m.hi,
+                m.lo,
+                m.status()
+            );
+        }
+        out += &format!("I {:#x} {w:#010x}\n", m.pc);
+        // The memory an SC overwrites, before it does.
+        let before = (w >> 26 == 56).then(|| {
+            let va = m.gpr[(w >> 21 & 31) as usize].wrapping_add(w as i16 as i64 as u64);
+            (va, m.read_mem(m.translate(va).unwrap().0, 4))
+        });
+        let step = m.step();
+        assert!(
+            !step.excepted && !step.hazard,
+            "the simulator stopped at {:#x}",
+            step.pc
+        );
+        if let Some(a) = step.access {
+            let val = m.read_mem(a.pa, a.size as usize);
+            let kind = match (w >> 26, a.store) {
+                (56, _) => "sc",
+                (48, _) => "ll",
+                (_, true) => "st",
+                _ => "ld",
+            };
+            if let Some((va, old)) = before {
+                out += &format!("A sc {va:#x} {:#x} 4 1 1 {old:#x}\n", a.pa);
+            }
+            out += &format!("A {kind} {:#x} {:#x} {} 1 1 {val:#x}\n", a.va, a.pa, a.size);
+        }
+        steps += 1;
+        assert!(steps < 10_000);
+    }
+    out
+}
+
+#[test]
+fn the_engine_parks_a_captured_stock_shaped_pass_at_every_anchor_with_interrupts_on() {
+    let code = stock();
+    let text = trace_of(&code, 6);
+    // Skip the first pass: its stores hit bytes the capture has not shown yet.
+    let one_pass = text.lines().filter(|l| l.starts_with("B ")).count() / 5;
+    let sum = trace::replay(&text, one_pass + 1, &[]);
+    assert!(sum.anchors > 20, "{sum:?}");
+    // The IE-off stretch of the pass is no anchor, so every judged anchor is in the
+    // stretch the machine would nominate from.
+    assert_eq!(sum.count("both", "park"), sum.anchors, "{sum:?}");
+    for rules in ["default", "transient", "counters"] {
+        assert_eq!(
+            sum.count(rules, "refused not-idempotent"),
+            sum.anchors,
+            "{rules}: {sum:?}"
+        );
+    }
+    let (lo, hi) = sum.inputs.unwrap();
+    assert!(lo > 10 && hi >= lo);
+}
+
+#[test]
+fn a_planted_change_in_the_captured_memory_changes_the_answer() {
+    let text = trace_of(&stock(), 6);
+    let one_pass = text.lines().filter(|l| l.starts_with("B ")).count() / 5;
+    // The flag the loop polls set: the loop would leave. And the counter changed: it parks anyway.
+    let flag = trace::replay(&text, one_pass + 1, &[(FLAGS, 4, 1)]);
+    assert_eq!(flag.count("both", "park"), 0, "{flag:?}");
+    let counter = trace::replay(&text, one_pass + 1, &[(CTR, 4, 0x7fff_ffff)]);
+    assert_eq!(
+        counter.count("both", "park"),
+        counter.anchors,
+        "{counter:?}"
+    );
 }
