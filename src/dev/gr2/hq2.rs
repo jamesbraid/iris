@@ -134,6 +134,9 @@ pub const X2D_IMAGE_TO_SHRAM: u32 = 344;
 /// First shram word of the IMAGE_TO_SHRAM result (Xsgi reads base + 0x1B000).
 pub const READ_IMAGE_SHRAM: usize = 0x6C00;
 pub const X2D_PRIM_TERMINATOR: u32 = 490;
+/// Point list: 0; (x, y) pairs, X-style y, one pixel each; closed by PRIM_TERMINATOR. Position approximated
+/// from the sender's coordinates, no clip applied; colour from the slot 332 state (inferred).
+pub const X2D_POINT_LIST: u32 = 303;
 /// Tile setup: size; DATA width, height, format (2), 0xD022 (tile fill).
 pub const X2D_TILE_BEGIN: u32 = 314;
 /// Tile data chunks (64/32/16/8-word loaders): words append to the tile.
@@ -402,7 +405,7 @@ pub fn token_name(index: u32) -> Option<&'static str> {
         PIXDMA_TO_SCREEN => "PIXDMA_TO_SCREEN", CMD_PROM_PIXEL_XFER => "PROM_PIXEL_XFER",
         HQ_PCX_1E0 => "PCX_1E0", HQ_PCX_1E6 => "PCX_1E6", HQ_GL_FIN3 => "2D_SYNC",
         CMD_READBACK_KICK => "CMD_READBACK_KICK", CMD_SWAP_WAIT => "CMD_SWAP_WAIT", CMD_SWAP_INTERVAL => "CMD_SWAP_INTERVAL",
-        X2D_SESSION_START => "2D_SESSION_START", X2D_LINE_QUADS => "2D_LINE_QUADS", 303 => "2D_POINTS",
+        X2D_SESSION_START => "2D_SESSION_START", X2D_LINE_QUADS => "2D_LINE_QUADS", X2D_POINT_LIST => "2D_POINTS",
         X2D_FILL_BOXES => "2D_FILL_BOXES", 305 => "2D_SPAN_LIST", 307 => "2D_LINE",
         X2D_AUX_PLANE_MASK => "2D_AUX_PLANE_MASK", X2D_BIT_ZERO_COLOR => "2D_BIT_ZERO_COLOR", X2D_BIT_ONE_COLOR => "2D_BIT_ONE_COLOR",
         313 => "2D_STIPPLE_OPAQUE", X2D_TILE_BEGIN => "2D_TILE_BEGIN", 315..=318 => "2D_TILE_CHUNK",
@@ -653,7 +656,7 @@ pub struct Hq2Engine {
     img_hdr: [u32; 7],
     img_row: [u32; IMG_ROW_WORDS],
     img_rows_done: u32,
-    /// One bit per FIFO index already reported as unimplemented.
+    /// One bit per FIFO index already reported as unimplemented or approximated.
     warned: [u64; FIFO_WORDS / 64],
     /// OpenGL (GE7 geometry) state.
     gl: gl::GlState,
@@ -767,7 +770,7 @@ impl Hq2Engine {
             X2D_STIPPLED_BOX | X2D_STIPFILL_POW2 | X2D_STIPFILL_OTHER => 7,
             X2D_STIPPLE_SPANS_NARROW | X2D_STIPPLE_SPANS_32 => STREAM,
             X2D_SPAN_LIST | X2D_PATH_POINTS | X2D_PATH_POINTS_ALT | X2D_SEGMENT_LIST | X2D_LINE_QUADS
-            | X2D_DOT_LIST => STREAM,
+            | X2D_DOT_LIST | X2D_POINT_LIST => STREAM,
             X2D_FILL_BOXES => STREAM,
             X2D_TILE_FILL | X2D_TILE_FILL_RAGGED => 7,
             X2D_PUT_IMAGE | X2D_PUT_IMAGE_SHORT | PIXDMA_TO_SCREEN
@@ -971,7 +974,7 @@ impl Hq2Engine {
         }
         let group = match self.cmd {
             X2D_SPAN_LIST => 3,
-            X2D_PATH_POINTS | X2D_PATH_POINTS_ALT | X2D_DOT_LIST => 2,
+            X2D_PATH_POINTS | X2D_PATH_POINTS_ALT | X2D_DOT_LIST | X2D_POINT_LIST => 2,
             X2D_SEGMENT_LIST | X2D_LINE_QUADS | X2D_STIPPLE_SPANS_NARROW | X2D_STIPPLE_SPANS_32 => 4,
             _ => 0,
         };
@@ -1004,6 +1007,13 @@ impl Hq2Engine {
                             f(format!("2D_STIPPLE_SPANS ({}, {}) w={} pattern={:#010x} opaque={} on={:#x} off={:#x}",
                                 a[1] as i32, a[2] as i32, a[3] as i32, a[4], self.stipple_opaque, self.s2d.color_on, self.s2d.color_off));
                         }
+                    }
+                    X2D_POINT_LIST => {
+                        if self.first_report(X2D_POINT_LIST) {
+                            crate::dlog_dev!(crate::devlog::LogModule::Gr2,
+                                "HQ2: slot 303 drawn at the sender's coordinates, position unverified");
+                        }
+                        self.span(a[1] as i32, SCREEN_H.wrapping_sub(1).wrapping_sub(a[2] as i32), 1, None, out);
                     }
                     X2D_DOT_LIST => {
                         if !(a[1] == PAD_X && a[2] == PAD_Y) {
@@ -1757,14 +1767,20 @@ impl Hq2Engine {
             }
             _ if self.gl_execute(cmd, out) => {}
             _ => {
-                let i = cmd as usize & (FIFO_WORDS - 1);
-                if self.warned[i / 64] & (1 << (i % 64)) == 0 {
-                    self.warned[i / 64] |= 1 << (i % 64);
+                if self.first_report(cmd) {
                     crate::dlog_dev!(crate::devlog::LogModule::Gr2,
                         "HQ2: unimplemented command {} ({:#x}) data {:#010x}", cmd, cmd, a[0]);
                 }
             }
         }
+    }
+
+    /// True the first time `cmd` is reported (the bitmap is runtime-only: scrubbed from snapshots, cleared on reset).
+    fn first_report(&mut self, cmd: u32) -> bool {
+        let i = cmd as usize & (FIFO_WORDS - 1);
+        let first = self.warned[i / 64] & (1 << (i % 64)) == 0;
+        self.warned[i / 64] |= 1 << (i % 64);
+        first
     }
 
     /// PUC_INIT: put the RE3 into the textport's drawing state.

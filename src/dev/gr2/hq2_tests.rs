@@ -680,6 +680,32 @@ fn ddx_draw_image_and_copy_rect() {
     assert_eq!(copied, vec![0x11, 0x12, 0x13, 0x14, 0x15, 0x16]);
 }
 
+/// Slot 303 as the X driver sends it: token 0, an (x, y) pair per point in X's top-down y,
+/// closed by 490. Each pair is one foreground pixel; the line clip box is not applied, and a
+/// pair off the screen is dropped as it is (not clamped, not masked to 11 bits).
+#[test]
+fn ddx_point_list_draws_one_pixel_per_pair() {
+    use super::hq2::*;
+    let g = &live_gr2(Gr2Variant::Xz);
+    cmd(g, X2D_SESSION_START, 0);
+    cmd(g, X2D_PLANE_SELECT, 0x1009);
+    cmd(g, X2D_AUX_PLANE_MASK, 0);
+    cmd(g, X2D_FG_ALU, 7);
+    for v in [0xff, 3, 0] { data(g, v); }
+    cmd(g, X2D_LINE_BOUNDS, 0);
+    for v in [0x1ff, 0, 0x3ff] { data(g, v); }
+    cmd(g, X2D_POINT_LIST, 0);
+    let on = [(0x30, 0x40), (0x31, 0x41), (0x300, 0x50)];
+    let off = [(0x500, 0x10), (0x20, 0x400), (-5, 0x60), (0x70, -5), (0x805, 0x61), (0x62, 0x805)];
+    for (x, y) in on.into_iter().chain(off) { data(g, x as u32); data(g, y as u32); }
+    cmd(g, X2D_PRIM_TERMINATOR, 0);
+    g.wait_idle();
+    let px = |x: usize, y: usize| g.vram()[(1023 - y) * FB_W + x] & 0xff_ffff;
+    for (x, y) in on { assert_eq!(px(x as usize, y as usize), 7, "({x:#x}, {y:#x})"); }
+    let lit = (0..FB_W).flat_map(|x| (0..1024).map(move |y| (x, y))).filter(|&(x, y)| px(x, y) != 0).count();
+    assert_eq!(lit, on.len(), "one pixel per on-screen pair, none for the others");
+}
+
 /// Terminal glyphs, spans, lines and stipples as Xsgi sends them (trace
 /// replays), plus overlay composition through the aux CLUT block.
 #[test]
