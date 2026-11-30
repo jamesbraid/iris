@@ -375,6 +375,47 @@ fn logic_op_wins_over_blend() {
     p.assert_same(0, &key);
 }
 
+/// FLAT_5 and FLAT_20 spans with depth, stencil and blend on key their own shaders
+/// and draw what the interpreter does (the directed cases of `flat_span_*` in re3_tests).
+#[test]
+fn flat_spans_test_depth_stencil_and_blend() {
+    if re3_jit::forbidden() {
+        return;
+    }
+    let mut p = Pair::new(seed(6));
+    p.both(|r| {
+        r.set_pixfmt(0);
+        r.set_zctl(1 | 1 << 1 | 0x00ff_ffff << 8);
+        r.set_stencil(1 | 5 << 1 | 5 << 4 | 0xf << 12 | 0xf << 20 | 1 << 28 | 3 << 32 | 4 << 36);
+        r.set_blend(1 | 4 << 1 | 5 << 4);
+        r.ctx.a = 0x80 << 11;
+        r.ctx.da = 0x100;
+    });
+    for (reg, v) in [
+        (RE3_LOGIC_OP, ROP_COPY),
+        (RE3_COLOR_PLANE_MASK, 0x00ff_ffff),
+        (RE3_CLIP_X_HI, FB_W as u32 - 1),
+        (RE3_CLIP_Y_HI, FB_H as u32 - 1),
+        (RE3_RED_START, 0xf0 << 11),
+        (RE3_Z_START, 0x80),
+        (RE3_Z_STEP_FRAC, 0x2000),
+        (RE3_CUR_X, 3),
+        (RE3_CUR_Y, 0),
+        (RE3_SPAN_LEN, 47),
+    ] {
+        p.reg(reg, v);
+    }
+    for (i, draw_op) in [DRAW_FLAT_5, DRAW_FLAT_20].into_iter().enumerate() {
+        let key = re3_jit::key_of(&p.jit, Prim::of_draw_op(draw_op).unwrap());
+        assert!(key.z.is_some() && key.stencil.is_some() && key.blend.is_some(), "{key}");
+        p.reg(RE3_SPAN_LEN, 47);
+        p.reg(RE3_DRAW_TRIGGER, draw_op);
+        assert_eq!(p.jit.jit.hits, i as u64 + 1);
+        p.assert_same(i, &key);
+    }
+    assert_ne!(p.jit.vram[..], Pair::new(seed(6)).jit.vram[..], "the spans drew");
+}
+
 /// The mode registers key the shader and draw what the interpreter does,
 /// and rewriting one drops the memoised shader.
 #[test]

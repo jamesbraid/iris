@@ -59,6 +59,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### GR2 (XZ and Extreme)
 
+- Points, bitmaps, characters, `glDrawPixels` rows and IRIS GL boxes now honour
+  depth, stencil and blending, as polygons and lines already did. IRIS GL
+  `lrectwrite` rows blend but are not depth-tested. Clears and the X server's
+  2D drawing still ignore them.
 - IRIS GL text drawn with a colour set after `cmov` now shows: SOFTIMAGE
   2.66's dialog buttons and viewport titles were blank (issue 844).
 - Pixel DMA to XZ and Extreme boards runs about five times faster (an

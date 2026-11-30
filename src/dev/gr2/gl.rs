@@ -504,8 +504,9 @@ pub struct GlState {
     line_smooth: u32,
     edge_flag: u32,
     raster_pad: u32,
-    /// Spare (keeps the count of 4-byte fields even, see st_bits).
-    pad: u32,
+    /// Window Z of the raster position / character position (0x105, cmov): the Z of
+    /// bitmaps, glyphs and pixel rows. Also keeps the 4-byte field count even (see st_bits).
+    rpos_z: f32,
     /// Vertices drawn / primitives emitted since the last trace note.
     pub stats_vertices: u32,
 }
@@ -1261,6 +1262,7 @@ impl Hq2Engine {
             T_IRIS_CMOV => {
                 let v = [num(b[0]), num(b[1]), if conv == 2 { 0.0 } else { num(b[2]) }, 1.0];
                 let wv = g.transform(v);
+                g.rpos_z = wv.z;
                 g.cpos = [
                     (wv.x - g.win[0] as f32).floor() as i32,
                     (wv.y - g.win[1] as f32).floor() as i32,
@@ -1554,7 +1556,7 @@ impl Hq2Engine {
                 }
                 // libglcore repeats rows itself and sends the x zoom as a
                 // whole number: replicate in x.
-                self.gl_pixel_row(a[0] as i32, a[1] as i32, 0, w as u32, 1, 0, &words[..w], PixZoom::X, out);
+                self.gl_pixel_row(a[0] as i32, a[1] as i32, 0, w as u32, 1, 0, &words[..w], PixZoom::X, true, out);
                 self.pix_n = 0;
             }
             T_IRIS_GETCPOS => {
@@ -1581,6 +1583,7 @@ impl Hq2Engine {
                     let wv = g.transform([f(a[0]), f(a[1]), f(a[2]), f(a[3])]);
                     let (rx, ry) = (wv.x - g.win[0] as f32, wv.y - g.win[1] as f32);
                     g.rpos = [rx, ry];
+                    g.rpos_z = wv.z;
                     g.cpos = [rx.floor() as i32, ry.floor() as i32, (wv.ok == 0 || wv.oc != 0) as i32];
                 }
                 g.cpos_color = g.color;
@@ -1884,8 +1887,13 @@ impl Hq2Engine {
 
     /// RE3 state for GL drawing into the colour planes.
     fn gl_setup(&mut self, out: &mut dyn Re3Sink) {
+        self.gl_setup_with(true, true, out);
+    }
+
+    /// `gl_setup`; `blend` and `zs` (depth and stencil) false leave that test off: clears use neither.
+    fn gl_setup_with(&mut self, blend: bool, zs: bool, out: &mut dyn Re3Sink) {
         out.reg(re3::RE3_LOGIC_OP, self.gl.logic_op);
-        if let Some((src, dst)) = self.gl.blend_func() {
+        if let Some((src, dst)) = self.gl.blend_func().filter(|_| blend) {
             out.op(re3::RE3_OP_SET_BLENDER, (1 | (src << 1) | (dst << 4)) as u64);
             self.gl.blend_sent = 1;
         }
@@ -1919,7 +1927,7 @@ impl Hq2Engine {
         if self.gl.pixfmt != 0 {
             out.reg(re3::RE3_DITHER_ON, self.gl.dither);
         }
-        if self.gl_zs_active() {
+        if zs && self.gl_zs_active() {
             let g = &self.gl;
             let zctl = g.ztest | (g.zfunc << 1) | (g.zmask << 8);
             let st = &g.st;
@@ -2015,6 +2023,18 @@ impl Hq2Engine {
         }
     }
 
+    /// Colour, Z and alpha of a FLAT span, which depth, stencil and blend test like a
+    /// SMOOTH one: `z` is the span's window Z; its steps are zero (every emitter resets them).
+    fn gl_flat_regs(&mut self, color: [f32; 4], z: f32, out: &mut dyn Re3Sink) {
+        self.gl_color_regs(self.gl.to_fixed(color), out);
+        if self.gl_zs_active() {
+            out.reg(re3::RE3_Z_START, (z.clamp(-8388608.0, 8388607.0) as i32 as u32) & 0x00ff_ffff);
+        }
+        if self.gl.blend_func().is_some() {
+            out.op(re3::RE3_OP_SET_ALPHA, (color[3].clamp(0.0, 1.0) * 255.0 * 2048.0) as u32 as u64);
+        }
+    }
+
     fn gl_color_regs(&mut self, c: [u32; 3], out: &mut dyn Re3Sink) {
         if self.gl.aux_draw != 0 {
             out.reg(re3::RE3_AUX_VALUE, self.gl.aux_value(c[0] >> 11));
@@ -2043,9 +2063,9 @@ impl Hq2Engine {
         let x0 = g.win[0].wrapping_add((rx - xorig).floor() as i32);
         let bottom = g.win[1].wrapping_add((ry - yorig).floor() as i32);
         let wmask = if w >= 32 { u32::MAX } else { !(u32::MAX >> w) };
-        let c = g.to_fixed(g.cpos_color);
+        let (c, z) = (g.cpos_color, g.rpos_z);
         self.gl_setup(out);
-        self.gl_color_regs(c, out);
+        self.gl_flat_regs(c, z, out);
         for r in 0..h {
             let bits = rows[r as usize] & wmask;
             if bits == 0 {
@@ -2082,9 +2102,9 @@ impl Hq2Engine {
         };
         let (x0, top) = (g.win[0].wrapping_add(cx).wrapping_sub(xorig), g.win[1].wrapping_add(cy).wrapping_sub(yorig).wrapping_add(h).wrapping_sub(1));
         let wmask = if w >= 32 { u32::MAX } else { !(u32::MAX >> w) };
-        let c = g.to_fixed(g.color);
+        let (c, z) = (g.color, g.rpos_z);
         self.gl_setup(out);
-        self.gl_color_regs(c, out);
+        self.gl_flat_regs(c, z, out);
         for (r, &bits) in rows.iter().take(h as usize).enumerate() {
             let bits = bits & wmask;
             if bits == 0 {
@@ -2116,9 +2136,10 @@ impl Hq2Engine {
     /// 4 pixels per word, 1 = 2, 0 = 1; first pixel in the MSB. Colour-index
     /// visuals take the value as the index; RGB visuals take 32-bit pixels as
     /// 0xAABBGGRR (cpack order). Drawn as runs of equal pixels, clipped to
-    /// the window, with integer pixel zoom for 0x0B8.
+    /// the window, with integer pixel zoom for 0x0B8. `zs` tests depth and stencil at the raster Z;
+    /// IRIS GL's lrectwrite passes false (blend only: whether it honours Z is unknown).
     pub(super) fn gl_pixel_row(&mut self, x: i32, y: i32, row: u32, w: u32, h: u32, fmt: u32, words: &[u32],
-                               zoom: PixZoom, out: &mut dyn Re3Sink) {
+                               zoom: PixZoom, zs: bool, out: &mut dyn Re3Sink) {
         let g = &self.gl;
         let (per_word, bits) = match fmt { 2 => (4usize, 8u32), 1 => (2, 16), _ => (1, 32) };
         let px = |n: usize| -> u32 {
@@ -2149,7 +2170,8 @@ impl Hq2Engine {
         let from_bottom = if zoom == PixZoom::Both { row as i32 } else { h.saturating_sub(1 + row) as i32 };
         let (wx, wy) = (g.win[0].wrapping_add(x), g.win[1].wrapping_add(y).wrapping_add(from_bottom.wrapping_mul(zy)));
         let cmax = g.cmax();
-        self.gl_setup(out);
+        let rz = g.rpos_z;
+        self.gl_setup_with(true, zs, out);
         let mut n = 0usize;
         while n < w as usize {
             let v = px(n);
@@ -2157,7 +2179,7 @@ impl Hq2Engine {
             while e < w as usize && px(e) == v {
                 e += 1;
             }
-            self.gl_color_regs(self.gl.to_fixed(colour(v)), out);
+            self.gl_flat_regs(colour(v), rz, out);
             let (x0, x1) = (wx.wrapping_add((n as i32).wrapping_mul(zx)), wx.wrapping_add((e as i32).wrapping_mul(zx)));
             for dy in 0..zy {
                 let (pieces, np) = self.gl.span_pieces(wy.wrapping_add(dy), x0, x1);
@@ -2206,7 +2228,7 @@ impl Hq2Engine {
         if n == 0 {
             return;
         }
-        self.gl_setup(out);
+        self.gl_setup_with(false, false, out);
         self.gl_color_regs(self.gl.to_fixed(c), out);
         for r in &rects[..n] {
             for y in r[1]..r[3] {
@@ -2234,7 +2256,7 @@ impl Hq2Engine {
         let (y0, y1) = (edge(p.y.min(q.y), r[1], r[3]), edge(p.y.max(q.y), r[1], r[3]));
         self.gl_setup(out);
         let c = self.gl.color;
-        self.gl_color_regs(self.gl.to_fixed(c), out);
+        self.gl_flat_regs(c, p.z, out);
         let mut run = |e: &mut Self, xa: i32, xb: i32, y: i32| {
             let (pieces, np) = e.gl.span_pieces(y, xa, xb + 1);
             for &(s, t) in &pieces[..np] {
@@ -2263,7 +2285,7 @@ impl Hq2Engine {
             return;
         }
         self.gl_setup(out);
-        self.gl_color_regs(self.gl.to_fixed(color), out);
+        self.gl_flat_regs(color, v.z, out);
         self.span(x, y, 1, None, out);
         self.gl_done(out);
     }

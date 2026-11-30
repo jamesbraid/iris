@@ -36,8 +36,8 @@ shaders. `Gr2::new` sets `IRIS_GR2_JIT`'s mode.
 
 ## Exactness
 
-- The emitters mirror `draw_shaded_span` / `draw_flat_span` and their
-  helpers. Change the interpreter and the emitter together. Then run
+- The emitters mirror `draw_shaded_span` / `draw_flat_span` (its
+  `flat_span` and `flat_span_tested` loops) and their helpers. Change the interpreter and the emitter together. Then run
   `cargo test --release --features gr2-jit --lib re3_jit`.
 - The sweep compares whole VRAM, the Z buffer and the iterators. Mutating
   the XOR op, the dither threshold or stencil DECR each made it fail at

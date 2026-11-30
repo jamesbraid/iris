@@ -3,18 +3,17 @@
 //! A key names a span's whole pixel pipeline: which instruction walks the
 //! pixels (SMOOTH, FLAT_5 or FLAT_20), the frame-buffer pixel format the colour
 //! is packed into (RE3_OP_PIXFMT) and whether 12-bit RGB is dithered, the
-//! raster op, the pattern mode, the window-ID test, and for SMOOTH spans the
-//! depth and stencil tests and the emulator's blend (RE3_OP_ZCTL,
-//! RE3_OP_STENCIL, RE3_OP_SET_BLENDER). Everything the pipeline only reads —
+//! raster op, the pattern mode, the window-ID test, and the depth and stencil
+//! tests and the emulator's blend (RE3_OP_ZCTL, RE3_OP_STENCIL,
+//! RE3_OP_SET_BLENDER). Everything the pipeline only reads —
 //! colours and their steps, the pattern bits, masks, scissor, the current
 //! WID, the stencil reference and masks, the Z write mask — the shader reads
 //! from the RE3 registers and context as it starts (`compiler`).
 //!
 //! Keys are normalised: a field that cannot affect the result in the rest
-//! of the configuration is zeroed (dither outside 12-bit RGB, depth,
-//! stencil and blending on FLAT_5 spans, blending of colour indices, factor
-//! codes that act alike), so two configurations that draw the same share a
-//! shader. The packed form is mixed radix, as for `gr4-jit`.
+//! of the configuration is zeroed (dither outside 12-bit RGB, blending of
+//! colour indices, factor codes that act alike), so two configurations that
+//! draw the same share a shader. The packed form is mixed radix, as for `gr4-jit`.
 
 use std::fmt;
 
@@ -22,10 +21,10 @@ use std::fmt;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Prim {
-    /// DRAW_SMOOTH: every iterator steps per pixel; Z, stencil and blend.
+    /// DRAW_SMOOTH: every iterator steps per pixel.
     #[default]
     Shaded = 0,
-    /// DRAW_FLAT_5: consecutive pixels, colour stepping every 5.
+    /// DRAW_FLAT_5: consecutive pixels, the iterators stepping every 5.
     Flat = 1,
     /// DRAW_FLAT_20: the same, stepping every 20.
     Flat4 = 2,
@@ -153,7 +152,7 @@ pub struct SpanKey {
     pub rop: u8,
     pub pat: Pat,
     pub wid: Wid,
-    /// Depth test compare function, when enabled (SMOOTH).
+    /// Depth test compare function, when enabled.
     pub z: Option<u8>,
     pub stencil: Option<Stencil>,
     pub blend: Option<Blend>,
@@ -195,11 +194,6 @@ impl SpanKey {
         self.rop &= 0xf;
         if self.fmt != Fmt::Rgb12 {
             self.dither = false;
-        }
-        if self.prim != Prim::Shaded {
-            self.z = None;
-            self.stencil = None;
-            self.blend = None;
         }
         if let Some(z) = self.z.as_mut() {
             *z &= 7;
@@ -313,7 +307,7 @@ mod tests {
 
     #[test]
     fn normalisation_folds_what_draws_alike() {
-        let a = SpanKey { prim: Prim::Flat, z: Some(1), blend: Some(Blend { src: 4, dst: 5 }), dither: true, ..SpanKey::default() };
+        let a = SpanKey { prim: Prim::Flat, dither: true, ..SpanKey::default() };
         assert_eq!(a.pack(), SpanKey { prim: Prim::Flat, ..SpanKey::default() }.pack());
         let c = SpanKey { fmt: Fmt::Ci12, blend: Some(Blend { src: 4, dst: 5 }), ..SpanKey::default() };
         assert_eq!(c.pack(), SpanKey { fmt: Fmt::Ci12, ..SpanKey::default() }.pack());

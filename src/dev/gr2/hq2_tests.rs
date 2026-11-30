@@ -1540,6 +1540,14 @@ fn gl_czclear_packed_colour() {
 /// glprim --scene stencil: a triangle runs `zpass` `tris` times with colour writes off, then
 /// a blue quad EQUAL `qref` under `qmask`; returns its pixels inside the triangle and at two corners.
 fn gl_stencil_quad(zpass: u32, tris: usize, qref: u32, qmask: u32) -> (u32, u32, u32) {
+    gl_stencil_then(zpass, tris, qref, 2, qmask, |g| {
+        gl_quad3(g, [0., 0., 1.], [[0., 0., 0.], [400., 0., 0.], [400., 300., 0.], [0., 300., 0.]]);
+    })
+}
+
+/// `gl_stencil_quad`'s setup (`tris` triangles with stencil op `zpass`, then the
+/// stencil test `qfunc` against `qref` and `qmask`), then `draw`.
+fn gl_stencil_then(zpass: u32, tris: usize, qref: u32, qfunc: u32, qmask: u32, draw: impl Fn(&Gr2)) -> (u32, u32, u32) {
     let g = &live_gr2(Gr2Variant::Xz);
     gl_setup_window_z(g, 20);
     let fl = |v: f32| v.to_bits();
@@ -1565,8 +1573,8 @@ fn gl_stencil_quad(zpass: u32, tris: usize, qref: u32, qmask: u32) -> (u32, u32,
     cmd(g, 0x10b, 0xffffff);
     cmd(g, 0x10b, 0xffffff);
     cmd(g, 0x00f, 1);
-    for v in [qref, 2, qmask, 0, 0, 0] { data(g, v); }
-    gl_quad3(g, [0., 0., 1.], [[0., 0., 0.], [400., 0., 0.], [400., 300., 0.], [0., 300., 0.]]);
+    for v in [qref, qfunc, qmask, 0, 0, 0] { data(g, v); }
+    draw(g);
     cmd(g, 0x00f, 0);
     for _ in 0..6 { data(g, 0); }
     g.wait_idle();
@@ -1621,6 +1629,194 @@ fn gl_blend_src_alpha() {
     let (r, gg, b) = c(gl_px(g, 300, 120));
     assert!(r.abs_diff(128) <= 1 && gg.abs_diff(64) <= 1 && b.abs_diff(223) <= 1, "pink (255,128,191) under 50% blue: {:?}", (r, gg, b));
     assert_eq!(gl_px(g, 60, 60), 0xff, "unblended red");
+}
+
+/// A GL point (begin 0x11d, routine 0x523) of colour `c` at window `p`.
+fn gl_point3(g: &Gr2, c: [f32; 3], p: [f32; 3]) {
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x11d, 0);
+    cmd(g, 0x523, 0);
+    for x in c { cmd(g, 0x1982, fl(x)); }
+    for x in p { cmd(g, 0xa63, fl(x)); }
+    cmd(g, 0x168, 0);
+    cmd(g, 0x465, 0);
+}
+
+/// 23-bit Z window, GL_LESS (nearer is larger object z), Z and colour cleared to
+/// far and black, then a red quad over x 40..240, y 100..200 at object z 0.
+fn gl_depth_scene(g: &Gr2) {
+    let fl = |v: f32| v.to_bits();
+    gl_setup_window_z(g, 23);
+    cmd(g, 0x014, 1);
+    cmd(g, 0x024, 1);
+    cmd(g, 0x00a, 0x7fffff);
+    cmd(g, 0x0a0, fl(0.0));
+    for v in [0, 0, 0, 0x7fffff, 0xffff_ffff] { data(g, v); }
+    gl_quad3(g, [1., 0., 0.], [[40., 100., 0.], [240., 100., 0.], [240., 200., 0.], [40., 200., 0.]]);
+}
+
+/// A point behind the quad is rejected, one in front draws, one off the quad draws
+/// against the cleared Z, and with the depth test off the point draws over the quad.
+#[test]
+fn gl_point_is_depth_tested() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    gl_point3(g, [0., 0., 1.], [100.5, 150.5, -0.5]);
+    gl_point3(g, [0., 1., 0.], [120.5, 150.5, 0.5]);
+    gl_point3(g, [0., 1., 0.], [300.5, 150.5, -0.5]);
+    cmd(g, 0x014, 0);
+    gl_point3(g, [1., 1., 0.], [140.5, 150.5, -0.5]);
+    g.wait_idle();
+    assert_eq!(gl_px(g, 100, 150), 0xff, "behind the quad: rejected");
+    assert_eq!(gl_px(g, 120, 150), 0xff00, "in front: drawn");
+    assert_eq!(gl_px(g, 300, 150), 0xff00, "off the quad: drawn");
+    assert_eq!(gl_px(g, 140, 150), 0xffff, "depth test off: drawn over the quad");
+}
+
+/// Stencil alone tests points: the triangle's stencil is 1 inside it, so the point in it draws.
+#[test]
+fn gl_point_is_stencil_tested() {
+    let (inside, outside, corner) = gl_stencil_then(3, 1, 1, 2, 0xf, |g| {
+        gl_point3(g, [0., 0., 1.], [200.5, 120.5, 0.]);
+        gl_point3(g, [0., 0., 1.], [20.5, 20.5, 0.]);
+    });
+    let pink = 0xff | (0x80 << 8) | (0xc0 << 16);
+    assert_eq!((inside, outside, corner), (0xff << 16, pink, pink));
+}
+
+/// glBitmap pixels depth-test at the raster position's Z (0x105: x; DATA y, z, w).
+#[test]
+fn gl_bitmap_is_depth_tested_at_the_raster_z() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x6913, 0x00ff_0000);
+    for (x, z) in [(100.0f32, -0.5), (120.0, 0.5)] {
+        cmd(g, 0x105, fl(x));
+        for v in [150.0f32, z, 1.0] { data(g, fl(v)); }
+        for v in [(8u32 << 16) | 1, fl(0.0), fl(0.0), fl(9.0), fl(0.0), 1] { cmd(g, 0x18c, v); }
+        for r in 0..9u32 { data(g, if r == 0 { 0xff00_0000 } else { 0 }); }
+    }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 100, 150), 0xff, "raster z behind the quad: rejected");
+    assert_eq!(gl_px(g, 120, 150), 0xff_0000, "in front: drawn");
+    assert_eq!(gl_px(g, 127, 150), 0xff_0000, "to the end of the row");
+}
+
+/// A blended bitmap and DrawPixels row mix with the frame buffer; red under
+/// 50% blue is (128, 0, 128) as for polygons (`gl_blend_src_alpha`).
+#[test]
+fn gl_bitmap_and_pixel_row_blend() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    gl_quad3(g, [1., 0., 0.], [[40., 30., 0.], [240., 30., 0.], [240., 180., 0.], [40., 180., 0.]]);
+    cmd(g, 0x026, 1);
+    for v in [0.0f32, 0., 1., 0.5] { cmd(g, 0x2182, fl(v)); }
+    cmd(g, 0x105, fl(50.0));
+    for v in [60.0f32, 0.0, 1.0] { data(g, fl(v)); }
+    for v in [(8u32 << 16) | 1, fl(0.0), fl(0.0), fl(9.0), fl(0.0), 1] { cmd(g, 0x18c, v); }
+    for r in 0..9u32 { data(g, if r == 0 { 0xff00_0000 } else { 0 }); }
+    gl_draw_row(g, 0, 1.0, 37, 100, 6, &[0x80ff_0000; 6]);
+    g.wait_idle();
+    let near = |p: u32, want: [u32; 3], what: &str| {
+        let got = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{what}: {got:?}");
+    };
+    near(gl_px(g, 53, 60), [128, 0, 128], "bitmap over the quad");
+    near(gl_px(g, 41, 100), [127, 0, 128], "row over the quad");
+    near(gl_px(g, 38, 100), [0, 0, 128], "row over the cleared window");
+}
+
+/// Pixel rows depth-test at the raster Z: the row at the far Z is cut by the quad, the near one is whole.
+#[test]
+fn gl_pixel_row_is_depth_tested_at_the_raster_z() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    for (y, z) in [(120.0f32, -0.5), (130.0, 0.5)] {
+        cmd(g, 0x105, fl(0.0));
+        for v in [y, z, 1.0] { data(g, fl(v)); }
+        gl_draw_row(g, 0, 1.0, 37, y as u32, 6, &[0xffff_ffff; 6]);
+    }
+    g.wait_idle();
+    let row = |y: i32| (37..43).map(|x| gl_px(g, x, y)).collect::<Vec<_>>();
+    let (red, white) = (0xff, 0xff_ffff);
+    assert_eq!(row(120), [white, white, white, red, red, red], "far row: the quad hides its part");
+    assert_eq!(row(130), [white; 6], "near row: whole");
+}
+
+/// IRIS GL lrectwrite rows (pixel DMA) blend but are not depth-tested: with the raster Z
+/// left far behind the quad, the row is still whole, and a blended row mixes with the quad.
+#[test]
+fn iris_lrectwrite_row_blends_and_ignores_depth() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x105, fl(0.0));
+    for v in [120.0f32, -0.5, 1.0] { data(g, fl(v)); }
+    let lrectwrite = |y: u32, px: u32| {
+        cmd(g, 0x0b5, 37);
+        for v in [y, 6, 1, 6, 0, 0] { w32(g, 0x40000, v); }
+        for _ in 0..6 { w32(g, 0x6a068, px); }
+    };
+    lrectwrite(120, 0xffff_ffff);
+    cmd(g, 0x026, 1);
+    lrectwrite(130, 0x80ff_0000);
+    g.wait_idle();
+    let row = |y: i32| (37..43).map(|x| gl_px(g, x, y)).collect::<Vec<_>>();
+    assert_eq!(row(120), [0xff_ffff; 6], "behind the quad at the raster Z: not rejected");
+    let near = |p: u32, want: [u32; 3]| {
+        let got = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{got:?}");
+    };
+    near(gl_px(g, 38, 130), [0, 0, 128]);
+    near(gl_px(g, 41, 130), [128, 0, 128]);
+}
+
+/// IRIS GL screen boxes and characters depth-test too: the box (z 0) is not nearer than
+/// the quad (z 0), and the character at cmov z -0.9 is behind the one at 0.9.
+#[test]
+fn iris_sbox_and_glyph_are_depth_tested() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    for v in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.0f32] { cmd(g, 0x037, fl(v)); }
+    cmd(g, 0x6913, 0x00ff_ffff);
+    cmd(g, 0x052, fl(20.0));
+    for v in [120.0f32, 60.0, 140.0] { data(g, fl(v)); }
+    let glyph = [0x0002_0003, 0x0000_0000, 0x0005_0000, 0xffff_0000, 0x8000_dead, 0xc000_4000, 0, 0, 0, 0, 0, 0, 0];
+    for (y, z) in [(150.0f32, 0.9), (170.0, -0.9)] {
+        for x in [50.0f32, y, z] { cmd(g, 0x866, fl(x)); }
+        for w in glyph { cmd(g, 0x069, w); }
+    }
+    // Z slopes with x (0.3 at the first corner, -0.1 at the second): the first corner's Z decides.
+    for v in [1., 0., -0.01, 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0.5, 1.0f32] { cmd(g, 0x037, fl(v)); }
+    cmd(g, 0x052, fl(20.0));
+    for v in [185.0f32, 60.0, 195.0] { data(g, fl(v)); }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 30, 120), 0xff_ffff, "box left of the quad");
+    assert_eq!(gl_px(g, 50, 120), 0xff, "box not in front of the quad: rejected");
+    assert_eq!(gl_px(g, 50, 185), 0xff_ffff, "box drawn at its first corner's Z, not the second's");
+    assert_eq!(gl_px(g, 50, 150), 0xff_ffff, "character in front");
+    assert_eq!(gl_px(g, 50, 170), 0xff, "character behind");
+}
+
+/// Clears ignore depth, stencil and blend: with the depth function NEVER and blending on,
+/// a colour clear still fills the window with the exact colour.
+#[test]
+fn gl_clear_ignores_depth_and_blend() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window_z(g, 23);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x014, 1);
+    cmd(g, 0x024, 0);
+    cmd(g, 0x026, 1);
+    cmd(g, 0x104, fl(1.0));
+    for v in [0.0f32, 0.0, 0.5] { data(g, fl(v)); }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 10, 10), 0xff, "cleared to red, not blended or depth-rejected");
+    assert_eq!(gl_px(g, 399, 299), 0xff);
 }
 
 /// Software fragments (GL_ALPHA_TEST path): IDX_INT_SOURCE token 0x2B = x + 6144;

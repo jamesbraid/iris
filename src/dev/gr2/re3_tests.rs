@@ -168,12 +168,18 @@ fn rop_runs_before_dither_in_rgb12() {
     assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 1, 0), want);
     assert_eq!(xor_rgb12_pixel(DRAW_FLAT_5, 1, 0), want);
     assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 1, 1), want, "XOR wins over the blend");
+    let flat_tested = rgb12_pixel(DRAW_FLAT_5, |r| {
+        r.set_zctl(1 | 7 << 1);
+        r.write_reg(RE3_LOGIC_OP, 6);
+        r.write_reg(RE3_DITHER_ON, 1);
+    });
+    assert_eq!(flat_tested, want, "FLAT with a depth test on agrees");
     assert_eq!(xor_rgb12_pixel(DRAW_SMOOTH, 0, 0), 0x714 | 0x28d << 12);
 }
 
-/// One SMOOTH pixel of colour 0xf0 over 0xff with ZERO/ZERO blending on
+/// One pixel of colour 0xf0 over 0xff with ZERO/ZERO blending on
 /// (the blend alone gives 0) and the given logic op.
-fn blend_and_rop_pixel(op: u32) -> u32 {
+fn blend_and_rop_pixel(draw_op: u32, op: u32) -> u32 {
     let mut r = bare_re3();
     setup(&mut r);
     r.set_blend(1);
@@ -183,7 +189,7 @@ fn blend_and_rop_pixel(op: u32) -> u32 {
         (RE3_RED_START, 0xf0 << 11),
         (RE3_X_STEP, 1 << 14),
         (RE3_SPAN_LEN, 1),
-        (RE3_DRAW_TRIGGER, DRAW_SMOOTH),
+        (RE3_DRAW_TRIGGER, draw_op),
     ] {
         r.write_reg(reg, v);
     }
@@ -193,9 +199,91 @@ fn blend_and_rop_pixel(op: u32) -> u32 {
 /// Blend or logic op, not both: XOR alone gives 0x0f, `s | !d` (op 11) 0xfffff0, blend alone 0.
 #[test]
 fn logic_op_wins_over_blend() {
-    assert_eq!(blend_and_rop_pixel(6), 0x0f);
-    assert_eq!(blend_and_rop_pixel(11), 0xff_fff0);
-    assert_eq!(blend_and_rop_pixel(ROP_COPY), 0);
+    for draw_op in [DRAW_SMOOTH, DRAW_FLAT_5] {
+        assert_eq!(blend_and_rop_pixel(draw_op, 6), 0x0f);
+        assert_eq!(blend_and_rop_pixel(draw_op, 11), 0xff_fff0);
+        assert_eq!(blend_and_rop_pixel(draw_op, ROP_COPY), 0);
+    }
+}
+
+/// A FLAT_5 span of 8 pixels at y = 0 in colour 0xf0, Z 0x80, over old pixels 0x10 and
+/// Z/stencil words from `zword`; `set` configures the tests first. Returns both rows.
+fn flat_row(zword: impl Fn(usize) -> u32, set: impl FnOnce(&mut Re3)) -> (Vec<u32>, Vec<u32>) {
+    let mut r = bare_re3();
+    setup(&mut r);
+    for x in 0..8 {
+        r.vram[x] = 0x10;
+        r.zbuf[x] = zword(x);
+    }
+    set(&mut r);
+    for (reg, v) in [(RE3_RED_START, 0xf0 << 11), (RE3_Z_START, 0x80), (RE3_SPAN_LEN, 8), (RE3_DRAW_TRIGGER, DRAW_FLAT_5)] {
+        r.write_reg(reg, v);
+    }
+    (r.vram[..8].to_vec(), r.zbuf[..8].to_vec())
+}
+
+const Z_ON: u32 = 1 | 0x00ff_ffff << 8;
+
+/// Old Z 0x100 on the left four pixels, 0x10 on the right four: GL_LESS at Z 0x80
+/// passes the left, and writes its Z there only.
+#[test]
+fn flat_span_is_depth_tested() {
+    let (vram, zbuf) = flat_row(|x| if x < 4 { 0x100 } else { 0x10 }, |r| r.set_zctl(Z_ON | 1 << 1));
+    assert_eq!(vram, [0xf0, 0xf0, 0xf0, 0xf0, 0x10, 0x10, 0x10, 0x10]);
+    assert_eq!(zbuf, [0x80, 0x80, 0x80, 0x80, 0x10, 0x10, 0x10, 0x10]);
+    let (vram, zbuf) = flat_row(|_| 0x100, |r| r.set_zctl(1 | 1 << 1));
+    assert_eq!((vram[0], zbuf[0]), (0xf0, 0x100), "a zero Z write mask draws and keeps the old Z");
+    let (vram, zbuf) = flat_row(|x| x as u32 * 8, |r| r.set_zctl(Z_ON | 7 << 1));
+    assert_eq!((vram[7], zbuf[7]), (0xf0, 0x80), "ALWAYS");
+}
+
+/// A pixel the window ID test rejects keeps its Z, though the depth test would pass it.
+#[test]
+fn flat_span_wid_reject_keeps_z() {
+    let (vram, zbuf) = flat_row(|_| 0x100, |r| {
+        for x in 0..8 {
+            r.vram[x] |= if x < 4 { 0x3000_0000 } else { 0x5000_0000 };
+        }
+        r.set_zctl(Z_ON | 1 << 1);
+        for (reg, v) in [(RE3_WID_TEST_ON, 1), (RE3_FB_OPTIONS, 1), (RE3_WINDOW_ID, 3)] {
+            r.write_reg(reg, v);
+        }
+    });
+    assert_eq!(vram, [0x3000_00f0, 0x3000_00f0, 0x3000_00f0, 0x3000_00f0, 0x5000_0010, 0x5000_0010, 0x5000_0010, 0x5000_0010]);
+    assert_eq!(zbuf, [0x80, 0x80, 0x80, 0x80, 0x100, 0x100, 0x100, 0x100]);
+}
+
+/// Z steps once per five pixels of a FLAT_5 span, after the fifth: 0x10 x5, 0x14 x5, 0x18 x2.
+#[test]
+fn flat_span_z_steps_every_n_pixels() {
+    let mut r = bare_re3();
+    setup(&mut r);
+    r.set_zctl(Z_ON | 7 << 1);
+    for (reg, v) in [(RE3_Z_START, 0x10), (RE3_Z_STEP_INT, 4), (RE3_SPAN_LEN, 12), (RE3_DRAW_TRIGGER, DRAW_FLAT_5)] {
+        r.write_reg(reg, v);
+    }
+    assert_eq!(r.zbuf[..12], [0x10, 0x10, 0x10, 0x10, 0x10, 0x14, 0x14, 0x14, 0x14, 0x14, 0x18, 0x18]);
+}
+
+/// Stencil alone: EQUAL to 1 passes the odd pixels, which INCR to 2 (zpass); the rest keep 0.
+#[test]
+fn flat_span_is_stencil_tested() {
+    let st = 1 | 2 << 1 | 1 << 4 | 0xf << 12 | 0xf << 20 | 4 << 36;
+    let (vram, zbuf) = flat_row(|x| (x as u32 & 1) << 24, |r| r.set_stencil(st));
+    assert_eq!(vram, [0x10, 0xf0, 0x10, 0xf0, 0x10, 0xf0, 0x10, 0xf0]);
+    assert_eq!(zbuf.iter().map(|z| z >> 24).collect::<Vec<_>>(), [0, 2, 0, 2, 0, 2, 0, 2]);
+}
+
+/// SRC_ALPHA / ONE_MINUS_SRC_ALPHA at alpha 0x80: (0xf0 * 128 + 0x10 * 127 + 127) / 255 = 0x80.
+#[test]
+fn flat_span_blends_with_the_frame_buffer() {
+    let (vram, _) = flat_row(|_| 0, |r| {
+        r.set_blend(1 | 4 << 1 | 5 << 4);
+        r.ctx.a = 0x80 << 11;
+    });
+    assert!(vram.iter().all(|&p| p == 0x80), "{vram:x?}");
+    let (vram, _) = flat_row(|_| 0, |r| r.ctx.a = 0x80 << 11);
+    assert!(vram.iter().all(|&p| p == 0xf0), "blend off: the colour as it is");
 }
 
 /// RE3_MODE, RE3_Z_FUNC and RE3_STENCIL_MODE once aliased WID_VALUE,

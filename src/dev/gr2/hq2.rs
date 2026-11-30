@@ -1196,7 +1196,7 @@ impl Hq2Engine {
             if self.cmd == GLDMA_TO_WINDOW || self.cmd == GLDMA_TO_WINDOW_ZOOM {
                 let words = self.img_row;
                 let zoom = if self.cmd == GLDMA_TO_WINDOW_ZOOM { gl::PixZoom::Both } else { gl::PixZoom::None };
-                self.gl_pixel_row(x as i32, y as i32, row, w, rows, fmt, &words[..wpr.min(IMG_ROW_WORDS)], zoom, out);
+                self.gl_pixel_row(x as i32, y as i32, row, w, rows, fmt, &words[..wpr.min(IMG_ROW_WORDS)], zoom, false, out);
             } else {
                 self.image_row(x as i32, (y as i32).wrapping_add(row as i32), w, fmt, skip, wpr.min(IMG_ROW_WORDS), out);
             }
