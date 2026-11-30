@@ -3021,6 +3021,14 @@ impl Rex3 {
     // get subtly wrong.
 
     fn wake_gfifo_processor(&self) {
+        // A started REX3 on a counting clock has no processor thread: the write runs its loop
+        // until the GFIFO is empty.
+        if crate::clock::COUNTING {
+            if self.running.load(Ordering::Relaxed) {
+                self.register_processor();
+            }
+            return;
+        }
         if !self.processor_parked.load(Ordering::Acquire) {
             return;
         }
@@ -3383,7 +3391,7 @@ impl Rex3 {
                         self.flush_resident_if_due();
                     }
                 }
-            } else if !lingered {
+            } else if !lingered && !crate::clock::COUNTING {
                 // Linger before going idle. A consumer that keeps pace with
                 // the producer reads the tail and each slot just after the
                 // producer writes them, so every push pays a cache-line
@@ -3416,6 +3424,9 @@ impl Rex3 {
                     //self.update_gfifo_irqs();
                 }
                 self.gfifo.flush_head();
+                if crate::clock::COUNTING {
+                    return;
+                }
                 // Nothing in the ring — back off. Spin-hint/yield while a burst
                 // might still be in flight; once emptiness is *sustained*
                 // (crossbeam's backoff completes), stop burning a host core on
@@ -4438,10 +4449,13 @@ impl Device for Rex3 {
         // arguments the compiled shader does instead of a `&Rex3`.
         unsafe { (*self.context.get()).host = rex3 as *const Rex3; }
 
-        *self.processor_thread.lock() = Some(thread::Builder::new().name(self.tag("REX3-Processor")).spawn(move || {
-            crate::thread_affinity::pin_current(crate::thread_affinity::PerfRole::Rex3Processor);
-            rex3.register_processor()
-        }).unwrap());
+        // A counting clock has no processor thread: a push runs `register_processor` itself.
+        if !crate::clock::COUNTING {
+            *self.processor_thread.lock() = Some(thread::Builder::new().name(self.tag("REX3-Processor")).spawn(move || {
+                crate::thread_affinity::pin_current(crate::thread_affinity::PerfRole::Rex3Processor);
+                rex3.register_processor()
+            }).unwrap());
+        }
 
         let shim = self.head_shim.get_or_init(|| Arc::new(Rex3Head(rex3)));
         let head: Arc<dyn crate::display::Head> = shim.clone();
