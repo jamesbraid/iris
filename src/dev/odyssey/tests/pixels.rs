@@ -1471,6 +1471,70 @@ fn a_row_that_ends_inside_a_word_drops_the_rest_of_the_word() {
     assert_eq!(pixel(&s, 0, 41, 224), 0x6ac5_20ff);
 }
 
+/// Component `i` of pixel `p` in row `r`; an index pixel uses component 0.
+fn row_comp(r: u32, p: u32, i: u32) -> u8 {
+    ((if i == 0 { 0x10 + 0x40 * r } else { 0x30 + 0x20 * (i - 1) }) + p) as u8
+}
+
+/// A row's bytes as big-endian words, padded with 0x5a to a word. A component takes `copies` bytes: its value
+/// repeated, or for an index 0x01 and then its value.
+fn row_words(r: u32, width: u32, comps: u32, copies: usize) -> Vec<u32> {
+    let mut row = Vec::new();
+    for p in 0..width {
+        for i in 0..comps {
+            let v = row_comp(r, p, i);
+            let fill = if comps == 1 { 1 } else { v };
+            row.extend(std::iter::repeat_n(fill, copies - 1));
+            row.push(v);
+        }
+    }
+    while row.len() % 4 != 0 {
+        row.push(0x5a);
+    }
+    row.chunks(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+/// A pixel that completes a row ends its burst word whatever the header counts, so a row's pad does not shift the
+/// next row behind the same header. The 16-bit component stream (0x69) and the byte stream (0x49) are each drawn
+/// with a header a row and with both rows behind one; the index codes 0x41 and 0x61 are ended by the header count.
+///
+/// QEMU: command-fifo-image-row-end-padding.
+#[test]
+fn a_pixel_that_ends_a_row_drops_the_rest_of_its_word_under_any_header() {
+    // (header code, burst tag, width, components, bytes a component)
+    let cases = [
+        (image::CODE_RGB12, image::FMT_RGBA16, 13, 3, 2),
+        (image::CODE_RGB, image::FMT_RGB, 93, 3, 1),
+        (image::CODE_CI, image::FMT_CI, 13, 1, 1),
+        (image::CODE_CI16, image::FMT_CI, 13, 1, 2),
+    ];
+    let (mut s, _) = window();
+    let mut base = 100;
+
+    for (code, tag, width, comps, copies) in cases {
+        let index = comps == 1;
+        for one_header in [false, true].into_iter().take(if index { 1 } else { 2 }) {
+            let rows = [row_words(0, width, comps, copies), row_words(1, width, comps, copies)];
+            let sent = if one_header { vec![rows.concat()] } else { rows.to_vec() };
+            let header = (if index { width << image::HEADER_GROUP_SHIFT } else { 0 }) | code;
+            let bursts: Vec<[(u32, &[u32]); 1]> = sent.iter().map(|w| [(tag, &w[..])]).collect();
+            let groups: Vec<(u32, &[(u32, &[u32])])> = bursts.iter().map(|b| (header, &b[..])).collect();
+            burst_image_groups(&mut s, (base, base, base + width, base + 2), &groups);
+            for r in 0..2 {
+                for p in [0, width - 1] {
+                    let want = if index {
+                        row_comp(r, p, 0) as u32 + if copies == 2 { 0x100 } else { 0 }
+                    } else {
+                        (row_comp(r, p, 0) as u32) << 24 | (row_comp(r, p, 1) as u32) << 16 | (row_comp(r, p, 2) as u32) << 8 | 0xff
+                    };
+                    assert_eq!(pixel(&s, 0, (base + p) as i32, (base + r) as i32), want, "code {code:#x} one header {one_header} row {r} pixel {p}");
+                }
+            }
+            base += 100;
+        }
+    }
+}
+
 /// The X server moves a window by copying each 16-byte screen pixel as two
 /// 8-byte halves (word 2 bit 31 and offset 4 for the second). Every byte of
 /// both halves moves: an 8-byte unit is not cut to the 6 bytes 12-bit lanes
