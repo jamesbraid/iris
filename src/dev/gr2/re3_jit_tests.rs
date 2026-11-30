@@ -442,7 +442,7 @@ fn mode_registers_shape_the_shader() {
         (RE3_CUR_Y, 0),
         (RE3_X_STEP, 1 << 14),
         (RE3_SPAN_LEN, 40),
-        (RE3_MODE, 1 << 21 | 4 << 4 | 5 << 7 | ROP_COPY),
+        (RE3_MODE, 4 << 4 | 5 << 7 | ROP_COPY),
         (RE3_Z_FUNC, 3),
         (RE3_STENCIL_WMASK, 0xf),
         (RE3_STENCIL_MODE, 1 << 23 | 5 << 4 | 5 | 0xd << 7 | 1 << 11 | 3 << 14 | 4 << 17),

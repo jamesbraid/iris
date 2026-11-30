@@ -69,8 +69,10 @@ pub const RE3_CLIP_X_HI: usize = 0x3c;
 /// Stencil write mask, bits 3:0. A write rebuilds the whole stencil word, so
 /// mixing these registers with RE3_OP_STENCIL loses that operation's state.
 pub const RE3_STENCIL_WMASK: usize = 0x61;
-/// Blend enable 21, source factor 6:4, destination factor 9:7 (RE3_OP_SET_BLENDER's
-/// codes; 6 and 7 act as ONE, logged once), dither enable 19, logic op 3:0.
+/// Source factor 6:4, destination factor 9:7 (RE3_OP_SET_BLENDER's codes; 6 and 7
+/// act as ONE, logged once), dither enable 19, logic op 3:0. Blending follows the
+/// factors alone (ONE, ZERO is off); bit 21 is not decoded: the driver expects blending with
+/// it clear (software expectation), RE3's behaviour is inferred, the bit's own effect unknown.
 pub const RE3_MODE: usize = 0x63;
 /// Depth function in bits 2:0, GL order NEVER..ALWAYS; the enable and Z write
 /// mask stay on RE3_OP_ZCTL.
@@ -493,7 +495,9 @@ impl Re3 {
                     self.blend_code_logged = true;
                     crate::dlog_guest!(crate::devlog::LogModule::Gr2, "GR2: RE3 mode {val:#x} selects blend factor code 6 or 7, drawn as ONE");
                 }
-                self.set_blend((val >> 21) & 1 | src << 1 | dst << 4);
+                // Codes 6 and 7 draw as ONE. Bit 21 is ignored: the driver sets it for one pair only.
+                let one = |c: u32| if c > 5 { 1 } else { c };
+                self.set_blend(u32::from(one(src) != 1 || one(dst) != 0) | src << 1 | dst << 4);
                 self.write_reg(RE3_DITHER_ON, (val >> 19) & 1);
                 self.write_reg(RE3_LOGIC_OP, val & 0xf);
             }

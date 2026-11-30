@@ -346,10 +346,37 @@ fn blend_register_matches_private_op() {
     });
     let register = row_with(|r| {
         alpha_ramp(r);
-        r.write_reg(RE3_MODE, 1 << 21 | 4 << 4 | 5 << 7 | ROP_COPY);
+        r.write_reg(RE3_MODE, 4 << 4 | 5 << 7 | ROP_COPY);
     });
     assert_eq!(register, private);
     assert_ne!(register, row_with(alpha_ramp), "the blend changes the row");
+}
+
+/// The factor codes alone enable blending: bit 21 neither enables it nor is needed.
+#[test]
+fn mode_register_blends_from_the_factors_not_bit_21() {
+    let drawn = |mode: u32| row_with(|r| {
+        alpha_ramp(r);
+        r.write_reg(RE3_MODE, mode);
+    });
+    let enabled = |mode: u32| {
+        let mut r = bare_re3();
+        r.write_reg(RE3_MODE, mode);
+        r.ctx.blend & 1
+    };
+    let mode = |src: u32, dst: u32| src << 4 | dst << 7 | ROP_COPY;
+    let plain = row_with(alpha_ramp);
+    // (source, destination): the driver's pairs, each with bit 21 clear, then the rest of the codes.
+    for (src, dst) in [(4, 5), (4, 1), (2, 0), (5, 0), (0, 1), (1, 1)] {
+        assert_ne!(drawn(mode(src, dst)), plain, "({src}, {dst}) blends");
+        assert_eq!(enabled(mode(src, dst)), 1, "({src}, {dst}) enables");
+        assert_eq!(drawn(mode(src, dst) | 1 << 21), drawn(mode(src, dst)), "({src}, {dst}): bit 21 changes nothing");
+    }
+    // ONE over ZERO draws the same pixels either way, so read the decoded enable. Codes 6 and 7
+    // draw as ONE, so they are the identity too.
+    for m in [0x40_2413, mode(1, 0) | 1 << 21, mode(6, 0), mode(7, 0)] {
+        assert_eq!(enabled(m), 0, "{m:#x}: identity factors do not blend");
+    }
 }
 
 #[test]
@@ -410,11 +437,11 @@ fn mode_register_sets_logic_op_and_dither() {
 #[test]
 fn blend_factor_codes_above_five_are_logged_once() {
     let mut r = bare_re3();
-    r.write_reg(RE3_MODE, 1 << 21 | 5 << 4 | 5 << 7);
+    r.write_reg(RE3_MODE, 5 << 4 | 5 << 7);
     assert!(!r.blend_code_logged);
     for mode in [6 << 4, 7 << 7] {
         let mut r = bare_re3();
-        r.write_reg(RE3_MODE, 1 << 21 | mode);
+        r.write_reg(RE3_MODE, mode);
         assert!(r.blend_code_logged, "{mode:#x}");
     }
 }
@@ -524,7 +551,7 @@ fn cpu_register_window_draws_and_reads_back() {
 fn queued_mode_registers_reach_the_decoder() {
     let g = &live_gr2(Gr2Variant::Xz);
     let mode = 1 << 23 | 5 << 4 | 5 | 0xd << 7 | 1 << 11 | 3 << 14 | 4 << 17;
-    for (reg, val) in [(RE3_STENCIL_WMASK, 0xb), (RE3_STENCIL_MODE, mode), (RE3_Z_FUNC, 4), (RE3_MODE, 1 << 21 | 4 << 4 | 5 << 7 | 11)] {
+    for (reg, val) in [(RE3_STENCIL_WMASK, 0xb), (RE3_STENCIL_MODE, mode), (RE3_Z_FUNC, 4), (RE3_MODE, 4 << 4 | 5 << 7 | 11)] {
         while !g.re3_fifo.try_push(reg as u32 | RE3_SRC_HQ, val as u64) {
             std::hint::spin_loop();
         }
