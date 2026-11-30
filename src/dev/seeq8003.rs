@@ -16,8 +16,10 @@
 use crate::irq::IrqLine;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use crate::clock::Clock;
 use crate::devlog::LogModule;
+use crate::hptimer::{Timer, TimerManager};
 use parking_lot::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -195,6 +197,13 @@ const RX_DRAIN_CAP: usize = 256;
 // expects. A driver that stays out of buffers pays this once per restart.
 const RX_HOLD_LAST_MAX: Duration = Duration::from_millis(100);
 
+/// One DMA round: given (woken, idle wait), returns (frames moving, next wait).
+type Pass = Box<dyn FnMut(bool, Duration) -> (bool, Duration) + Send>;
+
+/// How often a counting clock's SEEQ runs a round, in machine time: about
+/// the wire time of a full frame, and the floor of the thread's poll.
+const TICK_NS: u64 = 1_000_000;
+
 // ── Main device struct ────────────────────────────────────────────────────────
 pub struct Seeq8003 {
     state:    Arc<Mutex<SeeqState>>,
@@ -215,6 +224,10 @@ pub struct Seeq8003 {
     net:      Mutex<Net>,
     /// Activity heartbeat — shared with Rex3 display thread.
     heartbeat: Arc<AtomicU64>,
+    /// Set where the clock counts (`count_on`): the pumps then run from
+    /// this timer, not on a thread of their own, with the round in `inline`.
+    timer: OnceLock<Timer>,
+    inline: Mutex<Option<Pass>>,
 }
 
 /// The network backend behind the Ethernet. Each `start` runs a fresh
@@ -309,7 +322,25 @@ impl Seeq8003 {
             running:  Arc::new(AtomicBool::new(false)),
             net:      Mutex::new(Net { session: Default::default(), rx_wake: None, reporter: None, frames: None, nat: NatControl::new() }),
             heartbeat,
+            timer: OnceLock::new(),
+            inline: Mutex::new(None),
         }
+    }
+
+    /// Run the DMA pumps every `TICK_NS` of `tm`'s clock, from its timers instead of the `seeq-enet` thread.
+    /// Call before `start`.
+    pub fn count_on(self: &Arc<Self>, tm: &Arc<TimerManager>) {
+        let _ = self.timer.set(Timer::new(tm, &Arc::downgrade(self), |s: &Seeq8003, _| s.tick()));
+    }
+
+    fn tick(&self) {
+        if let Some(pass) = self.inline.lock().as_mut() {
+            for _ in 0..RX_DRAIN_CAP {
+                if !pass(false, Duration::ZERO).0 { break; }
+            }
+        }
+        let timer = self.timer.get().expect("a tick is a timer's");
+        timer.set_due(Some(timer.now() + TICK_NS));
     }
 
     /// Connect to the backend `[network]` selected. It runs from `start` to
@@ -704,7 +735,7 @@ impl Seeq8003 {
 // ── Device ────────────────────────────────────────────────────────────────────
 impl Device for Seeq8003 {
     fn step(&self, _cycles: u64) {
-        // DMA pumps run in the seeq-enet thread; nothing to do here.
+        // DMA pumps run in the seeq-enet thread or on the clock's timer; nothing to do here.
     }
 
     fn start(&self) {
@@ -738,37 +769,17 @@ impl Device for Seeq8003 {
         let rx_holding    = self.rx_holding.clone();
         let hold          = self.config.rx_hold;
         let hold_last_max = self.hold_last_max;
-        thread::Builder::new().name("seeq-enet".into()).spawn(move || {
+        let clock = self.timer.get().and_then(|t| t.manager()).map_or_else(Clock::new, |m| m.clock().clone());
+        let mut pass = {
             let mut tx_prod = tx_prod;
             let mut rx_cons = rx_cons;
             // A frame's bytes read so far, its last descriptor not yet in sight (see `pump_tx`).
             let mut tx_partial: Vec<u8> = Vec::new();
-            // Whether the last pass moved a frame. While frames are moving we go
-            // straight round again: a wake-up that arrived while we were busy is
-            // lost (the condvar has no memory), so waiting here would pace a
-            // burst at one frame per timeout.
-            let mut busy = false;
-            // How long an idle pass waits for a wake before polling TX DMA.
-            // Backs off from 1ms to ENET_POLL_MAX while nothing moves so an
-            // idle network costs ~20 wakeups/s instead of 1000. The real wake
-            // paths — kick_tx from HPC3 when the CPU arms the TX channel, and
-            // rx_wake from NAT when a frame arrives — never lose a notify
-            // (Wake keeps it pending for the next wait), so the timeout is a
-            // safety net for a re-armed descriptor chain that arrives while
-            // the channel stays active. Any notify or activity drops it back
-            // to 1ms, so bursts still drain at speed.
             const ENET_POLL_MAX: Duration = Duration::from_millis(50);
-            let mut poll = Duration::from_millis(1);
-            // When the frame now held on the last descriptor was first held.
-            let mut held_last_since: Option<std::time::Instant> = None;
-            while running_enet.load(Ordering::Relaxed) {
-                let mut notified = false;
-                // Wait for an RX frame from NAT (or a TX kick), or the poll
-                // timeout to check TX DMA.
-                if !busy {
-                    notified = rx_wake_enet.wait(poll);
-                }
-
+            // When the frame now held on the last descriptor was first held, in `clock`.
+            let mut held_last_since: Option<u64> = None;
+            let hold_last_max_ns = hold_last_max.as_nanos() as u64;
+            move |notified: bool, mut poll: Duration| {
                 // Snapshot rx_cmd and station_addr for address filtering outside state lock.
                 let (rx_cmd_snap, station_addr_snap) = {
                     let st = lock_state!(state_enet);
@@ -793,7 +804,7 @@ impl Device for Seeq8003 {
                 let rx_result = if let Some(ref dma) = rx_dma {
                     let mut r = RxPumpResult::Nothing;
                     for _ in 0..RX_DRAIN_CAP {
-                        let hold_last = held_last_since.map_or(true, |t| t.elapsed() < hold_last_max);
+                        let hold_last = held_last_since.map_or(true, |t| clock.now().saturating_sub(t) < hold_last_max_ns);
                         match Self::pump_rx(dma, &mut rx_cons, rx_cmd_snap, station_addr_snap, &in_reset_enet, hold, hold_last) {
                             RxPumpResult::Filtered => { filtered += 1; continue }   // chatter discarded; keep draining
                             other => { r = other; break; }        // Delivered / Lost / Held / Nothing
@@ -830,7 +841,7 @@ impl Device for Seeq8003 {
                 let held = matches!(rx_result, RxPumpResult::Held);
                 if !held {
                     if let Some(t) = held_last_since.take() {
-                        st.rx_hold_timeouts += (t.elapsed() >= hold_last_max) as u64;
+                        st.rx_hold_timeouts += (clock.now().saturating_sub(t) >= hold_last_max_ns) as u64;
                     }
                 }
                 if held && !rx_holding.swap(true, Ordering::Relaxed) {
@@ -857,7 +868,7 @@ impl Device for Seeq8003 {
                         Self::load_rx_overflow(&mut st);
                     }
                     RxPumpResult::Held => {
-                        held_last_since.get_or_insert_with(std::time::Instant::now);
+                        held_last_since.get_or_insert_with(|| clock.now());
                     }
                     RxPumpResult::Lost => {
                         st.rx_lost += 1;
@@ -875,8 +886,8 @@ impl Device for Seeq8003 {
                 if rx_activity { heartbeat_enet.fetch_or(crate::status::hb::ENET_RX, Ordering::Relaxed); }
 
                 let did_something = tx_activity || rx_activity || dma_irq;
-                busy = tx_moved || rx_moved;
-                // Idle-poll backoff (see the wait above): reset while the
+                let busy = tx_moved || rx_moved;
+                // Idle-poll backoff (the thread's wait): reset while the
                 // guest or the network is active, grow while idle.
                 // While holding, poll at the floor: the guest makes room by
                 // writing descriptors in memory, which wakes nobody.
@@ -889,12 +900,47 @@ impl Device for Seeq8003 {
                     dlog_dev!(LogModule::Seeq, "[ts={}] raise_interrupt caller=enet_thread dma_irq={} rx_stat={:02x} rx_cmd={:02x} tx_stat={:02x} tx_cmd={:02x}", st.ts, dma_irq, st.rx_stat, st.rx_cmd, st.tx_stat, st.tx_cmd);
                     Self::raise_interrupt(&mut st, dma_irq, &irq);
                 }
+                (busy, poll)
+            }
+        };
+
+        if let Some(timer) = self.timer.get() {
+            *self.inline.lock() = Some(Box::new(pass));
+            timer.start();
+            timer.set_due(Some(timer.now() + TICK_NS));
+            return;
+        }
+        thread::Builder::new().name("seeq-enet".into()).spawn(move || {
+            // Whether the last pass moved a frame. While frames are moving we go
+            // straight round again: a wake-up that arrived while we were busy is
+            // lost (the condvar has no memory), so waiting here would pace a
+            // burst at one frame per timeout.
+            let mut busy = false;
+            // How long an idle pass waits for a wake before polling TX DMA.
+            // Backs off from 1ms to ENET_POLL_MAX while nothing moves so an
+            // idle network costs ~20 wakeups/s instead of 1000. The real wake
+            // paths — kick_tx from HPC3 when the CPU arms the TX channel, and
+            // rx_wake from NAT when a frame arrives — never lose a notify
+            // (Wake keeps it pending for the next wait), so the timeout is a
+            // safety net for a re-armed descriptor chain that arrives while
+            // the channel stays active. Any notify or activity drops it back
+            // to 1ms, so bursts still drain at speed.
+            let mut poll = Duration::from_millis(1);
+            while running_enet.load(Ordering::Relaxed) {
+                // Wait for an RX frame from NAT (or a TX kick), or the poll
+                // timeout to check TX DMA.
+                let notified = !busy && rx_wake_enet.wait(poll);
+                (busy, poll) = pass(notified, poll);
             }
         }).expect("seeq-enet spawn");
     }
 
     fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(timer) = self.timer.get() {
+            timer.stop();
+            *self.inline.lock() = None;
+        }
         // The seeq-nat and seeq-enet threads own the ring-buffer endpoints.
         // They will exit on the next loop iteration once `running` is false,
         // but we don't join them here (Device::stop is &self, not &mut self).

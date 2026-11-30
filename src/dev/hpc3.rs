@@ -1378,6 +1378,7 @@ impl Hpc3 {
         }
         // Publish seeq to both the DMA ops (CTRL reads) and the irq (status checks in set_interrupt)
         let _ = enet_seeq_lock.set(seeq.clone());
+        if tm.clock().is_counting() { seeq.count_on(tm); }
         
         let scsi0_dma = Arc::new(PdmaClientImpl::new(pdma_channels[8].clone()));
         // A chip-INT ack (the kernel reads SCSI_STATUS) also drops any
@@ -2748,10 +2749,13 @@ mod enet_rx_chain_tests {
     fn hpc3_for_test() -> Hpc3 { hpc3_with_audio(false) }
 
     fn hpc3_with_audio(audio: bool) -> Hpc3 {
-        let tm = Arc::new(TimerManager::new());
+        hpc3_on(&Arc::new(TimerManager::new()), audio)
+    }
+
+    fn hpc3_on(tm: &Arc<TimerManager>, audio: bool) -> Hpc3 {
         Hpc3::with_net(
             Arc::new(Mutex::new(Eeprom93c56::new())),
-            Ioc::new(&tm, true),
+            Ioc::new(tm, true),
             true,
             Arc::new(AtomicU64::new(0)),
             NetworkConfig::default(),
@@ -2761,7 +2765,7 @@ mod enet_rx_chain_tests {
             RtcOffset::default(),
             true,
             Hpc3::new_scsi_buses(true),
-            &tm,
+            tm,
         )
     }
 
@@ -3050,6 +3054,52 @@ mod enet_rx_chain_tests {
         assert_eq!(sent, 0x600);
         assert_eq!(hpc3.read32(reg(ENET_TX_BASE + ENET_TX_CTRL)).data & ENET_TX_CTRL_ACTIVE, 0);
         assert_ne!(ram.read32(0x104).data & ENET_BC_TXD as u32, 0, "the channel stopped before marking the packet sent");
+    }
+
+    /// On a counting clock the Ethernet moves frames only at ticks of that clock: nothing
+    /// follows host time, so two runs see the same frames at the same instants.
+    #[cfg(feature = "ci_clock")]
+    #[test]
+    fn ci_clock_a_seeq_moves_its_frames_on_the_clock() {
+        use crate::dev::seeq8003::{rx_cmd, SEEQ_RX_REG};
+        const STEP_NS: u64 = 250_000;
+        let (tm, step) = crate::test_board::counting();
+        let hpc3 = hpc3_on(&tm, false);
+        let ram = Arc::new(Ram(Mutex::new(vec![0; 0x8000])));
+        hpc3.set_phys(ram.clone());
+        let (link, mut sent, mut inject) = crate::net::Link::loopback();
+        hpc3.seeq().attach(link);
+        hpc3.seeq().write(SEEQ_RX_REG, rx_cmd::MATCH_PROMISCUOUS);
+        hpc3.seeq().start();
+        // One 64-byte frame to send, and a receive descriptor for one to come.
+        ram.write32(0x200, 0x3000);
+        ram.write32(0x204, PDMA_DESC_EOX | PDMA_DESC_EOP | PDMA_DESC_XIE | 64);
+        ram.write32(0x3000, 0x0102_0304);
+        ram.write32(desc(0) as u64, buf(0));
+        ram.write32((desc(0) + 4) as u64, ARMED | PDMA_DESC_EOX);
+        hpc3.write32(reg(ENET_RX_BASE + ENET_RX_NBDP), desc(0));
+        hpc3.write32(reg(ENET_RX_BASE + ENET_RX_CTRL), ENET_RX_CTRL_ACTIVE);
+        inject.push(vec![0xff; 60]).unwrap();
+        hpc3.write32(reg(ENET_TX_BASE + ENET_TX_NBDP), 0x200);
+        hpc3.write32(reg(ENET_TX_BASE + ENET_TX_CTRL), ENET_TX_CTRL_ACTIVE);
+
+        // Host time passing moves nothing.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(sent.is_empty() && !hpc3.seeq().is_interrupt_pending(), "a frame moved on host time");
+        let (mut tx_at, mut rx_at, mut irq_at) = (None, None, None);
+        for n in 1..=8u32 {
+            step(STEP_NS);
+            let sent_now = sent.pop().ok();
+            if let Some(f) = &sent_now {
+                assert_eq!((f.len(), f[..4].to_vec()), (64, vec![1, 2, 3, 4]));
+            }
+            tx_at = tx_at.or(sent_now.map(|_| n));
+            rx_at = rx_at.or((ram.read8(buf(0) as u64 + 2).data == 0xff).then_some(n));
+            irq_at = irq_at.or(hpc3.seeq().is_interrupt_pending().then_some(n));
+        }
+        hpc3.seeq().stop();
+        // The first tick is 1 ms after start, the fourth step.
+        assert_eq!((tx_at, rx_at, irq_at), (Some(4), Some(4), Some(4)));
     }
 
     /// The SCSI device thread waits for the driver to arm its channel. The

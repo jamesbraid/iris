@@ -20,8 +20,11 @@ hashes are given where a change is easiest to understand by reading the commit.
   controllers) on CPU 0's instructions, so two runs of one PROM that use no
   network give the same registers, Count, serial output and NVRAM. Every
   battery clock starts at 2026-01-01.
-- The Ethernet is not covered: its thread and the host network backend still
-  run on host time, so a run whose guest sends or receives packets can differ.
+- The Indy's and Indigo2's SEEQ Ethernet moves frames between guest memory and
+  the network backend every millisecond of machine time, with no thread of its
+  own, so the guest's side of sending and receiving repeats. The backend still
+  runs on host time: a run whose guest exchanges frames with the host network
+  repeats only if the host's replies are in the ring by the same tick.
 - A build with the CPU JIT needs `--jitv2-compile sync` for this; compiles
   that finish at host-chosen moments move where a timer lands.
 - Sound follows machine time there, so a chime takes about ten times the
