@@ -277,8 +277,10 @@ pub(super) fn backend_ctl_known(index: u32) -> bool {
         || index == 0x2b00
 }
 
+/// No compositor is fitted: a start with its address byte is not acknowledged. Every other transfer acknowledges.
 pub(super) fn i2c_status(command: u32, received: u8) -> u32 {
-    i2c::STATUS_READY | if command != 0 { i2c::STATUS_DONE } else { 0 } | received as u32
+    let refused = command & i2c::CMD_START != 0 && matches!(command & i2c::CMD_BYTE_MASK, i2c::COMPOSITOR_WRITE | i2c::COMPOSITOR_READ);
+    i2c::STATUS_READY | if command != 0 { i2c::STATUS_DONE } else { 0 } | if refused { i2c::STATUS_NACK } else { 0 } | received as u32
 }
 
 impl DisplayFifo {

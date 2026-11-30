@@ -407,8 +407,15 @@ pub(super) mod i2c {
     pub const OPT_STATUS_READ: u64 = 0x233a08;
 
     // Status bits this model computes at read time
+    pub const STATUS_NACK: u32 = 1 << 8;
     pub const STATUS_DONE: u32 = 1 << 9;
     pub const STATUS_READY: u32 = 1 << 22;
+
+    // The command word's start bit and address byte, and the two address bytes of the compositor the board lacks
+    pub const CMD_START: u32 = 1 << 8;
+    pub const CMD_BYTE_MASK: u32 = 0xff;
+    pub const COMPOSITOR_WRITE: u32 = 0xaa;
+    pub const COMPOSITOR_READ: u32 = 0xab;
 }
 
 pub(super) mod cmd {

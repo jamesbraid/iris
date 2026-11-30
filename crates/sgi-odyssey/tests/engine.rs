@@ -142,6 +142,30 @@ fn packet(vector: u8, level: bool) -> Event {
     Event::Interrupt(Interrupt { sender: WIDGET as u8, widget: HEART, addr: 0x80, vector, level })
 }
 
+/// An I2C start with the compositor's address byte (0xaa write, 0xab read) reads status bit 8 on both ports, so the
+/// driver's probe finds no compositor. Another address, or the byte as data without a start, acknowledges.
+#[test]
+fn a_start_with_the_compositor_address_is_not_acknowledged_on_either_port() {
+    for mode in [Mode::Inline, Mode::Threaded] {
+        let (mut e, _) = engine(mode);
+        for (index, cmd, status) in [(0x2780u32, 0x233c00u32, 0x233c08u32), (0x2740, 0x233a00, 0x233a08)] {
+            let push = |e: &mut VproEngine, word: u32| {
+                put(e, BACKEND_SELECT, (0x3000_0000 | index << 14 | 1) as u64);
+                put(e, BACKEND_SELECT, word as u64);
+            };
+            push(&mut e, 0x13aa);
+            assert_eq!(get(&mut e, status), 0x0040_0300);
+            push(&mut e, 0x13ab);
+            assert_eq!(get(&mut e, status), 0x0040_0300);
+            assert_eq!(get(&mut e, cmd), 0x13ab);
+            push(&mut e, 0x1326);
+            assert_eq!(get(&mut e, status), 0x0040_0200, "the clock part's address");
+            push(&mut e, 0x12aa);
+            assert_eq!(get(&mut e, status), 0x0040_0200, "0xaa as a data byte");
+        }
+    }
+}
+
 /// The first reads of every recorded V12 boot (QEMU's capture of an Octane2).
 #[test]
 fn v12_identity_and_widget() {
