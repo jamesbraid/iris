@@ -1802,6 +1802,25 @@ fn iris_sbox_and_glyph_are_depth_tested() {
     assert_eq!(gl_px(g, 50, 170), 0xff, "character behind");
 }
 
+/// A point takes the same per-vertex fog as a polygon: linear fog to white over eye distance 0..1
+/// (0x027 on; 0x028 mode, end, 1 / (end - start), RGB) turns black at eye z 0.5 mid grey.
+#[test]
+fn gl_point_is_fogged_like_a_polygon() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x027, 1);
+    cmd(g, 0x028, 0);
+    for v in [1.0f32, 1.0, 1.0, 1.0, 1.0] { cmd(g, 0x028, fl(v)); }
+    gl_point3(g, [0., 0., 0.], [100.5, 100.5, 0.5]);
+    gl_quad3(g, [0., 0., 0.], [[200., 100., 0.5], [260., 100., 0.5], [260., 160., 0.5], [200., 160., 0.5]]);
+    g.wait_idle();
+    for (what, p) in [("point", gl_px(g, 100, 100)), ("polygon", gl_px(g, 230, 130))] {
+        let c = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+        assert!(c.iter().all(|&v| v.abs_diff(128) <= 1), "{what}: {c:?}");
+    }
+}
+
 /// Clears ignore depth, stencil and blend: with the depth function NEVER and blending on,
 /// a colour clear still fills the window with the exact colour.
 #[test]
