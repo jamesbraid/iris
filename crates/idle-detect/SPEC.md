@@ -106,7 +106,7 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
   `sp - window` up to, not including, `sp + window`), where a byte may change
   and be restored by the end of the pass (saving and restoring a stack slot).
 - **Bounded work.** A proof runs at most `Config::max_insns` instructions (default 4096) and
-  touches at most 512 words; more is refused (`no-repeat`, `over-capacity`).
+  touches at most 1024 words; more is refused (`no-repeat`, `over-capacity`).
 - **No failure path.** Refusals are values. No call returns an error or allocates.
 
 ## Non-guarantees
@@ -123,11 +123,11 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
 - `Engine` has no locks and no thread-locals and is `Send`. Calls take `&mut self`: one at a
   time. `Input::differs` is pure and may run on a poller thread with a copy of the inputs.
 - The default build is `no_std`, has no dependencies, never allocates and has no `unsafe`. An
-  `Engine` is 23 KB: it holds the proof's scratch and the last park's words, and a proof
+  `Engine` is 46 KB: it holds the proof's scratch and the last park's words, and a proof
   clears nothing, so a refusal at the first instruction costs about 0.1 microsecond (release,
   measured). A proof itself runs on the smallest thread stack (16 KiB, debug and release).
-  Building an `Engine` moves it by value a few times and needed 64 to 96 KiB of stack in a debug
-  build and 32 to 48 KiB in release (measured): build it on a thread with room, then box it.
+  Building an `Engine` moves it by value a few times and needed 144 KiB of stack in a debug
+  build and 64 KiB in release (measured): build it on a thread with room, then box it.
 - Features, all off by default: `ffi` (the C interface; needs `std`; the only `unsafe` code),
   `mutate` (test-only fault injection in a `#[doc(hidden)]` module, not part of the API),
   `header-check` (builds cbindgen for `tools/check-header`). A consumer's default or `ffi`
@@ -171,7 +171,7 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 26 | `no-repeat` | the pass did not return to the anchor within `max_insns` |
 | 27 | `regs-differ` | a register, HI or LO the pass read first came back different |
 | 28 | `not-idempotent` | a store left a byte changed at the end of the pass, or changed a byte outside the stack window |
-| 29 | `over-capacity` | the pass touched more than 512 words |
+| 29 | `over-capacity` | the pass touched more than 1024 words |
 
 ## API
 
@@ -230,8 +230,8 @@ a breaking change bumps the minor version); C items follow the ABI version.
   the engine alone. A panic in the library aborts in a `panic=abort` build and otherwise
   disables that engine: every later call is refused. Free an engine only when no call on it
   is running.
-- `idle_detect_engine_new` builds the 23 KB engine by value a few times before it is moved to
-  the heap: call it on a thread with 48 KiB of stack in a release build and 160 KiB in a debug
+- `idle_detect_engine_new` builds the 46 KB engine by value a few times before it is moved to
+  the heap: call it on a thread with 64 KiB of stack in a release build and 160 KiB in a debug
   build (measured). Every other call needs far less (a proof runs on 16 KiB).
 - Structures the caller builds and keeps (`IdleDetectConfig`, `IdleDetectPolicy`) lead with
   `abi_version` and `struct_size`. A mismatch makes `engine_new` return NULL, `nominate` return

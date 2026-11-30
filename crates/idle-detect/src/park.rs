@@ -1,7 +1,7 @@
 //! What a parked processor waits on.
 
 /// Most words a park lists. A pass that touches more is refused.
-pub(crate) const MAX_INPUTS: usize = 512;
+pub(crate) const MAX_INPUTS: usize = 1024;
 
 /// The 64-bit mask with 0xff in each byte lane `m` selects.
 pub(crate) fn lanes(m: u8) -> u64 {

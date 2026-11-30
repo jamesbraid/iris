@@ -201,8 +201,13 @@ fn a_pass_that_touches_more_words_than_a_park_lists_refuses() {
         code.extend([beq(T0, ZERO, -(n + 1)), nop()]);
         flat(&code)
     };
-    assert!(prove(&polls(300), &regs()).is_ok());
-    assert_eq!(refusal(&polls(400), &regs()), Reason::OverCapacity);
+    let big = Config {
+        max_insns: 2000,
+        ..cfg()
+    };
+    let go = |n| prove_with(&polls(n), &big, &regs(), &snap()).err();
+    assert_eq!(go(600), None);
+    assert_eq!(go(700), Some(Reason::OverCapacity));
 }
 
 #[test]
