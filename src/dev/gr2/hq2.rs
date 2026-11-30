@@ -94,6 +94,11 @@ pub const HQ_GL_FIN3: u32 = 0x155;
 pub const CMD_DIAG_FIN2: u32 = 1;
 /// Token and 5 data words, sent by the X server at start-up.
 pub const CMD_X_INIT_BLOCK: u32 = 354;
+/// The R3000 Indigo PROM's pixel transfer: the token word is the direction (1 = write, 0 = read), then x0, y0,
+/// x1, y1 on the data port. The pixels move through HQ2_GEDMA; the host polls FIN1.
+pub const CMD_PROM_PIXEL_XFER: u32 = 417;
+/// The most pixels a PROM transfer takes along one side, a bound on guest garbage.
+const PROM_XFER_SIDE_MAX: u32 = 4096;
 /// OpenGL tokens (libglcore's FIFO block: block offset X is FIFO
 /// index (X - 0x2000) / 4).
 /// glFinish / SwapBuffers: the readback trigger (0x228C); the client then spins
@@ -394,7 +399,7 @@ pub fn token_name(index: u32) -> Option<&'static str> {
         PUC_PNT2I => "PUC_PNT2I", PUC_RECTI2D => "PUC_RECTI2D", PUC_CMOV2I => "PUC_CMOV2I",
         PUC_LINE2I => "PUC_LINE2I", PUC_DRAWCHAR => "PUC_DRAWCHAR", PUC_RECTCOPY => "PUC_RECTCOPY",
         PUC_DATA => "DATA", HQ_TOKEN_GEDMA => "GEDMA", HQ_TOKEN_UNSTALL => "UNSTALL",
-        PIXDMA_TO_SCREEN => "PIXDMA_TO_SCREEN",
+        PIXDMA_TO_SCREEN => "PIXDMA_TO_SCREEN", CMD_PROM_PIXEL_XFER => "PROM_PIXEL_XFER",
         HQ_PCX_1E0 => "PCX_1E0", HQ_PCX_1E6 => "PCX_1E6", HQ_GL_FIN3 => "2D_SYNC",
         CMD_READBACK_KICK => "CMD_READBACK_KICK", CMD_SWAP_WAIT => "CMD_SWAP_WAIT", CMD_SWAP_INTERVAL => "CMD_SWAP_INTERVAL",
         X2D_SESSION_START => "2D_SESSION_START", X2D_LINE_QUADS => "2D_LINE_QUADS", 303 => "2D_POINTS",
@@ -710,6 +715,14 @@ impl Hq2Engine {
         if self.pix_n as usize > PIX_WORDS {
             return Err(format!("HQ2 pixel chunk contains {} words (maximum {PIX_WORDS})", self.pix_n));
         }
+        if self.need == STREAM && self.cmd == CMD_PROM_PIXEL_XFER {
+            let [_, _, w, h, ..] = self.img_hdr;
+            if !(1..=PROM_XFER_SIDE_MAX).contains(&w) || !(1..=PROM_XFER_SIDE_MAX).contains(&h)
+                || self.stream_words >= w * h
+            {
+                return Err(format!("HQ2 pixel transfer of {w}x{h} has taken {} words", self.stream_words));
+            }
+        }
         self.gl.validate_snapshot()?;
         self.gl_ctx.validate_snapshot()?;
         Ok(())
@@ -732,6 +745,7 @@ impl Hq2Engine {
             HQ_PCX_1E0 | HQ_PCX_1E6 => 1,
             CMD_DIAG_FIN2 => 1,
             CMD_X_INIT_BLOCK => 6,
+            CMD_PROM_PIXEL_XFER => 5,
             X2D_SESSION_START | X2D_AUX_PLANE_MASK | X2D_BIT_ZERO_COLOR | X2D_BIT_ONE_COLOR | X2D_PLANE_SELECT
             | X2D_CID_FIELD | X2D_PRIM_TERMINATOR => 1,
             X2D_PIXEL_LAYOUT => 2,
@@ -913,6 +927,10 @@ impl Hq2Engine {
 
     /// One DATA word for the active streaming command.
     fn stream_word(&mut self, val: u32, out: &mut dyn Re3Sink, done: &mut Option<&mut dyn FnMut(String)>) {
+        if self.cmd == CMD_PROM_PIXEL_XFER {
+            self.prom_pixel_word(val, out);
+            return;
+        }
         if self.cmd == GE_LOAD_CTX {
             if self.gl_cx_restore_word(val) {
                 self.need = 0;
@@ -1043,6 +1061,40 @@ impl Hq2Engine {
                 f(format!("2D_FILL_BOXES box {} ({}, {})-({}, {}) mode={:#x} fg={:#x} pm={:#x} aux={:#x} alu={} cid={:#x}",
                     self.stream_items, b[0], b[1], b[2], b[3], s.mode, s.fg, s.planemask, s.aux_mask, s.alu, s.cid_write));
             }
+        }
+    }
+
+    /// The PROM console image's pixel transfer. Approximation: a word is a pixel, its low byte a colour index,
+    /// rows going up from y0; FIN1 rises with the fifth word. The hardware's effect and timing are unknown.
+    fn prom_pixel_xfer(&mut self, a: [u32; MAX_ARGS], out: &mut dyn Re3Sink) {
+        let side = |lo: u32, hi: u32| (hi as i32 as i64 - lo as i32 as i64 + 1).clamp(0, PROM_XFER_SIDE_MAX as i64) as u32;
+        let (w, h) = (side(a[1], a[3]), side(a[2], a[4]));
+        if a[0] == 1 {
+            if w * h != 0 {
+                self.need = STREAM;
+                self.stream_words = 0;
+                self.img_hdr[..4].copy_from_slice(&[a[1], a[2], w, h]);
+            }
+        } else {
+            let s2d = State2d { mode: 0, buf_select: 0, buf_offset: 0, ..self.s2d };
+            let top = (a[2] as i32).wrapping_add(h as i32 - 1);
+            let req = ReadImage { x: a[1] as i32, top, w, rows: h, words_per_row: w, s2d, decode: ReadDecode::Planes2d, bottom_up: true };
+            out.read_image(&req, ReadDest::Gedma);
+        }
+        out.finish(FIN1);
+    }
+
+    fn prom_pixel_word(&mut self, val: u32, out: &mut dyn Re3Sink) {
+        let [x, y, w, h, ..] = self.img_hdr;
+        let (w, n) = (w.max(1), self.stream_words);
+        self.stream_words = n.wrapping_add(1);
+        out.reg(re3::RE3_RED_START, (val & 0xff) << 11);
+        out.reg(re3::RE3_GREEN_START, 0);
+        out.reg(re3::RE3_BLUE_START, 0);
+        self.span((x as i32).wrapping_add((n % w) as i32), (y as i32).wrapping_add((n / w) as i32), 1, None, out);
+        if self.stream_words == w.saturating_mul(h) {
+            self.need = 0;
+            self.stream_words = 0;
         }
     }
 
@@ -1498,6 +1550,8 @@ impl Hq2Engine {
             }
             HQ_PCX_1E0 | HQ_PCX_1E6 => format!("{name} {} -> FIN2", i(0)),
             HQ_GL_FIN3 | CMD_READBACK_KICK => format!("{name} {} -> FIN3", i(0)),
+            CMD_PROM_PIXEL_XFER => format!("{name} {} ({}, {})-({}, {}) -> FIN1",
+                if i(0) == 1 { "write" } else { "read" }, i(1), i(2), i(3), i(4)),
             X2D_FG_ALU => format!("{name} fg={:#x} planemask={:#x} alu={} flag={:#x}", a[0], a[1], i(2), a[3]),
             X2D_TILE_BEGIN => format!("{name} size={:#x} {}x{} format={} {:#x}", a[0], i(1), i(2), i(3), a[4]),
             X2D_SCREEN_COPY => format!("{name} pitch={} chunk={} src=({}, {}) {}x{} dst=({}, {})",
@@ -1576,6 +1630,7 @@ impl Hq2Engine {
             }
             HQ_PCX_1E0 | HQ_PCX_1E6 => out.finish(FIN2),
             HQ_GL_FIN3 | CMD_READBACK_KICK => out.finish(FIN3),
+            CMD_PROM_PIXEL_XFER => self.prom_pixel_xfer(a, out),
             // Nothing is buffered beyond the FIFO.
             CMD_SWAP_WAIT => {}
             // First word of the DDX's hardware init: make sure the raster

@@ -308,6 +308,92 @@ fn fin2_handshakes_for_gr2start_and_context_switch() {
     assert!(!fin2(g));
 }
 
+/// The R3000 Indigo PROM's test writes a 256-word ramp to rows 0 and 1023, reads them back and polls FIN1
+/// (status bit 2) after clearing it. FIN1 must rise with the fifth word, not before.
+#[test]
+fn prom_pixel_transfer_round_trips_a_row_and_raises_fin1() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    tp_init(g);
+    let fin1 = |g: &Gr2| r32(g, 0x6a040) & 4 != 0;
+    let xfer = |g: &Gr2, flag: u32, y: u32| {
+        w32(g, 0x6a048, 0);
+        cmd(g, hq2::CMD_PROM_PIXEL_XFER, flag);
+        for w in [0, y, 255] {
+            cmd(g, 0, w);
+        }
+        g.wait_idle();
+        assert!(!fin1(g), "flag {flag}: FIN1 before the fifth word");
+        cmd(g, 0, y);
+        g.wait_idle();
+        assert!(fin1(g), "flag {flag}: FIN1 after the fifth word");
+    };
+    for y in [0, 1023] {
+        xfer(g, 1, y);
+        for i in 0..256 {
+            w32(g, 0x6a068, i);
+        }
+    }
+    g.wait_idle();
+    assert_eq!((pixel(g, 7, 0), pixel(g, 200, 1023), pixel(g, 7, 1)), (7, 200, 0));
+    for y in [0, 1023] {
+        xfer(g, 0, y);
+        let row: Vec<u32> = (0..256).map(|_| r32(g, 0x6a068)).collect();
+        assert!(row.iter().zip(0..).all(|(&w, i)| w == i), "row {y} reads back as written: {row:?}");
+    }
+}
+
+/// A transfer lands at x0, y0, keeps the low byte, takes at most w x h words, ends at the next command and
+/// ignores the 2D mode on a read. It leaves the textport colour at its last pixel (an approximation).
+#[test]
+fn prom_pixel_transfer_rectangle_edges() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    tp_init(g);
+    let xfer = |g: &Gr2, flag: u32, [x0, y0, x1, y1]: [u32; 4]| {
+        cmd(g, hq2::CMD_PROM_PIXEL_XFER, flag);
+        [x0, y0, x1, y1].iter().for_each(|&w| cmd(g, 0, w));
+    };
+    let sent: Vec<u32> = (0..8).map(|i| 0x10 + i).collect();
+    let read = |g: &Gr2| (0..8).map(|_| r32(g, 0x6a068)).collect::<Vec<u32>>();
+
+    // A 4 x 2 rectangle at (3, 10), the first word 9 bits wide, one word too many.
+    xfer(g, 1, [3, 10, 6, 11]);
+    for (i, &w) in sent.iter().enumerate() {
+        w32(g, 0x6a068, if i == 0 { w | 0x100 } else { w });
+    }
+    w32(g, 0x6a068, 0x55);
+    g.wait_idle();
+    let at = |g: &Gr2| [(3, 10), (6, 10), (3, 11), (6, 11), (2, 10), (7, 10), (3, 9), (3, 12)].map(|(x, y)| pixel(g, x, y));
+    assert_eq!(at(g), [0x10, 0x13, 0x14, 0x17, 0, 0, 0, 0], "the rectangle and nothing around it");
+    xfer(g, 0, [3, 10, 6, 11]);
+    assert_eq!(read(g), sent);
+
+    // The colour a transfer leaves is its last pixel's.
+    cmd(g, hq2::PUC_RECTI2D, 40);
+    [30, 41, 31].iter().for_each(|&w| data(g, w));
+    g.wait_idle();
+    assert_eq!(pixel(g, 40, 30), 0x17);
+
+    // A read follows the planes the transfer wrote, not the 2D mode a client set.
+    cmd(g, hq2::X2D_PLANE_SELECT, 8);
+    xfer(g, 0, [3, 10, 6, 11]);
+    assert_eq!(read(g), sent);
+
+    // A short stream ends at the next command, and later words are strays.
+    xfer(g, 1, [0, 20, 3, 21]);
+    [1, 2, 3].iter().for_each(|&w| w32(g, 0x6a068, w));
+    cmd(g, hq2::PUC_COLOR, 9);
+    w32(g, 0x6a068, 0x77);
+    g.wait_idle();
+    assert_eq!((pixel(g, 2, 20), pixel(g, 3, 20)), (3, 0));
+
+    // An empty rectangle takes no words but still finishes.
+    w32(g, 0x6a048, 0);
+    xfer(g, 1, [5, 5, 4, 4]);
+    w32(g, 0x6a068, 0x99);
+    g.wait_idle();
+    assert_eq!((r32(g, 0x6a040) & 4, pixel(g, 5, 5)), (4, 0));
+}
+
 /// XMAP5 mode table is byte-addressed (addrlo = DID * 4), as the kernel's
 /// retrace buffer swap writes it.
 #[test]
