@@ -2417,6 +2417,26 @@ impl Saveable for Hpc3 {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "android")]
+    #[test]
+    fn offline_indy_keeps_seeq_without_a_network_backend() {
+        let mut cfg = crate::config::MachineConfig::default();
+        cfg.network.mode = crate::config::NetMode::Off;
+        cfg.validate().expect("offline Indy configuration");
+        assert!(Link::open(&NetworkConfig::default()).unwrap().is_some());
+        let network = cfg.network();
+        assert!(Link::open(&network).unwrap().is_none());
+        let hpc = Hpc3::with_net(
+            Arc::new(Mutex::new(Eeprom93c56::new())), Ioc::new(true), true,
+            Arc::new(AtomicU64::new(0)), network, true, AudioConfig::default(),
+            String::new(), RtcOffset::default(), true, Hpc3::new_scsi_buses(true),
+        );
+        let seeq = hpc.seeq();
+        assert!(seeq.read(crate::dev::seeq8003::SEEQ_RX_REG).is_ok());
+        seeq.start();
+        assert!(!seeq.is_running(), "offline SEEQ must not start a network worker");
+    }
+
     /// INTSTAT as a controller: each SCSI channel's chip and DMA bits are
     /// ORed onto its IOC line; a chip-INT ack also settles the paired PDMA
     /// half; the SEEQ's level goes to Ethernet as it is.

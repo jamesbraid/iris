@@ -371,8 +371,8 @@ pub enum NetMode {
     /// The guest appears as a real L2 host on the physical LAN; NAT services
     /// (DHCP/DNS/NFS/port-forward) are NOT provided — use the real network's.
     Pcap,
-    /// No Ethernet: the adapter is not plugged into anything. Not on the
-    /// Indy and Indigo2, which always have a network (`MachineConfig::validate`).
+    /// Leave the adapter unplugged. The Indy supports this on Android;
+    /// the Indigo2 and desktop Indy do not (`MachineConfig::validate`).
     Off,
     /// A private segment carried over a stream socket in QEMU's `-netdev
     /// stream` framing, to a peer that serves it (`[network] stream`). iris
@@ -3727,7 +3727,10 @@ impl MachineConfig {
             }
         }
         match (self.network.mode, self.machine.profile) {
-            (NetMode::Off, p) if !matches!(p, MachineProfile::O2Ip32 | MachineProfile::OctaneIp30 | MachineProfile::FuelIp34 | MachineProfile::TezroIp53) && !p.is_ip35_bricks() && !p.is_ip27() => {
+            (NetMode::Off, p) if !matches!(p, MachineProfile::O2Ip32 | MachineProfile::OctaneIp30 | MachineProfile::FuelIp34 | MachineProfile::TezroIp53) && !p.is_ip35_bricks() && !p.is_ip27() && !(cfg!(target_os = "android") && p == MachineProfile::IndyIp24) => {
+                if cfg!(target_os = "android") {
+                    return Err(format!("network.mode = \"off\" is not supported for {}", p.name()));
+                }
                 return Err("network.mode = \"off\" is only available on the O2, the Octane, the Fuel, the Tezro, the Origin 3200, the Origin 200, the Origin 2000 and the Onyx2 for now; the Indy and Indigo2 always have their Ethernet".into());
             }
             (NetMode::Stream, _) => {
