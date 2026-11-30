@@ -50,9 +50,11 @@ pub mod wav;
 
 #[cfg(all(target_os = "macos", feature = "coreaudio"))]
 pub use backend::coreaudio::CoreAudioBackend;
+#[cfg(target_os = "android")]
+pub use backend::aaudio::AAudioBackend;
 pub use backend::file::FileBackend;
 pub use backend::null::NullBackend;
-#[cfg(all(unix, feature = "pulse"))]
+#[cfg(all(unix, not(target_os = "android"), feature = "pulse"))]
 pub use backend::pulse::PulseBackend;
 #[cfg(all(windows, feature = "wasapi"))]
 pub use backend::wasapi::WasapiBackend;
@@ -141,24 +143,26 @@ impl Audio {
         let backend: Arc<dyn Backend> = match choice {
             BackendChoice::File(path) => Arc::new(FileBackend::new(path)),
             BackendChoice::Null => Arc::new(NullBackend::new()),
-            #[cfg(all(unix, feature = "pulse"))]
+            #[cfg(all(unix, not(target_os = "android"), feature = "pulse"))]
             BackendChoice::Pulse => Arc::new(PulseBackend::new(app.clone())),
-            #[cfg(not(all(unix, feature = "pulse")))]
+            #[cfg(not(all(unix, not(target_os = "android"), feature = "pulse")))]
             BackendChoice::Pulse => return Err(Error::Unsupported("the PulseAudio backend")),
             #[cfg(all(windows, feature = "wasapi"))]
             BackendChoice::Wasapi | BackendChoice::Default => Arc::new(WasapiBackend::new()),
             #[cfg(not(all(windows, feature = "wasapi")))]
             BackendChoice::Wasapi => return Err(Error::Unsupported("the WASAPI backend")),
-            // Every Unix but macOS: Linux, and the BSDs until they have a
-            // backend for their own sound.
-            #[cfg(all(unix, not(target_os = "macos"), feature = "pulse"))]
+            #[cfg(target_os = "android")]
+            BackendChoice::Default => Arc::new(AAudioBackend),
+            // Linux and BSD use the PulseAudio protocol.
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "android")), feature = "pulse"))]
             BackendChoice::Default => Arc::new(PulseBackend::new(app.clone())),
             #[cfg(all(target_os = "macos", feature = "coreaudio"))]
             BackendChoice::CoreAudio | BackendChoice::Default => Arc::new(CoreAudioBackend::new()),
             #[cfg(not(all(target_os = "macos", feature = "coreaudio")))]
             BackendChoice::CoreAudio => return Err(Error::Unsupported("the CoreAudio backend")),
             #[cfg(not(any(
-                all(unix, not(target_os = "macos"), feature = "pulse"),
+                target_os = "android",
+                all(unix, not(any(target_os = "macos", target_os = "android")), feature = "pulse"),
                 all(windows, feature = "wasapi"),
                 all(target_os = "macos", feature = "coreaudio")
             )))]
@@ -235,5 +239,40 @@ impl Audio {
     /// devices and backends can be written against it.
     pub fn open_input(&self, config: InputConfig) -> Result<Input, Error> {
         input::open(&*self.backend, config)
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+mod android_tests {
+    use super::*;
+
+    #[test]
+    fn default_backend_uses_android_audio() {
+        let _guard = backend::aaudio::TEST_LOCK.lock().unwrap();
+        let audio = Audio::new(BackendChoice::Default).unwrap();
+        assert_eq!(audio.backend(), "aaudio");
+    }
+
+    #[test]
+    fn android_output_plays_frames_and_reopens() {
+        use std::time::Duration;
+        let _guard = backend::aaudio::TEST_LOCK.lock().unwrap();
+        let audio = Audio::new(BackendChoice::Default).unwrap();
+        for _ in 0..2 {
+            let cfg = OutputConfig { rate: 48_000, channels: 2, ..Default::default() };
+            let mut out = audio.open_output(cfg).unwrap();
+            let block = [8192i16; 960];
+            for _ in 0..100 {
+                out.write(&block);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            out.idle();
+            std::thread::sleep(Duration::from_millis(100));
+            let stats = out.stats();
+            println!("AAudio device {:?}: {} guest frames rendered", stats.device, stats.played);
+            assert_eq!(out.device().as_deref(), Some("Android default output"));
+            assert!(stats.device.is_some(), "no AAudio device format: {stats:?}");
+            assert!(stats.played > 0, "no guest PCM rendered: {stats:?}");
+        }
     }
 }

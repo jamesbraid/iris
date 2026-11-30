@@ -15,6 +15,12 @@ pub use iris_audio::Output;
 
 use crate::config::{AudioConfig, AudioHost};
 
+#[cfg(target_os = "android")]
+pub fn set_muted(muted: bool) { iris_audio::backend::aaudio::set_muted(muted); }
+
+#[cfg(target_os = "android")]
+pub fn output_error() -> Option<String> { iris_audio::backend::aaudio::output_error() }
+
 /// The rate of an `[audio] file`.
 pub const FILE_RATE: u32 = 48000;
 /// The highest rate a device may set on its stream.

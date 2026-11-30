@@ -22,9 +22,11 @@ use crate::format::DeviceFormat;
 
 #[cfg(all(target_os = "macos", feature = "coreaudio"))]
 pub mod coreaudio;
+#[cfg(target_os = "android")]
+pub mod aaudio;
 pub mod file;
 pub mod null;
-#[cfg(all(unix, feature = "pulse"))]
+#[cfg(all(unix, not(target_os = "android"), feature = "pulse"))]
 pub mod pulse;
 #[cfg(all(windows, feature = "wasapi"))]
 pub mod wasapi;

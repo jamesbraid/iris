@@ -36,11 +36,17 @@ println!("{:?}", out.stats());
 | Null backend (frames taken in real time and discarded) | working |
 | Tee (`OutputConfig::tee`: record what the device was given) | working |
 | Mixer (`Audio::open_outputs`: several outputs, each at its own rate, in one host stream) | working, unit-tested in simulated time |
-| PulseAudio protocol backend (PulseAudio and PipeWire's pipewire-pulse) | working on Linux; built on every Unix and the default on all but macOS, not yet run on a BSD; discards like the null backend while there is no server |
+| PulseAudio protocol backend (PulseAudio and PipeWire's pipewire-pulse) | working on Linux; built on Unix except Android and the default except on macOS, not yet run on a BSD; discards like the null backend while there is no server |
 | WASAPI backend (Windows 10 and later) | working, follows a switch of the default output device; discards like the null backend while there is no device |
 | CoreAudio backend (macOS) | working; written to follow the default output device, which has not been watched yet; discards like the null backend while there is no device |
+| AAudio backend (Android) | default on Android; PCM and close/reopen tested on an x86_64 emulator; speaker playback and route changes remain unverified |
 | ALSA, native PipeWire backends | not started |
 | Input | interface only (`Capture`, `Backend::open_input`, `Input`) |
+
+On Android, `backend::aaudio::set_muted` silences output while the stream
+continues to consume guest frames. `output_error` reports the most recent
+open or reconnect error until a stream opens successfully or the last stream
+closes. Both apply to the runner process, which hosts one machine.
 
 ## How it works
 

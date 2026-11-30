@@ -24,7 +24,7 @@ coreaudio = []
 [dependencies]
 rtrb = "0.4"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 pulseaudio = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
