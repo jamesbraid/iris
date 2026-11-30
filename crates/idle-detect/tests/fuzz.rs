@@ -15,6 +15,10 @@ fn no_random_loop_makes_an_unsound_park() {
         t.parks > t.cases / 200,
         "the generator reaches too few parks: {t:?}"
     );
+    assert!(
+        t.masked_parks > 0,
+        "no park with a masked pending line: {t:?}"
+    );
     assert_eq!(t.unsound, 0, "{t:?}");
 }
 

@@ -11,7 +11,8 @@ pub struct Snapshot {
     pub ie: bool,
     /// Status.IM, the eight interrupt mask bits.
     pub im: u8,
-    /// Cause.IP, every pending line, masked or not.
+    /// Cause.IP, the raw pending lines. One that `im` also has is deliverable and refuses a park;
+    /// a masked one cannot be taken, and the loop cannot unmask it (it has no CP0 access).
     pub pending: u8,
     pub exl: bool,
     pub erl: bool,
@@ -72,7 +73,7 @@ reasons! {
     IeOff "ie-off",
     /// Status.IM is zero, so no interrupt could end the wait.
     MaskZero "mask-zero",
-    /// A line is pending, masked or not.
+    /// A deliverable line is pending: Cause.IP and Status.IM share a bit.
     Pending "pending",
     /// EXL or ERL is set.
     ExceptionLevel "exception-level",

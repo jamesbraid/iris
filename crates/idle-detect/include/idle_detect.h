@@ -15,8 +15,9 @@
  *     idle_detect_park_inputs.
  *   - Sleeper: publish "parked" with a full barrier, then compare every input with memory
  *     (the processor's own view) using idle_detect_input_differs; if any differs, do not
- *     sleep. Wake on any deliverable interrupt, reset, stop or queued work, or when a poller
- *     that compares the inputs by value (not by store notification) finds one different.
+ *     sleep. Wake on any deliverable interrupt (Cause.IP & Status.IM becomes non-zero; a
+ *     masked line is no wake), reset, stop or queued work, or when a poller that compares the
+ *     inputs by value (not by store notification) finds one different.
  *   - The park ends at the next idle_detect_nominate or idle_detect_reset.
  *
  * POLICY. translate and word are the machine's whole contract with the proof, in the
@@ -75,7 +76,7 @@ typedef struct IdleDetectSnapshot {
     uint8_t kernel;     /* kernel mode: not supervisor or user */
     uint8_t ie;         /* Status.IE */
     uint8_t im;         /* Status.IM */
-    uint8_t pending;    /* Cause.IP, masked or not */
+    uint8_t pending;    /* Cause.IP, raw; a line also in im refuses a park */
     uint8_t exl;
     uint8_t erl;
     uint8_t delay_slot; /* the instruction at pc is a branch delay slot: no loop can be

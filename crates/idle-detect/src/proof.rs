@@ -518,7 +518,7 @@ fn gate<P: Policy>(pol: &P, s: &Snapshot) -> Result<(), Reason> {
         (!s.kernel, Reason::UserMode),
         (!s.ie, Reason::IeOff),
         (s.im == 0, Reason::MaskZero),
-        (s.pending != 0, Reason::Pending),
+        (s.pending & s.im != 0, Reason::Pending),
         (s.exl || s.erl, Reason::ExceptionLevel),
         (s.delay_slot, Reason::DelaySlot),
         (s.watch, Reason::Watch),

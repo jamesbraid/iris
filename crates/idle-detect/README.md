@@ -30,7 +30,7 @@ in the tree.
   loops; `FUZZ_CASES=N` sets the count.
 - `tests/mutation.rs` (feature `mutate`) weakens each refusal in turn and checks that the case
   table or the fuzz fails.
-- `tools/mutate` changes the interpreter's source one line at a time (55 changes: arithmetic,
+- `tools/mutate` changes the interpreter's source one line at a time (57 changes: arithmetic,
   branches, link values, alignment, the stack window, the closure, the back-off) and fails if
   any leaves the tests green. It takes a few minutes, so it is not part of `nextest`.
 - `tests/surface.rs`, `tools/check-header` and `tests/c_abi.rs` hold the public surface to

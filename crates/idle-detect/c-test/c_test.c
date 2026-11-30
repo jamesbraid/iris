@@ -170,6 +170,16 @@ int main(void)
     CHECK(stale(in, n));
     ram[FLAGS + 3] = 0;
 
+    /* A pending line parks only if it is masked: pending & im decides. */
+    s.pending = 0x80;
+    s.im = 0x04;
+    CHECK(idle_detect_prove(e, &p, &r, &s, &why) == IDLE_DETECT_PARK);
+    s.pending = 0x84;
+    CHECK(idle_detect_prove(e, &p, &r, &s, &why) == IDLE_DETECT_RETRY);
+    CHECK(strcmp(idle_detect_reason_name(why), "pending") == 0);
+    s = snap();
+    CHECK(idle_detect_prove(e, &p, &r, &s, &why) == IDLE_DETECT_PARK);
+
     /* A proof that does not park, and a reset, each end the park. */
     IdleDetectRegs changed = r;
     changed.gpr[S0] = 0x2222;

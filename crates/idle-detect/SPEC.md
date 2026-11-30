@@ -51,8 +51,18 @@ One engine per processor (`Engine::new(Config)`), used by one thread at a time.
    those, or when a poller that compares the inputs by value finds one different. By value,
    not by store notification: DMA and other processors store too, and a store that leaves an
    input as it was is no wake. Registers need no recheck: nothing else writes them. The
-   Count/Compare timer is an interrupt source too: the sleeper must keep its expiry scheduled
-   while the processor is parked, because nothing in the inputs changes when it fires.
+   Count/Compare timer is an interrupt source too: while its line is unmasked the sleeper must
+   keep its expiry scheduled during the park, because nothing in the inputs changes when it
+   fires.
+
+   **Interrupt wake.** A line is deliverable when `Cause.IP & Status.IM` is nonzero (the proof
+   already requires IE set and EXL and ERL clear). A park wakes when that goes from zero to
+   nonzero. A pending line that is masked is no wake: the proof refuses every CP0 read and
+   write, Status changes only by the processor's own instructions, and a parked processor runs
+   none, so the mask cannot change. The engine sees only Cause.IP and Status.IM. A line the
+   machine masks before it reaches Cause (an interrupt controller's own mask: a Hub, Bedrock
+   or CRIME register) is not pending here; the machine must raise it in Cause.IP when
+   it is delivered, whoever unmasks it, and that is a wake if Status.IM has it.
 4. The park ends at the next `nominate` or `reset`, or when the processor wakes. `reset` (a
    machine reset or a snapshot load) also clears the back-off.
 
@@ -135,7 +145,7 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 0 | `user-mode` | not in kernel mode |
 | 1 | `ie-off` | Status.IE clear |
 | 2 | `mask-zero` | Status.IM zero, so no interrupt could end the wait |
-| 3 | `pending` | an interrupt line is pending, masked or not |
+| 3 | `pending` | a deliverable interrupt line is pending: `Snapshot::pending & im` is nonzero; a masked pending line does not refuse |
 | 4 | `exception-level` | EXL or ERL set |
 | 5 | `delay-slot` | the anchor is a branch delay slot |
 | 6 | `watch` | a watch register or debugger watchpoint is armed |

@@ -243,7 +243,7 @@ pub fn cases() -> Vec<Case> {
         (|s| s.kernel = false, Reason::UserMode),
         (|s| s.ie = false, Reason::IeOff),
         (|s| s.im = 0, Reason::MaskZero),
-        (|s| s.pending = 0x04, Reason::Pending),
+        (|s| s.pending = 0x80, Reason::Pending),
         (|s| s.exl = true, Reason::ExceptionLevel),
         (|s| s.delay_slot = true, Reason::DelaySlot),
         (|s| s.watch = true, Reason::Watch),

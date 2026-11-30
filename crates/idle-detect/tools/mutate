@@ -60,6 +60,8 @@ MUTANTS = [
     ("window end adds without wrapping", "proof.rs", "va.wrapping_add(size as u64 - 1)", "va + size as u64 - 1"),
     ("register zero trusted", "proof.rs", "    r[0] = 0;\n", ""),
     ("epoch wrap keeps old slots", "proof.rs", "            self.stamp.fill(0);\n", ""),
+    ("masked pending line refuses", "proof.rs", "(s.pending & s.im != 0, Reason::Pending)", "(s.pending != 0, Reason::Pending)"),
+    ("pending test uses the masked lines", "proof.rs", "(s.pending & s.im != 0, Reason::Pending)", "(s.pending & !s.im != 0, Reason::Pending)"),
     ("failed prove keeps the old park", "ffi.rs", "st.park = (std::ptr::null(), 0);\n        if !policy_ok(p) {", "if !policy_ok(p) {"),
     ("reset keeps the old park", "ffi.rs", "st.park = (std::ptr::null(), 0);\n        st.e.reset();", "st.e.reset();"),
     ("engine_new ignores struct_size", "ffi.rs", "|| c.struct_size as usize != size_of::<IdleDetectConfig>()", ""),

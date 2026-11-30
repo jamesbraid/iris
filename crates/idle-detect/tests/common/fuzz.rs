@@ -265,14 +265,20 @@ pub fn make_case(seed: u64) -> Case {
         3 => status |= 0x10,
         _ => {}
     }
-    Case {
+    let mut c = Case {
         code,
         flags,
         status,
         stack_noise: r.chance(30),
         ip: if r.chance(8) { r.below(256) as u8 } else { 0 },
         hold: r.chance(5),
+    };
+    // Half the pending lines are masked, which the proof lets through.
+    let im = (r.below(256) as u8) & !c.ip;
+    if c.ip != 0 && im != 0 && r.chance(50) {
+        c.status = (c.status & !0xff00) | (im as u64) << 8;
     }
+    c
 }
 
 fn template() -> &'static Machine {
@@ -310,6 +316,8 @@ pub fn build(c: &Case, seed: u64) -> Machine {
 pub struct Tally {
     pub cases: u64,
     pub parks: u64,
+    /// Parks with a line pending and masked.
+    pub masked_parks: u64,
     pub unsound: u64,
     pub unsound_why: BTreeMap<&'static str, u64>,
     pub refused: BTreeMap<&'static str, u64>,
@@ -330,6 +338,8 @@ pub fn run_one(seed: u64, t: &mut Tally) -> bool {
         Err(r) => *t.refused.entry(r.name()).or_default() += 1,
         Ok(p) => {
             t.parks += 1;
+            let s = m.snapshot();
+            t.masked_parks += (s.pending != 0 && s.pending & s.im == 0) as u64;
             if let Err(why) = check(&m, &p, cfg.stack_window) {
                 t.unsound += 1;
                 *t.unsound_why.entry(why).or_default() += 1;
@@ -362,6 +372,7 @@ fn run_range(lo: u64, hi: u64, mutant: Option<mutate::Mutant>) -> Tally {
 fn merge(a: &mut Tally, b: Tally) {
     a.cases += b.cases;
     a.parks += b.parks;
+    a.masked_parks += b.masked_parks;
     a.unsound += b.unsound;
     for (k, v) in b.unsound_why {
         *a.unsound_why.entry(k).or_default() += v;

@@ -4,7 +4,7 @@ mod common;
 
 use common::asm::*;
 use common::*;
-use idle_detect::{AccessKind, Config, Policy, Reason, Regs};
+use idle_detect::{AccessKind, Config, Policy, Reason, Regs, Snapshot};
 
 fn refusal(f: &Flat, r: &Regs) -> Reason {
     prove(f, r).expect_err("expected a refusal")
@@ -62,6 +62,29 @@ fn only_one_visit_to_the_anchor_is_judged() {
 #[test]
 fn every_refusal_gets_its_reason_and_every_park_its_inputs() {
     assert_eq!(wrong_answers(), Vec::<String>::new());
+}
+
+#[test]
+fn a_masked_pending_line_does_not_stop_a_park() {
+    // IP7 set, only IM2 unmasked: the loop cannot unmask it, so nothing can take it.
+    let s = Snapshot {
+        pending: 0x80,
+        im: 0x04,
+        ..snap()
+    };
+    assert!(prove_with(&flat(&idle_loop(3)), &cfg(), &regs(), &s).is_ok());
+}
+
+#[test]
+fn a_pending_line_that_can_be_taken_refuses() {
+    // IP2 pending and unmasked; IM7 is set but IP7 is not.
+    let s = Snapshot {
+        pending: 0x04,
+        im: 0x84,
+        ..snap()
+    };
+    let e = prove_with(&flat(&idle_loop(3)), &cfg(), &regs(), &s).err();
+    assert_eq!(e, Some(Reason::Pending));
 }
 
 #[test]
