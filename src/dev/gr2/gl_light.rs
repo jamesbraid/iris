@@ -337,4 +337,33 @@ mod tests {
         let c = fog_color(&lt, [0.0, 0.0, -1000.0, 1.0], [0.2, 0.4, 0.6, 0.75]);
         assert_eq!(c, [1.0, 0.5, 0.0, 0.75]);
     }
+
+    /// Each mode as libglcore sends it, a black vertex fogged to white: red is 1 - factor.
+    /// Linear is exact, the table modes within interpolation error.
+    #[test]
+    fn fog_modes_at_three_distances_and_both_ends() {
+        let eye = |z: f32| [0.0, 0.0, -z, 1.0];
+        let red = |lt: &Lighting, z: f32| fog_color(lt, eye(z), [0.0, 0.0, 0.0, 1.0])[0];
+        let white = [1.0; 3];
+        let lin = fog_setup(0, 3.0, 1.002 / 2.0, white);
+        for (z, f) in [(1.5f32, 0.7515f32), (2.0, 0.501), (2.5, 0.2505)] {
+            assert!((red(&lin, z) - (1.0 - f)).abs() < 1e-5, "linear z {z}: {}", red(&lin, z));
+        }
+        assert_eq!(red(&lin, 0.5), 0.0, "before the start");
+        assert_eq!(red(&lin, 3.0), 1.0, "at the end");
+        let exp = fog_setup(1, 0.3 * 0.180_464_26, 0.0, white);
+        let exp2 = fog_setup(2, 0.2 * 0.424_810_85, 0.0, white);
+        for z in [1.0f32, 4.0, 8.0] {
+            let f = (-0.3 * z).exp();
+            assert!((red(&exp, z) - (1.0 - f)).abs() < 2e-3, "exp z {z}: {}", red(&exp, z));
+        }
+        for z in [1.0f32, 3.0, 6.0] {
+            let f = (-(0.2 * z) * (0.2 * z)).exp();
+            assert!((red(&exp2, z) - (1.0 - f)).abs() < 2e-3, "exp2 z {z}: {}", red(&exp2, z));
+        }
+        for lt in [&exp, &exp2] {
+            assert_eq!(red(lt, 0.0), 0.0, "no distance, no fog");
+            assert_eq!(red(lt, 1000.0), 1.0, "far away is the fog colour");
+        }
+    }
 }
