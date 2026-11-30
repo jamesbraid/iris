@@ -94,8 +94,8 @@ fn fog_table(i: u32) -> f32 {
     if i >= 63 { 0.0 } else { (-FOG_STEP * i as f32).exp() }
 }
 
-/// GE7 fog factor at eye distance `z`, 1 = unfogged. EXP and EXP2 index the table at
-/// 64 * word1 * z or 64 * (word1 * z)^2 (inferred), clamped to 0..63, interpolating.
+/// GE7 fog factor at `z` = -d, the eye depth (positive in front, negative behind), 1 = unfogged.
+/// EXP and EXP2 index the table at 64 * word1 * z or 64 * (word1 * z)^2 (inferred), clamped to 0..63.
 pub fn fog_factor(lt: &Lighting, z: f32) -> f32 {
     let x = match lt.fog_mode {
         0 => return lt.fog_factor(z),
@@ -113,8 +113,8 @@ pub fn fog_color(lt: &Lighting, eye: [f32; 4], c: [f32; 4]) -> [f32; 4] {
     if lt.fog_on == 0 {
         return c;
     }
-    let z = if eye[3] != 0.0 { (eye[2] / eye[3]).abs() } else { eye[2].abs() };
-    let f = fog_factor(lt, z);
+    // The board's d is eye z, no divide by w, no abs (inferred from a dot product of clip words).
+    let f = fog_factor(lt, -eye[2]);
     let fc = lt.fog_color;
     [f * c[0] + (1.0 - f) * fc[0], f * c[1] + (1.0 - f) * fc[1], f * c[2] + (1.0 - f) * fc[2], c[3]]
 }
@@ -318,6 +318,25 @@ mod tests {
         command(&mut lt, T_FOG_ON, &[1]);
         ld.port(&mut lt, T_FOG_PARAMS, &[mode, fw(w1), fw(w2), fw(rgb[0]), fw(rgb[1]), fw(rgb[2])]);
         lt
+    }
+
+    /// Behind the viewer (eye z > 0, d > 0): linear and EXP stay unfogged, EXP2 squares d and fogs
+    /// like the mirrored vertex in front. Eye w does not scale d.
+    #[test]
+    fn fog_behind_the_viewer() {
+        let white = [1.0; 3];
+        let red = |lt: &Lighting, z: f32| fog_color(lt, [0.0, 0.0, z, 1.0], [0.0, 0.0, 0.0, 1.0])[0];
+        let lin = fog_setup(0, 3.0, 1.002 / 2.0, white);
+        let exp = fog_setup(1, 0.3 * 0.180_464_26, 0.0, white);
+        let exp2 = fog_setup(2, 0.2 * 0.424_810_85, 0.0, white);
+        for lt in [&lin, &exp] {
+            assert!(red(lt, -2.0) > 0.4, "in front it fogs");
+            assert_eq!(red(lt, 2.0), 0.0, "behind it does not");
+        }
+        assert!(red(&exp2, -3.0) > 0.2);
+        assert_eq!(red(&exp2, 3.0), red(&exp2, -3.0));
+        let w2 = fog_color(&lin, [0.0, 0.0, -2.0, 2.0], [0.0, 0.0, 0.0, 1.0])[0];
+        assert_eq!(w2, red(&lin, -2.0), "eye z is not divided by w");
     }
 
     /// Exact table points, a half way interpolation and the clamp: fully fogged is exactly

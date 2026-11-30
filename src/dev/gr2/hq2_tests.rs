@@ -1803,7 +1803,7 @@ fn iris_sbox_and_glyph_are_depth_tested() {
 }
 
 /// A point takes the same per-vertex fog as a polygon: linear fog to white over eye distance 0..1
-/// (0x027 on; 0x028 mode, end, 1 / (end - start), RGB) turns black at eye z 0.5 mid grey.
+/// (0x027 on; 0x028 mode, end, 1 / (end - start), RGB) turns black at eye z -0.5 mid grey.
 #[test]
 fn gl_point_is_fogged_like_a_polygon() {
     let g = &live_gr2(Gr2Variant::Xz);
@@ -1812,13 +1812,36 @@ fn gl_point_is_fogged_like_a_polygon() {
     cmd(g, 0x027, 1);
     cmd(g, 0x028, 0);
     for v in [1.0f32, 1.0, 1.0, 1.0, 1.0] { cmd(g, 0x028, fl(v)); }
-    gl_point3(g, [0., 0., 0.], [100.5, 100.5, 0.5]);
-    gl_quad3(g, [0., 0., 0.], [[200., 100., 0.5], [260., 100., 0.5], [260., 160., 0.5], [200., 160., 0.5]]);
+    gl_point3(g, [0., 0., 0.], [100.5, 100.5, -0.5]);
+    gl_quad3(g, [0., 0., 0.], [[200., 100., -0.5], [260., 100., -0.5], [260., 160., -0.5], [200., 160., -0.5]]);
     g.wait_idle();
     for (what, p) in [("point", gl_px(g, 100, 100)), ("polygon", gl_px(g, 230, 130))] {
         let c = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
         assert!(c.iter().all(|&v| v.abs_diff(128) <= 1), "{what}: {c:?}");
     }
+}
+
+/// Fog follows lighting and sees the clamped lit colour: emission (2, 0.5, 0) lights to (1, 0.5, 0),
+/// half linear fog towards blue leaves (0.5, 0.25, 0.5).
+#[test]
+fn gl_lit_point_is_fogged_after_clamping() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    for (t, v) in [(0x076u32, [2.0f32, 0.5, 0.0]), (0x078, [0.0; 3]), (0x07c, [0.0; 3])] {
+        for x in v { cmd(g, t, fl(x)); }
+    }
+    for v in [0.0f32, 0.0, 0.0, 1.0] { cmd(g, 0x07a, fl(v)); }
+    cmd(g, 0x0db, 0);
+    data(g, 1);
+    cmd(g, 0x027, 1);
+    cmd(g, 0x028, 0);
+    for v in [1.0f32, 1.0, 0.0, 0.0, 1.0] { cmd(g, 0x028, fl(v)); }
+    gl_point3(g, [1., 1., 1.], [100.5, 100.5, -0.5]);
+    g.wait_idle();
+    let p = gl_px(g, 100, 100);
+    let c = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+    assert!(c[0].abs_diff(128) <= 1 && c[1].abs_diff(64) <= 1 && c[2].abs_diff(128) <= 1, "{c:?}");
 }
 
 /// Clears ignore depth, stencil and blend: with the depth function NEVER and blending on,
