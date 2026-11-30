@@ -92,7 +92,8 @@ pub const HQ_GL_FIN3: u32 = 0x155;
 // with the same property are modelled in `gl`.
 /// Finish flag 2, diagnostic only.
 pub const CMD_DIAG_FIN2: u32 = 1;
-/// Token and 5 data words, sent by the X server at start-up.
+/// Token (dropped), pattern, x1, y1, x2, y2; the start-up call sends 0xffff and zeros. Not drawn:
+/// the routine's end-point writes are not derived.
 pub const CMD_X_INIT_BLOCK: u32 = 354;
 /// The R3000 Indigo PROM's pixel transfer: the token word is the direction (1 = write, 0 = read), then x0, y0,
 /// x1, y1 on the data port. The pixels move through HQ2_GEDMA; the host polls FIN1.
@@ -134,8 +135,8 @@ pub const X2D_IMAGE_TO_SHRAM: u32 = 344;
 /// First shram word of the IMAGE_TO_SHRAM result (Xsgi reads base + 0x1B000).
 pub const READ_IMAGE_SHRAM: usize = 0x6C00;
 pub const X2D_PRIM_TERMINATOR: u32 = 490;
-/// Point list: 0; (x, y) pairs, X-style y, one pixel each; closed by PRIM_TERMINATOR. Position approximated
-/// from the sender's coordinates, no clip applied; colour from the slot 332 state (inferred).
+/// Point list: token 0 (not an operand), (x, y) pairs, X-style y, one pixel each; closed by PRIM_TERMINATOR.
+/// Position approximated (state 0 and 1023 assumed), no clip; colour from the slot 332 state (inferred).
 pub const X2D_POINT_LIST: u32 = 303;
 /// Tile setup: size; DATA width, height, format (2), 0xD022 (tile fill).
 pub const X2D_TILE_BEGIN: u32 = 314;
