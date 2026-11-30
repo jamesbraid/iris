@@ -1296,7 +1296,7 @@ impl Hq2Engine {
                     // Eye-space position for lighting and fog.
                     let eye = math::xform(&g.mv, v);
                     if lit {
-                        let (fc, bc) = g.lt.light_vertex(eye, g.normal, g.color);
+                        let (fc, bc) = light::light_vertex(&g.lt, eye, g.normal, g.color);
                         wv.c = fc;
                         wv.cb = bc;
                     }

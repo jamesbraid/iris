@@ -1956,6 +1956,33 @@ fn gl_lit_point_is_fogged_after_clamping() {
     assert!(c[0].abs_diff(128) <= 1 && c[1].abs_diff(64) <= 1 && c[2].abs_diff(128) <= 1, "{c:?}");
 }
 
+/// Lighting does not divide the eye position by w (inferred): (100.5, 100.5, -0.5, 2) lights like
+/// the same position with w = 1, 1 unit from the light, attenuation 1 / (1 + 1). Dividing gives 0.
+#[test]
+fn gl_lighting_does_not_divide_the_eye_position_by_w() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    for (a, v) in [(5.0f32, 0.0f32), (6.0, -1.0), (4.0, 0.0), (10.0, 1.0)] {
+        cmd(g, 0x080, fl(a));
+        cmd(g, 0x080, fl(v));
+    }
+    let ports: [(u32, &[f32]); 4] = [(0x07e, &[1.0; 3]), (0x07f, &[100.5, 100.5, 0.5, 1.0]), (0x109, &[1.0, 0.0, 1.0]), (0x07a, &[1.0; 4])];
+    for (t, v) in ports { for x in v { cmd(g, t, fl(*x)); } }
+    for t in [0x076u32, 0x078, 0x07c, 0x075] { for _ in 0..3 { cmd(g, t, 0); } }
+    cmd(g, 0x0db, 0);
+    data(g, 1);
+    for (w, at) in [(1.0f32, 100), (2.0, 50)] {
+        for (i, v) in [(0x11du32, 0.0f32), (0x523, 0.0)] { cmd(g, i, fl(v)); }
+        for v in [0.0f32, 0.0, 1.0] { cmd(g, 0x035, fl(v)); }
+        for v in [100.5f32, 100.5, -0.5, w] { cmd(g, 0x263, fl(v)); }
+        cmd(g, 0x168, 0);
+        cmd(g, 0x465, 0);
+        g.wait_idle();
+        assert!((gl_px(g, at, at) & 0xff).abs_diff(128) <= 2, "w {w}");
+    }
+}
+
 /// Clears ignore depth, stencil and blend: with the depth function NEVER and blending on,
 /// a colour clear still fills the window with the exact colour.
 #[test]

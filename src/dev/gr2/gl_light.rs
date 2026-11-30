@@ -108,6 +108,12 @@ pub fn fog_factor(lt: &Lighting, z: f32) -> f32 {
     lo + (x - n as f32) * (hi - lo)
 }
 
+/// Lit colours of a vertex. The board builds the eye position from three matrix rows
+/// and never divides by w (inferred), so w is hidden from the shared core, which divides.
+pub fn light_vertex(lt: &Lighting, eye: [f32; 4], n: [f32; 3], color: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    lt.light_vertex([eye[0], eye[1], eye[2], 1.0], n, color)
+}
+
 /// Fog a vertex colour: c' = f * c + (1 - f) * fog colour, alpha untouched.
 pub fn fog_color(lt: &Lighting, eye: [f32; 4], c: [f32; 4]) -> [f32; 4] {
     if lt.fog_on == 0 {
