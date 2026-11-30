@@ -352,6 +352,10 @@ impl Machine {
         cfg: MachineConfig,
         testdev_override: Option<Arc<crate::dev::testdev::TestDevice>>,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "android")]
+        if cfg.ultra64.enabled {
+            return Err("Ultra64 is not supported on Android".into());
+        }
         let prom = Prom::for_profile(cfg.machine.profile, &cfg.prom)?;
         Self::with_prom(cfg, testdev_override, prom)
     }
@@ -613,6 +617,7 @@ impl Machine {
         };
 
         // N64 development board (Ultra64) — GIO slot 0 at 0x1F400000
+        #[cfg(not(target_os = "android"))]
         let ultra64: Option<Arc<crate::dev::ultra64::Ultra64>> = if cfg.ultra64.enabled {
             match crate::dev::ultra64::Ultra64::new(ioc.irq_line(crate::dev::ioc::IocInterrupt::GioExp0)) {
                 Ok(dev) => Some(Arc::new(dev)),
@@ -624,6 +629,11 @@ impl Machine {
         } else {
             None
         };
+
+        #[cfg(not(target_os = "android"))]
+        let ultra64_present = ultra64.is_some();
+        #[cfg(target_os = "android")]
+        let ultra64_present = false;
 
         // VINO (Video-In, No Out) — GIO64 at 0x1F080000
         let vino = crate::dev::vino::Vino::new();
@@ -637,12 +647,12 @@ impl Machine {
         // alongside the ultra64 dev board, which claims the same GIO slot.
         let testdev = if let Some(dev) = testdev_override {
             check_testdev_slot_free(
-                ultra64.is_some(),
+                ultra64_present,
             );
             Some(dev)
         } else if cfg.test_device {
             check_testdev_slot_free(
-                ultra64.is_some(),
+                ultra64_present,
             );
             let path = cfg.test_device_dump.clone()
                 .unwrap_or_else(|| crate::dev::testdev::DEFAULT_DUMP_PATH.to_string());
@@ -667,7 +677,7 @@ impl Machine {
                 VirtioGioSlot::Exp0 => GioSlot::Exp0,
                 VirtioGioSlot::Exp1 => GioSlot::Exp1,
             };
-            check_virtio_slot_free(section, slot, ultra64.is_some(), testdev.is_some(), rex3_head1.is_some());
+            check_virtio_slot_free(section, slot, ultra64_present, testdev.is_some(), rex3_head1.is_some());
             let source = match (guinness, slot) {
                 (true, GioSlot::Exp0) => IocInterrupt::GioExp0,
                 (true, _) => IocInterrupt::GioExp1,
@@ -704,6 +714,7 @@ impl Machine {
             rex3_head1: rex3_head1.clone(),
             gr2: gr2.clone(),
             mgras: mgras.clone(),
+            #[cfg(not(target_os = "android"))]
             ultra64,
             testdev,
             virtio,
@@ -940,6 +951,7 @@ impl Machine {
         if let Some(td) = &board.testdev { monitor.register_device(td.clone()); }
         if let Some(gr2) = &board.gr2 { monitor.register_device(gr2.clone()); }
         if let Some(mgras) = &board.mgras { monitor.register_device(mgras.clone()); }
+        #[cfg(not(target_os = "android"))]
         if let Some(u64) = &board.ultra64 { monitor.register_device(u64.clone()); }
         if let Some(v) = &board.virtio { monitor.register_device(v.clone()); }
         if let Some(v) = &board.virtio_9p { monitor.register_device(v.clone()); }
@@ -1061,6 +1073,7 @@ impl Machine {
         if let Some(mgras) = &self.board.mgras { mgras.start_display(); }
         if let Some(rex3) = &self.board.rex3_head1 { rex3.start(); }
         if let Some(gr2) = &self.board.gr2 { gr2.start(); }
+        #[cfg(not(target_os = "android"))]
         if let Some(u64) = &self.board.ultra64 { u64.start(); }
         if let Some(v) = &self.board.virtio { v.start(); }
         if let Some(v) = &self.board.virtio_9p { v.start(); }
@@ -1116,6 +1129,7 @@ impl Machine {
         // fail to end, and the disks must be stopped by then.
         self.hpc3.stop();
         self.mc.stop();
+        #[cfg(not(target_os = "android"))]
         if let Some(u64) = &self.board.ultra64 { u64.stop(); }
         if let Some(v) = &self.board.virtio { v.stop(); }
         if let Some(v) = &self.board.virtio_9p { v.stop(); }
@@ -1693,6 +1707,7 @@ impl Machine {
         if let Some(mgras) = &self.board.mgras { mgras.start_display(); }
         if let Some(rex3) = &self.board.rex3_head1 { rex3.start(); }
         if let Some(gr2) = &self.board.gr2 { gr2.start(); }
+        #[cfg(not(target_os = "android"))]
         if let Some(u64) = &self.board.ultra64 { u64.start(); }
         if let Some(v) = &self.board.virtio { v.start(); }
         if let Some(v) = &self.board.virtio_9p { v.start(); }

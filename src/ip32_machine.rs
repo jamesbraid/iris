@@ -161,6 +161,10 @@ pub const CPUS: &[&Part] = &[&parts::R5000_180, &parts::R10000_250, &parts::R120
 
 impl O2Machine {
     pub fn new(cfg: &MachineConfig) -> Result<Self, String> {
+        #[cfg(target_os = "android")]
+        if cfg.o2.control_port.is_some() {
+            return Err("O2 control TCP is not supported on Android".into());
+        }
         let part = MachineProfile::O2Ip32.part(cfg.machine.cpu.as_deref())?;
         let o2 = &cfg.o2;
         // `prom`, else the last release's file name, else the PROM built into
@@ -1359,5 +1363,17 @@ mod drop_tests {
         let phys = Arc::downgrade(&machine.bus.phys);
         drop(machine);
         assert_eq!(phys.strong_count(), 0, "the bus outlives its machine");
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+mod android_listener_tests {
+    #[test]
+    fn o2_control_tcp_is_rejected() {
+        let mut cfg = crate::config::MachineConfig::default();
+        cfg.machine.profile = crate::config::MachineProfile::O2Ip32;
+        cfg.o2.control_port = Some(0);
+        let error = super::O2Machine::new(&cfg).err().expect("unsupported control port");
+        assert!(error.contains("O2 control TCP is not supported on Android"), "{error}");
     }
 }

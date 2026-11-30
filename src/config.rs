@@ -3474,6 +3474,14 @@ impl MachineConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        if self.ultra64.enabled {
+            return Err("Ultra64 is not supported on Android".into());
+        }
+        #[cfg(target_os = "android")]
+        if self.o2.control_port.is_some() {
+            return Err("O2 control TCP is not supported on Android".into());
+        }
         self.validate_virtio_serial()?;
         self.validate_ip27_sections()?;
         self.xio_widgets()?;

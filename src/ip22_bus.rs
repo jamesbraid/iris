@@ -23,6 +23,7 @@ use crate::dev::ng1::rex3::Rex3;
 use crate::dev::gr2::Gr2;
 use crate::dev::mgras::Mgras;
 use crate::dev::vino::Vino;
+#[cfg(not(target_os = "android"))]
 use crate::dev::ultra64::Ultra64;
 
 /// CPU bus error sink: reports to MC then returns 0/Ready so the CPU doesn't also take
@@ -284,6 +285,7 @@ pub struct Ip22Bus {
     pub gr2: Option<Arc<Gr2>>,
     /// IMPACT/MGRAS graphics (`graphics.board = solidimpact | highimpact | maximpact`).
     pub mgras: Option<Arc<Mgras>>,
+    #[cfg(not(target_os = "android"))]
     pub ultra64: Option<Arc<Ultra64>>,
     /// Bare-metal test device (`--test-device`), in GIO expansion slot 0.
     pub testdev: Option<Arc<crate::dev::testdev::TestDevice>>,
@@ -307,6 +309,7 @@ pub struct Ip22Devices {
     pub rex3_head1: Option<Arc<Rex3>>,
     pub gr2: Option<Arc<Gr2>>,
     pub mgras: Option<Arc<Mgras>>,
+    #[cfg(not(target_os = "android"))]
     pub ultra64: Option<Arc<Ultra64>>,
     pub testdev: Option<Arc<crate::dev::testdev::TestDevice>>,
     /// A virtio device and the physical base of the GIO expansion slot it sits in.
@@ -381,6 +384,7 @@ impl Ip22Bus {
         }
 
         // GIO expansion slot 0 (0x1F400000–0x1F5FFFFF): N64 dev board if enabled
+        #[cfg(not(target_os = "android"))]
         if let Some(u64) = &d.ultra64 {
             use crate::dev::ultra64::{GIO_SLOT0_BASE, RAMROM_BASE, RAMROM_SIZE};
             // Control registers: 0x1F400000–0x1F4FFFFF (16 × 64KB slots)
@@ -437,6 +441,7 @@ impl Ip22Bus {
             rex3_head1: d.rex3_head1,
             gr2: d.gr2,
             mgras: d.mgras,
+            #[cfg(not(target_os = "android"))]
             ultra64: d.ultra64,
             testdev: d.testdev,
             virtio: d.virtio.map(|(v, _)| v),

@@ -214,6 +214,12 @@ fn start_tcp_server(server: Arc<CiServer>, path: &str) -> Result<(), String> {
     start_tcp_server_impl(server, path)
 }
 
+#[cfg(target_os = "android")]
+fn start_tcp_server_impl(_: Arc<CiServer>, _: &str) -> Result<(), String> {
+    Err("CI TCP is not supported on Android".into())
+}
+
+#[cfg(not(target_os = "android"))]
 fn start_tcp_server_impl(server: Arc<CiServer>, path: &str) -> Result<(), String> {
     let addr = ci_socket_tcp_addr(path);
     let listener = TcpListener::bind(&addr)
@@ -1310,5 +1316,23 @@ mod tests {
         let wire = |r: Response| serde_json::to_value(r).unwrap();
         assert_eq!(wire(Response::err("x")), serde_json::json!({"ok": false, "error": "x"}));
         assert_eq!(wire(Response::timed_out("x")), serde_json::json!({"ok": false, "error": "x", "timeout": true}));
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+mod android_listener_tests {
+    use super::*;
+
+    #[test]
+    fn ci_tcp_is_rejected() {
+        let server = Arc::new(CiServer {
+            socket_path: "tcp:127.0.0.1:0".into(),
+            machine: Arc::new(Mutex::new(crate::workstation::MachineRef(crate::workstation::MachineRef::null()))),
+            ci_serial: Arc::new(CiSerialBackend::new()),
+            display: None,
+            display_head1: None,
+            connections: AtomicUsize::new(0),
+        });
+        assert!(start_tcp_server_impl(server, "tcp:127.0.0.1:0").is_err());
     }
 }

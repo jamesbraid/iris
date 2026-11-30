@@ -450,11 +450,15 @@ impl SerialBackend for TcpSocketBackend {
 /// telnet character mode, for any device with a serial line: every client
 /// connected sees the output and may type. Returns the backend and the port
 /// it bound, or `None` when the port is taken.
+#[cfg(not(target_os = "android"))]
 pub fn tcp_serial_backend(port: u16) -> Option<(Arc<dyn SerialBackend>, u16)> {
     let b = TcpSocketBackend::new(("127.0.0.1", port))?;
     let bound = b.listener.local_addr().ok()?.port();
     Some((Arc::new(b), bound))
 }
+
+#[cfg(target_os = "android")]
+pub fn tcp_serial_backend(_: u16) -> Option<(Arc<dyn SerialBackend>, u16)> { None }
 
 /// A serial line wired to nothing: output is dropped, nothing arrives.
 pub fn null_serial_backend() -> Arc<dyn SerialBackend> {
@@ -687,6 +691,7 @@ pub fn serial_line(
         };
     }
     let mut ends: Vec<Arc<dyn SerialBackend>> = Vec::new();
+    #[cfg(not(target_os = "android"))]
     if let Some(port) = line.tcp_port {
         match tcp_serial_backend(port) {
             Some((b, p)) => {
@@ -1171,5 +1176,26 @@ mod tests {
         assert_eq!(std::fs::read(&log_path).unwrap(), b"ab");
         assert_eq!(*gate.out.lock(), b"b");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+mod android_listener_tests {
+    #[test]
+    fn serial_tcp_is_not_opened() {
+        assert!(super::tcp_serial_backend(0).is_none());
+    }
+
+    #[test]
+    fn serial_unix_socket_remains_available() {
+        let dir = std::env::var("IRIS_ANDROID_TEST_DIR").expect("test directory");
+        let path = std::path::Path::new(&dir).join("serial-test.sock");
+        let socket = path.to_str().unwrap();
+        let line = super::SerialLine { label: "Test", tcp_port: Some(0), tcp_setting: "port", socket: Some(socket), socket_setting: "socket" };
+        let (backend, served) = super::serial_line(&line, None, None);
+        assert!(served);
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        drop(backend);
+        assert!(!path.exists());
     }
 }

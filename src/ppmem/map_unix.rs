@@ -1,34 +1,16 @@
-//! Unix backend for ppmem's virtual-memory primitives — **Linux and macOS
-//! both**, see `docs/ppmem-design.md` §7.2.
+//! Unix virtual-memory primitives for ppmem.
 //!
-//! The two platforms differ in exactly one place: how the anonymous shared
-//! memory object is created. Linux has `memfd_create`; macOS does not. Since
-//! POSIX `shm_open` works on both, this uses `shm_open` everywhere — which
-//! means the macOS code path is exercised by running these tests on Linux.
-//! That matters because macOS is not routinely testable here.
-//!
-//! ## The Darwin `ftruncate` trap
-//!
-//! macOS allows `ftruncate` on a POSIX shm object exactly **once** — a second
-//! call returns `EINVAL` because `PSHM_ALLOCATED` is set — and a stale segment
-//! surviving a crash can be re-opened already-allocated, so a plain
-//! `O_CREAT` open can hand back an object that can never be sized.
-//!
-//! Both hazards are avoided by construction in `SharedMem::new`:
-//! `O_CREAT | O_EXCL` with a unique name (never reuse a stale object),
-//! `shm_unlink` immediately (the fd keeps it alive; nothing persists to be
-//! found later), then exactly one `ftruncate` before any mapping exists.
+//! Linux and Android use memfd; other Unix hosts use an unlinked POSIX
+//! shared-memory object. macOS allows only one ftruncate per object.
 
 use super::{oserr, Prot};
 use std::io;
+#[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Anonymous shared memory that can be mapped at several addresses at once.
 ///
-/// Backed by a POSIX shm object that is unlinked immediately after creation,
-/// so it is anonymous in every sense that matters: invisible to other
-/// processes, and reclaimed when the fd closes. Nothing reaches the disk —
-/// this is tmpfs/RAM on both platforms.
+/// The backing object is anonymous and reclaimed when its fd closes.
 pub struct SharedMem {
     fd: libc::c_int,
     len: usize,
@@ -54,7 +36,7 @@ impl SharedMem {
         // whose size limit (half of RAM, or 64 MiB in a default Docker
         // container) is not checked when the object is sized: guest RAM
         // beyond it ends in SIGBUS on the first touch, in the CPU thread.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let fd = unsafe { libc::memfd_create(c"iris-pp".as_ptr(), libc::MFD_CLOEXEC) };
             if fd >= 0 {
@@ -65,41 +47,46 @@ impl SharedMem {
                 }
                 return Ok(Self { fd, len });
             }
+            #[cfg(target_os = "android")]
+            return Err(oserr("memfd_create"));
             // An old kernel or a seccomp filter without memfd_create: fall
             // through to shm_open.
         }
 
-        // Unique per process *and* per object, so O_EXCL can never collide with
-        // one of our own live objects.
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        // SHM_NAME_MAX is small (31 on macOS incl. NUL) — keep this short.
-        let name = format!("/iris-pp{}-{}\0", std::process::id(), seq);
+        #[cfg(not(target_os = "android"))]
+        {
+            // Unique per process *and* per object, so O_EXCL can never collide with
+            // one of our own live objects.
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            // SHM_NAME_MAX is small (31 on macOS incl. NUL) — keep this short.
+            let name = format!("/iris-pp{}-{}\0", std::process::id(), seq);
 
-        let fd = unsafe {
-            libc::shm_open(
-                name.as_ptr() as *const libc::c_char,
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(oserr("shm_open"));
+            let fd = unsafe {
+                libc::shm_open(
+                    name.as_ptr() as *const libc::c_char,
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(oserr("shm_open"));
+            }
+
+            // Unlink at once: the fd holds the object alive, and no stale segment
+            // can be left behind for a later run to re-open already-allocated.
+            unsafe { libc::shm_unlink(name.as_ptr() as *const libc::c_char) };
+
+            // Exactly one ftruncate, before any mapping — the only form Darwin
+            // accepts.
+            if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+                let e = oserr("ftruncate");
+                unsafe { libc::close(fd) };
+                return Err(e);
+            }
+
+            Ok(Self { fd, len })
         }
-
-        // Unlink at once: the fd holds the object alive, and no stale segment
-        // can be left behind for a later run to re-open already-allocated.
-        unsafe { libc::shm_unlink(name.as_ptr() as *const libc::c_char) };
-
-        // Exactly one ftruncate, before any mapping — the only form Darwin
-        // accepts.
-        if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
-            let e = oserr("ftruncate");
-            unsafe { libc::close(fd) };
-            return Err(e);
-        }
-
-        Ok(Self { fd, len })
     }
 
     /// Length in bytes.

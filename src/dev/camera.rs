@@ -26,7 +26,7 @@ use crate::video_source::{Field, FieldParity, VideoSource, VideoStandard};
 #[cfg(target_os = "linux")]
 #[path = "camera_v4l.rs"]
 mod backend;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[path = "camera_nokhwa.rs"]
 mod backend;
 
@@ -60,6 +60,12 @@ impl CameraSource {
         Self::new_with_index(standard, 0)
     }
 
+    #[cfg(target_os = "android")]
+    pub fn new_with_index(_: VideoStandard, _: u32) -> Result<Self, String> {
+        Err("camera capture is not supported on Android".into())
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn new_with_index(standard: VideoStandard, camera_index: u32) -> Result<Self, String> {
         let (field_w, field_h) = standard.field_size();
         let frame_w = field_w;

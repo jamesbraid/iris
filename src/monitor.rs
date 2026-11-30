@@ -57,6 +57,10 @@ impl Monitor {
     /// Bind `addr` and serve it on a new thread. The bind happens before
     /// this returns, so `bound_addr` answers at once whether this monitor
     /// has its port.
+    #[cfg(target_os = "android")]
+    pub fn start_server(self: Arc<Self>, _: String) {}
+
+    #[cfg(not(target_os = "android"))]
     pub fn start_server(self: Arc<Self>, addr: String) {
         // Fail soft (rather than panic-aborting the whole process) if the
         // port can't be bound — because another iris process is using it
@@ -326,5 +330,16 @@ mod tests {
         monitor.clone().start_server("127.0.0.1:0".to_string());
         let addr = wait_for("bind", || monitor.bound_addr());
         wait_for("port release", || TcpListener::bind(addr).ok());
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+mod android_listener_tests {
+    #[test]
+    fn monitor_tcp_is_not_opened() {
+        let monitor = std::sync::Arc::new(super::Monitor::new());
+        monitor.clone().start_server("127.0.0.1:0".into());
+        assert!(monitor.bound_addr().is_none());
+        monitor.shutdown();
     }
 }

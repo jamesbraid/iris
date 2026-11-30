@@ -218,6 +218,7 @@ pub mod irq;
 pub mod host_audio;
 pub mod pci;
 pub mod xtalk;
+#[cfg(not(target_os = "android"))]
 pub mod ui;
 pub mod cpu;
 pub mod dev;
@@ -231,6 +232,7 @@ pub mod keysym;
 pub mod vnc;
 pub mod compositor;
 pub mod gl_compositor;
+#[cfg(not(target_os = "android"))]
 pub mod headless_gl;
 pub mod debug_overlay;
 pub mod disp;

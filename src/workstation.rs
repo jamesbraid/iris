@@ -38,6 +38,10 @@ use crate::traits::{Device, MachineEvent, MachineFatal};
 /// Construction can put more than a megabyte on the stack, so call this from
 /// a thread with a large one, as `main.rs` and iris-gui do.
 pub fn build(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
+    #[cfg(target_os = "android")]
+    if cfg.ultra64.enabled {
+        return Err("Ultra64 is not supported on Android".into());
+    }
     cfg.validate_newport_raster_gate()?;
     crate::machine::set_emulator_profile(cfg.machine.profile);
     if let Some(line) = host_id_line(&cfg) {
@@ -58,6 +62,16 @@ pub fn build(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
         }
         _ => Ok(Box::new(Machine::try_new(cfg)?)),
     }
+}
+
+#[cfg(all(test, target_os = "android"))]
+#[test]
+fn android_rejects_ultra64() {
+    let mut cfg = MachineConfig::default();
+    cfg.ultra64.enabled = true;
+    assert_eq!(cfg.validate().unwrap_err(), "Ultra64 is not supported on Android");
+    let error = build(cfg).err().expect("unsupported Ultra64");
+    assert_eq!(error, "Ultra64 is not supported on Android");
 }
 
 #[cfg(test)]

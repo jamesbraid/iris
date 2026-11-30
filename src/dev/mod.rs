@@ -76,6 +76,7 @@ pub mod seeq8003;
 pub mod sgi_nvram;
 pub mod testdev;
 pub mod timer;
+#[cfg(not(target_os = "android"))]
 pub mod ultra64;
 pub mod vino;
 pub mod virtio;
