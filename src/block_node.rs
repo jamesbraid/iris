@@ -1088,6 +1088,7 @@ pub struct ChdNode {
     /// first, so a transient failure is an I/O error for that command, not a
     /// dead node.
     closed: Option<ClosedChd>,
+    explicit_diff: Option<PathBuf>,
     /// Follows the CHD's file across a commit or rollback.
     bg: Arc<Background>,
 }
@@ -1105,17 +1106,22 @@ impl ChdNode {
     /// Open a hard-disk CHD. `cow` is the per-disk copy-on-write toggle, threaded
     /// straight through to [`ChdHd::open`].
     pub fn open(path: &str, cow: bool) -> io::Result<Self> {
-        let hd = ChdHd::open(path, cow)?;
+        Self::open_with_diff(path, cow, None)
+    }
+
+    pub fn open_with_diff(path: &str, cow: bool, diff: Option<&str>) -> io::Result<Self> {
+        let explicit_diff = diff.map(PathBuf::from);
+        let hd = ChdHd::open_with_diff(path, cow, explicit_diff.as_deref())?;
         let sector_size = u64::from(hd.sector_size());
         let bytes = hd.size();
         let bg = Background::for_durable(hd.file());
-        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, bg })
+        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, explicit_diff, bg })
     }
 
     /// Open the CHD again if a commit or rollback closed it and could not.
     fn ensure_open(&mut self) -> io::Result<()> {
         if let Some(c) = &self.closed {
-            let hd = ChdHd::open(&c.base, c.cow)?;
+            let hd = ChdHd::open_with_diff(&c.base, c.cow, self.explicit_diff.as_deref())?;
             self.bg.set_durable(Some(hd.file()));
             self.hd = Some(hd);
             self.closed = None;
@@ -1429,7 +1435,7 @@ pub fn open_image(
             // never auto-fold on exit (commit/roll back manually); COW off →
             // write in place (uncompressed) or a diff that auto-folds on a
             // clean exit (compressed).
-            Box::new(ChdNode::open(path, overlay)?)
+            Box::new(ChdNode::open_with_diff(path, overlay, overlay_path)?)
         }
     } else if overlay && !cdrom {
         let overlay_path = overlay_path.map(str::to_string).unwrap_or_else(|| format!("{path}.overlay"));
@@ -1718,6 +1724,60 @@ mod tests {
         )
         .unwrap();
         base
+    }
+
+    #[test]
+    fn chd_explicit_overlay_persists_without_changing_base() {
+        let dir = TempPath::dir("chd-explicit");
+        let base = compressed_chd(&dir, 0xAB);
+        let original = std::fs::read(&base).unwrap();
+        let mut permissions = std::fs::metadata(&base).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&base, permissions).unwrap();
+        let diff = dir.join("private.chd");
+        let path = base.to_str().unwrap();
+        let overlay = diff.to_str().unwrap();
+        let mut node = open_image(path, ImageKind::Disk, true, Some(overlay)).unwrap();
+        node.write(512, &[0x5A; 512]).unwrap();
+        node.flush().unwrap();
+        drop(node);
+        assert!(diff.exists());
+        let mut node = open_image(path, ImageKind::Disk, true, Some(overlay)).unwrap();
+        let mut got = [0; 512];
+        node.read(512, &mut got).unwrap();
+        assert_eq!(got, [0x5A; 512]);
+        assert_eq!(std::fs::read(&base).unwrap(), original);
+    }
+
+    #[test]
+    fn chd_explicit_overlay_rejects_existing_sidecar_and_interrupted_creation() {
+        for suffix in [".diff.chd", ".new"] {
+            let dir = TempPath::dir("chd-conflict");
+            let base = compressed_chd(&dir, 0xAB);
+            let diff = dir.join("private.chd");
+            let evidence = if suffix == ".new" {
+                PathBuf::from(format!("{}.new", diff.display()))
+            } else {
+                PathBuf::from(format!("{}.diff.chd", base.display()))
+            };
+            std::fs::write(&evidence, b"existing data").unwrap();
+            assert!(open_image(base.to_str().unwrap(), ImageKind::Disk, true, Some(diff.to_str().unwrap())).is_err());
+            assert_eq!(std::fs::read(evidence).unwrap(), b"existing data");
+        }
+    }
+
+    #[test]
+    fn chd_explicit_overlay_rejects_a_different_parent() {
+        let dir = TempPath::dir("chd-parent");
+        let other_dir = TempPath::dir("chd-other-parent");
+        let base = compressed_chd(&dir, 0xAB);
+        let other = compressed_chd(&other_dir, 0xCD);
+        let diff = dir.join("private.chd");
+        let diff_str = diff.to_str().unwrap();
+        drop(open_image(base.to_str().unwrap(), ImageKind::Disk, true, Some(diff_str)).unwrap());
+        let bytes = std::fs::read(&diff).unwrap();
+        assert!(open_image(other.to_str().unwrap(), ImageKind::Disk, true, Some(diff_str)).is_err());
+        assert_eq!(std::fs::read(&diff).unwrap(), bytes);
     }
 
     /// A node left behind by `process::exit` is never closed. `mem::forget`

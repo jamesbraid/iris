@@ -17,6 +17,14 @@ use libchdman_rs::hd::HdImage;
 use libchdman_rs::metadata::tags::HARD_DISK_METADATA_TAG;
 use libchdman_rs::Chd;
 
+fn path_present(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn map_err<E: std::fmt::Debug>(e: E) -> io::Error {
     io::Error::new(io::ErrorKind::Other, format!("{:?}", e))
 }
@@ -57,9 +65,47 @@ unsafe impl Send for ChdCd {}
 
 impl ChdHd {
     pub fn open(path: &str, cow: bool) -> io::Result<Self> {
+        Self::open_with_diff(path, cow, None)
+    }
+
+    pub fn open_with_diff(path: &str, cow: bool, explicit: Option<&Path>) -> io::Result<Self> {
         let p = Path::new(path);
-        let diff = diff_path_for(p);
-        finish_interrupted_fold(p, &diff);
+        let diff = explicit.map(Path::to_path_buf).unwrap_or_else(|| diff_path_for(p));
+        if explicit.is_some() {
+            if !cow || diff == p {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "explicit CHD diff requires COW and must differ from the base"));
+            }
+            let sibling = PathBuf::from(format!("{}.diff.chd", p.display()));
+            for old in [sibling, diff_path_for(p)] {
+                if old != diff && path_present(&old)? {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("existing CHD diff: {}", old.display())));
+                }
+                let mut unfinished = old.as_os_str().to_owned();
+                unfinished.push(".new");
+                if path_present(Path::new(&unfinished))? {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("unfinished CHD diff: {}", Path::new(&unfinished).display())));
+                }
+            }
+            let new_path = PathBuf::from(format!("{}.new", diff.display()));
+            if path_present(&new_path)? {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("unfinished CHD diff: {}", new_path.display())));
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&diff) {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "CHD diff is a symlink"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let base = std::fs::metadata(p)?;
+                    if (meta.dev(), meta.ino()) == (base.dev(), base.ino()) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "CHD diff aliases its base"));
+                    }
+                }
+            }
+        } else {
+            finish_interrupted_fold(p, &diff);
+        }
 
         // Cases:
         //  - a diff already exists → reattach to it; it carries changes from a
@@ -72,13 +118,13 @@ impl ChdHd {
             let (chd, parent, file) = open_diff(p, &diff)?;
             (chd, Some(parent), file, Some(diff), true)
         } else if cow {
-            let (chd, parent, file) = create_diff(p, &diff)?;
+            let (chd, parent, file) = create_diff(p, &diff, explicit.is_some())?;
             (chd, Some(parent), file, Some(diff), false)
         } else {
             match open_writable(p, None) {
                 Ok((chd, file)) => (chd, None, file, None, false),
                 Err(_) => {
-                    let (chd, parent, file) = create_diff(p, &diff)?;
+                    let (chd, parent, file) = create_diff(p, &diff, explicit.is_some())?;
                     (chd, Some(parent), file, Some(diff), false)
                 }
             }
@@ -251,12 +297,15 @@ fn open_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Arc<
 /// is built under another name and renamed into place once it is on the
 /// disk, so a crash never leaves a half-made diff where the next start would
 /// reattach it.
-fn create_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
+fn create_diff(parent_path: &Path, diff_path: &Path, exclusive: bool) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
     let tmp = {
         let mut s = diff_path.as_os_str().to_owned();
         s.push(".new");
         PathBuf::from(s)
     };
+    if exclusive {
+        OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    }
     let built = (|| {
         let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
         let mut diff = Chd::create_with_parent(
@@ -274,7 +323,12 @@ fn create_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Ar
     })();
     let placed = built.and_then(|()| {
         fsync_path(&tmp)?;
-        std::fs::rename(&tmp, diff_path)?;
+        if exclusive {
+            std::fs::hard_link(&tmp, diff_path)?;
+            std::fs::remove_file(&tmp)?;
+        } else {
+            std::fs::rename(&tmp, diff_path)?;
+        }
         // Best effort, as in flatten_diff: Windows cannot open a directory
         // to sync it.
         let _ = fsync_dir(diff_path.parent());

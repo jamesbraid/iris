@@ -85,6 +85,9 @@ pub struct ScsiDeviceConfig {
     /// `{path}.overlay`. Delete the overlay file to reset to clean state.
     #[serde(default)]
     pub overlay: bool,
+    /// Explicit diff path for a CHD disk with copy-on-write enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chd_diff_path: Option<String>,
     /// Scratch volume: a host-controlled raw block device used for file
     /// injection/extraction without networking. iris auto-creates a zero-filled
     /// file at `path` if it doesn't exist (size = `size_mb`, default 64). The
@@ -135,6 +138,7 @@ impl Default for ScsiDeviceConfig {
             subnet: None,
             write_cache: true,
             overlay: false,
+            chd_diff_path: None,
             scratch: false,
             size_mb: None,
             controller: 0,

@@ -297,6 +297,7 @@ one of them is set. See [the Onyx 3000 guide](docs/onyx3000-ip35.md).
 | `scsi.<ID>.mac` | `00:80:19:44:50:<SCSI ID> when unset` | DaynaPort-only station MAC. |
 | `scsi.<ID>.subnet` | `192.168.10.0/24 when unset` | DaynaPort NAT network; separate from ec0. |
 | `scsi.<ID>.overlay` | `false` | COW sidecar: a raw image's overlay, or a CHD's `.diff.chd` kept until `cow commit` (a compressed CHD gets a diff without it). |
+| `scsi.<ID>.chd_diff_path` | unset | Explicit CHD diff path; requires `overlay = true`. Existing legacy diffs and unfinished creation files stop attachment. |
 | `scsi.<ID>.write_cache` | `true` | Hard disks: report a write cache, so a write completes once the host has it and a sync follows within about 5 s; `false` stores every write on the host's disk first. See STORAGE.md. |
 | `scsi.<ID>.scratch` | `false` | Host-managed raw scratch volume; cannot be CD-ROM/overlay. |
 | `scsi.<ID>.size_mb` | `64 when unset` | Size of a newly created scratch image; existing files are unchanged. |

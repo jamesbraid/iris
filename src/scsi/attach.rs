@@ -70,7 +70,11 @@ pub fn attach_table(
     log_prefix: Option<&str>,
 ) -> Result<(), String> {
     let (path, discs) = dev.media();
-    match bus.attach_device(id, &path, dev.is_cdrom(), discs, dev.overlay, ci_overlay, dev.write_cache) {
+    let overlay_path = if crate::chd_disk::is_chd(&path) { dev.chd_diff_path.as_deref() } else { ci_overlay };
+    if dev.chd_diff_path.is_some() && (!crate::chd_disk::is_chd(&path) || dev.is_cdrom() || !dev.overlay) {
+        return Err(format!("{at}: chd_diff_path requires a CHD hard disk with overlay enabled"));
+    }
+    match bus.attach_device(id, &path, dev.is_cdrom(), discs, dev.overlay, overlay_path, dev.write_cache) {
         Ok(blocks) => {
             if let Some(prefix) = log_prefix {
                 if path.is_empty() {
@@ -82,11 +86,11 @@ pub fn attach_table(
             Ok(())
         }
         Err(e) => {
-            let msg = match ci_overlay {
-                Some(ov) => format!("could not attach {path} to {at} with its --ci overlay {ov}: {e}"),
-                None => format!("could not attach {path} to {at}: {e}"),
+            let msg = match (ci_overlay, dev.chd_diff_path.is_some()) {
+                (Some(ov), false) => format!("could not attach {path} to {at} with its --ci overlay {ov}: {e}"),
+                _ => format!("could not attach {path} to {at}: {e}"),
             };
-            attach_failed(msg, at)
+            if dev.chd_diff_path.is_some() { Err(msg) } else { attach_failed(msg, at) }
         }
     }
 }
@@ -161,6 +165,20 @@ mod tests {
 
     fn table(path: &TempPath, cdrom: bool, controller: u8) -> ScsiDeviceConfig {
         ScsiDeviceConfig { path: path.to_string_lossy().into_owned(), cdrom, controller, ..Default::default() }
+    }
+
+    #[test]
+    fn explicit_chd_failure_is_reported_to_embedders() {
+        let dir = TempPath::dir("attach-chd");
+        let dev = ScsiDeviceConfig {
+            path: dir.join("missing.chd").to_string_lossy().into_owned(),
+            overlay: true,
+            chd_diff_path: Some(dir.join("diff.chd").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let buses = buses();
+        assert!(attach_table(&buses[0], 1, "SCSI ID 1", &dev, None, None).is_err());
+        assert!(!buses[0].has_target(1));
     }
 
     #[test]
