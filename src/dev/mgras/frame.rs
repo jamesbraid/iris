@@ -1076,4 +1076,44 @@ mod tests {
         assert_eq!(shown(1, 5, 0), rss::Pair::P444.unpack(0x11_2233, false) & 0xFF_FFFF, "a 4:4:4 pair");
         assert_ne!(rss::Pair::P444.unpack(0x11_2233, false) & 0xFF_FFFF, 0x11_2233);
     }
+
+    /// A window ID in index mode (XMAP format 1 or 3) shows every word through its map, whatever stored it: a 4-byte
+    /// copy leaves direct-colour words (index 0x14 as 0x000f0f14, stale high bytes) in an index window's planes. A
+    /// selected deep window ID in index mode shows the word's bank 1 through the map, not buffer B's deep slot.
+    ///
+    /// QEMU: dma-copy-keeps-ci8-window-colours, dma-copy-keeps-ci12-window-colours, gl-index-mode-ignores-the-deep-slot.
+    #[test]
+    fn index_modes_show_a_direct_colour_word_through_the_map_and_ignore_the_deep_slot() {
+        use super::super::dcb::Dcb;
+        use super::super::pixmem::{Buffer, Kind};
+        let mut rss = Rss::new_boxed();
+        let drb = rss.reg(rss::reg::MGRAS_PP1_DRB_SIZE);
+        let (a, b) = (Buffer::new(0x240, Kind::Wide, drb), Buffer::new(0x241, Kind::Wide, drb));
+        let mut f = plain::boxed_zeroed::<Frame>();
+        let mut out = vec![0u32; OUT_STRIDE * H];
+        // Display row 3, column 5, of the 1280x1024 screen the tables name, as a grey the map holds at `entry`.
+        let mut shown = |did: u16, mode: u32, select: u32, entry: usize, word: u32, deep: u32| {
+            rss.mem.put(&a, 5, 1020, word as u64);
+            rss.mem.put(&b, 5, 1020, deep as u64);
+            let mut dcb = plain::boxed_zeroed::<Dcb>();
+            dcb.xmap.set_modes(did as u32, mode, 0);
+            dcb.xmap.set_scanout(select, 0x240 | 0x241 << 10, 0);
+            dcb.cmap[0].pal[entry] = 0xAA_AAAA;
+            dcb.vc3.regs[4] = 0;
+            (0..1024).for_each(|y| dcb.vc3.sram[y] = 0x4000);
+            (dcb.vc3.sram[1024], dcb.vc3.sram[0x4000], dcb.vc3.sram[0x4001]) = (0xFFFF, did, 0x7FF << 5);
+            f.snapshot(&rss, &dcb);
+            f.blank = false;
+            f.gamma.iter_mut().enumerate().for_each(|(i, g)| *g = [i as u8; 3]);
+            f.compose(&mut out);
+            out[3 * OUT_STRIDE + 5]
+        };
+        // The X server's 8-bit windows: mode 0x601 and 0x621 (maps 16 and 17), index 0x14 under stale high bytes.
+        assert_eq!(shown(0, 0x601, 0, 0x1000 + 0x14, 0x000f_0f14, 0), 0xFFAA_AAAA);
+        assert_eq!(shown(1, 0x621, 0, 0x1100 + 0x14, 0x00c1_c114, 0), 0xFFAA_AAAA);
+        // Its 12-bit window, mode 0x403 (map 0): all twelve bits index.
+        assert_eq!(shown(8, 0x403, 0, 0xf14, 0x000f_0f14, 0), 0xFFAA_AAAA);
+        // A selected index window shows bank 1 (the word's high twelve bits), not buffer B.
+        assert_eq!(shown(14, 0x601, 1 << 14, 0x1000 + 0x14, 0x0001_4005, 0x00FF_00FF), 0xFFAA_AAAA);
+    }
 }
