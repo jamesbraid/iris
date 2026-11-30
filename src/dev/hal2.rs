@@ -1171,7 +1171,8 @@ mod tests {
         let clock = crate::clock::Clock::new();
         let mut p = Pacer::new(44100, &clock);
         clock.stop();
-        p.due();
+        // A host stall since `new` leaves more than one capped `due` owed.
+        while p.due() > 0 {}
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(p.due(), 0);
     }
