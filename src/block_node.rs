@@ -1288,6 +1288,9 @@ impl BlockNode for ChdNode {
     /// a flatten error the base and diff are left intact and the diff is
     /// reattached.
     fn commit(&mut self) -> io::Result<usize> {
+        if self.explicit_diff.is_some() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot commit an explicit CHD diff into its base"));
+        }
         self.ensure_open()?;
         if !self.hd().diff_dirty() {
             return Ok(0);
@@ -1778,6 +1781,21 @@ mod tests {
         let bytes = std::fs::read(&diff).unwrap();
         assert!(open_image(other.to_str().unwrap(), ImageKind::Disk, true, Some(diff_str)).is_err());
         assert_eq!(std::fs::read(&diff).unwrap(), bytes);
+    }
+
+    #[test]
+    fn chd_explicit_overlay_cannot_commit_into_base() {
+        let dir = TempPath::dir("chd-protected");
+        let base = compressed_chd(&dir, 0xAB);
+        let original = std::fs::read(&base).unwrap();
+        let diff = dir.join("private.chd");
+        let mut node = open_image(base.to_str().unwrap(), ImageKind::Disk, true, Some(diff.to_str().unwrap())).unwrap();
+        node.write(512, &[0x5A; 512]).unwrap();
+        node.flush().unwrap();
+        let written = std::fs::read(&diff).unwrap();
+        assert!(node.commit().is_err());
+        assert_eq!(std::fs::read(&base).unwrap(), original);
+        assert_eq!(std::fs::read(&diff).unwrap(), written);
     }
 
     /// A node left behind by `process::exit` is never closed. `mem::forget`
