@@ -25,7 +25,8 @@
 //! - 0x10E: 0.0; DATA lighting on; 0x0D4: 1.0; DATA two-sided;
 //! - IRIS GL (libgl.so) sends one light colour, 0x07E (RGB), for diffuse and
 //!   specular (LCOLOR) instead of 0x101/0x102;
-//! - fog: 0x027 enable, 0x028 = mode (0 linear, 1 EXP, 2 EXP2), a, b, RGB.
+//! - fog: 0x027 enable, 0x028 = mode (0 linear, 1 EXP, 2 EXP2), word 1,
+//!   word 2, RGB; applied per vertex, see `fog_factor`.
 //!
 //! This file is the loader: it decodes those ports into the shared GL
 //! core's `Lighting` (`crate::dev::gl::light`), which evaluates the OpenGL
@@ -60,9 +61,9 @@ pub const T_NORM_ON: u32 = 0x0e3;
 pub const T_NORM_ON_ALT: u32 = 0x082;
 pub const T_FOG_ON: u32 = 0x027;
 pub const T_FOG_PARAMS: u32 = 0x028;
-/// Scales libglcore applies to the EXP and EXP2 fog density.
-const FOG_EXP_SCALE: f32 = 0.180_464_26;
-const FOG_EXP2_SCALE: f32 = 0.424_810_85;
+/// The GE7 fog table is exp(-FOG_STEP * i) for i 0..=62, then 0.0 at 63 and 64
+/// (constants block; software expectation, closed form inferred).
+const FOG_STEP: f32 = 0.086_582_24;
 
 
 /// Where the GE's lighting loads are going: the selected light (0x080 5),
@@ -87,6 +88,35 @@ fn light_mut(lt: &mut Lighting, i: i32) -> Option<&mut Light> {
 fn refold(lt: &mut Lighting) {
     let per_light = lt.local_viewer != 0 || lt.two_sided != 0 || lt.enabled().any(|l| l.pos[3] != 0.0);
     lt.ambient_folded = (!per_light) as u32;
+}
+
+fn fog_table(i: u32) -> f32 {
+    if i >= 63 { 0.0 } else { (-FOG_STEP * i as f32).exp() }
+}
+
+/// GE7 fog factor at eye distance `z`, 1 = unfogged. EXP and EXP2 index the table at
+/// 64 * word1 * z or 64 * (word1 * z)^2 (inferred), clamped to 0..63, interpolating.
+pub fn fog_factor(lt: &Lighting, z: f32) -> f32 {
+    let x = match lt.fog_mode {
+        0 => return lt.fog_factor(z),
+        1 => 64.0 * lt.fog_a * z,
+        _ => 64.0 * (lt.fog_a * z) * (lt.fog_a * z),
+    };
+    let x = x.max(0.0).min(63.0);
+    let n = x as u32;
+    let (lo, hi) = (fog_table(n), fog_table(n + 1));
+    lo + (x - n as f32) * (hi - lo)
+}
+
+/// Fog a vertex colour: c' = f * c + (1 - f) * fog colour, alpha untouched.
+pub fn fog_color(lt: &Lighting, eye: [f32; 4], c: [f32; 4]) -> [f32; 4] {
+    if lt.fog_on == 0 {
+        return c;
+    }
+    let z = if eye[3] != 0.0 { (eye[2] / eye[3]).abs() } else { eye[2].abs() };
+    let f = fog_factor(lt, z);
+    let fc = lt.fog_color;
+    [f * c[0] + (1.0 - f) * fc[0], f * c[1] + (1.0 - f) * fc[1], f * c[2] + (1.0 - f) * fc[2], c[3]]
 }
 
 /// Words a lighting/fog port takes (None: not a lighting port).
@@ -181,16 +211,11 @@ impl Loader {
                 lt.cmat_face = b[1];
                 lt.cmat_on = b[2] & 1;
             }
-            // Mode (an integer), then linear: end, 1 / (end - start);
-            // EXP/EXP2: the density as libglcore scales it.
+            // Mode, then word 1 and word 2 as sent: linear end and
+            // 1.002 / (end - start); EXP/EXP2 a density scaled for the table.
             T_FOG_PARAMS => {
                 lt.fog_mode = b[0];
-                let a = f(b[1]);
-                lt.fog_a = match b[0] {
-                    0 => a,
-                    1 => a / FOG_EXP_SCALE,
-                    _ => a / FOG_EXP2_SCALE,
-                };
+                lt.fog_a = f(b[1]);
                 lt.fog_b = f(b[2]);
                 lt.fog_color = v3(&b[3..]);
             }
@@ -285,19 +310,31 @@ mod tests {
         }
     }
 
-    /// EXP2 fog: libglcore sends density * 0.42481085, so a vertex at eye
-    /// distance z must be fogged by exp(-(density * z)^2).
-    #[test]
-    fn exp2_fog_undoes_its_own_density_scale() {
+    fn fog_setup(mode: u32, w1: f32, w2: f32, rgb: [f32; 3]) -> Lighting {
         let mut lt: Lighting = unsafe { std::mem::zeroed() };
         let mut ld: Loader = unsafe { std::mem::zeroed() };
         lt.init();
         ld.init(&mut lt);
-        let density = 0.5f32;
-        ld.port(&mut lt, T_FOG_PARAMS, &[2, fw(density * 0.424_810_85), 0, fw(1.0), fw(0.0), fw(0.0)]);
-        for z in [0.5f32, 1.0, 2.0] {
-            let want = (-(density * z) * (density * z)).exp();
-            assert!((lt.fog_factor(z) - want).abs() < 1e-5, "z {z}: {} vs {want}", lt.fog_factor(z));
-        }
+        command(&mut lt, T_FOG_ON, &[1]);
+        ld.port(&mut lt, T_FOG_PARAMS, &[mode, fw(w1), fw(w2), fw(rgb[0]), fw(rgb[1]), fw(rgb[2])]);
+        lt
+    }
+
+    /// Exact table points, a half way interpolation and the clamp: fully fogged is exactly
+    /// the fog colour, and the factor falls linearly to 0 between index 62 and 63.
+    #[test]
+    fn fog_table_points_interpolation_and_clamp() {
+        // word1 = 1 / 64 makes the table index equal to z.
+        let lt = fog_setup(1, 1.0 / 64.0, 0.0, [1.0, 0.5, 0.0]);
+        assert_eq!(fog_factor(&lt, 0.0), 1.0);
+        assert!((fog_factor(&lt, 8.0) - (-8.0 * 0.086_582_24f32).exp()).abs() < 1e-6);
+        let (a, b) = ((-3.0 * 0.086_582_24f32).exp(), (-4.0 * 0.086_582_24f32).exp());
+        assert!((fog_factor(&lt, 3.5) - (a + b) / 2.0).abs() < 1e-6);
+        let t62 = (-62.0 * 0.086_582_24f32).exp();
+        assert!((fog_factor(&lt, 62.5) - t62 / 2.0).abs() < 1e-6);
+        assert_eq!(fog_factor(&lt, 63.0), 0.0);
+        assert_eq!(fog_factor(&lt, 1000.0), 0.0);
+        let c = fog_color(&lt, [0.0, 0.0, -1000.0, 1.0], [0.2, 0.4, 0.6, 0.75]);
+        assert_eq!(c, [1.0, 0.5, 0.0, 0.75]);
     }
 }

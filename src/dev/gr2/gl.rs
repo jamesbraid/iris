@@ -1300,8 +1300,8 @@ impl Hq2Engine {
                         wv.c = fc;
                         wv.cb = bc;
                     }
-                    wv.c = g.lt.fog_color(eye, wv.c);
-                    wv.cb = g.lt.fog_color(eye, wv.cb);
+                    wv.c = light::fog_color(&g.lt, eye, wv.c);
+                    wv.cb = light::fog_color(&g.lt, eye, wv.cb);
                 }
                 g.stats_vertices += 1;
                 if let Some(d) = done.as_mut() {
