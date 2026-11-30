@@ -60,8 +60,9 @@ pub const T_NORM_ON: u32 = 0x0e3;
 pub const T_NORM_ON_ALT: u32 = 0x082;
 pub const T_FOG_ON: u32 = 0x027;
 pub const T_FOG_PARAMS: u32 = 0x028;
-/// Scale libglcore applies to the EXP fog density.
+/// Scales libglcore applies to the EXP and EXP2 fog density.
 const FOG_EXP_SCALE: f32 = 0.180_464_26;
+const FOG_EXP2_SCALE: f32 = 0.424_810_85;
 
 
 /// Where the GE's lighting loads are going: the selected light (0x080 5),
@@ -185,8 +186,11 @@ impl Loader {
             T_FOG_PARAMS => {
                 lt.fog_mode = b[0];
                 let a = f(b[1]);
-                // EXP2: density scale constant not yet confirmed (unverified).
-                lt.fog_a = if b[0] == 0 { a } else { a / FOG_EXP_SCALE };
+                lt.fog_a = match b[0] {
+                    0 => a,
+                    1 => a / FOG_EXP_SCALE,
+                    _ => a / FOG_EXP2_SCALE,
+                };
                 lt.fog_b = f(b[2]);
                 lt.fog_color = v3(&b[3..]);
             }
@@ -278,6 +282,22 @@ mod tests {
         let want = [0.46, 0.66 + 0.04, 0.795 + 0.08];
         for k in 0..3 {
             assert!((c[k] - want[k]).abs() < 1e-4, "channel {k}: {c:?} vs {want:?}");
+        }
+    }
+
+    /// EXP2 fog: libglcore sends density * 0.42481085, so a vertex at eye
+    /// distance z must be fogged by exp(-(density * z)^2).
+    #[test]
+    fn exp2_fog_undoes_its_own_density_scale() {
+        let mut lt: Lighting = unsafe { std::mem::zeroed() };
+        let mut ld: Loader = unsafe { std::mem::zeroed() };
+        lt.init();
+        ld.init(&mut lt);
+        let density = 0.5f32;
+        ld.port(&mut lt, T_FOG_PARAMS, &[2, fw(density * 0.424_810_85), 0, fw(1.0), fw(0.0), fw(0.0)]);
+        for z in [0.5f32, 1.0, 2.0] {
+            let want = (-(density * z) * (density * z)).exp();
+            assert!((lt.fog_factor(z) - want).abs() < 1e-5, "z {z}: {} vs {want}", lt.fog_factor(z));
         }
     }
 }
