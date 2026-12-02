@@ -70,8 +70,8 @@ stretch waits for the next point with IE on, and the anchor is such a point (the
 requires IE on, EXL and ERL clear, a deliverable line absent). Waking when a line becomes
 deliverable at the anchor is one of the executions the real processor could have had. A Status
 the machine fills in inconsistently with `ie`, `im`, `exl`, `erl` (or with a mode bit set) makes
-every use of Status a refusal, so an old caller that passes zero loses the rule and nothing
-else.
+every use of Status a refusal (`status-mismatch`), so an old caller that passes zero loses the
+rule and nothing else.
 
 ### 2. LL/SC pairs
 
@@ -175,8 +175,8 @@ value: a different mechanism, not built.
 - Fill `Snapshot::status` from the processor's Status register on every `nominate` and
   `prove`, consistent with `ie`, `im`, `exl` and `erl`. The engine cannot tell an unfilled
   field from a real one, so a pass that touches Status while the field disagrees is refused
-  (`cp0-read`, `cp0-write`); a glue that leaves the field zero loses the Status rule and
-  every pass of a stock kernel with it.
+  with `status-mismatch`; a glue that leaves the field zero loses the Status rule and every
+  pass of a stock kernel with it.
 - `transient_stores` may be on for every machine. The one risk found is liveness: a peer that
   waits to see a transient value (a lock held) waits until something else wakes the park. No
   such peer was found in Linux's pass.

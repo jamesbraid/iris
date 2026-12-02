@@ -294,7 +294,7 @@ int main(void)
     CHECK(counter_listed);
     s.status = 0; /* a Status that disagrees with ie and im cannot be read */
     CHECK(idle_detect_prove(e, &p, &rc, &s, &why) == IDLE_DETECT_RETRY);
-    CHECK(strcmp(idle_detect_reason_name(why), "cp0-read") == 0);
+    CHECK(strcmp(idle_detect_reason_name(why), "status-mismatch") == 0);
 
     idle_detect_engine_free(e);
     printf("%d passed, %d failed\n", passed, failed);

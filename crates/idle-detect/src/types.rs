@@ -131,6 +131,9 @@ reasons! {
     StoreToCode "store-to-code",
     /// A value read from a counter word reaches something other than a counter word.
     CounterFlow "counter-flow",
+    /// The pass reads or writes Status while `Snapshot::status` disagrees with `ie`, `im`, `exl`
+    /// and `erl` or has a mode bit set: the machine did not fill it in, or filled it in wrongly.
+    StatusMismatch "status-mismatch",
 }
 
 #[cfg(test)]

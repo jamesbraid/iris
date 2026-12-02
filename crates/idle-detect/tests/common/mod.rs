@@ -335,6 +335,18 @@ pub fn cases() -> Vec<Case> {
         Some(Reason::RegsDiffer),
     );
 
+    // A machine that did not fill in Status: a pass that reads it is refused by name.
+    push(
+        "status not given",
+        flat(&[mfc0(T0, 12), mtc0(T0, 12), beq(ZERO, ZERO, -3), nop()]),
+        regs(),
+        Snapshot {
+            status: 0,
+            ..snap()
+        },
+        Some(Reason::StatusMismatch),
+    );
+
     // A pass that rewrites an instruction it then runs, and puts it back: a fetch after a
     // store with no cache operation is not defined, so it is not proved.
     let mut f = flat(&[

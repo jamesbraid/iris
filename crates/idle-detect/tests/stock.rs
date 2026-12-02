@@ -616,7 +616,7 @@ fn a_status_the_machine_did_not_give_consistently_refuses_any_use_of_it() {
         },
     ] {
         let e = prove_with(&f, &all(), &r(), &s).err();
-        assert_eq!(e, Some(Reason::Cp0Read), "{:#x}", s.status);
+        assert_eq!(e, Some(Reason::StatusMismatch), "{:#x}", s.status);
     }
     // A loop that never touches Status does not care what the field holds.
     let none = flat(&idle_loop(3));

@@ -39,7 +39,7 @@ One engine per processor (`Engine::new(Config)`), used by one thread at a time.
    next exception of any kind, and call `breakpoint_not_hit` if the breakpoint was not hit.
 2. **Prove** when the processor reaches the anchor: `prove(policy, regs, snapshot)`, with the
    registers and state there (`snapshot.pc` is the anchor, `snapshot.status` the whole Status
-   register, or 0 if the machine will not give it: a pass then cannot use Status). One pass of the loop runs on an
+   register: fill it on every `nominate` and `prove`). One pass of the loop runs on an
    interpreter that reads memory only through the policy. The result:
    - `Outcome::Park(inputs)`: disarm, then park the processor so that it resumes at the anchor
      with every register as it was. `inputs` is what it now waits on.
@@ -124,8 +124,9 @@ accepts four more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); the
 - **Status.** `MFC0` and `MTC0` of Status (register 12, select 0) are interpreted on
   `Snapshot::status`. A write may differ from the anchor's Status only in IE, and the pass must
   end with the anchor's Status. The machine gives the whole register; if it disagrees with `ie`,
-  `im`, `exl`, `erl` or has a mode bit set, any use of Status is refused (`cp0-read`,
-  `cp0-write`). A value that came from a counter may not be written.
+  `im`, `exl`, `erl` or has a mode bit set, any use of Status is refused (`status-mismatch`),
+  so a machine that leaves the field zero loses this rule and every pass of a stock kernel
+  with it, by name. A value that came from a counter may not be written.
 - **LL and SC.** A pass may use `LL`/`SC` (and `LLD`/`SCD`) pairs. The `SC` must use the same
   address and size as the `LL` before it, with no load, store or other `LL` or `SC` between,
   and is taken to succeed (a failure only repeats the pair). A link left open at the end of the
@@ -146,6 +147,18 @@ accepts four more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); the
   violation is `counter-flow`. A park leaves the counters as they were, which to another
   processor that reads them looks like this one ran fewer passes: the machine opts in only if
   that is acceptable (on a single processor nothing reads them). The counters are inputs too.
+
+### What the machine sets
+
+- `Snapshot::status` on every `nominate` and `prove`, from the processor's Status register and
+  consistent with `ie`, `im`, `exl` and `erl`. Without it a pass that touches Status is refused
+  (`status-mismatch`).
+- `transient_stores` may be on for every machine. The one risk found is liveness: a peer that
+  waits to see the transient value (a lock held) waits until something else wakes the park.
+- `counters` only for a machine with exactly one processor. On several, a park that freezes a
+  counter another processor reads can stall the guest (STOCK-IDLE.md gives the case, Linux's
+  RCU grace periods, with the size read from source and not measured). The engine cannot see
+  the guest's operating system, so tie the switch to the processor count, not to the OS.
 
 ## Non-guarantees
 
@@ -192,7 +205,7 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 9 | `uncached` | an uncached access |
 | 10 | `device` | device, ROM, staged line or otherwise not plain RAM |
 | 11 | `k0k1` | k0 or k1 read before written |
-| 12 | `cp0-read` | a CP0 read other than `MFC0` of Status, or of Status when `status` disagrees with the other fields |
+| 12 | `cp0-read` | a CP0 read other than `MFC0` of Status |
 | 13 | `cp0-write` | a CP0 write other than `MTC0` of Status, or one that changes a Status bit other than IE |
 | 14 | `tlb` | a TLB instruction |
 | 15 | `eret` | `ERET` |
@@ -212,6 +225,7 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 29 | `over-capacity` | the pass touched more than 1024 words |
 | 30 | `store-to-code` | the pass fetched an instruction from bytes it had changed by a store |
 | 31 | `counter-flow` | a value read from a counter word reaches something other than a counter word |
+| 32 | `status-mismatch` | the pass uses Status while `status` disagrees with `ie`, `im`, `exl`, `erl` or has a mode bit set |
 
 ## API
 
@@ -227,7 +241,7 @@ a breaking change bumps the minor version); C items follow the ABI version.
 | `Policy` | trait | `translate`, `word`, `allow_park` | what only the machine can decide | 0.x |
 | `AccessKind` | enum | `Fetch`, `Load`, `Store` | what a translated address is for | 0.x |
 | `Outcome` | enum | `Park`, `Retry`, `Stop` | what to do after `prove`; `Park` carries `&[Input]` | 0.x |
-| `Reason` | enum | `name` and the 32 variants of the table above | why a proof refused | 0.x |
+| `Reason` | enum | `name` and the 33 variants of the table above | why a proof refused | 0.x |
 | `Input` | struct | `word`, `mask`, `img`, `differs` | one 8-byte word a park waits on | 0.x |
 
 | C item | kind | purpose | stability |

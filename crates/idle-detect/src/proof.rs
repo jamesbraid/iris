@@ -646,12 +646,12 @@ impl<P: Policy> Cpu<'_, P> {
             16 if rd == 12 && w & 0x7ff == 0 && (rs == 0 || rs == 4) => {
                 if rs == 0 {
                     if !self.status_ok {
-                        return refuse(Cp0Read);
+                        return refuse(StatusMismatch);
                     }
                     self.set(rt, sx32(self.status as u64));
                 } else {
                     if !self.status_ok {
-                        return refuse(Cp0Write);
+                        return refuse(StatusMismatch);
                     }
                     let v = self.reg(rt)?;
                     self.sink()?;
