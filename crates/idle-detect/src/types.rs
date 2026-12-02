@@ -129,6 +129,8 @@ reasons! {
     OverCapacity "over-capacity",
     /// The pass fetched an instruction from bytes it had stored a different value to.
     StoreToCode "store-to-code",
+    /// A value read from a counter word reaches something other than a counter word.
+    CounterFlow "counter-flow",
 }
 
 #[cfg(test)]

@@ -17,6 +17,8 @@ use crate::policy::Policy;
 use crate::types::{AccessKind, Reason, Regs, Snapshot};
 
 const SLOTS: usize = 2 * MAX_INPUTS;
+/// Most counter words a park may leave changed.
+const MAX_COUNTERS: usize = 8;
 
 /// An array of `v` allocated where it will live, never on the stack.
 fn boxed<T: Clone + core::fmt::Debug, const N: usize>(v: T) -> Box<[T; N]> {
@@ -32,6 +34,11 @@ pub(crate) struct Words {
     /// The lanes the pass stored, and the shadow image of what it stored.
     stored: Box<[u8; MAX_INPUTS]>,
     shadow: Box<[u64; MAX_INPUTS]>,
+    /// A store outside the stack window changed a byte of the word (it may have changed back).
+    chg: Box<[bool; MAX_INPUTS]>,
+    /// Words the last refused pass left changed outside the stack window: counter candidates.
+    cand: [u64; MAX_COUNTERS],
+    ncand: usize,
     /// Hash slot to index in `inp`; a slot is in use only if its `stamp` is the current epoch.
     at: Box<[u16; SLOTS]>,
     stamp: Box<[u32; SLOTS]>,
@@ -47,6 +54,9 @@ impl Words {
             inp: boxed(Input::default()),
             stored: boxed(0),
             shadow: boxed(0),
+            chg: boxed(false),
+            cand: [0; MAX_COUNTERS],
+            ncand: 0,
             at: boxed(0),
             stamp: boxed(0),
             epoch: 0,
@@ -91,6 +101,7 @@ impl Words {
                     ..Input::default()
                 };
                 self.stored[self.n] = 0;
+                self.chg[self.n] = false;
                 self.n += 1;
                 return Ok(self.n - 1);
             }
@@ -116,9 +127,9 @@ impl Words {
         Ok(((self.shadow[i] & st) | (e.img & !st)) & lanes(m))
     }
 
-    /// Every stored byte holds what memory held before the pass.
-    fn clean(&self) -> bool {
-        (0..self.n).all(|i| (self.shadow[i] ^ self.inp[i].img) & lanes(self.stored[i]) == 0)
+    /// Does word `i` end the pass holding other bytes than memory held before it?
+    fn dirty(&self, i: usize) -> bool {
+        (self.shadow[i] ^ self.inp[i].img) & lanes(self.stored[i]) != 0
     }
 
     /// Fetch bytes `m` of `w`: refused if the pass stored other bytes there.
@@ -130,6 +141,12 @@ impl Words {
             return Err(Reason::StoreToCode);
         }
         Ok(v)
+    }
+
+    fn mark_changed(&mut self, w: u64) -> Result<(), Reason> {
+        let i = self.slot(w)?;
+        self.chg[i] = true;
+        Ok(())
     }
 
     /// Store bytes `m` of `w`; true if one differs from what memory held before the pass.
@@ -190,10 +207,22 @@ struct Cpu<'a, P: Policy> {
     link: Option<(u64, u8)>,
     /// A store may change a byte outside the stack window (restored by the end of the pass).
     changes_ok: bool,
+    /// The counter words: a load from one is tainted, a store to one must be.
+    ctr: [u64; MAX_COUNTERS],
+    nctr: usize,
+    /// Registers (and HI, LO) holding something derived from a counter word.
+    taint: u32,
+    hi_t: bool,
+    lo_t: bool,
+    /// An operand of the instruction running is tainted, or it loaded from a counter.
+    acc: Cell<bool>,
 }
 
 impl<P: Policy> Cpu<'_, P> {
     fn reg(&self, i: usize) -> Result<u64, Reason> {
+        if self.taint & (1 << i) != 0 {
+            self.acc.set(true);
+        }
         if self.written & (1 << i) == 0 {
             if (i == K0 || i == K1) && !on(Mutant::Allow(Reason::K0K1)) {
                 return Err(Reason::K0K1);
@@ -203,11 +232,29 @@ impl<P: Policy> Cpu<'_, P> {
         Ok(self.r[i])
     }
 
+    /// The result takes the taint of what the instruction read.
     fn set(&mut self, i: usize, v: u64) {
         if i != 0 {
             self.r[i] = v;
             self.written |= 1 << i;
+            if self.acc.get() {
+                self.taint |= 1 << i;
+            } else {
+                self.taint &= !(1 << i);
+            }
         }
+    }
+
+    /// A counter-derived value may not decide anything but the counter's own next value.
+    fn sink(&self) -> Result<(), Reason> {
+        if self.acc.get() && !on(Mutant::Allow(Reason::CounterFlow)) {
+            return Err(Reason::CounterFlow);
+        }
+        Ok(())
+    }
+
+    fn is_counter(&self, w: u64) -> bool {
+        self.ctr[..self.nctr].contains(&w)
     }
 
     /// The machine's translation, refused if it moves the access off its natural alignment:
@@ -226,6 +273,10 @@ impl<P: Policy> Cpu<'_, P> {
         }
         let pa = self.translate(pc, 4, AccessKind::Fetch)?;
         let (w, m, _) = lanes_of(pa, 4, 0);
+        // A counter word differs in the next pass, so code fetched from it would too.
+        if self.is_counter(w) && !on(Mutant::Allow(Reason::StoreToCode)) {
+            return Err(Reason::StoreToCode);
+        }
         let img = self.m.fetch(self.pol, w, m)?;
         Ok(from_lanes(pa, 4, img) as u32)
     }
@@ -236,10 +287,13 @@ impl<P: Policy> Cpu<'_, P> {
         }
         let pa = self.translate(va, size, AccessKind::Load)?;
         let (w, m, _) = lanes_of(pa, size, 0);
+        if self.is_counter(w) {
+            self.acc.set(true);
+        }
         Ok(from_lanes(pa, size, self.m.get(self.pol, w, m)?))
     }
 
-    fn store(&mut self, va: u64, size: u8, val: u64) -> Result<(), Reason> {
+    fn store(&mut self, va: u64, size: u8, val: u64, tainted: bool) -> Result<(), Reason> {
         if va & (size as u64 - 1) != 0 {
             return Err(Reason::ExceptionAddress);
         }
@@ -250,12 +304,22 @@ impl<P: Policy> Cpu<'_, P> {
             val & ((1u64 << (8 * size)) - 1)
         };
         let (w, m, img) = lanes_of(pa, size, val);
+        // A tainted value goes only to a counter, and a counter takes only a tainted one.
+        if tainted != self.is_counter(w) && (tainted || self.nctr > 0) {
+            return Err(if tainted {
+                Reason::CounterFlow
+            } else {
+                Reason::NotIdempotent
+            });
+        }
         // A byte may change and come back on this processor's own stack, or anywhere if the
         // caller allows it; the end of the pass then judges what stayed changed.
         let changed = self.m.put(self.pol, w, m, img)?;
-        if changed && !self.in_window(va, size) && !self.changes_ok && !on(Mutant::SkipStackWindow)
-        {
-            return Err(Reason::NotIdempotent);
+        if changed && !self.in_window(va, size) {
+            if !self.changes_ok && !on(Mutant::SkipStackWindow) {
+                return Err(Reason::NotIdempotent);
+            }
+            self.m.mark_changed(w)?;
         }
         Ok(())
     }
@@ -266,10 +330,31 @@ impl<P: Policy> Cpu<'_, P> {
         inside(va) && inside(va.wrapping_add(size as u64 - 1))
     }
 
+    /// An instruction that can trap or choose what it writes on some value may not take one
+    /// derived from a counter: the pass would differ for another counter value.
+    fn trap_check(&self, w: u32) -> Result<(), Reason> {
+        if self.taint == 0 || on(Mutant::Allow(Reason::CounterFlow)) {
+            return Ok(());
+        }
+        let (rs, rt) = (((w >> 21) & 31) as usize, ((w >> 16) & 31) as usize);
+        let t = |i: usize| self.taint & (1 << i) != 0;
+        let bad = match w >> 26 {
+            8 | 24 => t(rs),
+            0 => on_values(w & 63) && (t(rs) || t(rt)),
+            _ => false,
+        };
+        if bad {
+            return Err(Reason::CounterFlow);
+        }
+        Ok(())
+    }
+
     /// One instruction at `pc`. Returns the branch target when it is a taken branch or
     /// jump, `Some(npc + 4)` when a likely branch annuls its slot, and whether it branched.
     fn step(&mut self, pc: u64, w: u32) -> Result<Flow, Reason> {
         use Reason::*;
+        self.acc.set(false);
+        self.trap_check(w)?;
         let op = w >> 26;
         let (rs, rt, rd) = (
             ((w >> 21) & 31) as usize,
@@ -299,8 +384,12 @@ impl<P: Policy> Cpu<'_, P> {
                     4 => self.set(rd, sx32(((y as u32) << (x & 31)) as u64)),
                     6 => self.set(rd, sx32(((y as u32) >> (x & 31)) as u64)),
                     7 => self.set(rd, sx32((((y as u32) as i32) >> (x & 31)) as u64)),
-                    8 => return Ok(Flow::Jump(x)),
+                    8 => {
+                        self.sink()?;
+                        return Ok(Flow::Jump(x));
+                    }
                     9 => {
+                        self.sink()?;
                         if rd == rs {
                             return refuse(UnknownInsn);
                         }
@@ -319,20 +408,28 @@ impl<P: Policy> Cpu<'_, P> {
                     }
                     12 | 13 => return refuse(Trap),
                     15 => {}
-                    16 => self.set(rd, self.hi),
-                    17 => self.hi = x,
-                    18 => self.set(rd, self.lo),
-                    19 => self.lo = x,
+                    16 => {
+                        self.acc.set(self.acc.get() || self.hi_t);
+                        self.set(rd, self.hi)
+                    }
+                    17 => (self.hi, self.hi_t) = (x, self.acc.get()),
+                    18 => {
+                        self.acc.set(self.acc.get() || self.lo_t);
+                        self.set(rd, self.lo)
+                    }
+                    19 => (self.lo, self.lo_t) = (x, self.acc.get()),
                     20 => self.set(rd, y << (x & 63)),
                     22 => self.set(rd, y >> (x & 63)),
                     23 => self.set(rd, ((y as i64) >> (x & 63)) as u64),
                     24 => {
                         let p = (x as u32 as i32 as i64) * (y as u32 as i32 as i64);
                         (self.lo, self.hi) = (sx32(p as u64), sx32((p >> 32) as u64));
+                        (self.lo_t, self.hi_t) = (self.acc.get(), self.acc.get());
                     }
                     25 => {
                         let p = (x as u32 as u64) * (y as u32 as u64);
                         (self.lo, self.hi) = (sx32(p), sx32(p >> 32));
+                        (self.lo_t, self.hi_t) = (self.acc.get(), self.acc.get());
                     }
                     26 | 27 | 30 | 31 => {
                         // Divide by zero and overflow are unpredictable: refuse.
@@ -361,14 +458,17 @@ impl<P: Policy> Cpu<'_, P> {
                             return refuse(ExceptionArithmetic);
                         };
                         (self.lo, self.hi) = (q, m);
+                        (self.lo_t, self.hi_t) = (self.acc.get(), self.acc.get());
                     }
                     28 => {
                         let p = (x as i64 as i128) * (y as i64 as i128);
                         (self.lo, self.hi) = (p as u64, (p >> 64) as u64);
+                        (self.lo_t, self.hi_t) = (self.acc.get(), self.acc.get());
                     }
                     29 => {
                         let p = (x as u128) * (y as u128);
                         (self.lo, self.hi) = (p as u64, (p >> 64) as u64);
+                        (self.lo_t, self.hi_t) = (self.acc.get(), self.acc.get());
                     }
                     32 => match (x as u32 as i32).checked_add(y as u32 as i32) {
                         Some(s) => self.set(rd, s as i64 as u64),
@@ -420,6 +520,7 @@ impl<P: Policy> Cpu<'_, P> {
             }
             1 => {
                 let x = self.reg(rs)? as i64;
+                self.sink()?;
                 match rt {
                     0..=3 => return Ok(br(if rt & 1 == 0 { x < 0 } else { x >= 0 }, rt >= 2)),
                     16..=19 => {
@@ -455,10 +556,12 @@ impl<P: Policy> Cpu<'_, P> {
             }
             4 | 5 | 20 | 21 => {
                 let eq = self.reg(rs)? == self.reg(rt)?;
+                self.sink()?;
                 return Ok(br(if op & 1 == 0 { eq } else { !eq }, op >= 20));
             }
             6 | 7 | 22 | 23 => {
                 let x = self.reg(rs)? as i64;
+                self.sink()?;
                 return Ok(br(if op & 1 == 0 { x <= 0 } else { x > 0 }, op >= 22));
             }
             8 => match (self.reg(rs)? as u32 as i32).checked_add(imm as i32) {
@@ -485,6 +588,7 @@ impl<P: Policy> Cpu<'_, P> {
                     _ => 8,
                 };
                 let a = self.reg(rs)?.wrapping_add(imm);
+                self.sink()?;
                 self.link = None;
                 let v = self.load(a, size)?;
                 let v = match op {
@@ -503,14 +607,16 @@ impl<P: Policy> Cpu<'_, P> {
                     _ => 8,
                 };
                 let a = self.reg(rs)?.wrapping_add(imm);
+                self.sink()?;
                 self.link = None;
                 let d = self.reg(rt)?;
-                self.store(a, size, d)?;
+                self.store(a, size, d, self.acc.get())?;
             }
             // LL and LLD: the link stays open until the SC, which the pass must reach.
             48 | 52 => {
                 let size = if op == 48 { 4 } else { 8 };
                 let a = self.reg(rs)?.wrapping_add(imm);
+                self.sink()?;
                 if self.link.is_some() && !on(Mutant::Allow(LoadLinked)) {
                     return Err(LoadLinked);
                 }
@@ -524,12 +630,14 @@ impl<P: Policy> Cpu<'_, P> {
             56 | 60 => {
                 let size = if op == 56 { 4 } else { 8 };
                 let a = self.reg(rs)?.wrapping_add(imm);
+                self.sink()?;
                 if self.link != Some((a, size)) {
                     return refuse(StoreConditional);
                 }
                 self.link = None;
                 let d = self.reg(rt)?;
-                self.store(a, size, d)?;
+                self.store(a, size, d, self.acc.get())?;
+                self.acc.set(false);
                 self.set(rt, 1);
             }
             51 => {}
@@ -546,6 +654,7 @@ impl<P: Policy> Cpu<'_, P> {
                         return refuse(Cp0Write);
                     }
                     let v = self.reg(rt)?;
+                    self.sink()?;
                     if (v as u32 ^ self.status0) & !1 != 0 && !on(Mutant::Allow(Cp0Write)) {
                         return Err(Cp0Write);
                     }
@@ -571,6 +680,14 @@ impl<P: Policy> Cpu<'_, P> {
         }
         Ok(Flow::Next)
     }
+}
+
+/// SPECIAL functions that trap on some operand values (add, sub, divide, the compare-and-trap
+/// group) or write their result only on one (`MOVZ`, `MOVN`).
+fn on_values(f: u32) -> bool {
+    let moves_or_divides = matches!(f, 10 | 11 | 26 | 27 | 30 | 31);
+    let overflows_or_compares = matches!(f, 32 | 34 | 44 | 46 | 48..=52 | 54);
+    moves_or_divides || overflows_or_compares
 }
 
 fn refuse(r: Reason) -> Result<Flow, Reason> {
@@ -621,8 +738,28 @@ pub(crate) fn prove_from_state<P: Policy>(
     s: &Snapshot,
     words: &mut Words,
 ) -> Result<usize, Reason> {
-    let anchor = s.pc;
     gate(pol, s)?;
+    words.ncand = 0;
+    let first = run(pol, cfg, regs, s, words, &[]);
+    // The first pass found words it left changed outside the stack window: run it again
+    // knowing them as counters, which the pass must not depend on.
+    if first == Err(Reason::NotIdempotent) && cfg.counters && words.ncand > 0 {
+        let ctr = words.cand;
+        let n = words.ncand;
+        return run(pol, cfg, regs, s, words, &ctr[..n]);
+    }
+    first
+}
+
+fn run<P: Policy>(
+    pol: &P,
+    cfg: &Config,
+    regs: &Regs,
+    s: &Snapshot,
+    words: &mut Words,
+    ctr: &[u64],
+) -> Result<usize, Reason> {
+    let anchor = s.pc;
     words.begin();
     let mut r = regs.gpr;
     // Register zero reads as zero whatever the caller put there.
@@ -644,8 +781,15 @@ pub(crate) fn prove_from_state<P: Policy>(
             && (s.status >> 8) as u8 == s.im
             && s.status & 0x1e == 0,
         link: None,
-        changes_ok: cfg.transient_stores,
+        changes_ok: cfg.transient_stores || cfg.counters,
+        ctr: [0; MAX_COUNTERS],
+        nctr: ctr.len(),
+        taint: 0,
+        hi_t: false,
+        lo_t: false,
+        acc: Cell::new(false),
     };
+    c.ctr[..ctr.len()].copy_from_slice(ctr);
     let (mut pc, mut slot): (u64, Option<u64>) = (anchor, None);
     for _ in 0..cfg.max_insns {
         let w = c.fetch(pc)?;
@@ -670,7 +814,7 @@ pub(crate) fn prove_from_state<P: Policy>(
         };
         pc = next;
         if pc == anchor && slot.is_none() {
-            let n = close(&c, regs)?;
+            let n = close(&mut c, regs, cfg)?;
             if on(Mutant::SkipStoreInputs) {
                 c.m.forget_store_lanes(n);
             }
@@ -681,11 +825,11 @@ pub(crate) fn prove_from_state<P: Policy>(
 }
 
 /// The pass is back at the anchor: judge the state it came back in.
-fn close<P: Policy>(c: &Cpu<'_, P>, regs: &Regs) -> Result<usize, Reason> {
+fn close<P: Policy>(c: &mut Cpu<'_, P>, regs: &Regs, cfg: &Config) -> Result<usize, Reason> {
     if c.link.is_some() && !on(Mutant::Allow(Reason::LoadLinked)) {
         return Err(Reason::LoadLinked);
     }
-    if !c.m.clean() && !on(Mutant::SkipCleanCheck) {
+    if !words_settled(c, cfg) && !on(Mutant::SkipCleanCheck) {
         return Err(Reason::NotIdempotent);
     }
     // Only registers the pass read before writing them decide its future.
@@ -700,7 +844,45 @@ fn close<P: Policy>(c: &Cpu<'_, P>, regs: &Regs) -> Result<usize, Reason> {
     if c.status != c.status0 && !on(Mutant::SkipStatusCheck) {
         return Err(Reason::RegsDiffer);
     }
+    // A register or HI or LO the next pass reads first may not hold a counter's value.
+    if (c.taint & live != 0 || c.hi_t || c.lo_t) && !on(Mutant::Allow(Reason::CounterFlow)) {
+        return Err(Reason::CounterFlow);
+    }
     Ok(c.m.n)
+}
+
+/// Every stored byte holds what memory held before the pass, except counters the pass was run
+/// knowing. A first pass that leaves other words changed records them as candidates.
+fn words_settled<P: Policy>(c: &mut Cpu<'_, P>, cfg: &Config) -> bool {
+    let (mut ok, mut ncand) = (true, 0);
+    let m = &mut *c.m;
+    let mut cand = [0u64; MAX_COUNTERS];
+    for i in 0..m.n {
+        let dirty = m.dirty(i);
+        if dirty && !m.chg[i] {
+            ok = false;
+        } else if dirty && c.ctr[..c.nctr].contains(&m.inp[i].word) {
+            // A counter the pass was proved not to depend on.
+        } else if dirty {
+            ok = false;
+            if ncand < MAX_COUNTERS {
+                cand[ncand] = m.inp[i].word;
+            }
+            ncand += 1;
+        } else if m.chg[i]
+            && !cfg.transient_stores
+            && !c.ctr[..c.nctr].contains(&m.inp[i].word)
+            && !on(Mutant::SkipStackWindow)
+        {
+            // Changed and restored outside the stack window, which the caller did not allow.
+            ok = false;
+            ncand = MAX_COUNTERS + 1;
+        }
+    }
+    let found = ncand <= MAX_COUNTERS && c.nctr == 0;
+    m.ncand = if found { ncand } else { 0 };
+    m.cand = cand;
+    ok
 }
 
 #[cfg(test)]

@@ -39,8 +39,8 @@ One engine per processor (`Engine::new(Config)`), used by one thread at a time.
    next exception of any kind, and call `breakpoint_not_hit` if the breakpoint was not hit.
 2. **Prove** when the processor reaches the anchor: `prove(policy, regs, snapshot)`, with the
    registers and state there (`snapshot.pc` is the anchor, `snapshot.status` the whole Status
-   register, or 0 if the machine will not give it: a pass then cannot use Status). One pass of
-   the loop runs on an interpreter that reads memory only through the policy. The result:
+   register, or 0 if the machine will not give it: a pass then cannot use Status). One pass of the loop runs on an
+   interpreter that reads memory only through the policy. The result:
    - `Outcome::Park(inputs)`: disarm, then park the processor so that it resumes at the anchor
      with every register as it was. `inputs` is what it now waits on.
    - `Outcome::Retry(reason)`: stay armed and call `prove` at the next visit. After
@@ -106,8 +106,8 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
 - **Idempotent stores.** A store must write what memory already holds, except within
   `Config::stack_window` bytes (default 1024) of `sp` at the anchor (the whole access inside
   `sp - window` up to, not including, `sp + window`), where a byte may change
-  and be restored by the end of the pass (saving and restoring a stack slot). An opt-in switch
-  widens this, see [Stock kernel idle passes](#stock-kernel-idle-passes).
+  and be restored by the end of the pass (saving and restoring a stack slot). Two opt-in
+  switches widen this, see [Stock kernel idle passes](#stock-kernel-idle-passes).
 - **Bounded work.** A proof runs at most `Config::max_insns` instructions (default 4096) and
   touches at most 1024 words; more is refused (`no-repeat`, `over-capacity`).
 - **No failure path.** Refusals are values. No call returns an error, and none but `Engine::new`
@@ -119,13 +119,13 @@ A kernel whose idle loop is not a bare poll (Linux on an R10000 with no `WAIT`: 
 `do_idle` per pass, with the tick stopped) executes a few hundred instructions per pass that
 mask interrupts, take and release locks and bump statistics. The proof still asks the same
 question, whether the processor would run the same instructions until an input changes, and
-accepts a few more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); the rules are:
+accepts four more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); the rules are:
 
 - **Status.** `MFC0` and `MTC0` of Status (register 12, select 0) are interpreted on
   `Snapshot::status`. A write may differ from the anchor's Status only in IE, and the pass must
   end with the anchor's Status. The machine gives the whole register; if it disagrees with `ie`,
   `im`, `exl`, `erl` or has a mode bit set, any use of Status is refused (`cp0-read`,
-  `cp0-write`).
+  `cp0-write`). A value that came from a counter may not be written.
 - **LL and SC.** A pass may use `LL`/`SC` (and `LLD`/`SCD`) pairs. The `SC` must use the same
   address and size as the `LL` before it, with no load, store or other `LL` or `SC` between,
   and is taken to succeed (a failure only repeats the pair). A link left open at the end of the
@@ -135,6 +135,17 @@ accepts a few more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); th
   byte if the pass restores it by its end (a lock taken and released). The words stay inputs, so
   another processor that takes the lock wakes the park. A pass that fetches an instruction from
   bytes it stored over is refused (`store-to-code`) whatever the switch says.
+- **`Config::counters`** (default off). A pass may leave up to 8 words changed (a statistics
+  counter, an RCU dynticks word) if nothing the pass does depends on their values. The proof
+  runs twice: the first run names the words the pass left changed, the second tracks every
+  value read from them. Such a value may be stored only to those words; it may not decide a
+  branch or select a result (a conditional move), be an address, a Status value or an operand of
+  an instruction that traps on some values (`ADD`, `DIV`, `TEQ` and the like), and may not
+  reach a register, HI or LO that the next pass reads first. A store of a value not derived
+  from a counter to a counter word is refused (`not-idempotent`: that is not a count). A
+  violation is `counter-flow`. A park leaves the counters as they were, which to another
+  processor that reads them looks like this one ran fewer passes: the machine opts in only if
+  that is acceptable (on a single processor nothing reads them). The counters are inputs too.
 
 ## Non-guarantees
 
@@ -197,9 +208,10 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 25 | `unknown-insn` | an opcode the interpreter does not know, or a form the manual leaves undefined: a branch or jump in a delay slot, `JALR` with rd = rs, a branch-and-link on r31 |
 | 26 | `no-repeat` | the pass did not return to the anchor within `max_insns` |
 | 27 | `regs-differ` | a register, HI, LO or Status the pass read first came back different |
-| 28 | `not-idempotent` | a store left a byte changed at the end of the pass, or changed a byte outside the stack window (unless `transient_stores` is on) |
+| 28 | `not-idempotent` | a store left a byte changed at the end of the pass (a counter word excepted when `counters` is on), or changed a byte outside the stack window (unless `transient_stores` or `counters` is on) |
 | 29 | `over-capacity` | the pass touched more than 1024 words |
 | 30 | `store-to-code` | the pass fetched an instruction from bytes it had changed by a store |
+| 31 | `counter-flow` | a value read from a counter word reaches something other than a counter word |
 
 ## API
 
@@ -209,13 +221,13 @@ a breaking change bumps the minor version); C items follow the ABI version.
 | Rust item | kind | members | purpose | stability |
 |---|---|---|---|---|
 | `Engine` | struct | `new`, `nominate`, `prove`, `breakpoint_not_hit`, `reset` | one processor's detector | 0.x |
-| `Config` | struct | `max_insns`, `stack_window`, `retries`, `backoff_min`, `backoff_max`, `transient_stores` | tunables and an opt-in rule, with `Default`; a `backoff_max` below `backoff_min` is raised to it | 0.x |
+| `Config` | struct | `max_insns`, `stack_window`, `retries`, `backoff_min`, `backoff_max`, `transient_stores`, `counters` | tunables and the two opt-in rules, with `Default`; a `backoff_max` below `backoff_min` is raised to it | 0.x |
 | `Snapshot` | struct | `pc`, `kernel`, `ie`, `im`, `pending`, `exl`, `erl`, `delay_slot`, `watch`, `status` | processor state before the instruction at `pc`, the next to run; `status` is the whole Status register | 0.x |
 | `Regs` | struct | `gpr`, `hi`, `lo` | registers at the anchor | 0.x |
 | `Policy` | trait | `translate`, `word`, `allow_park` | what only the machine can decide | 0.x |
 | `AccessKind` | enum | `Fetch`, `Load`, `Store` | what a translated address is for | 0.x |
 | `Outcome` | enum | `Park`, `Retry`, `Stop` | what to do after `prove`; `Park` carries `&[Input]` | 0.x |
-| `Reason` | enum | `name` and the 31 variants of the table above | why a proof refused | 0.x |
+| `Reason` | enum | `name` and the 32 variants of the table above | why a proof refused | 0.x |
 | `Input` | struct | `word`, `mask`, `img`, `differs` | one 8-byte word a park waits on | 0.x |
 
 | C item | kind | purpose | stability |

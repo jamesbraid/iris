@@ -34,7 +34,7 @@ macro_rules! special {
 special! {
     dsllv = 20, dsrlv = 22, dsrav = 23, movz = 10, movn = 11,
     add = 32, addu = 33, subu = 35, and = 36, or = 37, xor = 38, nor = 39,
-    slt = 42, sltu = 43, dadd = 44, daddu = 45, dsubu = 47,
+    slt = 42, sltu = 43, dadd = 44, daddu = 45, dsub = 46, dsubu = 47, sub = 34,
 }
 
 /// `name(rd, rt, sa)`: shifts by an immediate.

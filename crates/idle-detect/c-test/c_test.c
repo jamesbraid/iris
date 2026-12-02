@@ -38,7 +38,11 @@ static void put32(uint32_t pa, uint32_t v)
 #define BEQ(rs, rt, off) ITYPE(4u, rs, rt, off)
 #define ADDIU(rt, rs, imm) ITYPE(9u, rs, rt, imm)
 #define MFC0(rt, rd) ((16u << 26) | ((rt) << 16) | ((rd) << 11))
-enum { A0 = 4, T0 = 8, S0 = 16, SP = 29 };
+#define MTC0(rt, rd) ((16u << 26) | (4u << 21) | ((rt) << 16) | ((rd) << 11))
+#define LL(rt, base, off) ITYPE(48u, base, rt, off)
+#define SC(rt, base, off) ITYPE(56u, base, rt, off)
+enum { A0 = 4, A1 = 5, T0 = 8, T1 = 9, T2 = 10, T3 = 11, S0 = 16, SP = 29 };
+#define COUNTER 0x4200u
 
 static uint8_t translate(void *ctx, uint64_t va, uint32_t kind, uint64_t *pa, uint32_t *why)
 {
@@ -258,6 +262,39 @@ int main(void)
     p = policy();
     p.allow_park = reenter;
     CHECK(idle_detect_nominate(e, &p, &s) == 1 && reentrant_result == 0);
+
+    /* The stock-kernel rules: Status read and written back, an LL/SC counter. Off by default;
+       the two switches and the Status field reach the engine through the C structures. */
+    memset(ram, 0, sizeof(ram));
+    put32(CODE + 0, MFC0(T0, 12));
+    put32(CODE + 4, MTC0(T0, 12));
+    put32(CODE + 8, LL(T1, A1, 0));
+    put32(CODE + 12, ADDIU(T2, T1, 8));
+    put32(CODE + 16, SC(T2, A1, 0));
+    put32(CODE + 20, LW(T3, A0, 0));
+    put32(CODE + 24, BEQ(T3, 0, -7));
+    IdleDetectRegs rc = regs();
+    rc.gpr[A1] = KSEG0 + COUNTER;
+    s = snap();
+    idle_detect_reset(e);
+    CHECK(idle_detect_prove(e, &p, &rc, &s, &why) == IDLE_DETECT_RETRY);
+    CHECK(strcmp(idle_detect_reason_name(why), "not-idempotent") == 0);
+    idle_detect_engine_free(e);
+    cfg.transient_stores = 1;
+    cfg.counters = 1;
+    e = idle_detect_engine_new(&cfg);
+    CHECK(e != NULL);
+    p = policy();
+    CHECK(idle_detect_prove(e, &p, &rc, &s, &why) == IDLE_DETECT_PARK);
+    n = idle_detect_park_inputs(e, &in);
+    int counter_listed = 0;
+    for (size_t i = 0; i < n; i++) {
+        counter_listed |= in[i].word == COUNTER && in[i].mask == 0x0f;
+    }
+    CHECK(counter_listed);
+    s.status = 0; /* a Status that disagrees with ie and im cannot be read */
+    CHECK(idle_detect_prove(e, &p, &rc, &s, &why) == IDLE_DETECT_RETRY);
+    CHECK(strcmp(idle_detect_reason_name(why), "cp0-read") == 0);
 
     idle_detect_engine_free(e);
     printf("%d passed, %d failed\n", passed, failed);

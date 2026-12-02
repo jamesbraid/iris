@@ -16,6 +16,9 @@ pub struct Config {
     /// Let a store change a byte anywhere in RAM if the pass restores it by its end (a lock
     /// taken and released), not only within `stack_window` of sp.
     pub transient_stores: bool,
+    /// Park a pass that leaves up to 8 counters changed if nothing in it depends on their
+    /// values. A park freezes them, so a peer that reads them sees a stalled processor.
+    pub counters: bool,
 }
 
 impl Default for Config {
@@ -27,6 +30,7 @@ impl Default for Config {
             backoff_min: 2,
             backoff_max: 64,
             transient_stores: false,
+            counters: false,
         }
     }
 }

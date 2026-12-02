@@ -101,6 +101,7 @@ typedef struct IdleDetectConfig {
     uint32_t backoff_max;   /* ...doubling up to this */
     uint8_t retries;        /* more proofs at later visits to the anchor */
     uint8_t transient_stores; /* a store may change a byte anywhere in RAM and restore it */
+    uint8_t counters;       /* park a pass that changes counters nothing in it depends on */
 } IdleDetectConfig;
 
 typedef struct IdleDetectPolicy {
