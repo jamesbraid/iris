@@ -13,6 +13,9 @@ pub struct Config {
     pub backoff_min: u32,
     /// Raised to `backoff_min` if it is lower.
     pub backoff_max: u32,
+    /// Let a store change a byte anywhere in RAM if the pass restores it by its end (a lock
+    /// taken and released), not only within `stack_window` of sp.
+    pub transient_stores: bool,
 }
 
 impl Default for Config {
@@ -23,6 +26,7 @@ impl Default for Config {
             retries: 8,
             backoff_min: 2,
             backoff_max: 64,
+            transient_stores: false,
         }
     }
 }

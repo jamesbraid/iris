@@ -19,8 +19,9 @@ stack). Everything it cannot judge is a refusal with a reason.
 
 A stock kernel's idle pass does more than poll: it masks interrupts through Status, takes and
 releases locks with LL/SC and bumps statistics. Status toggles and LL/SC pairs are accepted
-always, and [STOCK-IDLE.md](STOCK-IDLE.md) has what Linux's pass does, the argument that the
-rules for the rest are sound and what they cost.
+always; an opt-in rule (`Config::transient_stores`) lets a pass restore words outside the
+stack. [STOCK-IDLE.md](STOCK-IDLE.md) has what Linux's pass does, the argument that the rules
+are sound and what they cost.
 
 ## Tests
 

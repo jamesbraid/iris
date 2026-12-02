@@ -183,6 +183,7 @@ pub fn idle_loop(lines: usize) -> Vec<u32> {
 /// the words in `lists`.
 pub struct Case {
     pub name: String,
+    pub cfg: Config,
     pub flat: Flat,
     pub regs: Regs,
     pub snap: Snapshot,
@@ -197,6 +198,7 @@ pub fn cases() -> Vec<Case> {
         let name = name.to_string();
         v.push(Case {
             name,
+            cfg: cfg(),
             flat,
             regs,
             snap,
@@ -333,11 +335,33 @@ pub fn cases() -> Vec<Case> {
         Some(Reason::RegsDiffer),
     );
 
+    // A pass that rewrites an instruction it then runs, and puts it back: a fetch after a
+    // store with no cache operation is not defined, so it is not proved.
+    let mut f = flat(&[
+        lw(T0, A0, 0),
+        lw(T1, A3, 0),
+        sw(T2, A3, 0),
+        nop(),
+        sw(T1, A3, 0),
+        beq(T0, ZERO, -6),
+        nop(),
+    ]);
+    f.put(FLAGS, 0, 4);
+    let mut rr = regs();
+    rr.gpr[A3 as usize] = KSEG0 + CODE + 12;
+    rr.gpr[T2 as usize] = addu(T3, ZERO, ZERO) as u64;
+    push("store to code", f, rr, snap(), Some(Reason::StoreToCode));
+    v.last_mut().unwrap().cfg = Config {
+        transient_stores: true,
+        ..cfg()
+    };
+
     // What the park must list: the stored word, which the proof read to compare.
     let mut f = flat(&idle_loop(2));
     f.put(STACK + 8, 0x1111, 4);
     v.push(Case {
         name: "stored word listed".into(),
+        cfg: cfg(),
         flat: f,
         regs: regs(),
         snap: snap(),
@@ -351,7 +375,7 @@ pub fn cases() -> Vec<Case> {
 pub fn wrong_answers() -> Vec<String> {
     let mut bad = vec![];
     for c in cases() {
-        let got = prove_with(&c.flat, &cfg(), &c.regs, &c.snap);
+        let got = prove_with(&c.flat, &c.cfg, &c.regs, &c.snap);
         let ok = match (&got, c.want) {
             (Err(r), Some(w)) => *r == w,
             (Ok(p), None) => c

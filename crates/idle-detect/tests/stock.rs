@@ -11,9 +11,13 @@ use idle_detect::{Config, Reason, Regs, Snapshot};
 const LOCK: u64 = FLAGS + 0x100;
 const CTR: u64 = FLAGS + 0x200;
 const CTR2: u64 = FLAGS + 0x300;
+const AT: u32 = 1;
 
 fn all() -> Config {
-    cfg()
+    Config {
+        transient_stores: true,
+        ..cfg()
+    }
 }
 
 fn r() -> Regs {
@@ -32,6 +36,23 @@ fn irq_off(t: u32) -> Vec<u32> {
 /// Interrupts on: IE set, EXL, ERL and KSU cleared, the rest as read.
 fn irq_on(t: u32) -> Vec<u32> {
     vec![mfc0(t, 12), ori(t, t, 0x1f), xori(t, t, 0x1e), mtc0(t, 12)]
+}
+
+/// ll t2,0(base); bne t2,zero,spin; sc t1,0(base); beql t1,zero,retry
+fn lock(base: u32) -> Vec<u32> {
+    vec![
+        addiu(T1, ZERO, 1),
+        ll(T2, base, 0),
+        bne(T2, ZERO, -2),
+        or(AT, T1, ZERO),
+        sc(AT, base, 0),
+        beql(AT, ZERO, -5),
+        nop(),
+    ]
+}
+
+fn unlock(base: u32) -> Vec<u32> {
+    vec![sync(), sb(ZERO, base, 3)]
 }
 
 /// The pass: `parts` in order, then the poll that ends the loop when a0's flag is set. The
@@ -56,10 +77,25 @@ fn plain() -> Config {
     cfg()
 }
 
+fn transient() -> Config {
+    Config {
+        transient_stores: true,
+        ..cfg()
+    }
+}
+
 #[test]
 fn the_status_toggle_alone_parks_with_the_default_rules() {
     let c = looped(&[irq_off(T0), irq_on(T0)]);
     assert!(go(&c, &plain()).is_ok());
+}
+
+#[test]
+fn a_lock_taken_and_released_needs_transient_stores() {
+    let c = looped(&[irq_off(T0), lock(A1), unlock(A1), irq_on(T0)]);
+    assert_eq!(why(&c, &plain()), Reason::NotIdempotent);
+    let p = go(&c, &transient()).unwrap();
+    assert!(p.inputs().iter().any(|i| i.word == LOCK && i.mask != 0));
 }
 
 #[test]
@@ -220,6 +256,28 @@ fn a_status_the_machine_did_not_give_consistently_refuses_any_use_of_it() {
         ..snap()
     };
     assert!(prove_with(&none, &all(), &regs(), &s).is_ok());
+}
+
+#[test]
+fn a_store_to_code_the_pass_then_fetches_refuses() {
+    // The pass overwrites the nop at index 3 with an addiu, runs it, then puts the nop back.
+    let back = CODE as i32 - FLAGS as i32;
+    let c = looped(&[vec![
+        lui(T0, 0x2529), // t0 = addiu t1, t1, 0 (0x25290000)
+        sw(T0, A0, back + 12),
+        nop(),
+        nop(), // index 3: rewritten above
+        sw(ZERO, A0, back + 12),
+    ]]);
+    assert_eq!(why(&c, &all()), Reason::StoreToCode);
+}
+
+#[test]
+fn an_idempotent_store_into_code_is_fine() {
+    // Writing the word memory already holds leaves nothing to fetch differently.
+    let mut f = flat(&looped(&[vec![lw(T0, A1, 0), sw(T0, A1, 0)]]));
+    f.put(LOCK, 5, 4);
+    assert!(prove_with(&f, &all(), &r(), &snap()).is_ok());
 }
 
 #[test]

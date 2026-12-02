@@ -65,6 +65,7 @@ pub struct IdleDetectConfig {
     pub backoff_min: u32,
     pub backoff_max: u32,
     pub retries: u8,
+    pub transient_stores: u8,
 }
 
 /// The machine's side. `ctx` is passed to every callback.
@@ -243,6 +244,7 @@ pub unsafe extern "C" fn idle_detect_config_default(out: *mut IdleDetectConfig) 
         backoff_min: d.backoff_min,
         backoff_max: d.backoff_max,
         retries: d.retries,
+        transient_stores: d.transient_stores as u8,
     };
 }
 
@@ -266,6 +268,7 @@ pub unsafe extern "C" fn idle_detect_engine_new(
         retries: c.retries,
         backoff_min: c.backoff_min,
         backoff_max: c.backoff_max,
+        transient_stores: c.transient_stores != 0,
     };
     Box::into_raw(Box::new(IdleDetectEngine {
         busy: AtomicBool::new(false),

@@ -121,6 +121,17 @@ impl Words {
         (0..self.n).all(|i| (self.shadow[i] ^ self.inp[i].img) & lanes(self.stored[i]) == 0)
     }
 
+    /// Fetch bytes `m` of `w`: refused if the pass stored other bytes there.
+    fn fetch<P: Policy>(&mut self, pol: &P, w: u64, m: u8) -> Result<u64, Reason> {
+        let v = self.get(pol, w, m)?;
+        let i = self.slot(w)?;
+        let hit = (self.shadow[i] ^ self.inp[i].img) & lanes(m & self.stored[i]) != 0;
+        if hit && !on(Mutant::Allow(Reason::StoreToCode)) {
+            return Err(Reason::StoreToCode);
+        }
+        Ok(v)
+    }
+
     /// Store bytes `m` of `w`; true if one differs from what memory held before the pass.
     fn put<P: Policy>(&mut self, pol: &P, w: u64, m: u8, val: u64) -> Result<bool, Reason> {
         // The bytes' value before the pass is an input: the closure compares against it.
@@ -177,6 +188,8 @@ struct Cpu<'a, P: Policy> {
     status_ok: bool,
     /// The address and size of the open LL, if one is.
     link: Option<(u64, u8)>,
+    /// A store may change a byte outside the stack window (restored by the end of the pass).
+    changes_ok: bool,
 }
 
 impl<P: Policy> Cpu<'_, P> {
@@ -213,7 +226,7 @@ impl<P: Policy> Cpu<'_, P> {
         }
         let pa = self.translate(pc, 4, AccessKind::Fetch)?;
         let (w, m, _) = lanes_of(pa, 4, 0);
-        let img = self.m.get(self.pol, w, m)?;
+        let img = self.m.fetch(self.pol, w, m)?;
         Ok(from_lanes(pa, 4, img) as u32)
     }
 
@@ -237,9 +250,11 @@ impl<P: Policy> Cpu<'_, P> {
             val & ((1u64 << (8 * size)) - 1)
         };
         let (w, m, img) = lanes_of(pa, size, val);
-        // A byte may change and come back only on this processor's own stack.
+        // A byte may change and come back on this processor's own stack, or anywhere if the
+        // caller allows it; the end of the pass then judges what stayed changed.
         let changed = self.m.put(self.pol, w, m, img)?;
-        if changed && !self.in_window(va, size) && !on(Mutant::SkipStackWindow) {
+        if changed && !self.in_window(va, size) && !self.changes_ok && !on(Mutant::SkipStackWindow)
+        {
             return Err(Reason::NotIdempotent);
         }
         Ok(())
@@ -629,6 +644,7 @@ pub(crate) fn prove_from_state<P: Policy>(
             && (s.status >> 8) as u8 == s.im
             && s.status & 0x1e == 0,
         link: None,
+        changes_ok: cfg.transient_stores,
     };
     let (mut pc, mut slot): (u64, Option<u64>) = (anchor, None);
     for _ in 0..cfg.max_insns {

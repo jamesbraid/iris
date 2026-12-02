@@ -38,7 +38,7 @@ MUTANTS = [
     ("sltiu compares signed", "proof.rs", "11 => self.set(rt, (self.reg(rs)? < imm) as u64),", "11 => self.set(rt, ((self.reg(rs)? as i64) < (imm as i64)) as u64),"),
     ("multu high word not sign-extended", "proof.rs", "(self.lo, self.hi) = (sx32(p), sx32(p >> 32));", "(self.lo, self.hi) = (sx32(p), p >> 32);"),
     ("srl is arithmetic", "proof.rs", "2 => self.set(rd, sx32(((y as u32) >> sa) as u64)),", "2 => self.set(rd, sx32((((y as u32) as i32) >> sa) as u64)),"),
-    ("fetched words are not inputs", "proof.rs", "let img = self.m.get(self.pol, w, m)?;\n        Ok(from_lanes(pa, 4, img) as u32)", "let img = self.m.get(self.pol, w, m)?;\n        let i = self.m.slot(w)?;\n        self.m.inp[i].mask = 0;\n        Ok(from_lanes(pa, 4, img) as u32)"),
+    ("fetched words are not inputs", "proof.rs", "let img = self.m.fetch(self.pol, w, m)?;\n        Ok(from_lanes(pa, 4, img) as u32)", "let img = self.m.fetch(self.pol, w, m)?;\n        let i = self.m.slot(w)?;\n        self.m.inp[i].mask = 0;\n        Ok(from_lanes(pa, 4, img) as u32)"),
     ("branch in a delay slot allowed", "proof.rs", "(Some(_), Flow::Jump(_) | Flow::Branch | Flow::Annul) => {\n                return Err(Reason::UnknownInsn)\n            }", "(Some(_), Flow::Jump(_) | Flow::Branch | Flow::Annul) => {\n                slot = None;\n                pc.wrapping_add(4)\n            }"),
     ("over capacity truncates", "proof.rs", "if self.n == MAX_INPUTS {\n                    return Err(Reason::OverCapacity);\n                }", "if self.n == MAX_INPUTS {\n                    return Ok(MAX_INPUTS - 1);\n                }"),
     ("halfword load needs only byte alignment", "proof.rs", "if va & (size as u64 - 1) != 0 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Load)?;", "if va & (size as u64 - 1) != 0 && size != 2 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Load)?;"),
@@ -52,7 +52,7 @@ MUTANTS = [
     ("budget of one instruction too many", "proof.rs", "for _ in 0..cfg.max_insns {", "for _ in 0..cfg.max_insns + 1 {"),
     ("sd needs only word alignment", "proof.rs", "if va & (size as u64 - 1) != 0 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Store)?", "if va & (size.min(4) as u64 - 1) != 0 {\n            return Err(Reason::ExceptionAddress);\n        }\n        let pa = self.translate(va, size, AccessKind::Store)?"),
     ("blez and bgtz conditions changed", "proof.rs", "return Ok(br(if op & 1 == 0 { x <= 0 } else { x > 0 }, op >= 22));", "return Ok(br(if op & 1 == 0 { x < 0 } else { x > 0 }, op >= 22));"),
-    ("stored words are not inputs", "proof.rs", "self.get(pol, w, m)?;\n        let i = self.slot(w)?;", "let i = self.slot(w)?;"),
+    ("stored words are not inputs", "proof.rs", "// The bytes' value before the pass is an input: the closure compares against it.\n        self.get(pol, w, m)?;", "// The bytes' value before the pass is an input: the closure compares against it."),
     ("clean ignores the high lanes", "proof.rs", "& lanes(self.stored[i]) == 0)", "& lanes(self.stored[i]) & 0x0000_ffff_ffff_ffff == 0)"),
     ("daddiu zero-extends its immediate", "proof.rs", "25 => self.set(rt, self.reg(rs)?.wrapping_add(imm)),", "25 => self.set(rt, self.reg(rs)?.wrapping_add(immu)),"),
     ("translation may move the low address bits", "proof.rs", "if pa & (size as u64 - 1) != 0 {\n            return Err(Reason::Device);\n        }", "if false {\n            return Err(Reason::Device);\n        }"),
@@ -97,6 +97,10 @@ MUTANTS = [
     ("a link left open at the end is accepted", "proof.rs", "if c.link.is_some() && !on(Mutant::Allow(Reason::LoadLinked)) {", "if false {"),
     ("ll always links four bytes", "proof.rs", "let size = if op == 48 { 4 } else { 8 };", "let size = 4;"),
     ("sc leaves the old register", "proof.rs", "self.store(a, size, d)?;\n                self.set(rt, 1);", "self.store(a, size, d)?;\n                self.set(rt, 0);"),
+    # A transient store and a fetch after a store.
+    ("a store outside the window needs no opt-in", "proof.rs", "&& !self.changes_ok", "&& false"),
+    ("a fetch after a store is allowed", "proof.rs", "if hit && !on(Mutant::Allow(Reason::StoreToCode)) {", "if false {"),
+    ("a fetch after a store looks at every lane", "proof.rs", "lanes(m & self.stored[i]) != 0;\n        if hit", "lanes(m) != 0;\n        if hit"),
 ]
 
 

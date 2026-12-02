@@ -106,7 +106,8 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
 - **Idempotent stores.** A store must write what memory already holds, except within
   `Config::stack_window` bytes (default 1024) of `sp` at the anchor (the whole access inside
   `sp - window` up to, not including, `sp + window`), where a byte may change
-  and be restored by the end of the pass (saving and restoring a stack slot).
+  and be restored by the end of the pass (saving and restoring a stack slot). An opt-in switch
+  widens this, see [Stock kernel idle passes](#stock-kernel-idle-passes).
 - **Bounded work.** A proof runs at most `Config::max_insns` instructions (default 4096) and
   touches at most 1024 words; more is refused (`no-repeat`, `over-capacity`).
 - **No failure path.** Refusals are values. No call returns an error, and none but `Engine::new`
@@ -130,6 +131,10 @@ accepts a few more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); th
   and is taken to succeed (a failure only repeats the pair). A link left open at the end of the
   pass is refused. The link at the anchor is not trusted: an `SC` without an `LL` in the pass
   is refused.
+- **`Config::transient_stores`** (default off). A store outside the stack window may change a
+  byte if the pass restores it by its end (a lock taken and released). The words stay inputs, so
+  another processor that takes the lock wakes the park. A pass that fetches an instruction from
+  bytes it stored over is refused (`store-to-code`) whatever the switch says.
 
 ## Non-guarantees
 
@@ -192,8 +197,9 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 25 | `unknown-insn` | an opcode the interpreter does not know, or a form the manual leaves undefined: a branch or jump in a delay slot, `JALR` with rd = rs, a branch-and-link on r31 |
 | 26 | `no-repeat` | the pass did not return to the anchor within `max_insns` |
 | 27 | `regs-differ` | a register, HI, LO or Status the pass read first came back different |
-| 28 | `not-idempotent` | a store left a byte changed at the end of the pass, or changed a byte outside the stack window |
+| 28 | `not-idempotent` | a store left a byte changed at the end of the pass, or changed a byte outside the stack window (unless `transient_stores` is on) |
 | 29 | `over-capacity` | the pass touched more than 1024 words |
+| 30 | `store-to-code` | the pass fetched an instruction from bytes it had changed by a store |
 
 ## API
 
@@ -203,13 +209,13 @@ a breaking change bumps the minor version); C items follow the ABI version.
 | Rust item | kind | members | purpose | stability |
 |---|---|---|---|---|
 | `Engine` | struct | `new`, `nominate`, `prove`, `breakpoint_not_hit`, `reset` | one processor's detector | 0.x |
-| `Config` | struct | `max_insns`, `stack_window`, `retries`, `backoff_min`, `backoff_max` | tunables, with `Default`; a `backoff_max` below `backoff_min` is raised to it | 0.x |
+| `Config` | struct | `max_insns`, `stack_window`, `retries`, `backoff_min`, `backoff_max`, `transient_stores` | tunables and an opt-in rule, with `Default`; a `backoff_max` below `backoff_min` is raised to it | 0.x |
 | `Snapshot` | struct | `pc`, `kernel`, `ie`, `im`, `pending`, `exl`, `erl`, `delay_slot`, `watch`, `status` | processor state before the instruction at `pc`, the next to run; `status` is the whole Status register | 0.x |
 | `Regs` | struct | `gpr`, `hi`, `lo` | registers at the anchor | 0.x |
 | `Policy` | trait | `translate`, `word`, `allow_park` | what only the machine can decide | 0.x |
 | `AccessKind` | enum | `Fetch`, `Load`, `Store` | what a translated address is for | 0.x |
 | `Outcome` | enum | `Park`, `Retry`, `Stop` | what to do after `prove`; `Park` carries `&[Input]` | 0.x |
-| `Reason` | enum | `name` and the 30 variants of the table above | why a proof refused | 0.x |
+| `Reason` | enum | `name` and the 31 variants of the table above | why a proof refused | 0.x |
 | `Input` | struct | `word`, `mask`, `img`, `differs` | one 8-byte word a park waits on | 0.x |
 
 | C item | kind | purpose | stability |
