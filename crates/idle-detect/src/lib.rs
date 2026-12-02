@@ -8,6 +8,8 @@
 #![cfg_attr(not(any(feature = "ffi", feature = "mutate")), no_std)]
 #![cfg_attr(not(feature = "ffi"), forbid(unsafe_code))]
 
+extern crate alloc;
+
 mod config;
 mod engine;
 #[cfg(feature = "ffi")]

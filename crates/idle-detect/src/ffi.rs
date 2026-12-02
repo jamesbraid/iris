@@ -403,6 +403,22 @@ mod tests {
     }
 
     #[test]
+    fn an_engine_is_built_through_the_c_interface_on_a_64_kib_thread() {
+        let built = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| unsafe {
+                let mut c = std::mem::MaybeUninit::<IdleDetectConfig>::uninit();
+                idle_detect_config_default(c.as_mut_ptr());
+                let e = idle_detect_engine_new(c.as_ptr());
+                assert!(!e.is_null());
+                idle_detect_engine_free(e);
+            })
+            .unwrap()
+            .join();
+        assert!(built.is_ok());
+    }
+
+    #[test]
     fn the_header_numbers_are_the_enums_numbers() {
         assert_eq!(IDLE_DETECT_FAULT, Reason::Fault as u32);
         assert_eq!(IDLE_DETECT_UNCACHED, Reason::Uncached as u32);

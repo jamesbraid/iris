@@ -2,7 +2,8 @@
 
 An emulated processor that waits in a loop costs a host core. This crate decides whether a
 processor is in a loop that does nothing until memory or an interrupt changes, so the emulator
-can park it. `no_std`, no dependencies, never sleeps, spawns, locks or allocates.
+can park it. `no_std` with `alloc`, no dependencies, never sleeps, spawns or locks, and
+allocates only when an engine is built.
 
 [SPEC.md](SPEC.md) is the interface: the calls an emulator makes and in what order, what the
 machine must supply, the guarantees and non-guarantees, the refusal reasons and the API tables.

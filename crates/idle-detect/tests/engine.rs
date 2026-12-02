@@ -241,3 +241,17 @@ fn the_machine_is_asked_last_and_only_about_a_state_that_passed_the_rest() {
         assert_eq!(m.1.get(), asked, "prove, kernel={}", s.kernel);
     }
 }
+
+#[test]
+fn an_engine_is_built_on_a_64_kib_thread() {
+    // QEMU's vCPU threads take the default stack, which musl makes 128 KiB, 64 KiB at the least.
+    let built = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let e = Box::new(Engine::new(Config::default()));
+            std::hint::black_box(&e);
+        })
+        .unwrap()
+        .join();
+    assert!(built.is_ok());
+}

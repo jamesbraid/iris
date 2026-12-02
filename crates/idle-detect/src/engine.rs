@@ -19,7 +19,7 @@ pub enum Outcome<'a> {
     Stop(Reason),
 }
 
-/// One processor's detector. Thread-confined; nothing here locks or allocates.
+/// One processor's detector. Thread-confined; nothing here locks, and only `new` allocates.
 pub struct Engine {
     cfg: Config,
     /// Kernel-mode interrupts still to ignore.

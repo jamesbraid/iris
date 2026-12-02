@@ -6,6 +6,8 @@
 //! The interpreter is deterministic, so from that state the processor repeats the pass until an
 //! input changes: every byte the pass read, instruction words included, is a park input.
 
+use alloc::boxed::Box;
+use alloc::vec;
 use core::cell::Cell;
 
 use crate::config::Config;
@@ -16,30 +18,37 @@ use crate::types::{AccessKind, Reason, Regs, Snapshot};
 
 const SLOTS: usize = 2 * MAX_INPUTS;
 
+/// An array of `v` allocated where it will live, never on the stack.
+fn boxed<T: Clone + core::fmt::Debug, const N: usize>(v: T) -> Box<[T; N]> {
+    vec![v; N].into_boxed_slice().try_into().unwrap()
+}
+
 /// Words touched by the pass, in first-touch order, found by hashing the address. It lives
 /// in the engine and is reused: `begin` starts a pass without clearing anything.
 pub(crate) struct Words {
     /// The park's inputs as they build up: `mask` is the lanes read from memory, `img` their
     /// image.
-    inp: [Input; MAX_INPUTS],
+    inp: Box<[Input; MAX_INPUTS]>,
     /// The lanes the pass stored, and the shadow image of what it stored.
-    stored: [u8; MAX_INPUTS],
-    shadow: [u64; MAX_INPUTS],
+    stored: Box<[u8; MAX_INPUTS]>,
+    shadow: Box<[u64; MAX_INPUTS]>,
     /// Hash slot to index in `inp`; a slot is in use only if its `stamp` is the current epoch.
-    at: [u16; SLOTS],
-    stamp: [u32; SLOTS],
+    at: Box<[u16; SLOTS]>,
+    stamp: Box<[u32; SLOTS]>,
     epoch: u32,
     n: usize,
 }
 
 impl Words {
+    /// The scratch lives on the heap, built in place: a debug build would otherwise copy its
+    /// 46 KB through several stack frames, more than a 64 KiB thread stack allows.
     pub(crate) fn new() -> Self {
         Words {
-            inp: [Input::default(); MAX_INPUTS],
-            stored: [0; MAX_INPUTS],
-            shadow: [0; MAX_INPUTS],
-            at: [0; SLOTS],
-            stamp: [0; SLOTS],
+            inp: boxed(Input::default()),
+            stored: boxed(0),
+            shadow: boxed(0),
+            at: boxed(0),
+            stamp: boxed(0),
             epoch: 0,
             n: 0,
         }
@@ -54,7 +63,7 @@ impl Words {
 
     /// The inputs built so far: the first `n` are meaningful after a parking pass.
     pub(crate) fn inputs(&self) -> &[Input] {
-        &self.inp
+        &self.inp[..]
     }
 
     /// Forget the last pass in constant time, so a pass refused at its first instruction
