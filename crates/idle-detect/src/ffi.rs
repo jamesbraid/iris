@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::mutate::{on, Mutant};
 use crate::{AccessKind, Config, Engine, Input, Outcome, Policy, Reason, Regs, Snapshot};
 
-pub const IDLE_DETECT_ABI_VERSION: u32 = 1;
+pub const IDLE_DETECT_ABI_VERSION: u32 = 2;
 
 /// `idle_detect_prove` results.
 pub const IDLE_DETECT_PARK: u32 = 0;
@@ -44,6 +44,7 @@ pub struct IdleDetectSnapshot {
     pub erl: u8,
     pub delay_slot: u8,
     pub watch: u8,
+    pub status: u32,
 }
 
 #[repr(C)]
@@ -200,6 +201,7 @@ fn to_c_snap(s: &Snapshot) -> IdleDetectSnapshot {
         erl: s.erl as u8,
         delay_slot: s.delay_slot as u8,
         watch: s.watch as u8,
+        status: s.status,
     }
 }
 
@@ -214,6 +216,7 @@ fn from_c_snap(s: &IdleDetectSnapshot) -> Snapshot {
         erl: s.erl != 0,
         delay_slot: s.delay_slot != 0,
         watch: s.watch != 0,
+        status: s.status,
     }
 }
 
@@ -396,7 +399,7 @@ mod tests {
 
     #[test]
     fn the_header_structs_have_the_sizes_its_field_lists_give() {
-        assert_eq!(size_of::<IdleDetectSnapshot>(), 8 + 8);
+        assert_eq!(size_of::<IdleDetectSnapshot>(), 8 + 8 + 4 + 4);
         assert_eq!(size_of::<IdleDetectRegs>(), 34 * 8);
         assert_eq!(size_of::<IdleDetectConfig>(), 4 + 4 + 8 + 4 + 4 + 4 + 4);
         assert_eq!(size_of::<IdleDetectInput>(), 3 * 8);
@@ -444,6 +447,7 @@ mod tests {
             erl: 0,
             delay_slot: 0,
             watch: 0,
+            status: 0,
         };
         let policy = IdleDetectPolicy {
             abi_version: IDLE_DETECT_ABI_VERSION,

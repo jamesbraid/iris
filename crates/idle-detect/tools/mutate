@@ -74,6 +74,19 @@ MUTANTS = [
     ("nominate ignores allow_park", "engine.rs", "if !pol.allow_park(s) {\n            return false;\n        }\n        self.tries = 0;", "self.tries = 0;"),
     ("nominate keeps the old tries", "engine.rs", "self.tries = 0;\n        true", "true"),
     ("back-off maximum below minimum kept", "engine.rs", "cfg.backoff_max = cfg.backoff_max.max(cfg.backoff_min);\n", ""),
+    # Status read and written back.
+    ("mfc0 Status reads zero", "proof.rs", "self.set(rt, sx32(self.status as u64));", "self.set(rt, 0);"),
+    ("mtc0 Status may change any bit", "proof.rs", "if (v as u32 ^ self.status0) & !1 != 0 &&", "if false &&"),
+    ("mtc0 Status may change IM", "proof.rs", "if (v as u32 ^ self.status0) & !1 != 0 &&", "if (v as u32 ^ self.status0) & !0xff01 != 0 &&"),
+    ("mtc0 Status is not remembered", "proof.rs", "self.status = v as u32;", "let _ = v;"),
+    ("the end of the pass does not compare Status", "proof.rs", "if c.status != c.status0 &&", "if false &&"),
+    ("a Status without its IE bit is trusted", "proof.rs", "status_ok: s.status & 1 == s.ie as u32\n            && ", "status_ok: true\n            && "),
+    ("a Status without its mask is trusted", "proof.rs", "&& (s.status >> 8) as u8 == s.im\n", "\n"),
+    ("a Status with mode bits is trusted", "proof.rs", "&& s.status & 0x1e == 0,", ","),
+    ("mtc0 with a select is Status", "proof.rs", "16 if rd == 12 && w & 0x7ff == 0 &&", "16 if rd == 12 &&"),
+    ("another register is Status", "proof.rs", "16 if rd == 12 && w & 0x7ff == 0 &&", "16 if w & 0x7ff == 0 &&"),
+    ("dmfc0 is Status", "proof.rs", "&& (rs == 0 || rs == 4) => {", "&& (rs == 0 || rs == 4 || rs == 1 || rs == 5) => {"),
+    ("Status write check ignores bits 16 to 31", "proof.rs", "if (v as u32 ^ self.status0) & !1 != 0 &&", "if (v as u32 ^ self.status0) & 0xfffe != 0 &&"),
 ]
 
 

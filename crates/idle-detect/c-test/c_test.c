@@ -89,7 +89,7 @@ static IdleDetectPolicy policy(void)
 
 static IdleDetectSnapshot snap(void)
 {
-    IdleDetectSnapshot s = { KSEG0 + CODE, 1, 1, 0x80, 0, 0, 0, 0, 0 };
+    IdleDetectSnapshot s = { KSEG0 + CODE, 1, 1, 0x80, 0, 0, 0, 0, 0, 0x8001 };
     return s;
 }
 

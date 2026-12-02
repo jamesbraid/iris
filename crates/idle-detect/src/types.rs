@@ -20,6 +20,9 @@ pub struct Snapshot {
     pub delay_slot: bool,
     /// A CP0 watch register or a debugger watchpoint is armed.
     pub watch: bool,
+    /// The whole Status register as `mfc0` returns it. It must agree with `ie`, `im`, `exl`
+    /// and `erl`, or a pass that reads or writes Status is refused.
+    pub status: u32,
 }
 
 /// The registers a pass depends on at the anchor.

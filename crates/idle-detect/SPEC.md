@@ -14,17 +14,17 @@ name below except the crate name `idle-detect` is a working name awaiting the ow
 
 - A big-endian MIPS processor in 64-bit mode. The proof interprets the MIPS III integer
   instruction set (loads and stores, ALU, shifts, multiply and divide, branches and jumps with
-  their delay slots, `SYNC`) and three MIPS IV instructions, `MOVZ`, `MOVN` and `PREF`.
-  Everything else is refused, not guessed:
-  CP0, TLB, `ERET`, `WAIT`, `CACHE`, `LL`/`SC`, floating point, traps, `SYSCALL`/`BREAK`,
-  arithmetic overflow, unaligned halves (`LWL` and friends), misaligned addresses, unknown
-  opcodes.
+  their delay slots, `SYNC`), three MIPS IV instructions, `MOVZ`, `MOVN` and `PREF`, and `MFC0`
+  and `MTC0` of Status (see [Stock kernel idle passes](#stock-kernel-idle-passes)). Everything
+  else is refused, not guessed: every other CP0 register, TLB, `ERET`, `WAIT`, `CACHE`,
+  `LL`/`SC`, floating point, traps, `SYSCALL`/`BREAK`, arithmetic overflow, unaligned halves
+  (`LWL` and friends), misaligned addresses, unknown opcodes.
 - A 32-bit operation (`ADD`, `SLL` and the like) uses the low 32 bits of its operands. The
   manual leaves the result undefined if an operand is not a sign-extended 32-bit value, so a
   loop that depends on one is proved with one answer where another processor model may give
   another. Register zero reads as zero whatever the caller passes.
-- Only memory and interrupts end a wait. Reading the clock or any CP0 register is a refusal,
-  so a loop that polls the time never parks.
+- Only memory and interrupts end a wait. Reading the clock or any CP0 register but Status is a
+  refusal, so a loop that polls the time never parks.
 
 ## What the emulator calls, in order
 
@@ -37,8 +37,9 @@ One engine per processor (`Engine::new(Config)`), used by one thread at a time.
    machine said no (`Policy::allow_park`), or the back-off (below) is running. Disarm at the
    next exception of any kind, and call `breakpoint_not_hit` if the breakpoint was not hit.
 2. **Prove** when the processor reaches the anchor: `prove(policy, regs, snapshot)`, with the
-   registers and state there (`snapshot.pc` is the anchor). One pass of the loop runs on an
-   interpreter that reads memory only through the policy. The result:
+   registers and state there (`snapshot.pc` is the anchor, `snapshot.status` the whole Status
+   register, or 0 if the machine will not give it: a pass then cannot use Status). One pass of
+   the loop runs on an interpreter that reads memory only through the policy. The result:
    - `Outcome::Park(inputs)`: disarm, then park the processor so that it resumes at the anchor
      with every register as it was. `inputs` is what it now waits on.
    - `Outcome::Retry(reason)`: stay armed and call `prove` at the next visit. After
@@ -110,6 +111,20 @@ Callbacks run on the caller's thread inside `nominate` and `prove` and must not 
 - **No failure path.** Refusals are values. No call returns an error, and none but `Engine::new`
   allocates.
 
+## Stock kernel idle passes
+
+A kernel whose idle loop is not a bare poll (Linux on an R10000 with no `WAIT`: the whole of
+`do_idle` per pass, with the tick stopped) executes a few hundred instructions per pass that
+mask interrupts, take and release locks and bump statistics. The proof still asks the same
+question, whether the processor would run the same instructions until an input changes, and
+accepts a few more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); the rules are:
+
+- **Status.** `MFC0` and `MTC0` of Status (register 12, select 0) are interpreted on
+  `Snapshot::status`. A write may differ from the anchor's Status only in IE, and the pass must
+  end with the anchor's Status. The machine gives the whole register; if it disagrees with `ie`,
+  `im`, `exl`, `erl` or has a mode bit set, any use of Status is refused (`cp0-read`,
+  `cp0-write`).
+
 ## Non-guarantees
 
 - It does not find every loop. A loop that polls a device register, the clock or an uncached
@@ -155,8 +170,8 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 9 | `uncached` | an uncached access |
 | 10 | `device` | device, ROM, staged line or otherwise not plain RAM |
 | 11 | `k0k1` | k0 or k1 read before written |
-| 12 | `cp0-read` | a CP0 read |
-| 13 | `cp0-write` | a CP0 write |
+| 12 | `cp0-read` | a CP0 read other than `MFC0` of Status, or of Status when `status` disagrees with the other fields |
+| 13 | `cp0-write` | a CP0 write other than `MTC0` of Status, or one that changes a Status bit other than IE |
 | 14 | `tlb` | a TLB instruction |
 | 15 | `eret` | `ERET` |
 | 16 | `wait` | `WAIT` |
@@ -170,7 +185,7 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 24 | `cache-instruction` | `CACHE` |
 | 25 | `unknown-insn` | an opcode the interpreter does not know, or a form the manual leaves undefined: a branch or jump in a delay slot, `JALR` with rd = rs, a branch-and-link on r31 |
 | 26 | `no-repeat` | the pass did not return to the anchor within `max_insns` |
-| 27 | `regs-differ` | a register, HI or LO the pass read first came back different |
+| 27 | `regs-differ` | a register, HI, LO or Status the pass read first came back different |
 | 28 | `not-idempotent` | a store left a byte changed at the end of the pass, or changed a byte outside the stack window |
 | 29 | `over-capacity` | the pass touched more than 1024 words |
 
@@ -183,7 +198,7 @@ a breaking change bumps the minor version); C items follow the ABI version.
 |---|---|---|---|---|
 | `Engine` | struct | `new`, `nominate`, `prove`, `breakpoint_not_hit`, `reset` | one processor's detector | 0.x |
 | `Config` | struct | `max_insns`, `stack_window`, `retries`, `backoff_min`, `backoff_max` | tunables, with `Default`; a `backoff_max` below `backoff_min` is raised to it | 0.x |
-| `Snapshot` | struct | `pc`, `kernel`, `ie`, `im`, `pending`, `exl`, `erl`, `delay_slot`, `watch` | processor state before the instruction at `pc`, the next to run | 0.x |
+| `Snapshot` | struct | `pc`, `kernel`, `ie`, `im`, `pending`, `exl`, `erl`, `delay_slot`, `watch`, `status` | processor state before the instruction at `pc`, the next to run; `status` is the whole Status register | 0.x |
 | `Regs` | struct | `gpr`, `hi`, `lo` | registers at the anchor | 0.x |
 | `Policy` | trait | `translate`, `word`, `allow_park` | what only the machine can decide | 0.x |
 | `AccessKind` | enum | `Fetch`, `Load`, `Store` | what a translated address is for | 0.x |
@@ -193,32 +208,32 @@ a breaking change bumps the minor version); C items follow the ABI version.
 
 | C item | kind | purpose | stability |
 |---|---|---|---|
-| `idle_detect_config_default` | function | fill an `IdleDetectConfig` with the defaults | ABI 1 |
-| `idle_detect_engine_new` | function | make an engine; NULL for another header version | ABI 1 |
-| `idle_detect_engine_free` | function | free it | ABI 1 |
-| `idle_detect_nominate` | function | `Engine::nominate` | ABI 1 |
-| `idle_detect_prove` | function | `Engine::prove`: `PARK`, `RETRY` or `STOP`, and a reason number | ABI 1 |
-| `idle_detect_park_inputs` | function | the last park's words, valid until the next call on the engine | ABI 1 |
-| `idle_detect_input_differs` | function | `Input::differs`; needs no engine | ABI 1 |
-| `idle_detect_breakpoint_not_hit` | function | `Engine::breakpoint_not_hit` | ABI 1 |
-| `idle_detect_reset` | function | `Engine::reset` | ABI 1 |
-| `idle_detect_reason_name` | function | NUL-terminated name of a reason number, or NULL | ABI 1 |
-| `IdleDetectEngine` | type | opaque engine | ABI 1 |
-| `IdleDetectConfig` | type | `Config`, led by the ABI version and its size | ABI 1 |
-| `IdleDetectPolicy` | type | `Policy` as callbacks and a `ctx`, led by the ABI version and its size | ABI 1 |
-| `IdleDetectSnapshot` | type | `Snapshot` | ABI 1 |
-| `IdleDetectRegs` | type | `Regs` | ABI 1 |
-| `IdleDetectInput` | type | `Input` | ABI 1 |
-| `IDLE_DETECT_ABI_VERSION` | macro | the version the header describes | ABI 1 |
-| `IDLE_DETECT_PARK` | macro | `prove` result 0 | ABI 1 |
-| `IDLE_DETECT_RETRY` | macro | `prove` result 1 | ABI 1 |
-| `IDLE_DETECT_STOP` | macro | `prove` result 2 | ABI 1 |
-| `IDLE_DETECT_FETCH` | macro | `translate` kind 0 | ABI 1 |
-| `IDLE_DETECT_LOAD` | macro | `translate` kind 1 | ABI 1 |
-| `IDLE_DETECT_STORE` | macro | `translate` kind 2 | ABI 1 |
-| `IDLE_DETECT_FAULT` | macro | reason 8, for `translate` to give | ABI 1 |
-| `IDLE_DETECT_UNCACHED` | macro | reason 9, for `translate` to give | ABI 1 |
-| `IDLE_DETECT_DEVICE` | macro | reason 10, for `translate` to give | ABI 1 |
+| `idle_detect_config_default` | function | fill an `IdleDetectConfig` with the defaults | ABI 2 |
+| `idle_detect_engine_new` | function | make an engine; NULL for another header version | ABI 2 |
+| `idle_detect_engine_free` | function | free it | ABI 2 |
+| `idle_detect_nominate` | function | `Engine::nominate` | ABI 2 |
+| `idle_detect_prove` | function | `Engine::prove`: `PARK`, `RETRY` or `STOP`, and a reason number | ABI 2 |
+| `idle_detect_park_inputs` | function | the last park's words, valid until the next call on the engine | ABI 2 |
+| `idle_detect_input_differs` | function | `Input::differs`; needs no engine | ABI 2 |
+| `idle_detect_breakpoint_not_hit` | function | `Engine::breakpoint_not_hit` | ABI 2 |
+| `idle_detect_reset` | function | `Engine::reset` | ABI 2 |
+| `idle_detect_reason_name` | function | NUL-terminated name of a reason number, or NULL | ABI 2 |
+| `IdleDetectEngine` | type | opaque engine | ABI 2 |
+| `IdleDetectConfig` | type | `Config`, led by the ABI version and its size | ABI 2 |
+| `IdleDetectPolicy` | type | `Policy` as callbacks and a `ctx`, led by the ABI version and its size | ABI 2 |
+| `IdleDetectSnapshot` | type | `Snapshot` | ABI 2 |
+| `IdleDetectRegs` | type | `Regs` | ABI 2 |
+| `IdleDetectInput` | type | `Input` | ABI 2 |
+| `IDLE_DETECT_ABI_VERSION` | macro | the version the header describes | ABI 2 |
+| `IDLE_DETECT_PARK` | macro | `prove` result 0 | ABI 2 |
+| `IDLE_DETECT_RETRY` | macro | `prove` result 1 | ABI 2 |
+| `IDLE_DETECT_STOP` | macro | `prove` result 2 | ABI 2 |
+| `IDLE_DETECT_FETCH` | macro | `translate` kind 0 | ABI 2 |
+| `IDLE_DETECT_LOAD` | macro | `translate` kind 1 | ABI 2 |
+| `IDLE_DETECT_STORE` | macro | `translate` kind 2 | ABI 2 |
+| `IDLE_DETECT_FAULT` | macro | reason 8, for `translate` to give | ABI 2 |
+| `IDLE_DETECT_UNCACHED` | macro | reason 9, for `translate` to give | ABI 2 |
+| `IDLE_DETECT_DEVICE` | macro | reason 10, for `translate` to give | ABI 2 |
 
 ### C interface rules
 

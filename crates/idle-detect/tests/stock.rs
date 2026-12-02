@@ -1,0 +1,180 @@
+//! Loops shaped like a stock kernel's idle pass: Status toggled to mask interrupts, a lock
+//! taken and released with LL/SC, counters that grow each pass. What each rule accepts, what
+//! it refuses and why.
+
+mod common;
+
+use common::asm::*;
+use common::*;
+use idle_detect::{Config, Reason, Regs, Snapshot};
+
+const LOCK: u64 = FLAGS + 0x100;
+const CTR: u64 = FLAGS + 0x200;
+const CTR2: u64 = FLAGS + 0x300;
+
+fn all() -> Config {
+    cfg()
+}
+
+fn r() -> Regs {
+    let mut r = regs();
+    r.gpr[A1 as usize] = KSEG0 + LOCK;
+    r.gpr[A2 as usize] = KSEG0 + CTR;
+    r.gpr[A3 as usize] = KSEG0 + CTR2;
+    r
+}
+
+/// Interrupts off: Status read, the low five bits cleared, written back.
+fn irq_off(t: u32) -> Vec<u32> {
+    vec![mfc0(t, 12), ori(t, t, 0x1f), xori(t, t, 0x1f), mtc0(t, 12)]
+}
+
+/// Interrupts on: IE set, EXL, ERL and KSU cleared, the rest as read.
+fn irq_on(t: u32) -> Vec<u32> {
+    vec![mfc0(t, 12), ori(t, t, 0x1f), xori(t, t, 0x1e), mtc0(t, 12)]
+}
+
+/// The pass: `parts` in order, then the poll that ends the loop when a0's flag is set. The
+/// loop leaves its branch and slot to the last two words.
+fn looped(parts: &[Vec<u32>]) -> Vec<u32> {
+    let mut c: Vec<u32> = parts.concat();
+    c.push(lw(T3, A0, 0));
+    let back = -(c.len() as i32) - 1;
+    c.extend([beq(T3, ZERO, back), nop(), brk()]);
+    c
+}
+
+fn go(code: &[u32], cfg: &Config) -> Result<Park, Reason> {
+    prove_with(&flat(code), cfg, &r(), &snap())
+}
+
+fn why(code: &[u32], cfg: &Config) -> Reason {
+    go(code, cfg).expect_err("expected a refusal")
+}
+
+fn plain() -> Config {
+    cfg()
+}
+
+#[test]
+fn the_status_toggle_alone_parks_with_the_default_rules() {
+    let c = looped(&[irq_off(T0), irq_on(T0)]);
+    assert!(go(&c, &plain()).is_ok());
+}
+
+#[test]
+fn the_status_register_must_come_back_as_it_was() {
+    // Interrupts left on when the pass came in with them on: same; left off: not.
+    let off_only = looped(&[irq_off(T0)]);
+    assert_eq!(why(&off_only, &all()), Reason::RegsDiffer);
+    // Another bit written (KX, bit 7): refused at the write.
+    let kx = looped(&[vec![
+        mfc0(T0, 12),
+        ori(T0, T0, 0x80),
+        mtc0(T0, 12),
+        xori(T0, T0, 0x80),
+        mtc0(T0, 12),
+    ]]);
+    assert_eq!(why(&kx, &all()), Reason::Cp0Write);
+    // The mask changed (and put back is still a write that changes it).
+    let im = looped(&[vec![
+        mfc0(T0, 12),
+        xori(T0, T0, 0x100),
+        mtc0(T0, 12),
+        xori(T0, T0, 0x100),
+        mtc0(T0, 12),
+    ]]);
+    assert_eq!(why(&im, &all()), Reason::Cp0Write);
+    // KSU or EXL: a write that leaves kernel mode or masks everything.
+    for bit in [2i32, 4, 8, 16] {
+        let c = looped(&[vec![
+            mfc0(T0, 12),
+            ori(T0, T0, bit),
+            mtc0(T0, 12),
+            xori(T0, T0, bit),
+            mtc0(T0, 12),
+        ]]);
+        assert_eq!(why(&c, &all()), Reason::Cp0Write, "bit {bit:#x}");
+    }
+}
+
+#[test]
+fn only_status_and_only_the_plain_forms_of_it() {
+    // Count, Cause, Compare, EntryHi, Config: reads and writes.
+    for reg in [9, 11, 13, 10, 16, 15, 8] {
+        let rd = looped(&[vec![mfc0(T0, reg)]]);
+        assert_eq!(why(&rd, &all()), Reason::Cp0Read, "mfc0 {reg}");
+        let wr = looped(&[vec![mtc0(ZERO, reg)]]);
+        assert_eq!(why(&wr, &all()), Reason::Cp0Write, "mtc0 {reg}");
+    }
+    // dmfc0, dmtc0 and a select other than zero are not the plain Status access.
+    assert_eq!(
+        why(&looped(&[vec![mfc0(T0, 12) | (1 << 21)]]), &all()),
+        Reason::Cp0Read
+    );
+    assert_eq!(
+        why(&looped(&[vec![mtc0(T0, 12) | (1 << 21)]]), &all()),
+        Reason::Cp0Write
+    );
+    assert_eq!(
+        why(&looped(&[vec![mfc0(T0, 12) | 1]]), &all()),
+        Reason::Cp0Read
+    );
+    assert_eq!(
+        why(&looped(&[vec![mtc0(T0, 12) | 1]]), &all()),
+        Reason::Cp0Write
+    );
+}
+
+#[test]
+fn a_status_the_machine_did_not_give_consistently_refuses_any_use_of_it() {
+    let c = looped(&[irq_off(T0), irq_on(T0)]);
+    let f = flat(&c);
+    for s in [
+        Snapshot {
+            status: 0,
+            ..snap()
+        },
+        Snapshot {
+            status: STATUS ^ 0x100,
+            ..snap()
+        },
+        Snapshot {
+            status: STATUS | 0x8,
+            ..snap()
+        },
+        Snapshot {
+            status: STATUS | 0x2,
+            ..snap()
+        },
+        // The IE bit clear while the snapshot says IE is set.
+        Snapshot {
+            status: STATUS & !1,
+            ..snap()
+        },
+    ] {
+        let e = prove_with(&f, &all(), &r(), &s).err();
+        assert_eq!(e, Some(Reason::Cp0Read), "{:#x}", s.status);
+    }
+    // A loop that never touches Status does not care what the field holds.
+    let none = flat(&idle_loop(3));
+    let s = Snapshot {
+        status: 0,
+        ..snap()
+    };
+    assert!(prove_with(&none, &all(), &regs(), &s).is_ok());
+}
+
+#[test]
+fn a_status_write_to_a_high_bit_refuses() {
+    // BEV (bit 22) set and cleared again: no other bit than IE may change, even briefly.
+    let c = looped(&[vec![
+        mfc0(T0, 12),
+        lui(T1, 0x40),
+        or(T0, T0, T1),
+        mtc0(T0, 12),
+        xor(T0, T0, T1),
+        mtc0(T0, 12),
+    ]]);
+    assert_eq!(why(&c, &all()), Reason::Cp0Write);
+}

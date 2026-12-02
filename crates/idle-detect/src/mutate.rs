@@ -13,6 +13,8 @@ pub enum Mutant {
     SkipHiLoCheck,
     SkipCleanCheck,
     SkipStackWindow,
+    /// Do not compare Status at the end of the pass with the anchor's.
+    SkipStatusCheck,
     /// Leave the words the pass only stored to out of the park's inputs.
     SkipStoreInputs,
     /// Panic inside the next C entry that runs under the guard (not a weakening).

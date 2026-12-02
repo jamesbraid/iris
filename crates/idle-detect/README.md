@@ -17,6 +17,11 @@ to the anchor with every register it read before writing unchanged, HI and LO un
 every byte it stored holding what memory held before (or restored, on the processor's own
 stack). Everything it cannot judge is a refusal with a reason.
 
+A stock kernel's idle pass does more than poll: it masks interrupts through Status, takes and
+releases locks with LL/SC and bumps statistics. Status toggles are accepted always, and
+[STOCK-IDLE.md](STOCK-IDLE.md) has what Linux's pass does, the argument that the rules for
+the rest are sound and what they cost.
+
 ## Tests
 
 `cargo nextest run -p idle-detect` runs the proof on synthetic loops, including an idle loop
@@ -31,8 +36,10 @@ in the tree.
   loops; `FUZZ_CASES=N` sets the count.
 - `tests/mutation.rs` (feature `mutate`) weakens each refusal in turn and checks that the case
   table or the fuzz fails.
-- `tools/mutate` changes the interpreter's source one line at a time (57 changes: arithmetic,
-  branches, link values, alignment, the stack window, the closure, the back-off) and fails if
-  any leaves the tests green. It takes a few minutes, so it is not part of `nextest`.
+- `tests/stock.rs` has the stock-kernel rules on loops shaped like Linux's pass: each accepted
+  form and each refused form with its reason.
+- `tools/mutate` changes the interpreter's source one line at a time (arithmetic, branches,
+  link values, alignment, the stack window, the closure, Status, the back-off) and fails if
+  any leaves the tests green. It takes a while, so it is not part of `nextest`.
 - `tests/surface.rs`, `tools/check-header` and `tests/c_abi.rs` hold the public surface to
   SPEC.md; the last also builds the static library and runs `c-test/c_test.c` (needs `cc`).

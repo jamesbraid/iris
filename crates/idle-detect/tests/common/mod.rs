@@ -17,6 +17,8 @@ pub const MEM: usize = 0x2_0000;
 pub const CODE: u64 = 0x2000;
 pub const FLAGS: u64 = 0x4000;
 pub const STACK: u64 = 0x9000;
+/// Status for `snap()`: kernel mode, IE set, line 7 unmasked.
+pub const STATUS: u32 = 0x8001;
 
 /// Big-endian RAM at physical 0 seen through KSEG0 (cached) and KSEG1 (uncached), with
 /// ranges the machine refuses, ranges it has not marked dirty, and a log of translations.
@@ -112,6 +114,7 @@ pub fn snap() -> Snapshot {
         kernel: true,
         ie: true,
         im: 0x80,
+        status: STATUS,
         ..Snapshot::default()
     }
 }
@@ -315,6 +318,22 @@ pub fn cases() -> Vec<Case> {
             want,
         );
     }
+
+    // Interrupts masked through Status and never unmasked: Status is not back at the anchor.
+    push(
+        "status left changed",
+        flat(&[
+            mfc0(T0, 12),
+            ori(T0, T0, 1),
+            xori(T0, T0, 1),
+            mtc0(T0, 12),
+            beq(ZERO, ZERO, -5),
+            nop(),
+        ]),
+        regs(),
+        snap(),
+        Some(Reason::RegsDiffer),
+    );
 
     // What the park must list: the stored word, which the proof read to compare.
     let mut f = flat(&idle_loop(2));

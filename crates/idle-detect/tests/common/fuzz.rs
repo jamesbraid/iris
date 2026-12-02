@@ -35,7 +35,6 @@ impl Rng {
 
 const TEMPS: [u32; 4] = [T0, T1, T2, T3];
 const BASES: [u32; 5] = [A0, A0, SP, A1, A3];
-const A3: u32 = 7;
 const SUB: u64 = CODE + 0x800;
 
 /// A slot of `size` within 128 bytes of a base: a few lines, some shared by several ops.

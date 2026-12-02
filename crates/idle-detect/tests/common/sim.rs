@@ -92,6 +92,7 @@ impl Machine {
             erl: s & ST_ERL != 0,
             delay_slot: self.delay.is_some(),
             watch: false,
+            status: s as u32,
         }
     }
 
@@ -302,10 +303,17 @@ impl Machine {
             ((w >> 16) & 31) as usize,
             ((w >> 11) & 31) as usize,
         );
-        s.hazard = true;
+        // Status is the one register a pass may use; the oracle watches what it writes.
+        s.hazard = rd != 12 || rs == 16;
         match rs {
             0 => self.gpr[rt] = self.cp0[rd] as u32 as i32 as i64 as u64,
-            4 => self.cp0[rd] = self.gpr[rt],
+            4 => {
+                self.cp0[rd] = if rd == 12 {
+                    self.gpr[rt] as u32 as u64
+                } else {
+                    self.gpr[rt]
+                }
+            }
             // ERET, WAIT and the TLB operations.
             16 => {}
             _ => self.reserved(s),

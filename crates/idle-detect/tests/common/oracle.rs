@@ -2,7 +2,8 @@
 //! frozen and see whether skipping those passes could be seen.
 //!
 //! A park is sound when three passes in a row run the same instructions and accesses, none
-//! meets a hazard, an exception or an interrupt, memory is back as it was at the end of each,
+//! meets a hazard, an exception or an interrupt, Status differs from the anchor's only in IE
+//! throughout and is back at the end of each, memory is back as it was at the end of each,
 //! every byte a pass reads before writing is a listed input holding what memory held, and a
 //! byte a store changes is within the stack window.
 #![allow(dead_code)]
@@ -59,7 +60,7 @@ pub fn check(m0: &Machine, park: &Park, window: u64) -> Result<(), &'static str>
             }
         }
     }
-    let (mut m, anchor, sp) = (m0.clone(), m0.pc, m0.gpr[29]);
+    let (mut m, anchor, sp, s0) = (m0.clone(), m0.pc, m0.gpr[29], m0.status());
     let mut first: Trace = vec![];
     for pass in 0..PASSES {
         let mut trace = vec![];
@@ -77,6 +78,9 @@ pub fn check(m0: &Machine, park: &Park, window: u64) -> Result<(), &'static str>
             } = m.step();
             if hazard || excepted {
                 return Err("a hazard, an exception or an interrupt");
+            }
+            if (m.status() ^ s0) & !1 != 0 {
+                return Err("Status changed beyond IE");
             }
             let pa = m.translate(pc).unwrap().0;
             if !(pa..pa + 4).all(|b| covered(park, b)) {
@@ -109,6 +113,9 @@ pub fn check(m0: &Machine, park: &Park, window: u64) -> Result<(), &'static str>
             if m.pc == anchor && m.delay.is_none() {
                 break;
             }
+        }
+        if m.status() != s0 {
+            return Err("Status is not back at the end of a pass");
         }
         if m.mem != m0.mem {
             return Err("memory differs from the park at the end of a pass");

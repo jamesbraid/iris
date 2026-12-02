@@ -170,6 +170,11 @@ struct Cpu<'a, P: Policy> {
     /// sp at the anchor and the window around it where a store may change a byte and restore it.
     sp: u64,
     window: u64,
+    /// Status as the pass has it, and as the anchor had it: the pass may toggle IE only.
+    status: u32,
+    status0: u32,
+    /// Whether `status` agrees with the snapshot's own fields, so a pass may read it.
+    status_ok: bool,
 }
 
 impl<P: Policy> Cpu<'_, P> {
@@ -481,6 +486,25 @@ impl<P: Policy> Cpu<'_, P> {
                 self.store(self.reg(rs)?.wrapping_add(imm), size, self.reg(rt)?)?;
             }
             51 => {}
+            // Status is the one CP0 register a pass may use: read it, and write it back with
+            // IE toggled and every other bit as at the anchor.
+            16 if rd == 12 && w & 0x7ff == 0 && (rs == 0 || rs == 4) => {
+                if rs == 0 {
+                    if !self.status_ok {
+                        return refuse(Cp0Read);
+                    }
+                    self.set(rt, sx32(self.status as u64));
+                } else {
+                    if !self.status_ok {
+                        return refuse(Cp0Write);
+                    }
+                    let v = self.reg(rt)?;
+                    if (v as u32 ^ self.status0) & !1 != 0 && !on(Mutant::Allow(Cp0Write)) {
+                        return Err(Cp0Write);
+                    }
+                    self.status = v as u32;
+                }
+            }
             16 => {
                 return refuse(match rs {
                     0 | 1 => Cp0Read,
@@ -568,6 +592,12 @@ pub(crate) fn prove_from_state<P: Policy>(
         read_first: Cell::new(0),
         sp: regs.gpr[SP],
         window: cfg.stack_window,
+        status: s.status,
+        status0: s.status,
+        // Kernel mode with EXL and ERL clear is KSU 0 and both bits 0.
+        status_ok: s.status & 1 == s.ie as u32
+            && (s.status >> 8) as u8 == s.im
+            && s.status & 0x1e == 0,
     };
     let (mut pc, mut slot): (u64, Option<u64>) = (anchor, None);
     for _ in 0..cfg.max_insns {
@@ -615,6 +645,9 @@ fn close<P: Policy>(c: &Cpu<'_, P>, regs: &Regs) -> Result<usize, Reason> {
         return Err(Reason::RegsDiffer);
     }
     if (c.hi != regs.hi || c.lo != regs.lo) && !on(Mutant::SkipHiLoCheck) {
+        return Err(Reason::RegsDiffer);
+    }
+    if c.status != c.status0 && !on(Mutant::SkipStatusCheck) {
         return Err(Reason::RegsDiffer);
     }
     Ok(c.m.n)

@@ -51,7 +51,7 @@
 extern "C" {
 #endif
 
-#define IDLE_DETECT_ABI_VERSION 1
+#define IDLE_DETECT_ABI_VERSION 2
 
 /* idle_detect_prove results */
 #define IDLE_DETECT_PARK   0
@@ -82,6 +82,8 @@ typedef struct IdleDetectSnapshot {
     uint8_t delay_slot; /* the instruction at pc is a branch delay slot: no loop can be
                            anchored there */
     uint8_t watch;      /* a CP0 watch register or a debugger watchpoint is armed */
+    uint32_t status;    /* the whole Status register; must agree with ie, im, exl and erl for a
+                           pass that reads or writes it */
 } IdleDetectSnapshot;
 
 typedef struct IdleDetectRegs {

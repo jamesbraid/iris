@@ -42,6 +42,7 @@ fn mutants() -> Vec<Mutant> {
         Mutant::SkipHiLoCheck,
         Mutant::SkipCleanCheck,
         Mutant::SkipStackWindow,
+        Mutant::SkipStatusCheck,
         Mutant::SkipStoreInputs,
     ]);
     v
