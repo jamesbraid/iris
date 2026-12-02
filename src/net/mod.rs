@@ -72,6 +72,11 @@ pub fn eth_summary(frame: &[u8]) -> String {
     packet::summary(frame)
 }
 
+/// DNS supplied by the embedding application.
+pub trait DnsResolver: Send + Sync + std::fmt::Debug {
+    fn query(&self, packet: &[u8]) -> std::io::Result<Vec<u8>>;
+}
+
 // ── Gateway configuration ─────────────────────────────────────────────────────
 #[derive(Clone)]
 pub struct GatewayConfig {
@@ -82,6 +87,9 @@ pub struct GatewayConfig {
     /// Fixed upstream for guest DNS queries. None follows the host's configured
     /// DNS server (see [`crate::net::host_dns`]), falling back to 8.8.8.8.
     pub dns_upstream: Option<SocketAddr>,
+    pub dns_resolver: Option<std::sync::Arc<dyn DnsResolver>>,
+    /// Block host-loopback services and legacy DNS forwarding.
+    pub isolate_host_loopback: bool,
     /// NFS configuration; if Some, portmap and NAT redirection for NFS/mountd are enabled.
     pub nfs: Option<NfsConfig>,
     /// Port forwarding rules: host listens and forwards to the guest.
@@ -117,6 +125,8 @@ impl Default for GatewayConfig {
             client_ip:    subnet.client_ip,
             netmask:      subnet.netmask,
             dns_upstream: None,
+            dns_resolver: None,
+            isolate_host_loopback: cfg!(target_os = "android"),
             nfs:          None,
             port_forwards: vec![],
             mode:         NetMode::Nat,
@@ -139,6 +149,7 @@ impl GatewayConfig {
             gateway_ip: subnet.gateway_ip,
             client_ip: subnet.client_ip,
             netmask: subnet.netmask,
+            dns_resolver: net.dns_resolver.clone(),
             nfs: net.nfs.clone(),
             port_forwards: net.port_forward.clone(),
             mode: net.mode,

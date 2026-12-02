@@ -406,6 +406,27 @@ fn free_udp_port() -> u16 {
 // ── TCP ──────────────────────────────────────────────────────────────────────
 
 #[test]
+fn isolated_guest_cannot_connect_to_host_loopback() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true, ..GatewayConfig::default() });
+    let gw = net.gw_ip;
+    let (_, flags) = GuestTcp::connect(&mut net, gw, port, 40000);
+    assert!(flags.rst(), "guest connected to host loopback");
+}
+
+#[test]
+fn isolated_guest_cannot_send_tcp_dns_to_network() {
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true, ..GatewayConfig::default() });
+    let header = TcpHeader { sport: 40001, dport: 53, seq: 1, ack: 0,
+        flags: TcpFlags::SYN, window: 65535, mss: Some(TCP_MSS) };
+    let id = net.next_id();
+    let frame = net.route_to(Ipv4Addr::new(192, 0, 2, 1)).tcp(id, &header, &[]);
+    net.send(frame);
+    assert!(net.e.tcp_nat.is_empty(), "TCP DNS escaped to the host network");
+}
+
+#[test]
 fn tcp_echo_through_the_gateway() {
     let (port, h) = host_server(|mut s| {
         let mut buf = [0u8; 8192];
@@ -578,6 +599,54 @@ fn udp_echo_host() -> (u16, thread::JoinHandle<()>) {
         }
     });
     (port, h)
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[test]
+fn android_guest_cannot_reach_host_loopback_through_gateway() {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true, ..GatewayConfig::default() });
+    let id = net.next_id();
+    let frame = net.route_to(net.gw_ip).udp(id, 50000, port, b"probe");
+    net.send(frame);
+    let mut packet = [0; 16];
+    assert!(socket.recv_from(&mut packet).is_err(), "guest reached host loopback");
+}
+
+#[test]
+fn isolated_guest_cannot_reach_host_using_unspecified_address() {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true, ..GatewayConfig::default() });
+    let id = net.next_id();
+    let frame = net.route_to(Ipv4Addr::UNSPECIFIED).udp(id, 50000, port, b"probe");
+    net.send(frame);
+    let mut packet = [0; 16];
+    assert!(socket.recv_from(&mut packet).is_err(), "guest reached host using 0.0.0.0");
+}
+
+#[test]
+fn isolated_udp_accepts_only_contacted_peers() {
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    peer.set_read_timeout(Some(PATIENCE)).unwrap();
+    let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let std::net::SocketAddr::V4(endpoint) = peer.local_addr().unwrap() else { unreachable!() };
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true, ..GatewayConfig::default() });
+    let port = 50008;
+    net.e.udp_relay(GUEST_MAC, net.guest_ip, port, endpoint, endpoint, b"request");
+    let mut request = [0; 16];
+    let (len, relay) = peer.recv_from(&mut request).unwrap();
+    assert_eq!(&request[..len], b"request");
+
+    other.send_to(b"unexpected", relay).unwrap();
+    peer.send_to(b"reply", relay).unwrap();
+    let (_, _, payload) = net.wait_udp(port);
+    assert_eq!(payload, b"reply");
+    net.pump();
+    assert!(net.inbox.is_empty());
 }
 
 #[test]
@@ -981,6 +1050,145 @@ fn dns_responder() -> (std::net::SocketAddr, thread::JoinHandle<Vec<u8>>) {
 }
 
 const DNS_QUERY: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+#[derive(Debug)]
+struct TestDns;
+impl super::DnsResolver for TestDns {
+    fn query(&self, packet: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut answer = packet.to_vec();
+        answer[2] |= 0x80;
+        Ok(answer)
+    }
+}
+
+#[test]
+fn isolated_guest_dns_uses_injected_resolver() {
+    let mut net = TestNet::new(GatewayConfig {
+        isolate_host_loopback: true,
+        dns_resolver: Some(Arc::new(TestDns)),
+        ..GatewayConfig::default()
+    });
+    let gw = net.gw_ip;
+    let id = net.next_id();
+    let frame = net.route_to(gw).udp(id, 4321, 53, DNS_QUERY);
+    net.send(frame);
+    let (src, port, answer) = net.wait_udp(4321);
+    assert_eq!((src, port), (gw, 53));
+    assert_eq!(&answer[..2], &DNS_QUERY[..2]);
+    assert_ne!(answer[2] & 0x80, 0);
+}
+
+#[test]
+fn machine_configuration_passes_injected_dns_to_gateway() {
+    let resolver: Arc<dyn super::DnsResolver> = Arc::new(TestDns);
+    let mut config = crate::config::MachineConfig::default();
+    config.dns_resolver = Some(resolver.clone());
+    let gateway = GatewayConfig::from_network(&config.network());
+    assert!(Arc::ptr_eq(gateway.dns_resolver.as_ref().unwrap(), &resolver));
+}
+
+#[derive(Debug)]
+struct PanickingDns(Arc<std::sync::atomic::AtomicBool>);
+impl super::DnsResolver for PanickingDns {
+    fn query(&self, _: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        panic!("resolver panic");
+    }
+}
+
+#[test]
+fn dns_worker_panic_releases_capacity() {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true,
+        dns_resolver: Some(Arc::new(PanickingDns(started.clone()))), ..GatewayConfig::default() });
+    let id = net.next_id();
+    let frame = net.route_to(net.gw_ip).udp(id, 4321, 53, DNS_QUERY);
+    net.send(frame);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while (!started.load(std::sync::atomic::Ordering::Acquire)
+        || net.e.dns_inflight.load(std::sync::atomic::Ordering::Acquire) != 0)
+        && Instant::now() < deadline { thread::sleep(Duration::from_millis(1)); }
+    assert!(started.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(net.e.dns_inflight.load(std::sync::atomic::Ordering::Acquire), 0);
+}
+
+#[derive(Debug, Default)]
+struct BlockingDns {
+    started: std::sync::atomic::AtomicUsize,
+    gate: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+impl super::DnsResolver for BlockingDns {
+    fn query(&self, packet: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut open = self.gate.lock().unwrap();
+        while !*open { open = self.wake.wait(open).unwrap(); }
+        let mut answer = packet.to_vec();
+        answer[2] |= 0x80;
+        Ok(answer)
+    }
+}
+
+#[test]
+fn isolated_dns_limits_inflight_queries() {
+    let resolver = Arc::new(BlockingDns::default());
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true,
+        dns_resolver: Some(resolver.clone()), ..GatewayConfig::default() });
+    for port in 40000..40033 {
+        let id = net.next_id();
+        let frame = net.route_to(net.gw_ip).udp(id, port, 53, DNS_QUERY);
+        net.send(frame);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while resolver.started.load(std::sync::atomic::Ordering::SeqCst) < 32 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let count = resolver.started.load(std::sync::atomic::Ordering::SeqCst);
+    *resolver.gate.lock().unwrap() = true;
+    resolver.wake.notify_all();
+    assert_eq!(count, 32);
+}
+
+#[test]
+fn isolated_dns_drops_reply_after_reset() {
+    let resolver = Arc::new(BlockingDns::default());
+    let mut net = TestNet::new(GatewayConfig { isolate_host_loopback: true,
+        dns_resolver: Some(resolver.clone()), ..GatewayConfig::default() });
+    let id = net.next_id();
+    let frame = net.route_to(net.gw_ip).udp(id, 4321, 53, DNS_QUERY);
+    net.send(frame);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while resolver.started.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(resolver.started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    net.e.ctl.reset_nat.store(true, std::sync::atomic::Ordering::SeqCst);
+    net.pump();
+    *resolver.gate.lock().unwrap() = true;
+    resolver.wake.notify_all();
+    while net.e.dns_inflight.load(std::sync::atomic::Ordering::Acquire) != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(net.e.dns_inflight.load(std::sync::atomic::Ordering::Acquire), 0);
+    net.pump();
+    assert!(net.inbox.is_empty(), "DNS reply survived NAT reset");
+}
+
+#[test]
+fn isolated_guest_dns_does_not_use_host_upstream() {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut net = TestNet::new(GatewayConfig {
+        dns_upstream: Some(socket.local_addr().unwrap()),
+        isolate_host_loopback: true,
+        ..GatewayConfig::default()
+    });
+    let id = net.next_id();
+    let frame = net.route_to(net.gw_ip).udp(id, 4321, 53, DNS_QUERY);
+    net.send(frame);
+    let mut packet = [0; 512];
+    assert!(socket.recv_from(&mut packet).is_err(), "DNS escaped to host upstream");
+}
 
 #[test]
 fn dns_goes_to_the_configured_upstream() {

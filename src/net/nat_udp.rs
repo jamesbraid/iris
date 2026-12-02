@@ -19,6 +19,7 @@ use super::wake::Watched;
 use crate::devlog::LogModule;
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
+const UDP_PEER_LIMIT: usize = 32;
 
 /// Let `sock` send any datagram the guest can send (up to 64 KB, reassembled
 /// from fragments). macOS refuses a datagram larger than the socket's send
@@ -34,11 +35,25 @@ pub(super) type UdpKey = (u32, u16);
 pub(super) struct NatUdpEntry {
     pub(super) sock: Watched<UdpSocket>,
     client_mac: MacAddr,
-    /// Real peer address → the address the guest sent to.
+    /// Real peer address → guest destination. Outbound-only mode records all peers.
     aliases: HashMap<SocketAddrV4, SocketAddrV4>,
     /// The last destination, for status display.
     pub(super) last_dst: SocketAddrV4,
     pub(super) last_use: Instant,
+}
+
+struct DnsPermit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for DnsPermit {
+    fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+}
+
+pub(super) struct DnsReply {
+    generation: u64,
+    mac: MacAddr,
+    guest: Ipv4Addr,
+    port: u16,
+    visible: Ipv4Addr,
+    packet: Vec<u8>,
 }
 
 impl NatEngine {
@@ -59,6 +74,10 @@ impl NatEngine {
             // Any resolver the guest asks is answered by ours, from the
             // address it asked (see `forward_dns`'s note in services.rs).
             DNS_PORT => {
+                if self.config.isolate_host_loopback {
+                    self.forward_private_dns(src_mac, src_ip, sport, dst_ip, payload);
+                    return;
+                }
                 let upstream = match self.dns_upstream() {
                     SocketAddr::V4(a) => a,
                     SocketAddr::V6(_) => return,
@@ -78,14 +97,51 @@ impl NatEngine {
                               else { "relayed to that address: it is not the gateway" });
                 }
                 let (ip, port) = self.gateway_to_host(dst_ip, dport);
+                if self.config.isolate_host_loopback && (ip.is_loopback() || ip.is_unspecified()) { return; }
                 self.udp_relay(src_mac, src_ip, sport, visible, SocketAddrV4::new(ip, port), payload);
+            }
+        }
+    }
+
+    fn forward_private_dns(&self, mac: MacAddr, guest: Ipv4Addr, port: u16,
+                           visible: Ipv4Addr, packet: &[u8]) {
+        use std::sync::atomic::Ordering;
+        let Some(resolver) = self.config.dns_resolver.clone() else { return };
+        if !(12..=4096).contains(&packet.len()) { return; }
+        if self.dns_inflight.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < 32).then_some(n + 1)).is_err() { return; }
+        let permit = DnsPermit(self.dns_inflight.clone());
+        let sender = self.dns_tx.clone();
+        let wake = self.tx_wake.clone();
+        let generation = self.dns_generation;
+        let packet = packet.to_vec();
+        let started = Instant::now();
+        let _ = std::thread::Builder::new().name("iris-dns".into()).spawn(move || {
+            let _permit = permit;
+            if let Ok(answer) = resolver.query(&packet) {
+                if started.elapsed() <= Duration::from_secs(5) && (12..=4096).contains(&answer.len())
+                    && answer[..2] == packet[..2] && answer[2] & 0x80 != 0 {
+                    let _ = sender.try_send(DnsReply { generation, mac, guest, port, visible, packet: answer });
+                    wake.notify();
+                }
+            }
+        });
+    }
+
+    pub(super) fn poll_dns(&mut self) {
+        while let Ok(reply) = self.dns_rx.try_recv() {
+            if reply.generation != self.dns_generation { continue; }
+            let id = self.next_ip_id();
+            for frame in self.route(reply.mac, reply.visible, reply.guest)
+                .udp_fragments(id, DNS_PORT, reply.port, &reply.packet) {
+                self.send(frame);
             }
         }
     }
 
     /// Send a guest datagram to `real`, remembering that the guest knows that
     /// peer as `visible`.
-    fn udp_relay(&mut self, client_mac: MacAddr, src_ip: Ipv4Addr, sport: u16,
+    pub(super) fn udp_relay(&mut self, client_mac: MacAddr, src_ip: Ipv4Addr, sport: u16,
                  visible: SocketAddrV4, real: SocketAddrV4, payload: &[u8]) {
         let key: UdpKey = (u32::from(src_ip), sport);
         if !self.udp_nat.contains_key(&key) {
@@ -104,15 +160,23 @@ impl NatEngine {
                                                    last_dst: visible, last_use: Instant::now() });
         }
         let entry = self.udp_nat.get_mut(&key).unwrap();
-        if real != visible {
+        let isolated = self.config.isolate_host_loopback;
+        if isolated && entry.aliases.len() >= UDP_PEER_LIMIT && !entry.aliases.contains_key(&real) {
+            return;
+        }
+        if !isolated && real != visible {
             entry.aliases.insert(real, visible);
         }
         entry.client_mac = client_mac;
         entry.last_dst = visible;
         entry.last_use = Instant::now();
         dlog_dev!(LogModule::Net, "NAT UDP {}:{} → {} (as {}) len={}", src_ip, sport, real, visible, payload.len());
-        if let Err(e) = entry.sock.send_to(payload, real) {
-            dlog_dev!(LogModule::Net, "NAT UDP {}:{} → {}: send of {} bytes failed: {}", src_ip, sport, real, payload.len(), e);
+        match entry.sock.send_to(payload, real) {
+            Ok(_) if isolated => { entry.aliases.insert(real, visible); }
+            Ok(_) => {}
+            Err(e) => {
+                dlog_dev!(LogModule::Net, "NAT UDP {}:{} → {}: send of {} bytes failed: {}", src_ip, sport, real, payload.len(), e);
+            }
         }
     }
 
@@ -129,7 +193,11 @@ impl NatEngine {
         for (&key, entry) in &mut self.udp_nat {
             while let Ok((n, from)) = entry.sock.recv_from(&mut buf) {
                 let SocketAddr::V4(from) = from else { continue };
-                let shown = entry.aliases.get(&from).copied().unwrap_or(from);
+                let shown = match entry.aliases.get(&from) {
+                    Some(&shown) => shown,
+                    None if self.config.isolate_host_loopback => continue,
+                    None => from,
+                };
                 dlog_dev!(LogModule::Net, "NAT UDP reply {} (as {}) → guest :{} len={}", from, shown, key.1, n);
                 entry.last_use = Instant::now();
                 replies.push((key, entry.client_mac, shown, buf[..n].to_vec()));

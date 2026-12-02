@@ -122,6 +122,10 @@ impl NatEngine {
     /// failed), so a slow or black-holed host never blocks the engine.
     fn tcp_open(&mut self, client_mac: MacAddr, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, syn: &Tcp, key: FlowKey) {
         let dport = syn.dport();
+        if self.config.isolate_host_loopback && dport == super::services::DNS_PORT {
+            self.tcp_reset(client_mac, src_ip, dst_ip, syn);
+            return;
+        }
         let ends = Endpoints { guest_mac: client_mac, guest_ip: src_ip, guest_port: syn.sport(),
                                remote_ip: dst_ip, remote_port: dport };
         let to_gw = dst_ip == self.config.gateway_ip;
@@ -145,6 +149,10 @@ impl NatEngine {
             Backend::Service(ServiceConn::new(Box::new(RshSession::new(root.clone()))))
         } else {
             let (host_ip, host_port) = self.gateway_to_host(dst_ip, dport);
+            if self.config.isolate_host_loopback && (host_ip.is_loopback() || host_ip.is_unspecified()) {
+                self.tcp_reset(client_mac, src_ip, dst_ip, syn);
+                return;
+            }
             dlog_dev!(LogModule::Net, "NAT TCP connect {}:{} → {}:{}", src_ip, syn.sport(), host_ip, host_port);
             match HostConn::connect(SocketAddr::new(IpAddr::V4(host_ip), host_port), &self.tx_wake) {
                 Ok(h) => Backend::Host(h),

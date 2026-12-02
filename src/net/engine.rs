@@ -38,6 +38,10 @@ const HOUSEKEEPING: Duration = Duration::from_millis(100);
 
 pub struct NatEngine {
     pub(super) config: GatewayConfig,
+    pub(super) dns_tx: std::sync::mpsc::SyncSender<super::nat_udp::DnsReply>,
+    pub(super) dns_rx: std::sync::mpsc::Receiver<super::nat_udp::DnsReply>,
+    pub(super) dns_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) dns_generation: u64,
     pub(super) host_dns: Option<(SocketAddr, Instant)>, // host DNS server and when it was read
     tx_cons: rtrb::Consumer<Vec<u8>>, // outbound frames from the enet thread
     rx_prod: rtrb::Producer<Vec<u8>>, // inbound frames to the enet thread
@@ -99,7 +103,8 @@ impl NatEngine {
         if let Some(dir) = &config.rsh_dir {
             eprintln!("iris: rsh server (read-only: cat, dd, ls, echo, pwd) serving {}", dir.display());
         }
-        Self { config, host_dns: None, tx_cons, rx_prod, rx_wake, tx_wake, events: polling::Events::new(), running, ctl,
+        let (dns_tx, dns_rx) = std::sync::mpsc::sync_channel(32);
+        Self { config, dns_tx, dns_rx, dns_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dns_generation: 0, host_dns: None, tx_cons, rx_prod, rx_wake, tx_wake, events: polling::Events::new(), running, ctl,
                udp_nat: HashMap::new(), tcp_nat: HashMap::new(),
                icmp_nat: HashMap::new(), icmp_unavailable: false, icmp_rx: vec![0; 65536].into(),
                to_guest: VecDeque::new(),
@@ -158,6 +163,7 @@ impl NatEngine {
             self.process(&frame);
         }
 
+        self.poll_dns();
         self.poll_udp();
         self.poll_tcp();
         self.poll_icmp();
@@ -207,6 +213,7 @@ impl NatEngine {
 
     /// Drop every flow and its host socket (machine reset, subnet change).
     fn flush_flows(&mut self) {
+        self.dns_generation = self.dns_generation.wrapping_add(1);
         self.tcp_nat.clear();
         self.udp_nat.clear();
         self.icmp_nat.clear();

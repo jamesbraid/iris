@@ -391,6 +391,7 @@ impl Default for NetMode {
 /// Networking parameters extracted from `MachineConfig` for the NAT engine and HPC3.
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
+    pub dns_resolver: Option<std::sync::Arc<dyn crate::net::DnsResolver>>,
     pub nfs:          Option<NfsConfig>,
     pub port_forward: Vec<PortForwardConfig>,
     /// Parsed subnet; None means use the built-in default (192.168.0.0/24).
@@ -422,6 +423,7 @@ pub struct NetworkConfig {
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
+            dns_resolver: None,
             nfs: None,
             port_forward: Vec::new(),
             nat_subnet: None,
@@ -2408,6 +2410,8 @@ impl TezroSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
+    #[serde(skip)]
+    pub dns_resolver: Option<std::sync::Arc<dyn crate::net::DnsResolver>>,
     /// Path to the PROM ROM image.
     #[serde(default = "default_prom")]
     pub prom: String,
@@ -2872,6 +2876,7 @@ fn default_scsi() -> std::collections::HashMap<u8, ScsiDeviceConfig> {
 impl Default for MachineConfig {
     fn default() -> Self {
         Self {
+            dns_resolver: None,
             prom: default_prom(),
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),
@@ -3893,6 +3898,7 @@ impl MachineConfig {
             .map(|s| parse_mac(s).expect("network.mac: validate() should have caught this"))
             .unwrap_or_else(|| self.default_station_mac());
         NetworkConfig {
+            dns_resolver: self.dns_resolver.clone(),
             nfs:          self.nfs.clone(),
             port_forward: self.port_forward.clone(),
             nat_subnet,
