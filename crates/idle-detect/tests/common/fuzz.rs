@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use super::asm::*;
-use super::oracle::{check, SimPolicy};
+use super::oracle::{check, Rules, SimPolicy};
 use super::prove_with;
 use super::sim::{Machine, KSEG0, KSEG1};
 use super::{CODE, FLAGS, STACK};
@@ -59,7 +59,7 @@ fn reg(r: &mut Rng) -> u32 {
 /// One random instruction, or a short sequence.
 fn decoration(r: &mut Rng, out: &mut Vec<u32>) {
     let base = r.pick(&BASES);
-    match r.below(60) {
+    match r.below(72) {
         0..=5 => out.push(lw(reg(r), base, off(r, 4))),
         6 => out.push(lbu(reg(r), base, off(r, 1))),
         7 => out.push(ld(reg(r), base, off(r, 8))),
@@ -199,6 +199,102 @@ fn decoration(r: &mut Rng, out: &mut Vec<u32>) {
             out.push(sw(b, base, 8));
             out.push(sw(a, base, 8));
         }
+        58 | 59 => {
+            // An atomic add on a word: the word changes each pass.
+            let (t, o) = (reg(r), off(r, 4));
+            out.push(ll(t, base, o));
+            out.push(addiu(t, t, r.pick(&[1, 5, 8])));
+            out.push(sc(t, base, o));
+        }
+        60 | 61 => {
+            // A lock taken and released: the word changes and comes back. Or not, when it
+            // starts held or the store is not a release.
+            let (a, b, o) = (reg(r), reg(r), off(r, 4));
+            out.push(ll(a, base, o));
+            out.push(ori(b, ZERO, 1));
+            out.push(sc(b, base, o));
+            out.push(sync());
+            out.push(if r.chance(90) {
+                sw(ZERO, base, o)
+            } else {
+                sw(S0, base, o)
+            });
+        }
+        62 | 63 => {
+            // Interrupts off and back on: Status read, IE cleared, written, then restored.
+            let (t, u) = (reg(r), reg(r));
+            out.push(mfc0(t, 12));
+            out.push(ori(u, t, 1));
+            out.push(xori(u, u, 1));
+            out.push(mtc0(u, 12));
+            out.push(if r.chance(90) {
+                mtc0(t, 12)
+            } else {
+                mtc0(u, 12)
+            });
+        }
+        64 => {
+            // A counter that decides something: the branch makes the pass depend on it.
+            let (t, o) = (reg(r), off(r, 4));
+            out.push(lw(t, base, o));
+            out.push(addiu(t, t, 1));
+            out.push(sw(t, base, o));
+            out.push(r.pick(&[beq(t, ZERO, 1), bgtz(t, 1), bltz(t, 1)]));
+            out.push(nop());
+        }
+        65 => {
+            // A counter's value copied out: to a flag, or to the stack.
+            let (t, o) = (reg(r), off(r, 4));
+            out.push(lw(t, base, o));
+            out.push(addiu(t, t, 1));
+            out.push(sw(t, base, o));
+            out.push(sw(t, r.pick(&[A0, SP]), off(r, 4)));
+        }
+        66 => {
+            // An index made from a counter picks the word to load.
+            let (t, u) = (reg(r), reg(r));
+            out.push(lw(t, base, 0));
+            out.push(addiu(t, t, 8));
+            out.push(sw(t, base, 0));
+            out.push(andi(u, t, 0x78));
+            out.push(addu(u, u, A0));
+            out.push(lw(reg(r), u, 0));
+        }
+        67 => {
+            // A counter feeds a conditional move or a divide.
+            let (t, a, b) = (reg(r), reg(r), reg(r));
+            out.push(lw(t, base, 0));
+            out.push(addiu(t, t, 1));
+            out.push(sw(t, base, 0));
+            out.push(r.pick(&[
+                movz(a, b, t),
+                movn(a, b, t),
+                movz(a, t, b),
+                div(a, t),
+                divu(b, t),
+            ]));
+        }
+        68 | 69 => {
+            // A lock word taken by LL/SC and released by a plain store of zero, with the
+            // release sometimes left out.
+            let (a, b, o) = (reg(r), reg(r), off(r, 4));
+            out.push(ll(a, base, o));
+            out.push(bne(a, ZERO, 3));
+            out.push(ori(b, ZERO, 1));
+            out.push(sc(b, base, o));
+            if r.chance(70) {
+                out.push(sw(ZERO, base, o));
+            }
+        }
+        70 | 71 => {
+            // A counter kept in an instruction this pass fetches: its immediate grows by one.
+            let back = CODE as i32 - FLAGS as i32 + 4 * out.len() as i32;
+            let t = reg(r);
+            out.push(addiu(t, ZERO, 0));
+            out.push(lw(T3, A0, back));
+            out.push(addiu(T3, T3, 1));
+            out.push(sw(T3, A0, back));
+        }
         53 => {
             // Read a word twice: a foreign store between the reads shows up.
             let (a, b, o) = (reg(r), reg(r), off(r, 4));
@@ -317,6 +413,8 @@ pub struct Tally {
     pub parks: u64,
     /// Parks with a line pending and masked.
     pub masked_parks: u64,
+    /// Parks under each set of rules: strict, transient, transient and counters, counters.
+    pub parks_by_rules: [u64; 4],
     pub unsound: u64,
     pub unsound_why: BTreeMap<&'static str, u64>,
     pub refused: BTreeMap<&'static str, u64>,
@@ -327,27 +425,44 @@ pub struct Tally {
 pub fn run_one(seed: u64, t: &mut Tally) -> bool {
     let c = make_case(seed);
     let m = build(&c, seed);
-    let cfg = Config::default();
     let pol = SimPolicy {
         m: &m,
         hold: c.hold,
     };
     t.cases += 1;
-    match prove_with(&pol, &cfg, &m.regs(), &m.snapshot()) {
-        Err(r) => *t.refused.entry(r.name()).or_default() += 1,
-        Ok(p) => {
-            t.parks += 1;
-            let s = m.snapshot();
-            t.masked_parks += (s.pending != 0 && s.pending & s.im == 0) as u64;
-            if let Err(why) = check(&m, &p, cfg.stack_window) {
-                t.unsound += 1;
-                *t.unsound_why.entry(why).or_default() += 1;
-                t.first_bad.get_or_insert(seed);
-                return true;
+    let mut bad = false;
+    // The same loop under each set of rules the caller may choose.
+    for (k, (transient_stores, counters)) in
+        [(false, false), (true, false), (true, true), (false, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let cfg = Config {
+            transient_stores,
+            counters,
+            ..Config::default()
+        };
+        match prove_with(&pol, &cfg, &m.regs(), &m.snapshot()) {
+            Err(r) => *t.refused.entry(r.name()).or_default() += 1,
+            Ok(p) => {
+                t.parks += 1;
+                t.parks_by_rules[k] += 1;
+                let s = m.snapshot();
+                t.masked_parks += (s.pending != 0 && s.pending & s.im == 0) as u64;
+                let rules = Rules {
+                    transient: transient_stores,
+                    counters,
+                };
+                if let Err(why) = check(&m, &p, cfg.stack_window, rules) {
+                    t.unsound += 1;
+                    *t.unsound_why.entry(why).or_default() += 1;
+                    t.first_bad.get_or_insert(seed);
+                    bad = true;
+                }
             }
         }
     }
-    false
+    bad
 }
 
 pub fn cases() -> u64 {
@@ -372,6 +487,9 @@ fn merge(a: &mut Tally, b: Tally) {
     a.cases += b.cases;
     a.parks += b.parks;
     a.masked_parks += b.masked_parks;
+    for k in 0..4 {
+        a.parks_by_rules[k] += b.parks_by_rules[k];
+    }
     a.unsound += b.unsound;
     for (k, v) in b.unsound_why {
         *a.unsound_why.entry(k).or_default() += v;

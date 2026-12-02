@@ -223,6 +223,25 @@ impl Machine {
                     s.hazard = true;
                 }
                 15 => {}
+                // DIV and DIVU: a zero divisor or an overflow is unpredictable, so a hazard.
+                26 | 27 => {
+                    let (n, d) = (g[rs] as u32, g[rt] as u32);
+                    let r = if f == 26 {
+                        (n as i32)
+                            .checked_div(d as i32)
+                            .zip((n as i32).checked_rem(d as i32))
+                            .map(|(q, m)| (q as u32, m as u32))
+                    } else {
+                        n.checked_div(d).zip(n.checked_rem(d))
+                    };
+                    match r {
+                        Some((q, m)) => {
+                            self.lo = sx32(q as u64);
+                            self.hi = sx32(m as u64);
+                        }
+                        None => s.hazard = true,
+                    }
+                }
                 33 => self.gpr[rd] = sx32(g[rs].wrapping_add(g[rt])),
                 35 => self.gpr[rd] = sx32(g[rs].wrapping_sub(g[rt])),
                 36 => self.gpr[rd] = g[rs] & g[rt],

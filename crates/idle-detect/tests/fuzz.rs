@@ -19,6 +19,19 @@ fn no_random_loop_makes_an_unsound_park() {
         t.masked_parks > 0,
         "no park with a masked pending line: {t:?}"
     );
+    for (k, name) in ["strict", "transient", "counters", "counters only"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            t.parks_by_rules[k] > 0,
+            "the generator reaches no park under the {name} rules: {t:?}"
+        );
+    }
+    assert!(
+        t.parks_by_rules[2] > t.parks_by_rules[1],
+        "no park needs the counter rule: {t:?}"
+    );
     assert_eq!(t.unsound, 0, "{t:?}");
 }
 

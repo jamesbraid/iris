@@ -36,6 +36,7 @@ fn mutants() -> Vec<Mutant> {
         CacheInstruction,
         UnknownInsn,
         StoreToCode,
+        CounterFlow,
     ];
     let mut v: Vec<_> = reasons.into_iter().map(Mutant::Allow).collect();
     v.extend([
