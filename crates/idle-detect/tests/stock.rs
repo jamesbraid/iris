@@ -63,6 +63,63 @@ fn the_status_toggle_alone_parks_with_the_default_rules() {
 }
 
 #[test]
+fn a_store_conditional_needs_its_own_link() {
+    // No ll.
+    let none = looped(&[vec![
+        addiu(T1, ZERO, 1),
+        sc(T1, A1, 0),
+        beql(T1, ZERO, -3),
+        nop(),
+    ]]);
+    assert_eq!(why(&none, &all()), Reason::StoreConditional);
+    // Another address.
+    let other = looped(&[vec![ll(T2, A1, 0), sc(T2, A2, 0)]]);
+    assert_eq!(why(&other, &all()), Reason::StoreConditional);
+    // Another size.
+    let wide = looped(&[vec![ll(T2, A1, 0), scd(T2, A1, 0)]]);
+    assert_eq!(why(&wide, &all()), Reason::StoreConditional);
+    // An access between the two.
+    for between in [lw(T0, A0, 0), sw(ZERO, SP, 8), sync()] {
+        let c = looped(&[vec![ll(T2, A1, 0), between, sc(T2, A1, 0)]]);
+        let got = go(&c, &all());
+        if between == sync() {
+            assert!(got.is_ok(), "a sync does not break a link");
+        } else {
+            assert_eq!(got.err(), Some(Reason::StoreConditional));
+        }
+    }
+    // A second sc on a link already used.
+    let twice = looped(&[vec![ll(T2, A1, 0), sc(T2, A1, 0), sc(T2, A1, 0)]]);
+    assert_eq!(why(&twice, &all()), Reason::StoreConditional);
+}
+
+#[test]
+fn a_link_left_open_or_opened_twice_refuses() {
+    // The poll first, then the ll as the last memory access before the branch back.
+    let open = vec![
+        lw(T3, A0, 0),
+        ll(T2, A1, 0),
+        beq(T3, ZERO, -3),
+        nop(),
+        brk(),
+    ];
+    assert_eq!(why(&open, &all()), Reason::LoadLinked);
+    let twice = looped(&[vec![ll(T2, A1, 0), ll(T1, A1, 0), sc(T2, A1, 0)]]);
+    assert_eq!(why(&twice, &all()), Reason::LoadLinked);
+}
+
+#[test]
+fn a_doubleword_link_pairs_with_a_doubleword_store() {
+    let ok = looped(&[vec![
+        lld(T2, A1, 0),
+        scd(T2, A1, 0),
+        beql(T2, ZERO, -3),
+        nop(),
+    ]]);
+    assert!(go(&ok, &all()).is_ok());
+}
+
+#[test]
 fn the_status_register_must_come_back_as_it_was() {
     // Interrupts left on when the pass came in with them on: same; left off: not.
     let off_only = looped(&[irq_off(T0)]);
@@ -177,4 +234,19 @@ fn a_status_write_to_a_high_bit_refuses() {
         mtc0(T0, 12),
     ]]);
     assert_eq!(why(&c, &all()), Reason::Cp0Write);
+}
+
+#[test]
+fn an_sc_that_would_fail_and_leave_is_taken_to_succeed() {
+    // By design: the loop leaves only if the sc fails, which hardware may never do.
+    let c = vec![
+        ll(T2, A1, 0),
+        sc(T2, A1, 0),
+        beq(T2, ZERO, 3),
+        nop(),
+        beq(ZERO, ZERO, -5),
+        nop(),
+        brk(),
+    ];
+    assert!(go(&c, &all()).is_ok());
 }

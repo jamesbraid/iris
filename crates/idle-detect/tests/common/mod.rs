@@ -210,8 +210,6 @@ pub fn cases() -> Vec<Case> {
     let refused = [
         (mfc0(T0, 9), Reason::Cp0Read),
         (mtc0(T0, 12), Reason::Cp0Write),
-        (ll(T0, A0, 0), Reason::LoadLinked),
-        (sc(T0, A0, 0), Reason::StoreConditional),
         (cache(0, A0, 0), Reason::CacheInstruction),
         (tlbp(), Reason::Tlb),
         (eret(), Reason::Eret),

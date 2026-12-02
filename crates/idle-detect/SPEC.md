@@ -14,11 +14,12 @@ name below except the crate name `idle-detect` is a working name awaiting the ow
 
 - A big-endian MIPS processor in 64-bit mode. The proof interprets the MIPS III integer
   instruction set (loads and stores, ALU, shifts, multiply and divide, branches and jumps with
-  their delay slots, `SYNC`), three MIPS IV instructions, `MOVZ`, `MOVN` and `PREF`, and `MFC0`
-  and `MTC0` of Status (see [Stock kernel idle passes](#stock-kernel-idle-passes)). Everything
-  else is refused, not guessed: every other CP0 register, TLB, `ERET`, `WAIT`, `CACHE`,
-  `LL`/`SC`, floating point, traps, `SYSCALL`/`BREAK`, arithmetic overflow, unaligned halves
-  (`LWL` and friends), misaligned addresses, unknown opcodes.
+  their delay slots, `SYNC`), three MIPS IV instructions, `MOVZ`, `MOVN` and `PREF`, `LL`, `LLD`,
+  `SC` and `SCD` as a pair (see [Stock kernel idle passes](#stock-kernel-idle-passes)), and `MFC0`
+  and `MTC0` of Status. Everything else is refused, not guessed:
+  every other CP0 register, TLB, `ERET`, `WAIT`, `CACHE`, floating point, traps,
+  `SYSCALL`/`BREAK`, arithmetic overflow, unaligned halves (`LWL` and friends), misaligned
+  addresses, unknown opcodes.
 - A 32-bit operation (`ADD`, `SLL` and the like) uses the low 32 bits of its operands. The
   manual leaves the result undefined if an operand is not a sign-extended 32-bit value, so a
   loop that depends on one is proved with one answer where another processor model may give
@@ -124,6 +125,11 @@ accepts a few more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); th
   end with the anchor's Status. The machine gives the whole register; if it disagrees with `ie`,
   `im`, `exl`, `erl` or has a mode bit set, any use of Status is refused (`cp0-read`,
   `cp0-write`).
+- **LL and SC.** A pass may use `LL`/`SC` (and `LLD`/`SCD`) pairs. The `SC` must use the same
+  address and size as the `LL` before it, with no load, store or other `LL` or `SC` between,
+  and is taken to succeed (a failure only repeats the pair). A link left open at the end of the
+  pass is refused. The link at the anchor is not trusted: an `SC` without an `LL` in the pass
+  is refused.
 
 ## Non-guarantees
 
@@ -180,8 +186,8 @@ new reasons are appended. `idle_detect_reason_name` gives the name; an unknown n
 | 19 | `exception-address` | a misaligned address, or a pc that is not a multiple of 4 |
 | 20 | `fp` | floating point |
 | 21 | `unaligned` | `LWL`, `LWR` and the other unaligned halves |
-| 22 | `load-linked` | `LL` |
-| 23 | `store-conditional` | `SC` |
+| 22 | `load-linked` | an `LL` or `LLD` while a link is open, or a link still open at the end of the pass |
+| 23 | `store-conditional` | an `SC` or `SCD` whose address or size is not the open link's, with no link open, or with a load, store or other link access since the `LL` |
 | 24 | `cache-instruction` | `CACHE` |
 | 25 | `unknown-insn` | an opcode the interpreter does not know, or a form the manual leaves undefined: a branch or jump in a delay slot, `JALR` with rd = rs, a branch-and-link on r31 |
 | 26 | `no-repeat` | the pass did not return to the anchor within `max_insns` |

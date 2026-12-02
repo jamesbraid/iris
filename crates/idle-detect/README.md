@@ -18,9 +18,9 @@ every byte it stored holding what memory held before (or restored, on the proces
 stack). Everything it cannot judge is a refusal with a reason.
 
 A stock kernel's idle pass does more than poll: it masks interrupts through Status, takes and
-releases locks with LL/SC and bumps statistics. Status toggles are accepted always, and
-[STOCK-IDLE.md](STOCK-IDLE.md) has what Linux's pass does, the argument that the rules for
-the rest are sound and what they cost.
+releases locks with LL/SC and bumps statistics. Status toggles and LL/SC pairs are accepted
+always, and [STOCK-IDLE.md](STOCK-IDLE.md) has what Linux's pass does, the argument that the
+rules for the rest are sound and what they cost.
 
 ## Tests
 
@@ -39,7 +39,7 @@ in the tree.
 - `tests/stock.rs` has the stock-kernel rules on loops shaped like Linux's pass: each accepted
   form and each refused form with its reason.
 - `tools/mutate` changes the interpreter's source one line at a time (arithmetic, branches,
-  link values, alignment, the stack window, the closure, Status, the back-off) and fails if
+  link values, alignment, the stack window, the closure, Status, LL/SC, the back-off) and fails if
   any leaves the tests green. It takes a while, so it is not part of `nextest`.
 - `tests/surface.rs`, `tools/check-header` and `tests/c_abi.rs` hold the public surface to
   SPEC.md; the last also builds the static library and runs `c-test/c_test.c` (needs `cc`).

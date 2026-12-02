@@ -67,7 +67,7 @@ macro_rules! itype {
 itype! {
     addi = 8, addiu = 9, daddi = 24, daddiu = 25, slti = 10, sltiu = 11, andi = 12, ori = 13, xori = 14,
     lb = 32, lh = 33, lwl = 34, lw = 35, lbu = 36, lhu = 37, sb = 40, sh = 41, sw = 43,
-    lwu = 39, ll = 48, lwc1 = 49, lld = 52, ld = 55, sc = 56, sd = 63,
+    lwu = 39, ll = 48, lwc1 = 49, lld = 52, ld = 55, sc = 56, scd = 60, sd = 63,
 }
 
 pub fn nop() -> u32 {

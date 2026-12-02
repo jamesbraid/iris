@@ -108,8 +108,11 @@ reasons! {
     Fp "fp",
     /// LWL, LWR and the other unaligned halves.
     Unaligned "unaligned",
-    /// LL.
+    /// An LL or LLD that opens a link while one is open, or leaves one open at the end of
+    /// the pass.
     LoadLinked "load-linked",
+    /// An SC or SCD whose address and size are not those of the LL before it, or with a
+    /// load, store or other LL or SC in between.
     StoreConditional "store-conditional",
     CacheInstruction "cache-instruction",
     /// An opcode the interpreter does not know, or a form the manual leaves undefined: a

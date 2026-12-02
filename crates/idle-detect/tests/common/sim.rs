@@ -29,6 +29,8 @@ pub struct Machine {
     pub mem: Vec<u8>,
     /// Pending interrupt lines.
     pub ip: u8,
+    /// The open LL: address and size, and whether another access came between.
+    pub link: Option<(u64, u8, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +63,7 @@ impl Machine {
             cp0: [0; 32],
             mem: vec![0; MEM],
             ip: 0,
+            link: None,
         };
         m.cp0[12] = ST_IE | 0xff00; // kernel, interrupts on, all lines unmasked
         m
@@ -259,6 +262,9 @@ impl Machine {
                     35 | 39 => 4,
                     _ => 8,
                 };
+                if let Some(l) = self.link.as_mut() {
+                    l.2 = true;
+                }
                 let Some(v) = self.mem_access(s, g[rs].wrapping_add(imm), size, false, 0) else {
                     return;
                 };
@@ -282,12 +288,47 @@ impl Machine {
                     } else {
                         (1u64 << (8 * size)) - 1
                     };
+                if let Some(l) = self.link.as_mut() {
+                    l.2 = true;
+                }
                 self.mem_access(s, g[rs].wrapping_add(imm), size, true, v);
             }
             // PREF has no effect and no exception.
             51 => {}
-            // LL, LLD, SC, SCD, CACHE, the unaligned halves and the coprocessors.
-            47 | 48 | 52 | 56 | 60 | 34 | 38 | 17 | 49 | 53 | 57 | 61 => s.hazard = true,
+            // LL and LLD: the link is the processor's own, one at a time.
+            48 | 52 => {
+                let size = if op == 48 { 4 } else { 8 };
+                let va = g[rs].wrapping_add(imm);
+                if matches!(self.link, Some((_, _, false))) {
+                    s.hazard = true;
+                }
+                let Some(v) = self.mem_access(s, va, size, false, 0) else {
+                    return;
+                };
+                self.link = Some((va, size, false));
+                self.gpr[rt] = if op == 48 { sx32(v) } else { v };
+            }
+            // SC and SCD: stores only on an intact link and never fails, as the proof
+            // assumes; an access in between is unpredictable.
+            56 | 60 => {
+                let size = if op == 56 { 4 } else { 8 };
+                let va = g[rs].wrapping_add(imm);
+                match self.link.take() {
+                    Some((a, n, false)) if a == va && n == size => {
+                        let v = g[rt]
+                            & if size == 8 {
+                                u64::MAX
+                            } else {
+                                (1u64 << (8 * size)) - 1
+                            };
+                        self.mem_access(s, va, size, true, v);
+                        self.gpr[rt] = 1;
+                    }
+                    _ => s.hazard = true,
+                }
+            }
+            // CACHE, the unaligned halves and the coprocessors.
+            47 | 34 | 38 | 17 | 49 | 53 | 57 | 61 => s.hazard = true,
             _ => self.reserved(s),
         }
     }

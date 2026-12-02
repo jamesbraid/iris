@@ -87,6 +87,16 @@ MUTANTS = [
     ("another register is Status", "proof.rs", "16 if rd == 12 && w & 0x7ff == 0 &&", "16 if w & 0x7ff == 0 &&"),
     ("dmfc0 is Status", "proof.rs", "&& (rs == 0 || rs == 4) => {", "&& (rs == 0 || rs == 4 || rs == 1 || rs == 5) => {"),
     ("Status write check ignores bits 16 to 31", "proof.rs", "if (v as u32 ^ self.status0) & !1 != 0 &&", "if (v as u32 ^ self.status0) & 0xfffe != 0 &&"),
+    # LL and SC.
+    ("sc matches any link", "proof.rs", "if self.link != Some((a, size)) {", "if self.link.is_none() {"),
+    ("sc ignores the size", "proof.rs", "if self.link != Some((a, size)) {", "if self.link.map(|l| l.0) != Some(a) {"),
+    ("sc ignores the address", "proof.rs", "if self.link != Some((a, size)) {", "if self.link.map(|l| l.1) != Some(size) {"),
+    ("a load keeps the link", "proof.rs", "self.link = None;\n                let v = self.load(a, size)?;\n                let v = match op {", "let v = self.load(a, size)?;\n                let v = match op {"),
+    ("a store keeps the link", "proof.rs", "self.link = None;\n                let d = self.reg(rt)?;\n                self.store(a, size, d)?;\n            }\n            // LL", "let d = self.reg(rt)?;\n                self.store(a, size, d)?;\n            }\n            // LL"),
+    ("ll opens a link over one open", "proof.rs", "if self.link.is_some() && !on(Mutant::Allow(LoadLinked)) {\n                    return Err(LoadLinked);\n                }\n                self.link = None;", "self.link = None;"),
+    ("a link left open at the end is accepted", "proof.rs", "if c.link.is_some() && !on(Mutant::Allow(Reason::LoadLinked)) {", "if false {"),
+    ("ll always links four bytes", "proof.rs", "let size = if op == 48 { 4 } else { 8 };", "let size = 4;"),
+    ("sc leaves the old register", "proof.rs", "self.store(a, size, d)?;\n                self.set(rt, 1);", "self.store(a, size, d)?;\n                self.set(rt, 0);"),
 ]
 
 

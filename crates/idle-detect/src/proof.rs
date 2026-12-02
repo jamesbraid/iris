@@ -175,6 +175,8 @@ struct Cpu<'a, P: Policy> {
     status0: u32,
     /// Whether `status` agrees with the snapshot's own fields, so a pass may read it.
     status_ok: bool,
+    /// The address and size of the open LL, if one is.
+    link: Option<(u64, u8)>,
 }
 
 impl<P: Policy> Cpu<'_, P> {
@@ -467,7 +469,9 @@ impl<P: Policy> Cpu<'_, P> {
                     35 | 39 => 4,
                     _ => 8,
                 };
-                let v = self.load(self.reg(rs)?.wrapping_add(imm), size)?;
+                let a = self.reg(rs)?.wrapping_add(imm);
+                self.link = None;
+                let v = self.load(a, size)?;
                 let v = match op {
                     32 => v as u8 as i8 as i64 as u64,
                     33 => v as u16 as i16 as i64 as u64,
@@ -483,7 +487,35 @@ impl<P: Policy> Cpu<'_, P> {
                     43 => 4,
                     _ => 8,
                 };
-                self.store(self.reg(rs)?.wrapping_add(imm), size, self.reg(rt)?)?;
+                let a = self.reg(rs)?.wrapping_add(imm);
+                self.link = None;
+                let d = self.reg(rt)?;
+                self.store(a, size, d)?;
+            }
+            // LL and LLD: the link stays open until the SC, which the pass must reach.
+            48 | 52 => {
+                let size = if op == 48 { 4 } else { 8 };
+                let a = self.reg(rs)?.wrapping_add(imm);
+                if self.link.is_some() && !on(Mutant::Allow(LoadLinked)) {
+                    return Err(LoadLinked);
+                }
+                self.link = None;
+                let v = self.load(a, size)?;
+                self.link = Some((a, size));
+                self.set(rt, if op == 48 { sx32(v) } else { v });
+            }
+            // SC and SCD, taken to succeed: the same processor's link, no other access since,
+            // and a failure only repeats the sequence.
+            56 | 60 => {
+                let size = if op == 56 { 4 } else { 8 };
+                let a = self.reg(rs)?.wrapping_add(imm);
+                if self.link != Some((a, size)) {
+                    return refuse(StoreConditional);
+                }
+                self.link = None;
+                let d = self.reg(rt)?;
+                self.store(a, size, d)?;
+                self.set(rt, 1);
             }
             51 => {}
             // Status is the one CP0 register a pass may use: read it, and write it back with
@@ -519,8 +551,6 @@ impl<P: Policy> Cpu<'_, P> {
             }
             17..=19 | 49 | 50 | 53 | 54 | 57 | 58 | 61 | 62 => return refuse(Fp),
             26 | 27 | 34 | 38 | 42 | 44 | 45 | 46 => return refuse(Unaligned),
-            48 | 52 => return refuse(LoadLinked),
-            56 | 60 => return refuse(StoreConditional),
             47 => return refuse(CacheInstruction),
             _ => return refuse(UnknownInsn),
         }
@@ -598,6 +628,7 @@ pub(crate) fn prove_from_state<P: Policy>(
         status_ok: s.status & 1 == s.ie as u32
             && (s.status >> 8) as u8 == s.im
             && s.status & 0x1e == 0,
+        link: None,
     };
     let (mut pc, mut slot): (u64, Option<u64>) = (anchor, None);
     for _ in 0..cfg.max_insns {
@@ -635,6 +666,9 @@ pub(crate) fn prove_from_state<P: Policy>(
 
 /// The pass is back at the anchor: judge the state it came back in.
 fn close<P: Policy>(c: &Cpu<'_, P>, regs: &Regs) -> Result<usize, Reason> {
+    if c.link.is_some() && !on(Mutant::Allow(Reason::LoadLinked)) {
+        return Err(Reason::LoadLinked);
+    }
     if !c.m.clean() && !on(Mutant::SkipCleanCheck) {
         return Err(Reason::NotIdempotent);
     }
