@@ -57,6 +57,31 @@ jobs:
       run: |
         su ci -c "cd '$PWD' && . ~/.cargo/env && RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_INCREMENTAL=0 LIBCHDMAN_PREBUILT_FALLBACK=1 cargo ci-test --test-threads 6"
 
+  # The engine crates must build wherever Iris ships. A check links nothing and needs no
+  # SDK, so this Linux container can check Windows and macOS from the targets' std alone.
+  xplat:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: skunkworks-docker
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ x86_64-pc-windows-msvc, aarch64-apple-darwin, aarch64-unknown-linux-gnu ]
+    container:
+      image: code.forgejo.org/oci/node:22-bookworm
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Rust and the target
+      run: |
+        curl -fsSL -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init
+        echo "5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4  /tmp/rustup-init" | sha256sum -c -
+        chmod +x /tmp/rustup-init
+        /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" -t ${{ matrix.target }}
+    - name: Check the engine crates
+      run: |
+        . "$HOME/.cargo/env"
+        scripts/xplat-check ${{ matrix.target }}
+
   # QEMU's sgi-engines wrap fetches this repository at one commit, depth 1, and
   # builds the crates by path from rust/sgi-gpu. Do the same from GitHub, the wrap's URL.
   standalone:
