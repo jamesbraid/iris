@@ -136,7 +136,7 @@ pub const X2D_IMAGE_TO_SHRAM: u32 = 344;
 pub const READ_IMAGE_SHRAM: usize = 0x6C00;
 pub const X2D_PRIM_TERMINATOR: u32 = 490;
 /// Point list: token 0 (not an operand), (x, y) pairs, X-style y, one pixel each; closed by PRIM_TERMINATOR.
-/// Position approximated (state 0 and 1023 assumed), no clip; colour from the slot 332 state (inferred).
+/// Placed at (x, 1023 - y), the board's state words 0 and 1023 being inferred; no clip; colour from the slot 332 state.
 pub const X2D_POINT_LIST: u32 = 303;
 /// Tile setup: size; DATA width, height, format (2), 0xD022 (tile fill).
 pub const X2D_TILE_BEGIN: u32 = 314;

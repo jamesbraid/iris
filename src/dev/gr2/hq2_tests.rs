@@ -1341,8 +1341,8 @@ fn gl_depth_test_less() {
 }
 
 /// Software spans (blast trace): 0x029 = x + 6144, dx, y + 6144, dy, z, dz;
-/// then one packed colour (IDX_INT_SOURCE|CP, 0xAABBGGRR) per pixel on 0x02A. IRIS GL
-/// turns on SRC_ALPHA blending with 0x026 alone, so alpha-0 pixels vanish.
+/// then one packed colour (IDX_INT_SOURCE|CP, 0xAABBGGRR) per pixel on 0x02A. iris models
+/// 0x026 alone (IRIS GL's alpha function) as SRC_ALPHA blending, so alpha-0 pixels vanish.
 #[test]
 fn gl_software_span_packed() {
     let g = &live_gr2(Gr2Variant::Xz);

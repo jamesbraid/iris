@@ -10,7 +10,7 @@
 //!
 //! Blending: RE3 has a blend stage (Elan Graphics Technical Report: established). The GE
 //! feeds it through the private re3::RE3_OP_SET_BLENDER / RE3_OP_SET_ALPHA encoding (inferred).
-//! Alpha test: there is none in the hardware and none here on purpose.
+//! Alpha test: none is modelled. Whether RE3 tests alpha for IRIS GL's afunction (mode bit 21) is unknown.
 //! libglcore rasterizes alpha-tested primitives on the CPU and sends the
 //! surviving fragments (T_SOFT_FRAGMENT).
 //!
@@ -262,10 +262,10 @@ pub const T_IRIS_ZCLEAR: u32 = 0x09f;
 /// IRIS GL lighting enable: 0; DATA on (same shape as OpenGL's 0x10E, and
 /// likewise followed by 0x0D4 two-sided).
 pub const T_IRIS_DB: u32 = 0x0db;
-/// Blending: mode = 1 for the
-/// SRC_ALPHA / ONE_MINUS_SRC_ALPHA fast path; factor port = 3 words: enable
-/// (0 = ONE, ZERO), src code, dst code (re3::RE3_OP_SET_BLENDER codes).
+/// Slot 38: RE3 mode bit 21 (IRIS GL `afunction` sends 1 or 0, no reference). The board's effect is
+/// unknown; iris approximates 1 as SRC_ALPHA / ONE_MINUS_SRC_ALPHA (provenance.md).
 pub const T_BLEND_FAST: u32 = 0x026;
+/// Slot 37, blend factors: 3 words: enable (0 = ONE, ZERO), src code, dst code (RE3_OP_SET_BLENDER codes).
 pub const T_BLEND_CODES: u32 = 0x025;
 /// Logic op: the GL logic op & 0xF (3 = COPY; RE3 FUNC order).
 pub const T_BLIT_LOGIC: u32 = 0x01a;
