@@ -170,7 +170,15 @@ impl ChdHd {
         //  - no diff, base opens writable in place (uncompressed, COW off) → no diff.
         //  - no diff, base won't open writable (compressed) → create a fresh diff.
         let (chd, parent, file, diff_path, dirty) = if diff.exists() {
-            let (chd, parent, file) = open_diff(p, &diff, lock?)?;
+            let lock = match lock {
+                Ok(lock) => Some(lock),
+                #[cfg(unix)]
+                Err(error) if explicit.is_none()
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && !path_present(&diff_filename(&diff, ".lock"))? => None,
+                Err(error) => return Err(error),
+            };
+            let (chd, parent, file) = open_diff(p, &diff, lock)?;
             (chd, Some(parent), file, Some(diff), true)
         } else if cow {
             let (chd, parent, file) = create_diff(p, &diff, lock?, explicit.is_some())?;
@@ -200,12 +208,10 @@ impl ChdHd {
         self.file.clone()
     }
 
-    /// `(base, diff)` paths if a clean exit should **auto-fold** this disk's diff
-    /// back into the base — i.e. it has diff-borne changes AND COW is off (COW on
-    /// means "keep separate"; commit/rollback are then manual). `None` otherwise.
+    /// Diff paths for a dirty non-COW disk whose pathname lock permits folding.
     pub fn pending_sync(&self) -> Option<(PathBuf, PathBuf)> {
-        if self.cow {
-            return None; // keep changes separate; never auto-fold
+        if self.cow || self.file.diff_lock.is_none() {
+            return None;
         }
         self.overlay_paths().filter(|_| self.dirty)
     }
@@ -339,16 +345,16 @@ fn sector_bytes(chd: &Chd) -> io::Result<u32> {
 /// Open `path`, an uncompressed v5 CHD, for writing through a [`ChdFile`].
 /// A compressed CHD cannot be written in place, and is refused.
 fn open_writable(path: &Path, parent: Option<&Chd>, lock: Option<OverlayLock>) -> io::Result<(Chd, Arc<ChdFile>)> {
-    let file = Arc::new(ChdFile::open(path, lock)?);
+    let file = Arc::new(ChdFile::open(path, parent.is_some(), lock)?);
     let io = ChdFileIo { file: file.clone(), pos: 0 };
     let chd = Chd::open_custom(io, true, parent).map_err(map_err)?;
     Ok((chd, file))
 }
 
 /// Open an existing diff and its parent.
-fn open_diff(parent_path: &Path, diff_path: &Path, lock: OverlayLock) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
+fn open_diff(parent_path: &Path, diff_path: &Path, lock: Option<OverlayLock>) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
     let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
-    let (chd, file) = open_writable(diff_path, Some(&parent), Some(lock))?;
+    let (chd, file) = open_writable(diff_path, Some(&parent), lock)?;
     Ok((chd, parent, file))
 }
 
@@ -427,7 +433,7 @@ fn create_diff(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    open_diff(parent_path, diff_path, lock)
+    open_diff(parent_path, diff_path, Some(lock))
 }
 
 fn non_utf8() -> io::Error {
@@ -481,12 +487,11 @@ impl Held {
 impl ChdFile {
     /// Open `path` read-write, and find its map. Only an uncompressed v5
     /// CHD can be written, so anything else is refused.
-    fn open(path: &Path, diff_lock: Option<OverlayLock>) -> io::Result<Self> {
+    fn open(path: &Path, is_diff: bool, diff_lock: Option<OverlayLock>) -> io::Result<Self> {
         const V5_HEADER: usize = 124;
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         // Different configured paths can point to the same writable inode.
-        #[cfg(unix)]
-        if diff_lock.is_some() {
+        if cfg!(unix) && is_diff {
             file.try_lock().map_err(|error| diff_lock_error(error, path))?;
         }
         let mut h = [0u8; V5_HEADER];

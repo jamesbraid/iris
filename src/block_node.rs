@@ -1298,6 +1298,9 @@ impl BlockNode for ChdNode {
         if !self.hd().diff_dirty() {
             return Ok(0);
         }
+        if self.diff_lock.is_none() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "replacing a CHD diff requires its pathname lock"));
+        }
         let (base, diff) = self
             .hd()
             .overlay_paths()
@@ -1336,6 +1339,9 @@ impl BlockNode for ChdNode {
         let Some((base, diff)) = self.hd().overlay_paths() else {
             return Ok(());
         };
+        if self.diff_lock.is_none() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "replacing a CHD diff requires its pathname lock"));
+        }
         let cow = self.hd().is_cow();
         let base_str = base
             .to_str()
@@ -2892,6 +2898,50 @@ mod tests {
         assert_eq!(got, [0x5Au8; SECTOR_BYTES], "rollback restores the committed base");
 
         drop(node);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chd_existing_diff_can_open_when_the_directory_cannot_create_a_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempPath::dir("chd-readonly-directory");
+        let base = compressed_chd(&dir, 0xAB);
+        let path = base.to_str().unwrap();
+        drop(ChdNode::open(path, false).unwrap());
+        let diff = crate::chd_disk::diff_path_for(&base);
+        let lock = PathBuf::from(format!("{}.lock", diff.display()));
+        std::fs::remove_file(&lock).unwrap();
+
+        struct RestorePermissions<'a>(&'a Path, std::fs::Permissions);
+        impl Drop for RestorePermissions<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, self.1.clone());
+            }
+        }
+
+        let restore = RestorePermissions(&dir, std::fs::metadata(&*dir).unwrap().permissions());
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let blocked = OpenOptions::new().write(true).create_new(true).open(&lock);
+        assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        let mut node = ChdNode::open(path, false).unwrap();
+        let competing = ChdNode::open(path, false);
+        assert_eq!(competing.err().map(|error| error.kind()), Some(io::ErrorKind::ResourceBusy));
+        node.write(SECTOR_SIZE, &[0x5A; SECTOR_BYTES]).unwrap();
+        node.flush().unwrap();
+        assert_eq!(node.commit().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(node.rollback().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(node.pending_sync().is_none());
+        drop(node);
+
+        let mut reopened = ChdNode::open(path, false).unwrap();
+        let mut got = [0u8; SECTOR_BYTES];
+        reopened.read(SECTOR_SIZE, &mut got).unwrap();
+        assert_eq!(got, [0x5A; SECTOR_BYTES]);
+
+        drop(restore);
+        let explicit = ChdNode::open_with_diff(path, true, diff.to_str());
+        assert_eq!(explicit.err().map(|error| error.kind()), Some(io::ErrorKind::ResourceBusy));
     }
 
     #[test]
