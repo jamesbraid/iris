@@ -317,6 +317,10 @@ impl Channels {
             self.error = true;
             return;
         }
+        // A channel nothing has resized shows the whole area, so it follows the new one (approximation).
+        let whole = |(w, h): (u32, u32)| [0, h - 1, w, h];
+        let old = whole(self.frame);
+        self.channel.iter_mut().filter(|c| c.input == old).for_each(|c| c.input = whole((width, height)));
         (self.frame, self.depth, self.pending) = ((width, height), Some(chosen), Some(((width, height), chosen)));
     }
 
@@ -747,6 +751,16 @@ mod tests {
         assert_eq!(up(&mut ir4, [2048, 1120, 3]).1.map(|f| f.1), Some(ExtraLarge));
         let mut huge = Channels::new(4).with_budget(Budget::Ir4);
         assert!(up(&mut huge, [70_000, 8, u32::MAX]).0, "the rounded width does not fit its 16-bit field");
+    }
+
+    #[test]
+    fn a_channel_nothing_has_resized_follows_the_set_up_area() {
+        let mut c = Channels::new(2);
+        c.channel[1].input = [16, 499, 640, 480];
+        c.set(VIDEO_SETUP_FRAME_BUFFER, &[1920, 1200, u32::MAX]);
+        assert_eq!((c.channel[0].input, c.channel[1].input), ([0, 1199, 1920, 1200], [16, 499, 640, 480]));
+        c.set(VIDEO_SETUP_FRAME_BUFFER, &[1920, 1200, 2]);
+        assert_eq!(c.channel[0].input, [0, 1199, 1920, 1200], "a refused set-up changes nothing");
     }
 
     #[test]
