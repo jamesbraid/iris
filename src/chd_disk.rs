@@ -7,7 +7,7 @@
 //!   * [`ChdCd`] — single-track MODE1 CD CHD exposed as a 2048-byte/sector
 //!     read-only stream via libchdman-rs's `CdCookedReader`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,11 +17,52 @@ use libchdman_rs::hd::HdImage;
 use libchdman_rs::metadata::tags::HARD_DISK_METADATA_TAG;
 use libchdman_rs::Chd;
 
+use crate::cow_disk::OverlayLock;
+
 fn path_present(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+fn diff_filename(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn canonical_diff_name(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing CHD diff filename"))?;
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok(parent.canonicalize()?.join(name))
+}
+
+fn lock_diff(path: &Path) -> io::Result<OverlayLock> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(diff_filename(path, ".lock"))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "CHD diff lock is not a regular file"));
+    }
+    file.try_lock().map_err(|error| diff_lock_error(error, path))?;
+    Ok(Arc::new(file))
+}
+
+fn diff_lock_error(error: TryLockError, path: &Path) -> io::Error {
+    match error {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!("CHD diff is in use: {}", path.display()),
+        ),
+        TryLockError::Error(error) => error,
     }
 }
 
@@ -69,30 +110,44 @@ impl ChdHd {
     }
 
     pub fn open_with_diff(path: &str, cow: bool, explicit: Option<&Path>) -> io::Result<Self> {
-        let p = Path::new(path);
-        let diff = explicit.map(Path::to_path_buf).unwrap_or_else(|| diff_path_for(p));
-        if explicit.is_some() {
-            if !cow || diff == p {
+        if let Some(diff) = explicit {
+            if !cow || diff == Path::new(path) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "explicit CHD diff requires COW and must differ from the base"));
             }
-            let sibling = PathBuf::from(format!("{}.diff.chd", p.display()));
+        }
+        Self::reopen_with_diff(path, cow, explicit, None)
+    }
+
+    pub(crate) fn reopen_with_diff(
+        path: &str,
+        cow: bool,
+        explicit: Option<&Path>,
+        lock: Option<OverlayLock>,
+    ) -> io::Result<Self> {
+        let p = Path::new(path);
+        let diff = explicit.map(Path::to_path_buf).unwrap_or_else(|| diff_path_for(p));
+        let lock = match lock.map_or_else(|| lock_diff(&diff), Ok) {
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => return Err(error),
+            result => result,
+        };
+        if explicit.is_some() {
+            let location = canonical_diff_name(&diff)?;
+            let sibling = diff_filename(p, ".diff.chd");
             for old in [sibling, diff_path_for(p)] {
-                if old != diff && path_present(&old)? {
+                if old == diff || canonical_diff_name(&old).is_ok_and(|name| name == location) {
+                    continue;
+                }
+                if path_present(&old)? {
                     return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("existing CHD diff: {}", old.display())));
                 }
-                let mut unfinished = old.as_os_str().to_owned();
-                unfinished.push(".new");
-                if path_present(Path::new(&unfinished))? {
-                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("unfinished CHD diff: {}", Path::new(&unfinished).display())));
+                let unfinished = diff_filename(&old, ".new");
+                if path_present(&unfinished)? {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("unfinished CHD diff: {}", unfinished.display())));
                 }
             }
-            let new_path = PathBuf::from(format!("{}.new", diff.display()));
-            if path_present(&new_path)? {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("unfinished CHD diff: {}", new_path.display())));
-            }
             if let Ok(meta) = std::fs::symlink_metadata(&diff) {
-                if meta.file_type().is_symlink() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "CHD diff is a symlink"));
+                if !meta.is_file() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "CHD diff is not a regular file"));
                 }
                 #[cfg(unix)]
                 {
@@ -103,7 +158,7 @@ impl ChdHd {
                     }
                 }
             }
-        } else {
+        } else if lock.is_ok() {
             finish_interrupted_fold(p, &diff);
         }
 
@@ -115,16 +170,16 @@ impl ChdHd {
         //  - no diff, base opens writable in place (uncompressed, COW off) → no diff.
         //  - no diff, base won't open writable (compressed) → create a fresh diff.
         let (chd, parent, file, diff_path, dirty) = if diff.exists() {
-            let (chd, parent, file) = open_diff(p, &diff)?;
+            let (chd, parent, file) = open_diff(p, &diff, lock?)?;
             (chd, Some(parent), file, Some(diff), true)
         } else if cow {
-            let (chd, parent, file) = create_diff(p, &diff, explicit.is_some())?;
+            let (chd, parent, file) = create_diff(p, &diff, lock?, explicit.is_some())?;
             (chd, Some(parent), file, Some(diff), false)
         } else {
-            match open_writable(p, None) {
+            match open_writable(p, None, None) {
                 Ok((chd, file)) => (chd, None, file, None, false),
                 Err(_) => {
-                    let (chd, parent, file) = create_diff(p, &diff, explicit.is_some())?;
+                    let (chd, parent, file) = create_diff(p, &diff, lock?, false)?;
                     (chd, Some(parent), file, Some(diff), false)
                 }
             }
@@ -133,6 +188,10 @@ impl ChdHd {
         let sector_size = sector_bytes(&chd)?;
         let total_bytes = chd.logical_bytes() / u64::from(sector_size) * u64::from(sector_size);
         Ok(Self { chd, parent, file, sector_size, total_bytes, base_path: p.to_path_buf(), diff_path, dirty, cow })
+    }
+
+    pub(crate) fn diff_lock(&self) -> Option<OverlayLock> {
+        self.file.diff_lock.clone()
     }
 
     /// The file this disk's writes go to, for a thread that makes them
@@ -279,17 +338,17 @@ fn sector_bytes(chd: &Chd) -> io::Result<u32> {
 
 /// Open `path`, an uncompressed v5 CHD, for writing through a [`ChdFile`].
 /// A compressed CHD cannot be written in place, and is refused.
-fn open_writable(path: &Path, parent: Option<&Chd>) -> io::Result<(Chd, Arc<ChdFile>)> {
-    let file = Arc::new(ChdFile::open(path)?);
+fn open_writable(path: &Path, parent: Option<&Chd>, lock: Option<OverlayLock>) -> io::Result<(Chd, Arc<ChdFile>)> {
+    let file = Arc::new(ChdFile::open(path, lock)?);
     let io = ChdFileIo { file: file.clone(), pos: 0 };
     let chd = Chd::open_custom(io, true, parent).map_err(map_err)?;
     Ok((chd, file))
 }
 
 /// Open an existing diff and its parent.
-fn open_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
+fn open_diff(parent_path: &Path, diff_path: &Path, lock: OverlayLock) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
     let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
-    let (chd, file) = open_writable(diff_path, Some(&parent))?;
+    let (chd, file) = open_writable(diff_path, Some(&parent), Some(lock))?;
     Ok((chd, parent, file))
 }
 
@@ -310,15 +369,27 @@ fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
 /// is built under another name and renamed into place once it is on the
 /// disk, so a crash never leaves a half-made diff where the next start would
 /// reattach it.
-fn create_diff(parent_path: &Path, diff_path: &Path, exclusive: bool) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
-    let tmp = {
-        let mut s = diff_path.as_os_str().to_owned();
-        s.push(".new");
-        PathBuf::from(s)
+fn create_diff(
+    parent_path: &Path,
+    diff_path: &Path,
+    lock: OverlayLock,
+    exclusive: bool,
+) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
+    let tmp = if exclusive {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let candidate = diff_filename(diff_path, &format!(".new.{}.{id}", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(_) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    } else {
+        diff_filename(diff_path, ".new")
     };
-    if exclusive {
-        OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    }
     let built = (|| {
         let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
         let mut diff = Chd::create_with_parent(
@@ -356,7 +427,7 @@ fn create_diff(parent_path: &Path, diff_path: &Path, exclusive: bool) -> io::Res
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    open_diff(parent_path, diff_path)
+    open_diff(parent_path, diff_path, lock)
 }
 
 fn non_utf8() -> io::Error {
@@ -388,6 +459,7 @@ pub struct ChdFile {
     /// the write failed and reports a generic error, so a full host disk
     /// would otherwise reach the log as "InvalidFile".
     write_error: Mutex<Option<io::Error>>,
+    diff_lock: Option<OverlayLock>,
 }
 
 /// The map writes a [`ChdFile`] holds, oldest first.
@@ -409,9 +481,14 @@ impl Held {
 impl ChdFile {
     /// Open `path` read-write, and find its map. Only an uncompressed v5
     /// CHD can be written, so anything else is refused.
-    fn open(path: &Path) -> io::Result<Self> {
+    fn open(path: &Path, diff_lock: Option<OverlayLock>) -> io::Result<Self> {
         const V5_HEADER: usize = 124;
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        // Different configured paths can point to the same writable inode.
+        #[cfg(unix)]
+        if diff_lock.is_some() {
+            file.try_lock().map_err(|error| diff_lock_error(error, path))?;
+        }
         let mut h = [0u8; V5_HEADER];
         read_exact_at(&file, &mut h, 0)?;
         let be32 = |o: usize| u32::from_be_bytes(h[o..o + 4].try_into().unwrap());
@@ -433,6 +510,7 @@ impl ChdFile {
             held: Mutex::default(),
             syncing: Mutex::new(()),
             write_error: Mutex::default(),
+            diff_lock,
         })
     }
 
@@ -679,6 +757,13 @@ pub fn flatten_diff(
     use libchdman_rs::hd::{create_from_reader, read_geometry, HdCreateOptions};
     use libchdman_rs::{Chd, CompressionProgress};
 
+    #[cfg(unix)]
+    let _locked_diff = {
+        let file = File::open(diff)?;
+        file.try_lock_shared().map_err(|error| diff_lock_error(error, diff))?;
+        file
+    };
+
     let base_str = base.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 CHD path"))?;
 
     // Read the base's structure so the rebuilt CHD matches it byte-for-byte in
@@ -889,6 +974,123 @@ mod tests {
     use libchdman_rs::hd::{create_from_reader, HdCreateOptions};
     use libchdman_rs::{Chd, CHD_CODEC_ZLIB};
     use std::io::Cursor;
+
+    fn explicit_base(base: &Path) {
+        create_from_reader(
+            Cursor::new(vec![0xABu8; 128 * 1024]),
+            base,
+            HdCreateOptions {
+                logical_size: 128 * 1024,
+                hunk_size: 4096,
+                unit_size: 512,
+                codecs: [CHD_CODEC_ZLIB, 0, 0, 0],
+                geometry: None,
+                ident: None,
+            },
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn explicit_diff_excludes_a_second_writer_until_the_first_closes() {
+        let dir = crate::test_temp::TempPath::dir("chd-lock");
+        let base = dir.join("base.chd");
+        let diff = dir.join("private.chd");
+        explicit_base(&base);
+        let base = base.to_str().unwrap();
+        let mut first = ChdHd::open_with_diff(base, true, Some(&diff)).unwrap();
+        first.write_sectors(3, &[0x5A; 512]).unwrap();
+        assert_eq!(
+            ChdHd::open_with_diff(base, true, Some(&diff)).err().map(|error| error.kind()),
+            Some(io::ErrorKind::ResourceBusy),
+        );
+        let file = first.file();
+        drop(first);
+        assert_eq!(
+            ChdHd::open_with_diff(base, true, Some(&diff)).err().map(|error| error.kind()),
+            Some(io::ErrorKind::ResourceBusy),
+        );
+        drop(file);
+        let mut reopened = ChdHd::open_with_diff(base, true, Some(&diff)).unwrap();
+        assert_eq!(reopened.read_blocks(3, 1, 512).unwrap(), vec![0x5A; 512]);
+    }
+
+    #[test]
+    fn explicit_diff_recovers_with_an_unfinished_legacy_stage() {
+        let dir = crate::test_temp::TempPath::dir("chd-stage");
+        let base = dir.join("base.chd");
+        let diff = dir.join("private.chd");
+        let stale = dir.join("private.chd.new");
+        explicit_base(&base);
+        std::fs::write(&stale, b"interrupted creation").unwrap();
+        let mut hd = ChdHd::open_with_diff(base.to_str().unwrap(), true, Some(&diff)).unwrap();
+        assert_eq!(hd.read_blocks(0, 1, 512).unwrap(), vec![0xAB; 512]);
+        assert_eq!(std::fs::read(stale).unwrap(), b"interrupted creation");
+    }
+
+    #[test]
+    fn explicit_and_implicit_diff_share_the_writer_lock() {
+        let dir = crate::test_temp::TempPath::dir("chd-implicit");
+        let base = dir.join("base.chd");
+        explicit_base(&base);
+        let diff = diff_path_for(&base);
+        let alias_parent = dir.join("alias");
+        std::fs::create_dir(&alias_parent).unwrap();
+        let alias = alias_parent.join("..").join(diff.file_name().unwrap());
+        let base = base.to_str().unwrap();
+        let explicit = ChdHd::open_with_diff(base, true, Some(&alias)).unwrap();
+        assert_eq!(ChdHd::open(base, true).err().map(|error| error.kind()), Some(io::ErrorKind::ResourceBusy));
+        drop(explicit);
+        let implicit = ChdHd::open(base, true).unwrap();
+        assert_eq!(
+            ChdHd::open_with_diff(base, true, Some(&alias)).err().map(|error| error.kind()),
+            Some(io::ErrorKind::ResourceBusy),
+        );
+        drop(implicit);
+        assert!(ChdHd::open_with_diff(base, true, Some(&alias)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_diff_rejects_a_concurrent_hard_link_alias() {
+        let dir = crate::test_temp::TempPath::dir("chd-hard-link");
+        let base = dir.join("base.chd");
+        let diff = dir.join("private.chd");
+        let alias = dir.join("alias.chd");
+        explicit_base(&base);
+        let base = base.to_str().unwrap();
+        let first = ChdHd::open_with_diff(base, true, Some(&diff)).unwrap();
+        std::fs::hard_link(&diff, &alias).unwrap();
+        assert_eq!(
+            ChdHd::open_with_diff(base, true, Some(&alias)).err().map(|error| error.kind()),
+            Some(io::ErrorKind::ResourceBusy),
+        );
+        drop(first);
+        assert!(ChdHd::open_with_diff(base, true, Some(&alias)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chd_fold_refuses_a_concurrently_locked_diff_inode() {
+        let dir = crate::test_temp::TempPath::dir("chd-fold-lock");
+        let base = dir.join("base.chd");
+        explicit_base(&base);
+        drop(ChdHd::open(base.to_str().unwrap(), true).unwrap());
+        let diff = diff_path_for(&base);
+        let alias = dir.join("alias.chd");
+        std::fs::hard_link(&diff, &alias).unwrap();
+        let other = File::open(alias).unwrap();
+        other.try_lock().unwrap();
+        assert_eq!(
+            flatten_diff(&base, &diff, &mut |_| {}, &|| false).unwrap_err().kind(),
+            io::ErrorKind::ResourceBusy,
+        );
+        assert!(diff.exists());
+        drop(other);
+        flatten_diff(&base, &diff, &mut |_| {}, &|| false).unwrap();
+    }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]

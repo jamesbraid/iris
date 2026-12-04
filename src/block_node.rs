@@ -1089,6 +1089,8 @@ pub struct ChdNode {
     /// dead node.
     closed: Option<ClosedChd>,
     explicit_diff: Option<PathBuf>,
+    // Rollback replaces the diff before reopening its CHD handle.
+    diff_lock: Option<crate::cow_disk::OverlayLock>,
     /// Follows the CHD's file across a commit or rollback.
     bg: Arc<Background>,
 }
@@ -1115,13 +1117,14 @@ impl ChdNode {
         let sector_size = u64::from(hd.sector_size());
         let bytes = hd.size();
         let bg = Background::for_durable(hd.file());
-        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, explicit_diff, bg })
+        let diff_lock = hd.diff_lock();
+        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, explicit_diff, diff_lock, bg })
     }
 
     /// Open the CHD again if a commit or rollback closed it and could not.
     fn ensure_open(&mut self) -> io::Result<()> {
         if let Some(c) = &self.closed {
-            let hd = ChdHd::open_with_diff(&c.base, c.cow, self.explicit_diff.as_deref())?;
+            let hd = ChdHd::reopen_with_diff(&c.base, c.cow, self.explicit_diff.as_deref(), self.diff_lock.clone())?;
             self.bg.set_durable(Some(hd.file()));
             self.hd = Some(hd);
             self.closed = None;
@@ -1753,16 +1756,12 @@ mod tests {
     }
 
     #[test]
-    fn chd_explicit_overlay_rejects_existing_sidecar_and_interrupted_creation() {
-        for suffix in [".diff.chd", ".new"] {
+    fn chd_explicit_overlay_rejects_existing_implicit_sidecars() {
+        for suffix in [".diff.chd", ".diff.chd.new"] {
             let dir = TempPath::dir("chd-conflict");
             let base = compressed_chd(&dir, 0xAB);
             let diff = dir.join("private.chd");
-            let evidence = if suffix == ".new" {
-                PathBuf::from(format!("{}.new", diff.display()))
-            } else {
-                PathBuf::from(format!("{}.diff.chd", base.display()))
-            };
+            let evidence = PathBuf::from(format!("{}{suffix}", base.display()));
             std::fs::write(&evidence, b"existing data").unwrap();
             assert!(open_image(base.to_str().unwrap(), ImageKind::Disk, true, Some(diff.to_str().unwrap())).is_err());
             assert_eq!(std::fs::read(evidence).unwrap(), b"existing data");
@@ -1798,13 +1797,9 @@ mod tests {
         assert_eq!(std::fs::read(&diff).unwrap(), written);
     }
 
-    /// A node left behind by `process::exit` is never closed. `mem::forget`
-    /// stands in for that exit; a write that a flush, a data sync or the
-    /// background thread has made durable must still be there when the CHD
-    /// is opened again, both in a diff and with the COW flag, at the start,
-    /// middle and end of the disk.
+    /// Reopen the on-disk image as it stood before the writer's destructor.
     #[test]
-    fn chd_synced_writes_survive_an_exit_that_skips_drop() {
+    fn chd_synced_writes_are_durable_before_close() {
         for sync in ["flush", "flush_data", "background"] {
             for cow in [false, true] {
                 for lba in [0u64, 9, 511] {
@@ -1820,13 +1815,16 @@ mod tests {
                         "flush_data" => node.flush_data().unwrap(),
                         _ => assert!(node.background().unwrap().sync_pending().unwrap()),
                     }
-                    std::mem::forget(node);
-
-                    let mut node = ChdNode::open(base.to_str().unwrap(), cow).unwrap();
+                    let copy = dir.join("copy.chd");
+                    std::fs::copy(&base, &copy).unwrap();
+                    std::fs::copy(
+                        crate::chd_disk::diff_path_for(&base),
+                        crate::chd_disk::diff_path_for(&copy),
+                    ).unwrap();
+                    let mut reopened = ChdNode::open(copy.to_str().unwrap(), cow).unwrap();
                     let mut got = [0u8; SECTOR_BYTES];
-                    node.read(lba * SECTOR_SIZE, &mut got).unwrap();
+                    reopened.read(lba * SECTOR_SIZE, &mut got).unwrap();
                     assert_eq!(got, [0x5A; SECTOR_BYTES], "{sync} cow={cow} lba={lba}");
-                    drop(node);
                 }
             }
         }
@@ -2894,6 +2892,31 @@ mod tests {
         assert_eq!(got, [0x5Au8; SECTOR_BYTES], "rollback restores the committed base");
 
         drop(node);
+    }
+
+    #[test]
+    fn chd_explicit_diff_stays_locked_while_the_node_is_closed_for_rollback() {
+        let dir = TempPath::dir("chd-rollback-lock");
+        let base = compressed_chd(&dir, 0xAB);
+        let diff = dir.join("private.chd");
+        let open = || ChdNode::open_with_diff(base.to_str().unwrap(), true, diff.to_str());
+        let mut node = open().unwrap();
+        node.write(SECTOR_SIZE, &[0x5A; SECTOR_BYTES]).unwrap();
+        node.close(ClosedChd {
+            base: base.to_str().unwrap().into(),
+            cow: true,
+            overlay: Some((base.clone(), diff.clone())),
+            pending: None,
+            dirty: true,
+        });
+        assert_eq!(open().err().map(|error| error.kind()), Some(io::ErrorKind::ResourceBusy));
+        node.rollback().unwrap();
+        assert_eq!(open().err().map(|error| error.kind()), Some(io::ErrorKind::ResourceBusy));
+        let mut got = [0u8; SECTOR_BYTES];
+        node.read(SECTOR_SIZE, &mut got).unwrap();
+        assert_eq!(got, [0xAB; SECTOR_BYTES]);
+        drop(node);
+        assert!(open().is_ok());
     }
 
     /// An ISO of `sectors` CD sectors, each filled with `fill`.
