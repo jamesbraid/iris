@@ -160,6 +160,11 @@ to the table above if it holds accepted writes in memory. Tests to copy, in
 ignored `kill_mid_write_leaves_a_chd_that_opens` in
 `src/block_node_sync_bench.rs`.
 
+An embedder can set `MachineConfig::disk_write_observer` to receive the
+host I/O error from a configured SCSI disk write or durability flush.
+The observer may run under the SCSI lock. It must return promptly and leave
+machine controls to another thread.
+
 ## Copy-on-write disk overlay
 
 Protects disk images from corruption during development and testing. The base

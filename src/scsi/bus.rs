@@ -7,11 +7,12 @@
 //! controller owns one of and reaches its targets through.
 
 use std::io;
+use std::sync::Arc;
 
 use parking_lot::{Mutex, MutexGuard};
 
 use super::{ScsiDevice, ScsiIdentity, ScsiRequest, ScsiResponse};
-use crate::block_node::{open_image, ChangerNode, ImageKind};
+use crate::block_node::{open_image, ChangerNode, DiskWriteObserver, ImageKind};
 use crate::dev::daynaport::DaynaPort;
 
 /// A device on a SCSI bus, as the controller drives it: a CDB goes in, data
@@ -148,6 +149,7 @@ pub type Targets = Vec<Option<Box<dyn ScsiTarget>>>;
 /// targets without the chip's lock.
 pub struct ScsiBus {
     identities: ScsiIdentities,
+    disk_write_observer: Mutex<Option<Arc<dyn DiskWriteObserver>>>,
     targets: Mutex<Targets>,
 }
 
@@ -156,8 +158,13 @@ impl ScsiBus {
     pub fn new(ids: usize, identities: ScsiIdentities) -> Self {
         Self {
             identities,
+            disk_write_observer: Mutex::new(None),
             targets: Mutex::new(std::iter::repeat_with(|| None).take(ids).collect()),
         }
+    }
+
+    pub(super) fn observe_disk_writes(&self, observer: Arc<dyn DiskWriteObserver>) {
+        *self.disk_write_observer.lock() = Some(observer);
     }
 
     /// Take the table, for a controller that has to hold it across a check
@@ -215,7 +222,10 @@ impl ScsiBus {
         } else {
             let kind = if cdrom { ImageKind::Cdrom } else { ImageKind::Disk };
             let node = open_image(path, kind, overlay, overlay_path)?;
-            ScsiDevice::new(node, cdrom, path.to_string(), discs, identity).with_write_cache(write_cache)
+            let observer = if cdrom { None } else { self.disk_write_observer.lock().clone() };
+            ScsiDevice::new(node, cdrom, path.to_string(), discs, identity)
+                .with_write_cache(write_cache)
+                .with_disk_write_observer(observer)
         };
         let blocks = dev.size() / 512;
         self.attach(id, Box::new(dev))?;

@@ -6,7 +6,7 @@ mod bus;
 pub use attach::{attach_failed, attach_from_config, attach_table, Attached, DaynaportRef, TableRef};
 pub use bus::{ScsiBus, ScsiIdentities, ScsiTarget, Targets};
 
-use crate::block_node::{Background, ChangerNode, Removable, BlockNode};
+use crate::block_node::{Background, BlockNode, ChangerNode, DiskWriteObserver, Removable};
 
 /// Get the standard CDB length based on the opcode's group code
 pub fn get_cdb_length(opcode: u8) -> usize {
@@ -183,6 +183,7 @@ pub struct ScsiDevice {
     /// The disk's background sync, whose thread runs until this is dropped.
     /// A read-only image has none.
     background: Option<std::sync::Arc<Background>>,
+    write_observer: Option<std::sync::Arc<dyn DiskWriteObserver>>,
     /// The disk's media while a CHD sync has it closed and the tray answers
     /// empty in its place; see [`ScsiTarget::take_pending_chd_sync`].
     released: Option<Media>,
@@ -238,6 +239,7 @@ impl ScsiDevice {
             write_cache: false,
             power_on_write_cache: false,
             background,
+            write_observer: None,
             released: None,
         }
     }
@@ -258,6 +260,7 @@ impl ScsiDevice {
             write_cache: false,
             power_on_write_cache: false,
             background: None,
+            write_observer: None,
             released: None,
         }
     }
@@ -268,6 +271,24 @@ impl ScsiDevice {
         self.power_on_write_cache = on;
         self.write_cache = on;
         self
+    }
+
+    fn with_disk_write_observer(mut self, observer: Option<std::sync::Arc<dyn DiskWriteObserver>>) -> Self {
+        if let (Some(background), Some(observer)) = (&self.background, &observer) {
+            background.observe_writes(observer.clone());
+        }
+        self.write_observer = observer;
+        self
+    }
+
+    fn report_write_error(&self, error: &io::Error) {
+        if let Some(observer) = &self.write_observer {
+            observer.write_failed(error);
+        }
+    }
+
+    fn flush_write_data(&mut self) -> io::Result<()> {
+        self.media.node_mut().flush_data().inspect_err(|error| self.report_write_error(error))
     }
 
     /// Whether physical media is loaded. For HDDs always true; for CD-ROMs
@@ -540,13 +561,14 @@ impl ScsiDevice {
         // The guest sees only "write error", so the host's reason, such as a
         // full disk under the image, goes to the log.
         if let Err(e) = self.media.node_mut().write(lba * self.logical_block_size, data) {
+            self.report_write_error(&e);
             eprintln!("SCSI WRITE failed on the host: lba={lba} count={count}: {e}");
             return Ok(self.check_condition(0x03, 0x0c, 0x00)); // MEDIUM ERROR: write error
         }
         // The backend has the data, but only a sync puts it on the host's disk.
         // The guest asks for that with FUA, or for every write by clearing WCE.
         if fua || !self.write_cache {
-            if let Err(e) = self.media.node_mut().flush_data() {
+            if let Err(e) = self.flush_write_data() {
                 eprintln!("SCSI WRITE sync failed on the host: lba={lba} count={count}: {e}");
                 return Ok(self.check_condition(0x03, 0x0c, 0x00));
             }
@@ -787,7 +809,7 @@ impl ScsiDevice {
         self.write_cache = write_cache;
         // A guest that clears WCE believes what it wrote so far is stored.
         if cleared {
-            if let Err(e) = self.media.node_mut().flush_data() {
+            if let Err(e) = self.flush_write_data() {
                 eprintln!("SCSI MODE SELECT sync failed on the host: {e}");
                 return Err(self.check_condition(0x03, 0x0c, 0x00)); // MEDIUM ERROR: write error
             }
@@ -1212,7 +1234,7 @@ impl ScsiTarget for ScsiDevice {
             // disk is synced before the command completes.
             scsi_cmd::SYNCHRONIZE_CACHE_10 | scsi_cmd::SYNCHRONIZE_CACHE_16 => {
                 if !self.is_cdrom() {
-                    self.media.node_mut().flush_data()?;
+                    self.flush_write_data()?;
                 }
                 ScsiResponse { status: 0x00, data: vec![] }
             }
@@ -1657,6 +1679,10 @@ mod tests {
     struct Counts {
         flushes: AtomicU64,
         data_syncs: AtomicU64,
+        #[cfg(unix)]
+        write_errno: std::sync::atomic::AtomicI32,
+        #[cfg(unix)]
+        flush_errno: std::sync::atomic::AtomicI32,
     }
 
     impl CountingNode {
@@ -1675,6 +1701,13 @@ mod tests {
             Ok(())
         }
         fn write(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            #[cfg(unix)]
+            {
+                let errno = self.counts.write_errno.load(Ordering::Relaxed);
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+            }
             self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
             Ok(())
         }
@@ -1683,6 +1716,13 @@ mod tests {
             Ok(())
         }
         fn flush_data(&mut self) -> io::Result<()> {
+            #[cfg(unix)]
+            {
+                let errno = self.counts.flush_errno.load(Ordering::Relaxed);
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+            }
             self.counts.data_syncs.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1691,6 +1731,41 @@ mod tests {
             Ok(crate::block_node::BlockStatus::data(len))
         }
         fn backing(&self) -> Option<&dyn crate::block_node::BlockNode> { None }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_write_observer_preserves_host_errno_and_guest_sense() {
+        #[derive(Debug, Default)]
+        struct Errors(std::sync::Mutex<Vec<(io::ErrorKind, Option<i32>)>>);
+
+        impl crate::block_node::DiskWriteObserver for Errors {
+            fn write_failed(&self, error: &io::Error) {
+                self.0.lock().unwrap().push((error.kind(), error.raw_os_error()));
+            }
+        }
+
+        let errors = std::sync::Arc::new(Errors::default());
+        let (dev, counts) = CountingNode::device(8);
+        let mut dev = dev.with_write_cache(false).with_disk_write_observer(Some(errors.clone()));
+        let write = request(&[0x2a, 0, 0, 0, 0, 1, 0, 0, 1, 0], Some(vec![1; 512]));
+        counts.write_errno.store(libc::ENOSPC, Ordering::Relaxed);
+        assert_eq!(dev.request(&write).unwrap().status, 0x02);
+        let sense = run(&mut dev, &[0x03, 0, 0, 0, 18, 0]);
+        assert_eq!((sense.data[2], sense.data[12]), (0x03, 0x0c));
+
+        counts.write_errno.store(0, Ordering::Relaxed);
+        counts.flush_errno.store(libc::ENOSPC, Ordering::Relaxed);
+        assert_eq!(dev.request(&write).unwrap().status, 0x02);
+        let sync = request(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], None);
+        assert_eq!(dev.request(&sync).err().unwrap().raw_os_error(), Some(libc::ENOSPC));
+
+        counts.flush_errno.store(0, Ordering::Relaxed);
+        assert_eq!(dev.request(&write).unwrap().status, 0x00);
+        assert_eq!(
+            *errors.0.lock().unwrap(),
+            vec![(io::ErrorKind::StorageFull, Some(libc::ENOSPC)); 3],
+        );
     }
 
     #[test]

@@ -137,6 +137,9 @@ pub fn attach_from_config<'a>(
         // directory, so an interactive iris holding one and any number of CI
         // runs can share the image.
         let ci_overlay = (cfg.ci && dev.overlay && !dev.is_cdrom()).then(|| ScsiDeviceConfig::ci_overlay_path(key));
+        if let Some(observer) = &cfg.disk_write_observer {
+            bus.observe_disk_writes(observer.clone());
+        }
         attach_table(bus, id, &at, dev, ci_overlay.as_deref(), log_prefix)?;
     }
     out.tables.sort_by_key(|t| t.slot);

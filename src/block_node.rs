@@ -154,6 +154,7 @@ pub const BACKGROUND_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// explicit flush). A backend whose writes must reach the disk in a set
 /// order hands over a [`Durable`] instead.
 pub struct Background {
+    write_observer: OnceLock<Arc<dyn DiskWriteObserver>>,
     interval: Duration,
     pending: AtomicBool,
     stop: AtomicBool,
@@ -184,7 +185,17 @@ impl Durable for crate::chd_disk::ChdFile {
     }
 }
 
+/// Receives host errors from SCSI disk writes and durability flushes.
+pub trait DiskWriteObserver: std::fmt::Debug + Send + Sync {
+    /// This may run under the SCSI bus lock. Return promptly without calling Iris.
+    fn write_failed(&self, error: &io::Error);
+}
+
 impl Background {
+    pub(crate) fn observe_writes(&self, observer: Arc<dyn DiskWriteObserver>) {
+        let _ = self.write_observer.set(observer);
+    }
+
     /// A background flush of `data`, `interval` after the first write.
     fn with_interval(data: &File, interval: Duration) -> Arc<Self> {
         let bg = Self::idle(interval);
@@ -195,6 +206,7 @@ impl Background {
     /// A background flush with nothing to sync yet.
     fn idle(interval: Duration) -> Arc<Self> {
         Arc::new(Self {
+            write_observer: OnceLock::new(),
             interval,
             pending: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -277,10 +289,12 @@ impl Background {
             .map_or(Ok(()), |f| f.sync_all())
             .and(record.map_or(Ok(()), |f| f.sync_all()))
             .and(durable.map_or(Ok(()), |d| d.sync_data()));
-        if synced.is_err() {
+        if let Err(error) = &synced {
             self.pending.store(true, Ordering::Relaxed);
-        }
-        if synced.is_ok() {
+            if let Some(observer) = self.write_observer.get() {
+                observer.write_failed(error);
+            }
+        } else {
             self.syncs.fetch_add(1, Ordering::Relaxed);
         }
         synced.map(|()| true)
@@ -3137,6 +3151,35 @@ mod tests {
         bg.spawn().unwrap();
         assert!(wait_for(|| bg.syncs() == 1), "synced without another write");
         bg.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_disk_write_errors_keep_pending_data() {
+        struct FullDisk;
+
+        impl Durable for FullDisk {
+            fn sync_data(&self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct Observed(std::sync::Mutex<Option<i32>>);
+
+        impl DiskWriteObserver for Observed {
+            fn write_failed(&self, error: &io::Error) {
+                *self.0.lock().unwrap() = error.raw_os_error();
+            }
+        }
+
+        let observed = Arc::new(Observed::default());
+        let bg = Background::for_durable(Arc::new(FullDisk));
+        bg.observe_writes(observed.clone());
+        bg.mark();
+        assert!(bg.sync_pending().is_err());
+        assert!(bg.is_pending());
+        assert_eq!(*observed.0.lock().unwrap(), Some(libc::ENOSPC));
     }
 
     /// A node's own sync clears the flag before it runs and sets it again if

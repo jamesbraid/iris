@@ -2412,6 +2412,9 @@ impl TezroSection {
 pub struct MachineConfig {
     #[serde(skip)]
     pub dns_resolver: Option<std::sync::Arc<dyn crate::net::DnsResolver>>,
+    /// An embedder's observer for host write errors from disks configured in `[scsi]`.
+    #[serde(skip)]
+    pub disk_write_observer: Option<std::sync::Arc<dyn crate::block_node::DiskWriteObserver>>,
     /// Path to the PROM ROM image.
     #[serde(default = "default_prom")]
     pub prom: String,
@@ -2877,6 +2880,7 @@ impl Default for MachineConfig {
     fn default() -> Self {
         Self {
             dns_resolver: None,
+            disk_write_observer: None,
             prom: default_prom(),
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),
