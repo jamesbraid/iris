@@ -354,7 +354,8 @@ impl Lighting {
             1 => (-self.fog_a * z).exp(),
             _ => (-(self.fog_a * z) * (self.fog_a * z)).exp(),
         };
-        f.clamp(0.0, 1.0)
+        // 0 * inf (fog end == start, z at the start) is NaN, which clamp keeps.
+        if f.is_nan() { 1.0 } else { f.clamp(0.0, 1.0) }
     }
 
     /// Apply fog to a colour for eye-space position `eye`.
@@ -423,5 +424,14 @@ mod tests {
         (lt.fog_mode, lt.fog_a, lt.fog_b, lt.fog_color) = (0, 10.0, 0.1, [1.0, 1.0, 1.0]);
         let c = lt.fog_color([0.0, 0.0, -5.0, 1.0], [0.0, 0.0, 0.0, 1.0]);
         assert!((c[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn linear_fog_with_end_at_start_stays_a_number() {
+        let mut lt = lit();
+        lt.fog_on = 1;
+        (lt.fog_mode, lt.fog_a, lt.fog_b, lt.fog_color) = (0, 5.0, f32::INFINITY, [1.0; 3]);
+        let c = lt.fog_color([0.0, 0.0, -5.0, 1.0], [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(c, [0.25, 0.5, 0.75, 1.0]);
     }
 }
