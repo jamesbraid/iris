@@ -258,10 +258,15 @@ mod android_tests {
         use std::time::Duration;
         let _guard = backend::aaudio::TEST_LOCK.lock().unwrap();
         let audio = Audio::new(BackendChoice::Default).unwrap();
+        assert_eq!(audio.backend(), "aaudio");
         for _ in 0..2 {
-            let cfg = OutputConfig { rate: 48_000, channels: 2, ..Default::default() };
+            let capture = crate::wav::tests::Temp::new("android-output.wav");
+            let cfg = OutputConfig { rate: 48_000, channels: 2, tee: Some(capture.0.clone()), ..Default::default() };
             let mut out = audio.open_output(cfg).unwrap();
-            let block = [8192i16; 960];
+            let block: Vec<i16> = (0..480).flat_map(|frame| {
+                let phase = 2.0 * std::f64::consts::PI * frame as f64 / 48.0;
+                [(phase.sin() * 16_000.0) as i16, ((2.0 * phase).sin() * 16_000.0) as i16]
+            }).collect();
             for _ in 0..100 {
                 out.write(&block);
                 std::thread::sleep(Duration::from_millis(10));
@@ -272,7 +277,11 @@ mod android_tests {
             println!("AAudio device {:?}: {} guest frames rendered", stats.device, stats.played);
             assert_eq!(out.device().as_deref(), Some("Android default output"));
             assert!(stats.device.is_some(), "no AAudio device format: {stats:?}");
-            assert!(stats.played > 0, "no guest PCM rendered: {stats:?}");
+            assert!(stats.played > 0, "no PCM rendered: {stats:?}");
+            drop(out);
+            let (rate, channels, samples) = crate::wav::read(&capture.0).unwrap();
+            assert_eq!((rate, channels), (48_000, 2));
+            assert!(samples.chunks_exact(2).any(|frame| frame[0].abs() > 1000 && frame[1].abs() > 1000), "software tee received no stereo signal");
         }
     }
 }

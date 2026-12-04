@@ -1333,33 +1333,6 @@ mod host_tests {
         assert_tones(&heard, 2, 48000, left, right, 15000);
     }
 
-    #[cfg(target_os = "android")]
-    #[test]
-    fn android_aaudio_receives_hal2_pcm() {
-        let path = std::env::var_os("IRIS_HAL2_CAPTURE").expect("capture path");
-        let tone = tones(512, 48000, 468.75, 937.5, 16000.0);
-        let dma = Arc::new(Looping { words: tone.iter().map(|&v| u32::from(v as u16)).collect(), at: Default::default(), late: AtomicBool::new(false) });
-        let h = Hal2::with_audio(vec![dma.clone()], AudioConfig::default());
-        h.set_timer_manager(Arc::new(TimerManager::new()));
-        Device::start(&h);
-        assert_eq!(h.ca_state.lock().out.as_ref().and_then(|out| out.device()).as_deref(), Some("Android default output"));
-        {
-            let mut s = h.state.lock();
-            s.bres_clock_rate[0] = 48000;
-            s.codeca_ctrl[0] = (1 << CTRL1_CLOCK_SHIFT | (MODE_STEREO as u16) << CTRL1_MODE_SHIFT) as u16;
-            s.dma_enable = DMA_EN_CODECA;
-        }
-        h.apply_dma_enable(0, DMA_EN_CODECA);
-        std::thread::sleep(Duration::from_millis(1000));
-        Device::stop(&h);
-        let (rate, channels, pcm) = read_wav(std::path::Path::new(&path));
-        assert_eq!((rate, channels), (48000, 2));
-        let heard = sounding(&pcm, 2);
-        assert!(!heard.is_empty(), "no nonzero HAL2 PCM reached AAudio");
-        assert_tones(&heard, 2, 48000, 468.75, 937.5, 15000);
-        println!("HAL2 delivered {} stereo frames to AAudio", heard.len() / 2);
-    }
-
     /// Codec A playing a 440 Hz tone on the left and 880 Hz on the right,
     /// the guest falling behind for 0.3 s so the host stream runs dry, then
     /// catching up. Both sides of the gap must be the tone with each

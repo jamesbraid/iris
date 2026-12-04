@@ -256,6 +256,22 @@ output, 44.1 kHz stereo, runs of 10 to 60 seconds:
   the guest's frames in real time and retries twice a second until the
   server is back.
 
+## Android audio tests
+
+Cross-build this crate's tests for `aarch64-linux-android` using an Android NDK
+linker and `-C link-arg=-Wl,-z,max-page-size=16384`. Run the resulting test
+binary on an Android device with `TMPDIR` set to a writable test directory.
+
+```sh
+./iris_audio --test-threads=1 android_tests::
+./iris_audio --test-threads=1 backend::aaudio::tests::
+```
+
+The output test sends a synthetic stereo signal through the default AAudio
+stream and checks callback progress and the software tee. The tee records
+rendered PCM before the mute gate. Physical device checks cover audible
+playback. The backend tests cover the mute callback and stream close/reopen.
+
 ## Licence
 
 BSD 3-Clause; see `LICENSE`.
