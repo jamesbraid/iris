@@ -1,0 +1,11 @@
+[package]
+name = "sgi-crime"
+version = "0.1.0"
+edition = "2021"
+description = "SGI O2 graphics arithmetic: CRIME 2D, texture and transfer engines and the GBE row resolver"
+license = "BSD-3-Clause"
+publish = false
+
+# Ported from rust/hw/mips/sgi-crime in jamesbraid/qemu-sgi-origami, source unchanged.
+[lib]
+doctest = false
