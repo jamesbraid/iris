@@ -366,6 +366,8 @@ libchdman-rs = { version = "0.289.2", features = ["prebuilt"] }
 pcap = { version = "2", optional = true }
 shared_memory = { package = "shared_memory_extended", version = "0.13" }
 raw_sync      = { version = "0.1" }
+# The tile pool (src/lib.rs re-exports sgi_engine::tile_pool).
+sgi-engine = { path = "crates/sgi-engine" }
 iris-hostcall = { path = "iris-hostcall", optional = true }
 iris-hostgl = { path = "iris-hostgl", optional = true }
 # JUnit reports from `iris-bench run --junit` and the bare-metal suite tests,

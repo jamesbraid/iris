@@ -1,7 +1,8 @@
 //! What an emulator's shell sees of an SGI board engine: the `BoardEngine`
 //! trait, its types, a bounded event queue and a C ABI (`ffi`) that every
 //! board shares. A board crate implements the trait and its own constructor;
-//! it depends on this crate and not the other way round.
+//! it depends on this crate and not the other way round. `tile_pool` is the
+//! one part that is not the trait: the tiled worker pool the raster boards share.
 //!
 //! The shell owns buses, interrupt routing, clocks, locking policy and
 //! persistence. The engine owns everything from the board's command stream
@@ -71,6 +72,7 @@ pub mod mock;
 pub mod outbox;
 pub mod shell;
 pub mod state;
+pub mod tile_pool;
 
 pub use engine::*;
 pub use mem::{DirtyBlocks, DirtyRun, HostMem, Lent, MemFault, Swap, DIRTY_BLOCK};

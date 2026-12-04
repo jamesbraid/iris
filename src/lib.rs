@@ -234,7 +234,7 @@ pub mod trace_writer;
 pub mod gfx_display;
 pub mod display;
 pub mod jit;
-pub mod tile_pool;
+pub use sgi_engine::tile_pool;
 pub mod hostinput;
 pub mod keysym;
 pub mod vnc;

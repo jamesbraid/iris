@@ -28,7 +28,6 @@ pub mod retrace;
 pub mod snapshot;
 pub mod traits;
 
-#[path = "../../../src/tile_pool.rs"]
-pub mod tile_pool;
+pub use sgi_engine::tile_pool;
 
 pub mod dev;
