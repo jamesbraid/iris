@@ -1599,6 +1599,21 @@ impl GpuRaster {
         self.opened.get_or_insert_with(std::time::Instant::now);
     }
 
+    /// `words` as consecutive pixels of row `y` from `x0`: `blit_pixel` for the run's first pixel and the
+    /// stage's overflow, a slice copy for the rest.
+    pub fn blit_row(&mut self, s: &Slot, key: &BlitKey, y: i32, x0: i32, words: &[u32]) {
+        let mut i = 0;
+        while i < words.len() {
+            self.blit_pixel(s, key, x0 + i as i32, y, words[i]);
+            i += 1;
+            let Some(run) = self.run.as_mut() else { return };
+            let take = (words.len() - i).min(STAGE_WORDS - self.stage.len());
+            self.stage.extend_from_slice(&words[i..i + take]);
+            run.next_x += take as i32;
+            i += take;
+        }
+    }
+
     /// A 2D fill: `word` at every pixel of the inclusive box, stored as
     /// `key` says under slot `s`, in one record and with nothing staged.
     #[allow(clippy::too_many_arguments, reason = "a box, its word, its key and slot")]

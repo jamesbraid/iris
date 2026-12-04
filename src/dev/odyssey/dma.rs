@@ -589,6 +589,24 @@ impl Board {
             image::CODE_RGBA | image::CODE_RGBA12 => Some(ByteOrder::Rgba),
             _ => None,
         };
+        // Prototype (spike): a 4-byte source on the GPU unit goes up a row at a time, as the CPU path stores runs.
+        #[cfg(feature = "wgpu")]
+        let gpu_order = {
+            static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let off = *OFF.get_or_init(|| std::env::var("VPRO_NO_ROWS").is_ok());
+            let rows = !off && obj.is_none() && bpp == 4 && deep_form.is_none() && self.gpu_unit() && self.scale_bias_is_identity();
+            match code {
+                _ if !rows => None,
+                image::CODE_ABGR => Some(ByteOrder::Abgr),
+                image::CODE_FALLBACK_XRGB => Some(ByteOrder::Xrgb),
+                image::CODE_RGBA | image::CODE_RGBA12 => Some(ByteOrder::Rgba),
+                _ => None,
+            }
+        };
+        #[cfg(feature = "wgpu")]
+        let gpu_view = gpu_order.and_then(|_| super::gpu_unit::Slot::own_view(&to).ok());
+        #[cfg(feature = "wgpu")]
+        let mut gpu_words: Vec<u32> = Vec::new();
         let Ok(n) = bus.entries(table, seq, &mut e) else {
             return;
         };
@@ -640,6 +658,23 @@ impl Board {
                     if to.store_deep_run(y.wrapping_add(r) as i32, x as i32, w as usize, |c| shape.value(&row[c * bpp as usize..])) {
                         fast_rows += 1;
                         stored = Some((stored.map_or(y.wrapping_add(r) as i32, |s| s.0), y.wrapping_add(r) as i32));
+                        continue;
+                    }
+                }
+                #[cfg(feature = "wgpu")]
+                if let (Some(o), Some(view)) = (gpu_order, gpu_view) {
+                    let (ry, rx) = (y.wrapping_add(r) as i32, x as i32);
+                    if rx >= 0 && ry >= 0 && (ry as u32) < to.v.height && rx as u64 + w as u64 <= to.v.width as u64 {
+                        let v = row[..(w * 4) as usize].chunks_exact(4).map(|p| u32::from_be_bytes(p.try_into().unwrap()));
+                        gpu_words.clear();
+                        match o {
+                            ByteOrder::Rgba => gpu_words.extend(v.map(|v| v | 0xff)),
+                            ByteOrder::Xrgb => gpu_words.extend(v.map(|v| v << 8 | 0xff)),
+                            ByteOrder::Abgr => gpu_words.extend(v.map(|v| v.swap_bytes() | 0xff)),
+                        }
+                        let key = super::gpu_unit::BlitKey { view: super::gpu_unit::BlitView::Own(view), ..super::gpu_unit::BlitKey::store(0, u32::MAX) };
+                        let slot = super::gpu_unit::Slot::none();
+                        self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").blit_row(&slot, &key, ry, rx, &gpu_words));
                         continue;
                     }
                 }

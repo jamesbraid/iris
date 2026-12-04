@@ -225,6 +225,12 @@ pub fn run(b: Budget, paths: &[Path]) -> Vec<Row> {
             r.settle();
             let mode = BoardEngine::scanout(&mut r.e, 0, &mut out).expect("scanout");
             assert_eq!(mode, Some(SCREEN), "{name} on {}: the compose has no {}x{} display mode", path.label, SCREEN.0, SCREEN.1);
+            if std::env::var("GFX_BENCH_STAGES").is_ok() {
+                use std::hash::{Hash, Hasher};
+                let mut hs = std::collections::hash_map::DefaultHasher::new();
+                out.hash(&mut hs);
+                eprintln!("PICTURE_HASH {name} {} {:016x}", path.label, hs.finish());
+            }
             let at = |x: usize, y: usize| out[y * SCREEN.0 as usize + x];
             assert!(at(0, 0) != 0 && at(w - 1, h - 1) != 0 && at(w, h) == 0, "{name} on {}: the picture did not land", path.label);
             // Spike: per-stage times of each frame (GFX_BENCH_STAGES=1), in ms.
