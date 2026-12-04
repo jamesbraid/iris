@@ -207,6 +207,10 @@ impl Rig {
 pub fn run(b: Budget, paths: &[Path]) -> Vec<Row> {
     let mut rows = Vec::new();
     for (name, w, h) in PICTURES {
+        // Spike: GFX_BENCH_PICTURE=hd runs only the pictures whose label contains it.
+        if std::env::var("GFX_BENCH_PICTURE").is_ok_and(|f| !name.contains(&f)) {
+            continue;
+        }
         for path in paths {
             let mut r = Rig::new(path);
             let mut seed = 0x1234_5678u32;
@@ -223,15 +227,36 @@ pub fn run(b: Budget, paths: &[Path]) -> Vec<Row> {
             assert_eq!(mode, Some(SCREEN), "{name} on {}: the compose has no {}x{} display mode", path.label, SCREEN.0, SCREEN.1);
             let at = |x: usize, y: usize| out[y * SCREEN.0 as usize + x];
             assert!(at(0, 0) != 0 && at(w - 1, h - 1) != 0 && at(w, h) == 0, "{name} on {}: the picture did not land", path.label);
+            // Spike: per-stage times of each frame (GFX_BENCH_STAGES=1), in ms.
+            let stages = std::env::var("GFX_BENCH_STAGES").is_ok();
+            let mut st: Vec<[f64; 4]> = Vec::new();
             let mut frame = || {
                 let t = Instant::now();
                 r.picture(w, h);
+                let t1 = t.elapsed();
                 r.settle();
                 let drew = t.elapsed();
+                let t2 = Instant::now();
                 show(&mut r.e, path.gpu.as_ref(), &mut out);
+                if stages {
+                    st.push([t1.as_secs_f64() * 1e3, (drew - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3, 0.0]);
+                }
                 drew
             };
             rows.push(measure("odyssey", name, &path.label, b, &mut frame));
+            if stages {
+                let n = st.len();
+                let med = |i: usize| {
+                    let mut v: Vec<f64> = st[b.warmup.min(n - 1)..].iter().map(|x| x[i]).collect();
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    v[v.len() / 2]
+                };
+                eprintln!("STAGES {name} {}: frames {n} (warmup {}): picture() {:.2} ms, settle() {:.2} ms, compose+wait {:.2} ms (medians)", path.label, b.warmup, med(0), med(1), med(2));
+                if let Some(rep) = r.e.gpu_report() {
+                    eprintln!("STAGES gpu report after {n} frames:\n{rep}");
+                }
+                let _ = r.e.dma_stats().report(&mut std::io::stderr());
+            }
             assert!(r.e.fault().is_none(), "{name} on {}: the engine faulted: {:?}", path.label, r.e.fault());
             // One rig a picture and path, so the last picture's pixels do not stay in the next.
             drop(r);
