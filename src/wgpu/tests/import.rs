@@ -63,17 +63,17 @@ fn import_gpu() -> Option<Arc<Gpu>> {
 }
 
 /// A host buffer imported in `slice`-byte slices, and a bind group of it.
-struct Rig {
+pub(super) struct Rig {
     // Declared before `buf` so the GPU buffers go first.
-    imported: ImportedMemory,
-    layout: wgpu::BindGroupLayout,
-    group: wgpu::BindGroup,
-    buf: HostBuf,
-    gpu: Arc<Gpu>,
+    pub(super) imported: ImportedMemory,
+    pub(super) layout: wgpu::BindGroupLayout,
+    pub(super) group: wgpu::BindGroup,
+    pub(super) buf: HostBuf,
+    pub(super) gpu: Arc<Gpu>,
 }
 
 impl Rig {
-    fn new(len: usize, slice: u64) -> Option<Rig> {
+    pub(super) fn new(len: usize, slice: u64) -> Option<Rig> {
         let gpu = import_gpu()?;
         let hi = gpu.caps.host_import.unwrap();
         let slice = slice.max(hi.alignment).min(hi.slice_bytes);
@@ -97,13 +97,17 @@ impl Rig {
     }
 
     fn kernel(&self, be: bool) -> Source {
+        self.kernel_with(be, KERNEL)
+    }
+
+    pub(super) fn kernel_with(&self, be: bool, body: Fragment) -> Source {
         let mut s = Source::new("import test")
             .define("MEM_BIG_ENDIAN", be as u32)
             .define("MEM_IMPORTED_GROUP", 0)
             .define("MEM_IMPORTED_BINDING", 0)
             .library(library::MEM)
             .library(library::MEM_IMPORTED)
-            .body(KERNEL);
+            .body(body);
         for (name, value) in self.imported.defines() {
             s = s.define(name, value);
         }
@@ -119,7 +123,7 @@ impl Rig {
         self.dispatch(&pipeline, groups);
     }
 
-    fn dispatch(&self, pipeline: &wgpu::ComputePipeline, groups: u32) {
+    pub(super) fn dispatch(&self, pipeline: &wgpu::ComputePipeline, groups: u32) {
         let mut encoder = self.gpu.encoder("import test");
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
