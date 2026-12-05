@@ -192,6 +192,10 @@ pub fn check(m0: &Machine, park: &Park, window: u64, rules: Rules) -> Result<(),
             return Err("a byte changed outside the stack window");
         }
     }
+    // The machine bounds a park by this count on several processors: it must be exact.
+    if park.1 != counters.len() {
+        return Err("the park misreports how many counters it leaves frozen");
+    }
     if counters.is_empty() {
         return Ok(());
     }

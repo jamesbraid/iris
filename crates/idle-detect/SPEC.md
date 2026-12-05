@@ -234,7 +234,7 @@ a breaking change bumps the minor version); C items follow the ABI version.
 
 | Rust item | kind | members | purpose | stability |
 |---|---|---|---|---|
-| `Engine` | struct | `new`, `nominate`, `prove`, `breakpoint_not_hit`, `reset` | one processor's detector | 0.x |
+| `Engine` | struct | `new`, `nominate`, `prove`, `park_counters`, `breakpoint_not_hit`, `reset` | one processor's detector | 0.x |
 | `Config` | struct | `max_insns`, `stack_window`, `retries`, `backoff_min`, `backoff_max`, `transient_stores`, `counters` | tunables and the two opt-in rules, with `Default`; a `backoff_max` below `backoff_min` is raised to it | 0.x |
 | `Snapshot` | struct | `pc`, `kernel`, `ie`, `im`, `pending`, `exl`, `erl`, `delay_slot`, `watch`, `status` | processor state before the instruction at `pc`, the next to run; `status` is the whole Status register | 0.x |
 | `Regs` | struct | `gpr`, `hi`, `lo` | registers at the anchor | 0.x |
@@ -252,6 +252,7 @@ a breaking change bumps the minor version); C items follow the ABI version.
 | `idle_detect_nominate` | function | `Engine::nominate` | ABI 2 |
 | `idle_detect_prove` | function | `Engine::prove`: `PARK`, `RETRY` or `STOP`, and a reason number | ABI 2 |
 | `idle_detect_park_inputs` | function | the last park's words, valid until the next call on the engine | ABI 2 |
+| `idle_detect_park_counters` | function | how many of the last park's words are counters it leaves frozen; 0 when not parked | ABI 2 |
 | `idle_detect_input_differs` | function | `Input::differs`; needs no engine | ABI 2 |
 | `idle_detect_breakpoint_not_hit` | function | `Engine::breakpoint_not_hit` | ABI 2 |
 | `idle_detect_reset` | function | `Engine::reset` | ABI 2 |
@@ -279,11 +280,11 @@ a breaking change bumps the minor version); C items follow the ABI version.
   `word` refuses everything; a NULL `allow_park` allows.
 - Pointer arguments must be non-NULL (`engine_free` accepts NULL). A NULL is answered as a
   refusal and never dereferenced: `nominate` 0, `prove` `STOP` with reason `denied`,
-  `park_inputs` 0 with `*out` NULL. A call made on an engine from inside one of its own
-  callbacks, or from another thread while a call runs, is answered the same way and leaves
-  the engine alone. A panic in the library aborts in a `panic=abort` build and otherwise
-  disables that engine: every later call is refused. Free an engine only when no call on it
-  is running.
+  `park_inputs` 0 with `*out` NULL, `park_counters` 0. A call made on an engine from inside
+  one of its own callbacks, or from another thread while a call runs, is answered the same
+  way and leaves the engine alone. A panic in the library aborts in a `panic=abort` build and
+  otherwise disables that engine: every later call is refused. Free an engine only when no
+  call on it is running.
 - `idle_detect_engine_new` allocates the engine; it and every other call need no more than a
   64 KiB thread stack, debug or release (a proof runs on 16 KiB).
 - Structures the caller builds and keeps (`IdleDetectConfig`, `IdleDetectPolicy`) lead with

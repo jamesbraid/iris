@@ -168,6 +168,7 @@ int main(void)
     CHECK(idle_detect_prove(e, &p, &r, &s, &why) == IDLE_DETECT_PARK);
     size_t n = idle_detect_park_inputs(e, &in);
     CHECK(n == 4); /* two code words, the polled word, the stored word */
+    CHECK(idle_detect_park_counters(e) == 0);
     CHECK(in[0].word == CODE && in[0].mask == 0xff);
     CHECK(!stale(in, n));
     ram[FLAGS + 3] = 1;
@@ -239,6 +240,7 @@ int main(void)
     CHECK(idle_detect_prove(e, &p, &fresh, &s, NULL) == IDLE_DETECT_STOP);
     CHECK(idle_detect_park_inputs(NULL, &in) == 0 && in == NULL);
     CHECK(idle_detect_park_inputs(e, NULL) == 0);
+    CHECK(idle_detect_park_counters(NULL) == 0);
     CHECK(idle_detect_input_differs(NULL, 0) == 0);
     idle_detect_breakpoint_not_hit(NULL);
     idle_detect_reset(NULL);
@@ -292,9 +294,18 @@ int main(void)
         counter_listed |= in[i].word == COUNTER && in[i].mask == 0x0f;
     }
     CHECK(counter_listed);
+    CHECK(idle_detect_park_counters(e) == 1);
+    idle_detect_reset(e); /* the park ended */
+    CHECK(idle_detect_park_counters(e) == 0);
+    CHECK(idle_detect_prove(e, &p, &rc, &s, &why) == IDLE_DETECT_PARK);
+    p.abi_version++; /* refused before the engine sees it, so the engine's own count is stale */
+    CHECK(idle_detect_prove(e, &p, &rc, &s, &why) == IDLE_DETECT_STOP);
+    CHECK(idle_detect_park_counters(e) == 0);
+    p.abi_version--;
     s.status = 0; /* a Status that disagrees with ie and im cannot be read */
     CHECK(idle_detect_prove(e, &p, &rc, &s, &why) == IDLE_DETECT_RETRY);
     CHECK(strcmp(idle_detect_reason_name(why), "status-mismatch") == 0);
+    CHECK(idle_detect_park_counters(e) == 0);
 
     idle_detect_engine_free(e);
     printf("%d passed, %d failed\n", passed, failed);

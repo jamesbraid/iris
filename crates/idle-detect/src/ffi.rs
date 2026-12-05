@@ -382,6 +382,19 @@ pub unsafe extern "C" fn idle_detect_park_inputs(
     })
 }
 
+/// How many of the last park's words are counters it leaves frozen: 0 if the processor is
+/// not parked or the park froze none. On several processors, bound such a park.
+#[no_mangle]
+pub unsafe extern "C" fn idle_detect_park_counters(e: *mut IdleDetectEngine) -> usize {
+    guard(e, 0, |st| {
+        if st.park.1 == 0 {
+            0
+        } else {
+            st.e.park_counters()
+        }
+    })
+}
+
 /// Has memory changed what the park waits on? `now` is the 8 bytes at `in->word` as a
 /// little-endian `u64`. Needs no engine, so a poller thread can call it.
 #[no_mangle]

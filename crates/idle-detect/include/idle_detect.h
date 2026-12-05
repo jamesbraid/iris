@@ -12,7 +12,8 @@
  *   - idle_detect_prove when the processor reaches the anchor. IDLE_DETECT_RETRY: stay armed
  *     for the next visit. IDLE_DETECT_STOP: disarm. IDLE_DETECT_PARK: disarm, then park the
  *     processor so it resumes at the anchor with every register as it was, and wait on
- *     idle_detect_park_inputs.
+ *     idle_detect_park_inputs. On several processors, wake a park within a bound when
+ *     idle_detect_park_counters is not 0, and let it run a pass before it parks again.
  *   - Sleeper: publish "parked" with a full barrier, then compare every input with memory
  *     (the processor's own view) using idle_detect_input_differs; if any differs, do not
  *     sleep. Wake on any deliverable interrupt (Cause.IP & Status.IM becomes non-zero; a
@@ -35,7 +36,8 @@
  * is answered as a refusal and never dereferenced. One call at a time per engine. A call
  * made on the same engine from inside a callback (or from another thread meanwhile) is
  * refused without touching the engine, and answers as a NULL does: idle_detect_nominate 0,
- * idle_detect_prove IDLE_DETECT_STOP with the reason "denied", idle_detect_park_inputs 0.
+ * idle_detect_prove IDLE_DETECT_STOP with the reason "denied", idle_detect_park_inputs and
+ * idle_detect_park_counters 0.
  * A policy or configuration from another header version is answered the same way. Free an
  * engine only when no call on it is running. A panic inside the library aborts the process
  * in a build with panic=abort; otherwise the engine refuses every later call.
@@ -145,6 +147,10 @@ uint32_t idle_detect_prove(IdleDetectEngine *e, const IdleDetectPolicy *p,
 /* The words the last park waits on, valid until the next call on e; returns their count,
  * 0 if not parked (a park always lists at least one word). */
 size_t idle_detect_park_inputs(IdleDetectEngine *e, const IdleDetectInput **out);
+
+/* How many of the last park's words are counters it leaves frozen; 0 if not parked or none.
+ * A peer that reads one sees this processor stall: on several processors, bound the park. */
+size_t idle_detect_park_counters(IdleDetectEngine *e);
 
 /* 1 if memory no longer holds what the park saw in this word. now is the 8 bytes at
  * i->word as a little-endian uint64. Takes no engine: a poller thread may call it. */

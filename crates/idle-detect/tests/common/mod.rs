@@ -138,9 +138,10 @@ pub fn cfg() -> Config {
     }
 }
 
-/// What a park waits on, copied out of the engine's outcome.
+/// What a park waits on, copied out of the engine's outcome, and how many of its words are
+/// counters it leaves frozen (`Engine::park_counters`).
 #[derive(Debug)]
-pub struct Park(pub Vec<Input>);
+pub struct Park(pub Vec<Input>, pub usize);
 
 impl Park {
     pub fn inputs(&self) -> &[Input] {
@@ -155,10 +156,12 @@ impl Park {
 
 /// Prove the loop at `s.pc` once, as a fresh engine's first proof.
 pub fn prove_with<P: Policy>(f: &P, cfg: &Config, r: &Regs, s: &Snapshot) -> Result<Park, Reason> {
-    match Engine::new(*cfg).prove(f, r, s) {
-        Outcome::Park(i) => Ok(Park(i.to_vec())),
-        Outcome::Retry(why) | Outcome::Stop(why) => Err(why),
-    }
+    let mut e = Engine::new(*cfg);
+    let inputs = match e.prove(f, r, s) {
+        Outcome::Park(i) => i.to_vec(),
+        Outcome::Retry(why) | Outcome::Stop(why) => return Err(why),
+    };
+    Ok(Park(inputs, e.park_counters()))
 }
 
 pub fn prove(f: &Flat, r: &Regs) -> Result<Park, Reason> {

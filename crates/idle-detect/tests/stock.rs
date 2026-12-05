@@ -8,7 +8,7 @@ use common::asm::*;
 use common::sim::Machine;
 use common::trace;
 use common::*;
-use idle_detect::{Config, Policy, Reason, Regs, Snapshot};
+use idle_detect::{Config, Engine, Outcome, Policy, Reason, Regs, Snapshot};
 
 const LOCK: u64 = FLAGS + 0x100;
 const CTR: u64 = FLAGS + 0x200;
@@ -154,6 +154,46 @@ fn counters_need_the_counters_rule() {
     assert_eq!(why(&c, &transient()), Reason::NotIdempotent);
     let p = go(&c, &counters_only()).unwrap();
     assert!(p.inputs().iter().any(|i| i.word == CTR && i.mask == 0x0f));
+}
+
+#[test]
+fn a_park_counts_the_counters_it_leaves_frozen() {
+    // The machine bounds a park that freezes a counter, so the count must be exact.
+    assert_eq!(go(&stock(), &all()).unwrap().1, 1);
+    let two = looped(&[bump(A2), bump(A3)]);
+    assert_eq!(go(&two, &counters_only()).unwrap().1, 2);
+    // A lock put back and a Status toggle freeze nothing.
+    let lock_only = looped(&[irq_off(T0), lock(A1), unlock(A1), irq_on(T0)]);
+    assert_eq!(go(&lock_only, &all()).unwrap().1, 0);
+    assert_eq!(
+        go(&looped(&[irq_off(T0), irq_on(T0)]), &plain()).unwrap().1,
+        0
+    );
+}
+
+#[test]
+fn a_refusal_after_a_counter_park_reports_no_counters() {
+    let f = flat(&stock());
+    let mut e = Engine::new(all());
+    assert!(matches!(e.prove(&f, &r(), &snap()), Outcome::Park(_)));
+    assert_eq!(e.park_counters(), 1);
+    let mut moved = r();
+    moved.gpr[A2 as usize] = 0;
+    assert!(!matches!(e.prove(&f, &moved, &snap()), Outcome::Park(_)));
+    assert_eq!(e.park_counters(), 0);
+}
+
+#[test]
+fn a_nomination_or_a_reset_ends_the_count_of_the_last_park() {
+    let f = flat(&stock());
+    let mut e = Engine::new(all());
+    assert!(matches!(e.prove(&f, &r(), &snap()), Outcome::Park(_)));
+    e.nominate(&f, &snap());
+    assert_eq!(e.park_counters(), 0);
+    assert!(matches!(e.prove(&f, &r(), &snap()), Outcome::Park(_)));
+    assert_eq!(e.park_counters(), 1);
+    e.reset();
+    assert_eq!(e.park_counters(), 0);
 }
 
 #[test]

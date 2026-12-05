@@ -728,16 +728,15 @@ fn gate<P: Policy>(pol: &P, s: &Snapshot) -> Result<(), Reason> {
     }
 }
 
-/// Prove the loop at `s.pc` from the state the processor has there: one pass that comes
-/// back to the anchor with the same live registers and every store idempotent. On success
-/// the park's inputs are the first `n` entries of `words`, `n` being the result.
+/// Prove the loop at `s.pc` from the processor's state: one pass back to the anchor, same live
+/// registers, idempotent stores. Ok is `(n, k)`: `words[..n]` are the inputs, `k` frozen counters.
 pub(crate) fn prove_from_state<P: Policy>(
     pol: &P,
     cfg: &Config,
     regs: &Regs,
     s: &Snapshot,
     words: &mut Words,
-) -> Result<usize, Reason> {
+) -> Result<(usize, usize), Reason> {
     gate(pol, s)?;
     words.ncand = 0;
     let first = run(pol, cfg, regs, s, words, &[]);
@@ -745,10 +744,10 @@ pub(crate) fn prove_from_state<P: Policy>(
     // knowing them as counters, which the pass must not depend on.
     if first == Err(Reason::NotIdempotent) && cfg.counters && words.ncand > 0 {
         let ctr = words.cand;
-        let n = words.ncand;
-        return run(pol, cfg, regs, s, words, &ctr[..n]);
+        let k = words.ncand;
+        return run(pol, cfg, regs, s, words, &ctr[..k]).map(|n| (n, k));
     }
-    first
+    first.map(|n| (n, 0))
 }
 
 fn run<P: Policy>(
