@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::dcb::Dcb;
-use super::pixmem::{Buffer, Kind, TILE_H};
+use super::pixmem::{Buffer, Kind};
 use super::rss::{self, Rss};
-use super::frame::{self, Frame};
+use super::frame::{self, marks_show, Frame};
 use crate::display::Mark;
 use super::{microcode, plain, Line, Mgras};
 
@@ -198,85 +198,6 @@ pub fn save_png(path: &str, frame: &[u32], width: usize, height: usize) -> Resul
 /// A buffer as a draw mark's store: its page pointer and its kind.
 pub(super) fn store_key(b: &Buffer) -> u64 {
     b.ptr as u64 | ((b.kind == Kind::Overlay) as u64) << 16
-}
-
-/// The planes of a pair word the display reads for buffer `b`: those its
-/// colour depends on.
-fn pair_planes(pair: rss::Pair, b: bool) -> u64 {
-    let shown = |w: u32| pair.unpack(w, b) & 0xFF_FFFF;
-    (0..32).filter(|i| shown(1 << i) != shown(0)).fold(0, |m, i| m | 1 << i)
-}
-
-/// Whether any drawing in `marks` (`Rss::drawn`) shows in the frame the
-/// display state describes: a mark shows when some pixel in its box
-/// belongs to a window ID whose displayed buffer is the page it drew in
-/// and reads a plane it could change. A double-buffered window's drawing
-/// goes to the buffer its window ID does not show (the other page, or the
-/// other half of the pixel pair), so it does not; the kernel's flip at the
-/// retrace changes the display state, which is damage of its own.
-pub(super) fn marks_show(marks: &[Mark], rss: &Rss, dcb: &Dcb) -> bool {
-    if marks.is_empty() {
-        return false;
-    }
-    let (w, h) = frame::display_size(dcb);
-    let (main, _) = frame::scanout_buffers(rss, dcb);
-    let back = Buffer::new(dcb.xmap.dib_pointers() >> 10, Kind::Wide, rss.reg(rss::reg::MGRAS_PP1_DRB_SIZE));
-    let select = dcb.xmap.buf_select();
-    // Pages a displayed buffer runs over from its pointer: a buffer drawn
-    // at another pointer inside them shares memory with it.
-    let span = ((h.div_ceil(1 << main.yshift)).div_ceil(TILE_H) * main.xtiles as usize) as u32;
-    let near = |a: u32, b: u32| {
-        let d = a.wrapping_sub(b) & 0x3FF;
-        d < span || 0x400 - d < span
-    };
-    // Per window ID: the page its pixels are read from, and the planes.
-    let mut reads: [Option<(u32, u64)>; 32] = [None; 32];
-    let mut read = |did: usize| {
-        *reads[did].get_or_insert_with(|| {
-            let mode = frame::MainMode::of(dcb.xmap.main_mode(did as u32));
-            let b = select >> did & 1 != 0;
-            match mode.pair {
-                Some(pair) => (main.ptr, pair_planes(pair, b)),
-                None if !mode.rgb => (main.ptr, if b { 0xFFF000 } else { mode.index_mask as u64 }),
-                None if b => (back.ptr, 0xFF_FFFF),
-                None => (main.ptr, 0xFF_FFFF),
-            }
-        })
-    };
-    let mut runs = Vec::with_capacity(64);
-    let screen = crate::display::Rect::new(0, 0, w as i32 - 1, h as i32 - 1);
-    for m in marks {
-        if m.store >> 16 != 0 {
-            // The overlay planes: shown wherever they are on.
-            return true;
-        }
-        let ptr = m.store as u32 & 0x3FF;
-        let (on_main, on_back) = (ptr == main.ptr, ptr == back.ptr);
-        if (!on_main && near(ptr, main.ptr)) || (!on_back && select != 0 && near(ptr, back.ptr)) {
-            return true;
-        }
-        if !on_main && !on_back {
-            // Another buffer altogether (depth, a pbuffer).
-            continue;
-        }
-        let r = m.rect.intersect(&screen);
-        if r.is_empty() {
-            continue;
-        }
-        for fb_y in r.y0..=r.y1 {
-            // The screen's top row is framebuffer row height - 1.
-            dcb.vc3.main_did_runs(h - 1 - fb_y as usize, &mut runs);
-            // The window IDs the row shows over the mark's box: the runs
-            // that reach into it, not every pixel of the row.
-            if frame::for_each_did_in_row(&mut runs, r.x0 as usize, r.x1 as usize, |did| {
-                let (page, planes) = read(did as usize & 31);
-                page == ptr && planes & m.planes != 0
-            }) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// What the refresh thread keeps between its callbacks.
