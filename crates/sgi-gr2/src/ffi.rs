@@ -4,13 +4,21 @@
 
 use std::ffi::c_int;
 use std::ptr::null_mut;
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 
 use sgi_engine::ffi::{build, call, host_parts, read_config, CMem, IrisEngine, IrisEngineConfig, IrisEngineHost, IRIS_ENGINE_ERROR, IRIS_ENGINE_FAULT, IRIS_ENGINE_OK};
 use sgi_engine::{BoardEngine, Fault};
+#[cfg(feature = "gpu")]
+use sgi_engine::GpuLoss;
 use sgi_engine::inject::Point;
 
 use crate::dev::gr2::engine::{Composer, Config, Gr2Engine};
 use crate::dev::gr2::{AuxWindow, Gr2Probe};
+#[cfg(feature = "gpu")]
+use crate::wgpu::{Gpu, GpuOptions};
+#[cfg(feature = "gpu")]
+use crate::SharedGpu;
 
 /// Bit 0 of the engine's `irq_levels`: the HQ2 FIFO level, GIO interrupt line 0. Up while the command
 /// FIFO's count is at or above the programmed full threshold.
@@ -31,6 +39,8 @@ pub struct IrisGr2Config {
     pub aux_window: u32,
     /// The RE3 span JIT: -1 the default, 0 off, 1 compile on first use, 2 compile in the background.
     pub jit: i32,
+    /// The RE3 raster on the GPU: 0 on the CPU, 1 on the GPU (needs `common.gpu`). Not built yet: 1 is refused.
+    pub raster_gpu: u32,
 }
 
 /// Start an engine. NULL if the arguments are wrong or the engine cannot be built.
@@ -40,6 +50,25 @@ pub struct IrisGr2Config {
 /// `iris_engine_free`.
 #[no_mangle]
 pub unsafe extern "C" fn sgi_gr2_new(cfg: *const IrisGr2Config, host: *const IrisEngineHost) -> *mut IrisEngine {
+    unsafe { new_with(cfg, host, None) }
+}
+
+/// As `sgi_gr2_new`, on the Rust shell's own GPU device. `loss` is the target of that device's loss
+/// callback; the configuration's `gpu` request is not read.
+///
+/// # Safety
+/// As `sgi_gr2_new`.
+#[cfg(feature = "gpu")]
+pub unsafe fn new_on(cfg: *const IrisGr2Config, host: *const IrisEngineHost, gpu: SharedGpu, loss: Arc<GpuLoss>) -> *mut IrisEngine {
+    unsafe { new_with(cfg, host, Some((gpu, loss))) }
+}
+
+#[cfg(feature = "gpu")]
+type Given = (SharedGpu, Arc<GpuLoss>);
+#[cfg(not(feature = "gpu"))]
+type Given = std::convert::Infallible;
+
+unsafe fn new_with(cfg: *const IrisGr2Config, host: *const IrisEngineHost, given: Option<Given>) -> *mut IrisEngine {
     build(|| {
         let c = unsafe { read_config(cfg) }?;
         let (mem, notify) = unsafe { host_parts(host) }?;
@@ -51,8 +80,8 @@ pub unsafe extern "C" fn sgi_gr2_new(cfg: *const IrisGr2Config, host: *const Iri
             log::error!("sgi_gr2_new: GR2 has its own memory and takes none lent");
             return None;
         }
-        if unsafe { c.common.gpu_request() }.is_some() {
-            log::error!("sgi_gr2_new: GR2 composes on the CPU and has no GPU unit");
+        if c.raster_gpu > 1 {
+            log::error!("sgi_gr2_new: raster_gpu {}", c.raster_gpu);
             return None;
         }
         let aux_window = match c.aux_window {
@@ -66,8 +95,40 @@ pub unsafe extern "C" fn sgi_gr2_new(cfg: *const IrisGr2Config, host: *const Iri
         };
         let mut config = Config::new(Gr2Probe { ges: c.ges, ports: c.ports, hq_rev: c.hq_rev, aux_window });
         config.jit = c.jit;
+        #[cfg(feature = "gpu")]
+        let loss = {
+            let (gpu, loss) = match given {
+                Some((gpu, loss)) => (Some(gpu), loss),
+                None => {
+                    let loss = GpuLoss::new();
+                    let gpu = match unsafe { c.common.gpu_request() } {
+                        None => None,
+                        Some((backend, software)) => match Gpu::new(&GpuOptions { backend, software, ..Default::default() }, loss.callback()) {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                log::error!("sgi_gr2_new: GPU: {e}");
+                                return None;
+                            }
+                        },
+                    };
+                    (gpu, loss)
+                }
+            };
+            config.gpu = gpu;
+            config.raster_gpu = c.raster_gpu != 0;
+            loss
+        };
+        #[cfg(not(feature = "gpu"))]
+        if given.is_some() || c.raster_gpu != 0 || unsafe { c.common.gpu_request() }.is_some() {
+            log::error!("sgi_gr2_new: this engine is built without GPU support");
+            return None;
+        }
         match Gr2Engine::new(config, mem, notify) {
-            Ok(engine) => Some(engine),
+            Ok(engine) => {
+                #[cfg(feature = "gpu")]
+                loss.attach(engine.gpu_lost_handler());
+                Some(engine)
+            }
             Err(e) => {
                 log::error!("sgi_gr2_new: {e}");
                 None

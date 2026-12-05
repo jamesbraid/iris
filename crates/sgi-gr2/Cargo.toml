@@ -16,6 +16,8 @@ default = ["engine-crate"]
 engine-crate = []
 # The Cranelift JIT of the RE3 span pipelines (src/dev/gr2/re3_jit); the interpreter is always built and is the reference.
 gr2-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
+# The host GPU's shared device and its loss path. The board's own `wgpu` scan-out code stays off until the engine mounts it.
+gpu = ["dep:sgi-gpu-core"]
 # Panic injection points for the tests (`sgi_engine::inject`).
 fault-injection = ["sgi-engine/fault-injection"]
 # `tools/check-header`: cbindgen compares the C header with src/ffi.rs.
@@ -24,6 +26,7 @@ header-check = ["dep:cbindgen"]
 [dependencies]
 sgi-engine = { path = "../sgi-engine" }
 sgi-gl-math = { path = "../sgi-gl-math" }
+sgi-gpu-core = { path = "../sgi-gpu-core", default-features = false, optional = true }
 parking_lot = "0.12"
 crossbeam-utils = "0.8"
 log = "0.4"

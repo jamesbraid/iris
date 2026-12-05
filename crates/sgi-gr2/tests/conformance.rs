@@ -18,13 +18,32 @@ impl HostMem for Ram {
     }
 }
 
-struct Xz;
+/// Whether the engine holds a GPU (the `gpu` feature).
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+struct Xz(bool);
 
 impl Subject for Xz {
     type Engine = Gr2Engine<Ram>;
 
     fn engine(&self, notify: Option<Box<dyn Fn() + Send + Sync>>) -> Gr2Engine<Ram> {
-        Gr2Engine::new(Config::new(Gr2Variant::Xz.probe()), Ram, notify).unwrap()
+        #[allow(unused_mut)]
+        let mut config = Config::new(Gr2Variant::Xz.probe());
+        #[cfg(feature = "gpu")]
+        let loss = sgi_engine::GpuLoss::new();
+        #[cfg(feature = "gpu")]
+        if self.0 {
+            match sgi_gr2::wgpu::Gpu::new(&Default::default(), loss.callback()) {
+                Ok(gpu) => config.gpu = Some(gpu),
+                Err(e) => {
+                    assert!(std::env::var_os("IRIS_REQUIRE_GPU").is_none_or(|v| v != "1"), "no GPU: {e}");
+                    eprintln!("skipped the GPU: {e}");
+                }
+            }
+        }
+        let e = Gr2Engine::new(config, Ram, notify).unwrap();
+        #[cfg(feature = "gpu")]
+        loss.attach(e.gpu_lost_handler());
+        e
     }
 
     /// The first board configuration port.
@@ -65,4 +84,10 @@ impl Subject for Xz {
     }
 }
 
-sgi_engine::conformance_tests!(Xz);
+sgi_engine::conformance_tests!(Xz(false));
+
+/// The same clauses with a GPU held, which draws nothing yet.
+#[cfg(feature = "gpu")]
+mod gpu {
+    sgi_engine::conformance_tests!(super::Xz(true));
+}

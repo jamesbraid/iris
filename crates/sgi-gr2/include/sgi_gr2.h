@@ -29,6 +29,7 @@ typedef struct IrisGr2Config {
     uint32_t hq_rev;        /* the HQ2 revision in the status word and in hq_gepc */
     uint32_t aux_window;    /* the window at +0x6c1c0 to +0x6c1fc: 0 not decoded (an Indigo), 1 iris's own word, 2 sixteen byte cells */
     int32_t jit;            /* RE3 span JIT: -1 default, 0 off, 1 on first use, 2 background */
+    uint32_t raster_gpu;    /* RE3 raster on the GPU: 0 CPU, 1 GPU (needs common.gpu); 1 is refused until the raster is built */
 } IrisGr2Config;
 
 /*
@@ -40,7 +41,8 @@ typedef struct IrisGr2Config {
 /*
  * Start an engine. Free it with iris_engine_free. NULL on bad arguments or failure (the reason goes to
  * the log). The HQ2 and RE3 run on threads, so common.mode must be 1; the board has its own memory
- * (lent_len 0) and composes on the CPU (gpu IRIS_ENGINE_GPU_NONE).
+ * (lent_len 0) and composes on the CPU. Built with GPU support it opens the GPU common.gpu asks for and holds it
+ * (NULL when none opens, never a CPU fallback); built without, it refuses any GPU request.
  */
 IrisEngine *sgi_gr2_new(const IrisGr2Config *cfg, const IrisEngineHost *host);
 

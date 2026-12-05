@@ -29,6 +29,8 @@ use super::display;
 use super::gr2comp;
 use super::re3::{FB_H, FB_W};
 use crate::traits::{BUS_BUSY, BUS_OK};
+#[cfg(feature = "gpu")]
+use crate::SharedGpu;
 
 /// The version of the state `save` writes.
 pub const GR2_STATE_VERSION: u32 = 2;
@@ -58,11 +60,33 @@ pub struct Config {
     /// off, 1 compile on first use and wait, 2 compile in the background. Without the `gr2-jit`
     /// feature the interpreter alone draws.
     pub jit: i32,
+    /// The host GPU the engine holds, if one was asked for. It draws nothing yet.
+    #[cfg(feature = "gpu")]
+    pub gpu: Option<SharedGpu>,
+    /// Run the RE3 raster on `gpu`. The raster is not on the GPU yet, so `Gr2Engine::new` refuses it.
+    #[cfg(feature = "gpu")]
+    pub raster_gpu: bool,
 }
 
 impl Config {
     pub fn new(probe: Gr2Probe) -> Config {
-        Config { probe, jit: -1 }
+        Config {
+            probe,
+            jit: -1,
+            #[cfg(feature = "gpu")]
+            gpu: None,
+            #[cfg(feature = "gpu")]
+            raster_gpu: false,
+        }
+    }
+
+    /// What `Gr2Engine::new` refuses: a GPU raster that has no GPU, or that does not exist yet.
+    fn check(&self) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        if self.raster_gpu {
+            return Err(if self.gpu.is_none() { "raster_gpu needs a GPU unit".into() } else { "the RE3 raster does not run on the GPU yet".into() });
+        }
+        Ok(())
     }
 }
 
@@ -167,11 +191,29 @@ impl<M: HostMem> Gr2Engine<M> {
     /// memory the shell lends; the board does no DMA of its own (the memory controller moves the
     /// words through the data and read ports), so it is not read. `notify` only schedules the shell's pump.
     pub fn new(config: Config, mem: M, notify: Option<Box<dyn Fn() + Send + Sync>>) -> Result<Self, String> {
+        config.check()?;
         let out = Arc::new(Outbox::new(notify));
         let failure = Arc::new(Failure::default());
         let gr = new_board(&config, &out, &failure)?;
         gr.start_engine();
         Ok(Gr2Engine { board: Arc::new(Mutex::new(gr.clone())), gr, config, out, failure, _mem: mem, parked: false, generation: 0, picture: None, progress: Mutex::new((0, Instant::now())), timing: Mutex::new((0, 0)), compose_buf: Vec::new(), clock_ns: 0, irq_seen: 0 })
+    }
+
+    /// What a GPU's device-loss callback calls once this engine exists (`GpuLoss::attach`): post `GpuLost`,
+    /// then fault the engine, which tells the shell.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_lost_handler(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let (out, failure) = (self.out.clone(), self.failure.clone());
+        move |why| {
+            out.post(Event::GpuLost(why.to_string()));
+            failure.set(why, &out);
+        }
+    }
+
+    /// The GPU the engine holds, if it was given one.
+    #[cfg(feature = "gpu")]
+    pub fn gpu(&self) -> Option<&SharedGpu> {
+        self.config.gpu.as_ref()
     }
 
     /// The board, for tests and for shells that read its registers directly.

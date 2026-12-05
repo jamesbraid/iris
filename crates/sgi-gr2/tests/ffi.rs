@@ -44,6 +44,7 @@ fn rd(h: *mut IrisEngine, off: u32, bits: u32) -> u64 {
 fn the_constructor_refuses_what_the_board_does_not_do() {
     let h = host();
     assert!(unsafe { sgi_gr2_new(&config(0, IRIS_ENGINE_GPU_NONE), &h) }.is_null(), "inline");
+    #[cfg(not(feature = "gpu"))]
     assert!(unsafe { sgi_gr2_new(&config(1, IRIS_ENGINE_GPU_AUTO), &h) }.is_null(), "a GPU unit");
     let mut c = config(1, IRIS_ENGINE_GPU_NONE);
     c.ges = 3;
@@ -51,6 +52,11 @@ fn the_constructor_refuses_what_the_board_does_not_do() {
     c = config(1, IRIS_ENGINE_GPU_NONE);
     c.aux_window = 3;
     assert!(unsafe { sgi_gr2_new(&c, &h) }.is_null(), "an unknown window kind");
+    for raster_gpu in [1, 2] {
+        c = config(1, IRIS_ENGINE_GPU_NONE);
+        c.raster_gpu = raster_gpu;
+        assert!(unsafe { sgi_gr2_new(&c, &h) }.is_null(), "raster_gpu {raster_gpu}");
+    }
     let mut mem = [0u64; 4];
     c = config(1, IRIS_ENGINE_GPU_NONE);
     c.common.lent_ptr = mem.as_mut_ptr().cast();
