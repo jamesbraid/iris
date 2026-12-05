@@ -164,6 +164,10 @@ struct Front {
     interrupt_enable: AtomicU32,
     /// The shell time the engine last had (`write_at`, `advance`, `wait_idle`), for the swap report.
     clock_ns: AtomicU64,
+    /// The drawing since a `ScanSource` was taken, while one is live (`ScanSource::rows`).
+    scan_marks: Mutex<Option<Vec<Mark>>>,
+    /// `scan_marks` is `Some`: lets a batch skip the lock when no source is live.
+    scan_live: AtomicBool,
 }
 
 impl Front {
@@ -336,6 +340,13 @@ impl<M: HostMem> Inner<M> {
     /// True when pixels were drawn.
     fn finish_batch(&mut self) -> bool {
         self.core.back.rss[0].gpu_flush();
+        if self.core.front.scan_live.load(Ordering::Acquire) {
+            if let Some(log) = self.core.front.scan_marks.lock().as_mut() {
+                for m in &self.core.damage {
+                    note_mark(log, *m);
+                }
+            }
+        }
         let marks: Vec<sgi_engine::Mark> = std::mem::take(&mut self.core.damage).into_iter().map(mark).collect();
         self.core.out.damage(&marks);
         !marks.is_empty()
@@ -390,17 +401,22 @@ impl<M: HostMem> Core<M> {
         for rss in &mut self.back.rss {
             rss.drawn(|b, planes, rect| {
                 let store = b.ptr as u64 | ((b.kind == Kind::Overlay) as u64) << 16;
-                if let Some(m) = damage.iter_mut().find(|m| m.store == store && m.planes == planes) {
-                    m.rect = m.rect.union(&rect);
-                } else if damage.len() < DAMAGE_MAX {
-                    damage.push(Mark { store, planes, rect });
-                } else {
-                    let any = damage.iter().fold(rect, |a, m| a.union(&m.rect));
-                    damage.clear();
-                    damage.push(Mark { store: DAMAGE_ANY, planes: !0, rect: any });
-                }
+                note_mark(damage, Mark { store, planes, rect });
             });
         }
+    }
+}
+
+/// `m` in `marks`, joined with the mark of its store and planes; past `DAMAGE_MAX`, one mark for anything.
+fn note_mark(marks: &mut Vec<Mark>, m: Mark) {
+    if let Some(t) = marks.iter_mut().find(|t| t.store == m.store && t.planes == m.planes) {
+        t.rect = t.rect.union(&m.rect);
+    } else if marks.len() < DAMAGE_MAX {
+        marks.push(m);
+    } else {
+        let any = marks.iter().fold(m.rect, |a, t| a.union(&t.rect));
+        marks.clear();
+        marks.push(Mark { store: DAMAGE_ANY, planes: !0, rect: any });
     }
 }
 
@@ -639,9 +655,8 @@ impl<M: HostMem> Inner<M> {
     }
 }
 
-/// A copy of the display bus and the frame decoded from it: what `ScanSource` composes with.
+/// The frame decoded from the planes: what `ScanSource` composes with.
 struct Scratch {
-    dcb: Box<Dcb>,
     frame: Box<Frame>,
 }
 
@@ -652,14 +667,21 @@ pub enum Scan {
     Short(u32, u32),
 }
 
-/// The CPU picture without the engine's handle (`sgi_mgras.h` has the contract): any thread may call `rows`. It holds
-/// `Shared::inner` for `snapshot_rows` (plane reads and the window-ID and pixel decode) and the display lock for a
-/// byte copy of the bus; only `compose_rows` (colour map, gamma, overlay, cursor) runs with neither held. Lock order:
-/// the scratch mutex, `inner`, then the display lock, as everywhere.
+/// The CPU picture without the engine's handle (`sgi_mgras.h`); any thread may call `rows`. The display bus is as
+/// `scan_source` took it unless drawing since then shows in it (`marks_show`): then it is taken again, so the bus
+/// and the planes read under `inner` agree. Lock order: the scratch mutex, the bus, then `inner`.
 pub struct ScanSource<M: HostMem> {
     sh: Arc<Shared<M>>,
     display: Arc<Mutex<Display>>,
+    dcb: Mutex<Box<Dcb>>,
     scratch: Arc<Mutex<Option<Scratch>>>,
+}
+
+impl<M: HostMem> Drop for ScanSource<M> {
+    fn drop(&mut self) {
+        self.sh.front.scan_live.store(false, Ordering::Release);
+        *self.sh.front.scan_marks.lock() = None;
+    }
 }
 
 impl<M: HostMem> ScanSource<M> {
@@ -669,20 +691,26 @@ impl<M: HostMem> ScanSource<M> {
             return Err(Fault(f));
         }
         let mut scratch = self.scratch.lock();
-        let sc = scratch.get_or_insert_with(|| Scratch { dcb: boxed_zeroed(), frame: boxed_zeroed() });
+        let sc = scratch.get_or_insert_with(|| Scratch { frame: boxed_zeroed() });
+        let mut dcb = self.dcb.lock();
         let inner = self.sh.inner.lock();
         if let Some(f) = inner.core.back.fault() {
             drop(inner);
             self.sh.fail(&f);
             return Err(Fault(f));
         }
-        self.display.lock().copy_dcb(&mut sc.dcb);
-        let (w, h) = frame::display_size(&sc.dcb);
+        let stale = self.sh.front.scan_marks.lock().as_ref().is_some_and(|m| frame::marks_show(m, &inner.core.back.rss[0], &dcb));
+        if stale {
+            self.display.lock().copy_dcb(&mut dcb);
+            *self.sh.front.scan_marks.lock() = Some(Vec::new());
+        }
+        let (w, h) = frame::display_size(&dcb);
         if w * h > out.len() {
             return Ok(Scan::Short(w as u32, h as u32));
         }
-        sc.frame.snapshot_rows(&inner.core.back.rss[0], &sc.dcb, first..end);
+        sc.frame.snapshot_rows(&inner.core.back.rss[0], &dcb, first..end);
         drop(inner);
+        drop(dcb);
         let end = end.min(h);
         sc.frame.compose_rows(first.min(end)..end, out);
         Ok(Scan::Done(w as u32, h as u32))
@@ -797,13 +825,18 @@ impl<M: HostMem> MgrasEngine<M> {
         }
     }
 
-    /// A `ScanSource` after handing the staged work to the worker; none for an engine with a GPU unit.
+    /// A `ScanSource` after handing the staged work to the worker, with the display bus as it is now; none for an
+    /// engine with a GPU unit.
     pub fn scan_source(&mut self) -> Option<ScanSource<M>> {
         if self.gpu.is_some() {
             return None;
         }
         self.flush();
-        Some(ScanSource { sh: self.sh.clone(), display: self.display.clone(), scratch: self.scratch.clone() })
+        let mut dcb = boxed_zeroed::<Dcb>();
+        self.display.lock().copy_dcb(&mut dcb);
+        *self.sh.front.scan_marks.lock() = Some(Vec::new());
+        self.sh.front.scan_live.store(true, Ordering::Release);
+        Some(ScanSource { sh: self.sh.clone(), display: self.display.clone(), dcb: Mutex::new(dcb), scratch: self.scratch.clone() })
     }
 
     /// The HQ flags as the board holds them.

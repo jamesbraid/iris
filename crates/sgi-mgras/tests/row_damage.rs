@@ -181,3 +181,67 @@ fn many_marks_fold_into_one_for_everything_with_rows_of_both_kinds() {
     assert_eq!(m.store, DAMAGE_ANY);
     assert!(m.rect.y0 <= 10 && m.rect.y1 >= 331, "{:?}", m.rect);
 }
+
+/// A 4x4 block of `rgb` at (10, 10) in buffer `page`.
+fn block(e: &mut impl BoardEngine, page: u32, rgb: u32) {
+    raster(e, 0x16E, 0x0E, false);
+    for (r, v, x) in [(0x16d, page, false), (0x161, 0x0c00_6300, false), (0x110, 0, false), (0x05b, rgb, false), (0x046, 0x000a_000a, false), (0x047, 0x000d_000d, false), (0x045, 0x18, true)] {
+        raster(e, r, v, x);
+    }
+    drive(e);
+}
+
+/// Buffers A and B, and which window IDs show B, as the kernel's retrace handler leaves them.
+fn buffers(e: &mut impl BoardEngine, select: u32, a: u32, b: u32) {
+    bus(e, 7, 1, 1, 0);
+    bus(e, 7, 3, 4, select);
+    bus(e, 7, 6, 4, a | b << 10);
+}
+
+/// Window IDs showing A, with a block of colour 0x332211 in A and 0x665544 in B.
+fn flipping() -> Player {
+    let mut p = Player::new(config("sgi-mgras", Mode::Inline, None), Drive::Each);
+    show_rgb(&mut p.e);
+    buffers(&mut p.e, 0, 0x040, 0x240);
+    block(&mut p.e, 0x040, 0x33_2211);
+    block(&mut p.e, 0x240, 0x66_5544);
+    p
+}
+
+fn frame(p: &mut Player) -> Vec<u32> {
+    let mut out = Vec::new();
+    p.e.scanout(0, &mut out).unwrap();
+    out
+}
+
+/// A draw into the buffer the copied bus does not show is not a draw into the picture: the copy stays, though the bus
+/// has flipped since.
+#[test]
+fn a_draw_into_the_hidden_buffer_leaves_the_scan_source_s_bus_alone() {
+    let mut p = flipping();
+    let shown = frame(&mut p);
+    let src = p.e.scan_source().unwrap();
+    block(&mut p.e, 0x240, 0x11_aa22);
+    buffers(&mut p.e, !0, 0x040, 0x240);
+    let flipped = frame(&mut p);
+    assert!(flipped != shown, "the flip shows B");
+    let mut out = vec![0; 1280 * 1024];
+    assert_eq!(src.rows(0, 1024, &mut out), Ok(Scan::Done(1280, 1024)));
+    assert!(out[..shown.len()] == shown[..], "the picture of the bus the source took");
+}
+
+/// The kernel's flip, then the guest drawing into the buffer it left: what the copied bus shows has been drawn into,
+/// so the rows are composed with the bus as it is.
+#[test]
+fn a_draw_into_the_buffer_the_flip_left_takes_the_scan_source_s_bus_again() {
+    let mut p = flipping();
+    let shown = frame(&mut p);
+    let src = p.e.scan_source().unwrap();
+    buffers(&mut p.e, !0, 0x040, 0x240);
+    block(&mut p.e, 0x040, 0x11_aa22);
+    let flipped = frame(&mut p);
+    assert!(flipped != shown, "the flip shows B");
+    let mut out = vec![0; 1280 * 1024];
+    assert_eq!(src.rows(0, 1024, &mut out), Ok(Scan::Done(1280, 1024)));
+    assert!(out[..flipped.len()] == flipped[..], "the picture of the bus as it is");
+}

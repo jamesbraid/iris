@@ -111,8 +111,12 @@ uint32_t sgi_mgras_vc3_control(IrisEngine *h);
  * sgi_mgras_scan_rows may then be called from any thread, also while the handle is in a call: display rows
  * first up to end (clamped to the picture) as 0x00RRGGBB words into buf (cap words) at y * width, the other
  * words untouched; *w and *hgt are the picture's size, and with a cap too small for it the answer is
- * IRIS_ENGINE_ERROR and nothing was composed. It holds the engine's lock for the plane reads and their decode and
- * the display lock for a copy of the display bus; only the colour map, gamma and cursor pass runs with neither.
+ * IRIS_ENGINE_ERROR and nothing was composed. The display bus (mode, window IDs, colour tables, the buffer a
+ * window shows) is the copy sgi_mgras_scan_begin took, so a write to it afterwards shows only in the next source,
+ * however late the rows are read, unless the engine has drawn into what that bus shows since: the planes are read
+ * when the rows are, so then the bus is taken again and the picture is the one of that time. It holds the engine's
+ * lock for the plane reads and their decode; only the colour map, gamma and cursor pass runs without it.
+ * One source is live per engine: a second sgi_mgras_scan_begin restarts the draw log, and ending either stops it.
  * End the source with sgi_mgras_scan_end once no rows call is running.
  */
 typedef struct IrisMgrasScan IrisMgrasScan;

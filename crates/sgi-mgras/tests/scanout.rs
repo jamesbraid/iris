@@ -468,10 +468,52 @@ fn rows_of_a_scan_source_are_the_rows_scanout_composes_while_the_rest_of_the_buf
     assert!(out[190 * 1280..200 * 1280] == want[190 * 1280..200 * 1280]);
     assert!(out[..190 * 1280].iter().chain(&out[200 * 1280..]).all(|&w| w == 0xdead_beef), "the other rows are not touched");
     check(&out, 1280, "rows");
-    // A change to the bus shows in the next call, and the whole picture is the same as scanout's.
+    // A change to the bus shows in a source taken after it, and the whole picture is the same as scanout's.
     cmap(&mut p.e, 0x160, 0x778899);
     p.e.scanout(0, &mut want).unwrap();
+    let src = p.e.scan_source().unwrap();
     assert_eq!(src.rows(0, 4096, &mut out), Ok(Scan::Done(1280, 1024)));
+    assert!(out == want);
+}
+
+/// The picture is the bus as of `scan_source`: a write to the bus after it, as the kernel's retrace handler makes to
+/// flip a buffer, reaches only the next source, however late the rows are read.
+#[test]
+fn a_scan_source_shows_the_bus_as_it_was_taken() {
+    let mut p = drawn_player(None);
+    paint(&mut p.e);
+    let mut before = Vec::new();
+    p.e.scanout(0, &mut before).unwrap();
+    let src = p.e.scan_source().unwrap();
+    cmap(&mut p.e, 0x160, 0x778899);
+    let mut after = Vec::new();
+    p.e.scanout(0, &mut after).unwrap();
+    assert!(before != after, "the write changes the picture");
+    let mut out = vec![0; 1280 * 1024];
+    assert_eq!(src.rows(0, 1024, &mut out), Ok(Scan::Done(1280, 1024)));
+    assert!(out == before);
+    let src = p.e.scan_source().unwrap();
+    assert_eq!(src.rows(0, 1024, &mut out), Ok(Scan::Done(1280, 1024)));
+    assert!(out == after);
+}
+
+/// Drawing into what the bus shows, after the source began, breaks the pairing of the bus with the planes: the rows
+/// are composed with the bus as it is then.
+#[test]
+fn a_scan_source_takes_the_bus_again_when_the_picture_it_shows_is_drawn_into() {
+    let rep = parse(REPLAYS.iter().find(|r| r.0 == "gl-pixels-rectwrite").unwrap().1);
+    let mut p = Player::on(config(&rep.head, Mode::Inline, None), Drive::Each, None);
+    rep.cmds.iter().for_each(|c| p.apply(c));
+    drive(&mut p.e);
+    paint(&mut p.e);
+    let src = p.e.scan_source().unwrap();
+    cmap(&mut p.e, 0x160, 0x778899);
+    rep.cmds.iter().for_each(|c| p.apply(c));
+    drive(&mut p.e);
+    let mut want = Vec::new();
+    p.e.scanout(0, &mut want).unwrap();
+    let mut out = vec![0; 1280 * 1024];
+    assert_eq!(src.rows(0, 1024, &mut out), Ok(Scan::Done(1280, 1024)));
     assert!(out == want);
 }
 
