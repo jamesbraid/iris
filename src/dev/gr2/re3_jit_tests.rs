@@ -1,4 +1,4 @@
-//! Interpreter / JIT equivalence for the RE3 span shaders (`gr2-jit`).
+//! Interpreter / JIT equivalence for the RE3 span shaders (`gr2-jit`), on the parity rig of `re3_scenes`.
 //!
 //! Two RE3s start identical: random VRAM and Z/stencil words. One draws
 //! with the interpreter, the other with shaders compiled on first use
@@ -17,38 +17,8 @@
 
 use super::re3::*;
 use super::re3_jit::{self, Fmt, Pat, Prim, SpanKey, Wid, MODE_OFF, MODE_SYNC};
+use super::re3_scenes::{self as scenes, SpanClass, Twin};
 use std::collections::HashSet;
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Rng {
-        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    fn u32(&mut self) -> u32 {
-        (self.next() >> 32) as u32
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-
-    fn chance(&mut self, p: f64) -> bool {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64 <= p
-    }
-
-    fn range(&mut self, lo: i64, hi: i64) -> i64 {
-        lo + self.below((hi - lo + 1) as u64) as i64
-    }
-}
 
 fn sweep_factor() -> f64 {
     let default = if cfg!(debug_assertions) { 0.15 } else { 1.0 };
@@ -60,175 +30,72 @@ fn seed(salt: u64) -> u64 {
 }
 
 fn new_re3(mode: u32) -> Box<Re3> {
-    // SAFETY: Re3 is plain data and valid when zeroed.
-    let mut r = unsafe { Box::<Re3>::new_zeroed().assume_init() };
+    let mut r = scenes::new_re3();
     r.jit.mode = mode;
     r
 }
 
+/// The rig's twin with the interpreter as the reference and the JIT as the subject.
 struct Pair {
-    interp: Box<Re3>,
-    jit: Box<Re3>,
-    /// VRAM as of the last `assert_marked`.
-    shadow: Vec<u32>,
-    rng: Rng,
+    twin: Twin,
     spans: u64,
+}
+
+impl std::ops::Deref for Pair {
+    type Target = Twin;
+
+    fn deref(&self) -> &Twin {
+        &self.twin
+    }
+}
+
+impl std::ops::DerefMut for Pair {
+    fn deref_mut(&mut self) -> &mut Twin {
+        &mut self.twin
+    }
 }
 
 impl Pair {
     fn new(seed: u64) -> Pair {
-        let mut interp = new_re3(MODE_OFF);
-        let mut jit = new_re3(MODE_SYNC);
-        let mut rng = Rng::new(seed);
-        for (a, b) in interp.vram.iter_mut().zip(jit.vram.iter_mut()) {
-            *a = rng.u32();
-            *b = *a;
-        }
-        for (a, b) in interp.zbuf.iter_mut().zip(jit.zbuf.iter_mut()) {
-            *a = rng.u32();
-            *b = *a;
-        }
-        let shadow = interp.vram.to_vec();
-        Pair { interp, jit, shadow, rng, spans: 0 }
+        let mut twin = Twin::new(seed);
+        twin.subject.jit.mode = MODE_SYNC;
+        Pair { twin, spans: 0 }
     }
 
     fn reg(&mut self, r: usize, v: u32) {
-        self.interp.write_reg(r, v);
-        self.jit.write_reg(r, v);
+        self.apply((r as u32, v as u64));
     }
 
     fn both(&mut self, f: impl Fn(&mut Re3)) {
-        f(&mut self.interp);
-        f(&mut self.jit);
+        f(&mut self.twin.reference);
+        f(&mut self.twin.subject);
     }
 
     /// A random pipeline configuration, every key field uniform.
     fn configure(&mut self) {
-        let rng = &mut self.rng;
-        let mut regs: Vec<(usize, u32)> = vec![
-            (RE3_LOGIC_OP, rng.below(16) as u32),
-            (RE3_COLOR_PLANE_MASK, if rng.chance(0.5) { 0x00ff_ffff } else { rng.u32() }),
-            (RE3_AUX_PLANE_MASK, rng.u32()),
-            (RE3_SKIP_POPUP, rng.below(2) as u32),
-            (RE3_AUX_VALUE, rng.u32()),
-            (RE3_WID_VALUE, rng.u32()),
-            (RE3_POPUP_VALUE, rng.u32()),
-            (RE3_PATTERN_ON, rng.below(2) as u32),
-            (RE3_PATTERN_ANCHOR, rng.below(2) as u32),
-            (RE3_DITHER_ON, rng.below(2) as u32),
-            (RE3_WID_TEST_ON, rng.below(2) as u32),
-            (RE3_WINDOW_ID, rng.u32()),
-            (RE3_FB_OPTIONS, rng.u32()),
-            (RE3_Z_COMPARE, rng.u32()),
-        ];
-        // Scissor: mostly the screen, sometimes a window, sometimes empty.
-        let (xmin, xmax, ymin, ymax) = match rng.below(3) {
-            0 => (0, FB_W as u32 - 1, 0, FB_H as u32 - 1),
-            1 => {
-                let x0 = rng.below(1300) as u32;
-                let y0 = rng.below(1050) as u32;
-                (x0, x0 + rng.below(400) as u32, y0, y0 + rng.below(300) as u32)
-            }
-            _ => (rng.u32(), rng.u32(), rng.u32(), rng.u32()),
-        };
-        regs.extend([(RE3_CLIP_X_LO, xmin), (RE3_CLIP_X_HI, xmax), (RE3_CLIP_Y_LO, ymin), (RE3_CLIP_Y_HI, ymax)]);
-        let pixfmt = rng.below(8) as u32;
-        // zctl: enable, func, Z write mask (often all, sometimes partial).
-        let zm = if rng.chance(0.6) { 0x00ff_ffff } else { rng.u32() & 0x00ff_ffff };
-        let zctl = rng.below(2) as u32 | (rng.below(8) as u32) << 1 | zm << 8;
-        let mut st = rng.next();
-        st &= !(0xffff_f << 28);
-        st |= (rng.below(16) << 28) | (rng.below(16) << 32) | (rng.below(16) << 36);
-        let blend = rng.below(2) as u32 | (rng.below(8) as u32) << 1 | (rng.below(8) as u32) << 4;
-        // Blending runs only with COPY, so give it that logic op most of the time.
-        if blend & 1 != 0 && rng.chance(0.75) {
-            regs[0] = (RE3_LOGIC_OP, ROP_COPY);
-        }
-        let (a, da) = (rng.below(0x8_0000), rng.range(-0x2000, 0x2000));
-        for (r, v) in regs {
-            self.reg(r, v);
-        }
-        self.both(|r| {
-            r.set_pixfmt(pixfmt);
-            r.set_zctl(zctl);
-            r.set_stencil(st);
-            r.set_blend(blend);
-            r.ctx.a = a as i64;
-            r.ctx.da = da;
-        });
+        let e = self.twin.scene.configure();
+        self.twin.feed("configure", &e, false);
     }
 
     /// One random span of a random instruction; returns its key.
     fn span(&mut self) -> SpanKey {
-        let rng = &mut self.rng;
-        let draw_op = [DRAW_SMOOTH, DRAW_FLAT_5, DRAW_FLAT_20][rng.below(3) as usize];
-        let horizontal = rng.chance(0.7);
-        let (dx, dy) = if horizontal {
-            (1u32 << 14, 0)
-        } else {
-            (rng.range(-0x6000, 0x6000) as i32 as u32, rng.range(-0x6000, 0x6000) as i32 as u32)
-        };
-        let n = if rng.chance(0.1) { rng.below(0x800) } else { rng.below(90) } as u32;
-        let pos = |rng: &mut Rng, max: u64| {
-            if rng.chance(0.8) { rng.below(max) as u32 } else { rng.u32() }
-        };
-        let x = pos(rng, 1340);
-        let y = pos(rng, 1060);
-        let regs = [
-            (RE3_PATTERN_LO, rng.u32()),
-            (RE3_PATTERN_HI, rng.u32()),
-            (RE3_SUBPIXEL, rng.u32()),
-            (RE3_X_STEP, dx),
-            (RE3_Y_STEP, dy),
-            (RE3_RED_START, rng.u32()),
-            (RE3_GREEN_START, rng.u32()),
-            (RE3_BLUE_START, rng.u32()),
-            (RE3_RED_STEP, rng.range(-0x4000, 0x4000) as i32 as u32),
-            (RE3_GREEN_STEP, rng.range(-0x4000, 0x4000) as i32 as u32),
-            (RE3_BLUE_STEP, if rng.chance(0.2) { rng.u32() } else { rng.range(-0x4000, 0x4000) as i32 as u32 }),
-            (RE3_Z_START, rng.u32()),
-            (RE3_Z_STEP_INT, rng.range(-0x40, 0x40) as i32 as u32),
-            (RE3_Z_STEP_FRAC, rng.u32()),
-            (RE3_CUR_X, x),
-            (RE3_CUR_Y, y),
-            (RE3_SPAN_LEN, n),
-        ];
-        for (r, v) in regs {
-            self.reg(r, v);
-        }
-        let prim = Prim::of_draw_op(draw_op).unwrap();
-        let key = re3_jit::key_of(&self.jit, prim);
-        self.reg(RE3_DRAW_TRIGGER, draw_op);
+        let e = self.twin.scene.span(SpanClass::Mixed);
+        let (trigger, regs) = e.split_last().unwrap();
+        self.twin.feed("span", regs, false);
+        let prim = Prim::of_draw_op(trigger.1 as u32).unwrap();
+        let key = re3_jit::key_of(&self.twin.subject, prim);
+        self.twin.apply(*trigger);
         self.spans += 1;
         key
     }
 
     /// Every row a span changed is marked in both RE3s.
     fn assert_marked(&mut self, step: usize, key: &SpanKey) {
-        for (y, (now, was)) in self.interp.vram.chunks(FB_W).zip(self.shadow.chunks_mut(FB_W)).enumerate() {
-            if now != was {
-                assert!(self.interp.rows.has(y) && self.jit.rows.has(y), "step {step} {key}: row {y} changed and is not marked");
-                was.copy_from_slice(now);
-            }
-        }
-        self.interp.rows = Default::default();
-        self.jit.rows = Default::default();
+        self.twin.assert_marked(&format!("step {step} {key}"));
     }
 
     fn assert_same(&self, step: usize, key: &SpanKey) {
-        let (a, b) = (&self.interp, &self.jit);
-        if a.vram[..] != b.vram[..] {
-            let i = a.vram.iter().zip(b.vram.iter()).position(|(p, q)| p != q).unwrap();
-            panic!("step {step} {key}: VRAM differs at ({}, {}): interp {:#010x} jit {:#010x}",
-                i % FB_W, i / FB_W, a.vram[i], b.vram[i]);
-        }
-        if a.zbuf[..] != b.zbuf[..] {
-            let i = a.zbuf.iter().zip(b.zbuf.iter()).position(|(p, q)| p != q).unwrap();
-            panic!("step {step} {key}: Z differs at ({}, {}): interp {:#010x} jit {:#010x}",
-                i % FB_W, i / FB_W, a.zbuf[i], b.zbuf[i]);
-        }
-        let it = |c: &Re3Context| (c.x, c.y, c.z, c.r, c.g, c.b, c.a, c.numpix);
-        assert_eq!(it(&a.ctx), it(&b.ctx), "step {step} {key}: iterators differ");
+        self.twin.assert_same(&format!("step {step} {key}"));
     }
 }
 
@@ -303,9 +170,38 @@ fn spans_match_the_interpreter() {
             p.assert_marked(step, &k);
         }
     }
-    assert_eq!(p.jit.jit.hits, p.spans, "every span drawn by a shader");
-    assert_eq!(p.interp.jit.hits, 0);
+    assert_eq!(p.subject.jit.hits, p.spans, "every span drawn by a shader");
+    assert_eq!(p.reference.jit.hits, 0);
     cov.assert_full();
+}
+
+/// The rig's other scene classes: spans that revisit a pixel, start off screen or have no length, then
+/// copies, Z fills and the host streams, which the sweep above does not draw.
+#[test]
+fn the_other_scene_classes_match_the_interpreter() {
+    if re3_jit::forbidden() {
+        return;
+    }
+    let mut p = Pair::new(seed(7));
+    for step in 0..(300.0 * sweep_factor()) as usize {
+        p.configure();
+        let scenes = [
+            p.scene.span(SpanClass::Revisit),
+            p.scene.span(SpanClass::OffScreen),
+            p.scene.span(SpanClass::ZeroLength),
+            p.scene.copy(),
+            p.scene.zfill(),
+            p.scene.host_write(),
+            p.scene.host_read(),
+        ];
+        for (i, e) in scenes.iter().enumerate() {
+            p.twin.feed(&format!("step {step} scene {i}"), e, false);
+            p.twin.assert_same(&format!("step {step} scene {i}"));
+            p.twin.assert_marked(&format!("step {step} scene {i}"));
+        }
+    }
+    assert!(p.subject.jit.hits > 0, "no span reached a shader");
+    assert_eq!(p.reference.jit.hits, 0);
 }
 
 /// The directed case of `rop_runs_before_dither_in_rgb12` (re3_tests): one
@@ -336,10 +232,10 @@ fn rop_runs_before_dither_in_rgb12() {
     ] {
         p.reg(reg, v);
     }
-    let key = re3_jit::key_of(&p.jit, Prim::of_draw_op(DRAW_SMOOTH).unwrap());
+    let key = re3_jit::key_of(&p.subject, Prim::of_draw_op(DRAW_SMOOTH).unwrap());
     p.reg(RE3_DRAW_TRIGGER, DRAW_SMOOTH);
-    assert_eq!(p.jit.jit.hits, 1);
-    assert_eq!(p.jit.vram[1], 0x724 | 0x28c << 12);
+    assert_eq!(p.subject.jit.hits, 1);
+    assert_eq!(p.subject.vram[1], 0x724 | 0x28c << 12);
     p.assert_same(0, &key);
 }
 
@@ -367,11 +263,11 @@ fn logic_op_wins_over_blend() {
     ] {
         p.reg(reg, v);
     }
-    let key = re3_jit::key_of(&p.jit, Prim::of_draw_op(DRAW_SMOOTH).unwrap());
+    let key = re3_jit::key_of(&p.subject, Prim::of_draw_op(DRAW_SMOOTH).unwrap());
     assert!(key.blend.is_none());
     p.reg(RE3_DRAW_TRIGGER, DRAW_SMOOTH);
-    assert_eq!(p.jit.jit.hits, 1);
-    assert_eq!(p.jit.vram[0] & 0xff, 0xff);
+    assert_eq!(p.subject.jit.hits, 1);
+    assert_eq!(p.subject.vram[0] & 0xff, 0xff);
     p.assert_same(0, &key);
 }
 
@@ -406,14 +302,14 @@ fn flat_spans_test_depth_stencil_and_blend() {
         p.reg(reg, v);
     }
     for (i, draw_op) in [DRAW_FLAT_5, DRAW_FLAT_20].into_iter().enumerate() {
-        let key = re3_jit::key_of(&p.jit, Prim::of_draw_op(draw_op).unwrap());
+        let key = re3_jit::key_of(&p.subject, Prim::of_draw_op(draw_op).unwrap());
         assert!(key.z.is_some() && key.stencil.is_some() && key.blend.is_some(), "{key}");
         p.reg(RE3_SPAN_LEN, 47);
         p.reg(RE3_DRAW_TRIGGER, draw_op);
-        assert_eq!(p.jit.jit.hits, i as u64 + 1);
+        assert_eq!(p.subject.jit.hits, i as u64 + 1);
         p.assert_same(i, &key);
     }
-    assert_ne!(p.jit.vram[..], Pair::new(seed(6)).jit.vram[..], "the spans drew");
+    assert_ne!(p.subject.vram[..], Pair::new(seed(6)).subject.vram[..], "the spans drew");
 }
 
 /// The mode registers key the shader and draw what the interpreter does,
@@ -450,22 +346,22 @@ fn mode_registers_shape_the_shader() {
         p.reg(reg, v);
     }
     let prim = Prim::of_draw_op(DRAW_SMOOTH).unwrap();
-    let key = re3_jit::key_of(&p.jit, prim);
+    let key = re3_jit::key_of(&p.subject, prim);
     assert_eq!(key.blend.map(|b| (b.src, b.dst)), Some((4, 5)));
     assert_eq!(key.z, Some(3));
     let s = key.stencil.unwrap();
     assert_eq!((s.func, s.fail, s.zfail, s.zpass), (5, 1, 3, 4));
     p.reg(RE3_DRAW_TRIGGER, DRAW_SMOOTH);
-    assert_eq!(p.jit.jit.hits, 1);
+    assert_eq!(p.subject.jit.hits, 1);
     p.assert_same(0, &key);
 
     p.reg(RE3_Z_FUNC, 6);
     p.reg(RE3_CUR_X, 8);
     p.reg(RE3_SPAN_LEN, 40);
-    let key2 = re3_jit::key_of(&p.jit, prim);
+    let key2 = re3_jit::key_of(&p.subject, prim);
     assert_eq!(key2.z, Some(6));
     p.reg(RE3_DRAW_TRIGGER, DRAW_SMOOTH);
-    assert_eq!(p.jit.jit.hits, 2);
+    assert_eq!(p.subject.jit.hits, 2);
     p.assert_same(1, &key2);
 }
 
@@ -483,13 +379,13 @@ fn state_changes_drop_the_memoised_shader() {
         let k = p.span();
         assert_eq!(k.rop as u32, rop);
         p.assert_same(0, &k);
-        assert_eq!(SpanKey::unpack(p.jit.jit.last_key()).rop as u32, rop);
+        assert_eq!(SpanKey::unpack(p.subject.jit.last_key()).rop as u32, rop);
     }
     for fmt in 0..6 {
         p.both(|r| r.set_pixfmt(fmt));
         let k = p.span();
         p.assert_same(1, &k);
-        assert_eq!(SpanKey::unpack(p.jit.jit.last_key()).fmt, Fmt::of(fmt));
+        assert_eq!(SpanKey::unpack(p.subject.jit.last_key()).fmt, Fmt::of(fmt));
     }
 }
 
