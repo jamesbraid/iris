@@ -29,3 +29,9 @@ winit = { version = "0.30", optional = true, default-features = false, features 
 # winit does not build for Linux without a window-system backend.
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "x11"] }
+
+# The Metal no-copy import test (src/wgpu/tests/metal_import.rs) names Metal's own types.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBuffer", "MTLDevice", "MTLResource"] }

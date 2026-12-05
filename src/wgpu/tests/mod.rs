@@ -17,6 +17,8 @@ use super::shader::Fragment;
 use super::tiles::{TileGrid, MAX_PRIMS};
 
 mod import;
+#[cfg(all(target_os = "macos", sgi_gpu_core))]
+mod metal_import;
 mod softfloat;
 mod mem;
 mod narrow;
