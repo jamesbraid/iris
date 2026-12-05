@@ -41,3 +41,18 @@ fn mem_merge16(w: u32, a: u32, v: u32) -> u32 {
     let f = select(h, ((h & 0xffu) << 8u) | (h >> 8u), MEM_BIG_ENDIAN != 0u);
     return (w & ~(0xffffu << s)) | (f << s);
 }
+
+// Merges into a word one invocation owns: bit k of mask selects lane k in
+// address order (halves or bytes), values are the guest's.
+fn mem_merge16x2(w: u32, mask: u32, v0: u32, v1: u32) -> u32 {
+    let r = select(w, mem_merge16(w, 0u, v0), (mask & 1u) != 0u);
+    return select(r, mem_merge16(r, 2u, v1), (mask & 2u) != 0u);
+}
+
+fn mem_merge8x4(w: u32, mask: u32, v: vec4<u32>) -> u32 {
+    var r = w;
+    r = select(r, mem_merge8(r, 0u, v.x), (mask & 1u) != 0u);
+    r = select(r, mem_merge8(r, 1u, v.y), (mask & 2u) != 0u);
+    r = select(r, mem_merge8(r, 2u, v.z), (mask & 4u) != 0u);
+    return select(r, mem_merge8(r, 3u, v.w), (mask & 8u) != 0u);
+}

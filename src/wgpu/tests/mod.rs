@@ -19,6 +19,7 @@ use super::tiles::{TileGrid, MAX_PRIMS};
 mod import;
 mod softfloat;
 mod mem;
+mod narrow;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
