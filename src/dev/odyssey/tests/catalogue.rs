@@ -173,8 +173,8 @@ fn every_profile_answers_back_end_version_one_and_ignores_a_write() {
 
 /// A profile's board memory is the size it reports. A pixel mode origin at
 /// or beyond what a 32 MiB profile has is a guest bug against the board it
-/// was told it has: the drawing lands nowhere, the select is noted, and the
-/// board keeps answering. The first value out of range is 0x200000 in
+/// was told it has: the select is noted once, the previous origin stays, and
+/// the board keeps answering. The first value out of range is 0x200000 in
 /// 16-byte units.
 ///
 /// QEMU: board-memory-bound-is-a-guest-error.
@@ -186,6 +186,7 @@ fn a_destination_beyond_the_reported_memory_is_dropped() {
         cmd(&mut s, operand);
     }
     assert!(s.diag.board_oob_reported);
+    assert_eq!(s.pixel_mode[0], 0x2000, "the screen's origin stays");
     assert_eq!(reg_read(&mut s, IDENTITY), IDENTITY_DEFAULT);
 
     // The same base is in range on a 128 MiB board.
@@ -195,6 +196,7 @@ fn a_destination_beyond_the_reported_memory_is_dropped() {
         cmd(&mut s, operand);
     }
     assert!(!s.diag.board_oob_reported);
+    assert_eq!(s.pixel_mode[0], 0x20_0000, "an origin in range is taken");
 }
 
 /// Each name the configuration accepts selects a board, VPro boards are

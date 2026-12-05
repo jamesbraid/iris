@@ -155,15 +155,17 @@ impl Board {
             reg::DEST_SELECT => {
                 // The pixel mode (block 0x017): where drawing lands and how
                 // its pixels are laid out (view::DestViews).
+                let (origin, base) = (self.pixel_mode[0], self.dest_base);
                 self.pixel_mode.copy_from_slice(&self.cmd.operand[..4]);
                 self.dest_buffer_word = self.cmd.operand[dest::SELECT_VALUE_INDEX];
                 self.dest_base = self.cmd.operand[dest::SELECT_BASE_INDEX];
-                // An origin past the memory the board reports is a guest
-                // bug; its drawing lands nowhere.
-                let origin = (self.pixel_mode[0] & ADDR_MASK) as u64 * UNIT;
-                if origin >= self.vram.size() && !self.diag.board_oob_reported {
-                    self.diag.board_oob_reported = true;
-                    crate::dlog!(LogModule::Odyssey, "sgi-odyssey: pixel mode origin {:#x} is beyond the {} MiB this board reports", self.pixel_mode[0], self.vram.size() >> 20);
+                // An origin past the memory the board reports names no surface: the previous origin stays.
+                if (self.pixel_mode[0] & ADDR_MASK) as u64 * UNIT >= self.vram.size() {
+                    if !self.diag.board_oob_reported {
+                        self.diag.board_oob_reported = true;
+                        crate::dlog!(LogModule::Odyssey, "sgi-odyssey: pixel mode origin {:#x} is beyond the {} MiB this board reports; the previous origin stays", self.pixel_mode[0], self.vram.size() >> 20);
+                    }
+                    (self.pixel_mode[0], self.dest_base) = (origin, base);
                 }
             }
             reg::PLANE_MASK => {
