@@ -291,6 +291,51 @@ fn the_drawable_register_block_takes_its_operands() {
     assert_eq!(s.diag.reported_cmd_count, 0);
 }
 
+/// The stock PROM selects the screen, then selects its colour-index format under
+/// the origin word 0xdeadbeef, past the board's memory, and fills. The fill lands on
+/// the screen's origin, 0x2000.
+#[test]
+fn a_select_past_the_board_memory_keeps_the_previous_origin() {
+    let (mut s, _) = board("v12");
+    for word in [select(reg::DEST_SELECT), 0x2000, 0x50, 0x2000_4950, 0, select(reg::DEST_SELECT), 0xdead_beef, 0x50, 0x2008_4a00, 0] {
+        cmd(&mut s, word);
+    }
+    assert_eq!((s.pixel_mode[0], s.dest_base), (0x2000, 0x2000));
+    cmd(&mut s, gl_cmd::COLOR_INDEX);
+    cmd(&mut s, 0x64);
+    cmd(&mut s, select(reg::GL_BEGIN));
+    cmd(&mut s, gl_cmd::QUADS);
+    for (x, y) in [(64u32, 100u32), (80, 100), (80, 110), (64, 110)] {
+        cmd(&mut s, gl_cmd::VERTEX_2I);
+        cmd(&mut s, x);
+        cmd(&mut s, y);
+    }
+    cmd(&mut s, select(reg::GL_END));
+
+    s.gpu_sync();
+    assert_eq!(s.dest_mem().colour[0].load_word(64, 100), Some(0x64));
+    assert!(s.diag.board_oob_reported);
+}
+
+/// An ordinary base at the first address past 128 MiB is dropped the same way, and the
+/// report is once a reset.
+#[test]
+fn a_select_at_the_end_of_the_board_memory_is_dropped_and_reported_once_a_reset() {
+    let (mut s, _) = board("v12");
+    let select_origin = |s: &mut Board, origin: u32| {
+        for word in [select(reg::DEST_SELECT), origin, 0x50, 0x2000_4950, 0] {
+            cmd(s, word);
+        }
+    };
+    select_origin(&mut s, 0x7f_ffff);
+    assert_eq!((s.pixel_mode[0], s.diag.board_oob_reported), (0x7f_ffff, false), "the last unit is in range");
+    select_origin(&mut s, 0x80_0000);
+    assert_eq!((s.pixel_mode[0], s.dest_base, s.diag.board_oob_reported), (0x7f_ffff, 0x7f_ffff, true));
+    s.diag.board_oob_reported = false;
+    select_origin(&mut s, 0x100_0000);
+    assert_eq!((s.pixel_mode[0], s.diag.board_oob_reported), (0x7f_ffff, true), "reported again once the flag is cleared");
+}
+
 /// The bound drawing (0x608) and reading (0x609) drawable words are kept
 /// independently for the readback path, and neither moves drawing: their
 /// decoding is not known, so the drawing mask alone selects the buffer.
