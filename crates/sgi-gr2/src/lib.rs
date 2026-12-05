@@ -12,6 +12,9 @@
 mod perfetto_macros;
 pub use perfetto_macros::{PfBits, PfLevel, PfValue};
 
+#[cfg(feature = "gpu")]
+pub use sgi_gpu_core as wgpu;
+
 pub mod devlog;
 pub mod disp;
 pub mod display;
@@ -31,5 +34,8 @@ mod test_frame_pin;
 pub mod dev;
 pub mod ffi;
 
-/// The GPU scan-out handle iris's board takes. This crate composes on the CPU, so none exists.
+/// The board's handle on the host GPU (`wgpu::Gpu::share`). Without the `gpu` feature none exists.
+#[cfg(feature = "gpu")]
+pub type SharedGpu = std::sync::Arc<wgpu::Gpu>;
+#[cfg(not(feature = "gpu"))]
 pub enum SharedGpu {}

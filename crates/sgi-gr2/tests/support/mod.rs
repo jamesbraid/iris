@@ -170,6 +170,7 @@ pub mod cabi {
             hq_rev: 0,
             aux_window: 0,
             jit: 0,
+            raster_gpu: 0,
         }
     }
 
