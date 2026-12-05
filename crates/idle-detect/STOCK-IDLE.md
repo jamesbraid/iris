@@ -141,8 +141,22 @@ instead of a few milliseconds, and each `synchronize_rcu()` caller blocks that l
 Expedited grace periods send the IPI at once and are not slowed. This is read from the
 source (Linux 7.2-rc7), not measured: no SMP guest has run with the rule on.
 
-On a single processor nothing reads the words. This is why the rule is a switch, off by
-default, and why the owner of the machine glue decides.
+On a single processor nothing reads the words. On several, the fix is not to hide the freeze
+but to bound it. A frozen counter is a stall, and any stall a peer can see is one a processor
+the host does not schedule shows too, so a short one is a legal schedule; what is not
+acceptable is a stall that lasts until a 10.5 s kick. `Engine::park_counters` says how many
+counter words a park froze. When it is not 0 on a machine with several processors, the machine
+ends the park after a bound, lets the processor run at least one real pass (which moves every
+counter by its step) and only then parks it again. A peer that waits for a counter to move then
+waits at most the bound plus a pass. Parks that freeze no counter, the bare polling loops, need
+no bound. Other ways out were weighed and dropped: waking on a peer's load of a counter word
+(a load is not visible to the machine's poller without trapping every peer's reads of the
+page), adding the skipped passes to the counters on wake (it cannot help a peer that waits
+during the park, and the number of skipped passes is an estimate) and treating counter words as
+dead stores (a per-processor proof cannot show that no peer reads them).
+
+The QEMU glue uses a bound of 10 ms of virtual time. Its effect on grace-period latency in a
+two-processor Linux guest has not been measured yet.
 
 ## What was not needed
 
@@ -201,10 +215,10 @@ on at a block start in this format, so it was not replayed here.
 - `transient_stores` may be on for every machine. The one risk found is liveness: a peer that
   waits to see a transient value (a lock held) waits until something else wakes the park. No
   such peer was found in Linux's pass.
-- `counters` only on a machine with exactly one processor, and off for SMP until a measured
-  `synchronize_rcu()` latency on a multi-processor guest says otherwise (see the limit
-  above). The engine cannot see the guest's operating system, so tie the switch to the
-  processor count, not to the OS.
+- `counters` on any machine. On one with several processors, end a park for which
+  `park_counters` is not 0 within a bound, and park that processor again only after a pass has
+  moved its counters (see the limit above). The engine cannot see the guest's operating
+  system, so tie the bound to the processor count, not to the OS.
 
 ## What the engine does not decide
 

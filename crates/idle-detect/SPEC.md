@@ -145,8 +145,8 @@ accepts four more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); the
   reach a register, HI or LO that the next pass reads first. A store of a value not derived
   from a counter to a counter word is refused (`not-idempotent`: that is not a count). A
   violation is `counter-flow`. A park leaves the counters as they were, which to another
-  processor that reads them looks like this one ran fewer passes: the machine opts in only if
-  that is acceptable (on a single processor nothing reads them). The counters are inputs too.
+  processor that reads them looks like this one ran fewer passes. `Engine::park_counters`
+  gives how many counter words the last park froze. The counters are inputs too.
 
 ### What the machine sets
 
@@ -155,10 +155,12 @@ accepts four more things. The argument is in [STOCK-IDLE.md](STOCK-IDLE.md); the
   (`status-mismatch`).
 - `transient_stores` may be on for every machine. The one risk found is liveness: a peer that
   waits to see the transient value (a lock held) waits until something else wakes the park.
-- `counters` only for a machine with exactly one processor. On several, a park that freezes a
-  counter another processor reads can stall the guest (STOCK-IDLE.md gives the case, Linux's
-  RCU grace periods, with the size read from source and not measured). The engine cannot see
-  the guest's operating system, so tie the switch to the processor count, not to the OS.
+- `counters` on any machine. On one with several processors, a park that freezes a counter
+  another processor waits on stalls that peer until something wakes the park (STOCK-IDLE.md
+  gives the case, Linux's RCU grace periods), so end every park whose `park_counters` is not 0
+  within a bound, and park that processor again only once a pass has moved the counters. The
+  engine cannot see the guest's operating system, so tie the bound to the processor count,
+  not to the OS.
 
 ## Non-guarantees
 

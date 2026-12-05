@@ -17,7 +17,7 @@ pub struct Config {
     /// taken and released), not only within `stack_window` of sp.
     pub transient_stores: bool,
     /// Park a pass that leaves up to 8 counters changed if nothing in it depends on their
-    /// values. A park freezes them, so a peer that reads them sees a stalled processor.
+    /// values. A peer that reads them sees a stall, so the SMP machine should bound the park.
     pub counters: bool,
 }
 
