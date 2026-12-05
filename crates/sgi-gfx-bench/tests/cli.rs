@@ -31,10 +31,10 @@ fn bad_arguments_exit_2() {
 }
 
 #[test]
-fn require_fails_when_the_asked_path_has_no_row() {
-    let (o, out, err) = bench(&["--engine", "gr2", "--paths", "gpu", "--require"], None);
+fn an_asked_path_with_no_row_is_a_fault_without_require() {
+    let (o, out, err) = bench(&["--engine", "gr2", "--paths", "gpu"], None);
     assert_eq!(o.status.code(), Some(2), "{err}");
-    assert!(err.contains("no gpu row"), "{err}");
+    assert!(err.contains("FAULT paths: no gpu row was measured"), "{err}");
     assert!(!out.contains("cpu"), "a GPU-only run printed a cpu row: {out}");
 }
 

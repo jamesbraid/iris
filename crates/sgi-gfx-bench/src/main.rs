@@ -158,14 +158,14 @@ fn run_worker(raw: &[String], name: &'static str) -> Report {
     rep
 }
 
-/// The path kind `--require` asked for and no row measured, if any.
+/// What a run asked for and measured no row of, if anything.
 fn unmet_path(paths: Paths, rows: &[Row]) -> Option<&'static str> {
     let has = |kind: &str| rows.iter().any(|r| r.path.split(':').next() == Some(kind));
     match paths {
-        Paths::Cpu if !has("cpu") => Some("cpu"),
-        Paths::Gpu if !has("gpu") => Some("gpu"),
-        Paths::Software if !has("sw") => Some("sw"),
-        Paths::All if rows.is_empty() => Some("any"),
+        Paths::Cpu if !has("cpu") => Some("cpu row"),
+        Paths::Gpu if !has("gpu") => Some("gpu row"),
+        Paths::Software if !has("sw") => Some("sw row"),
+        Paths::All if rows.is_empty() => Some("row"),
         _ => None,
     }
 }
@@ -202,20 +202,18 @@ fn main() {
     } else {
         print_table(&rows, a.target_fps);
     }
+    // A path the run asked for that gave nothing is a fault, as a failed GPU is: no empty table with exit 0.
+    if faults.is_empty() {
+        faults.extend(unmet_path(a.paths, &rows).map(|what| format!("FAULT paths: no {what} was measured")));
+    }
     for f in &faults {
         eprintln!("{f}");
     }
     if !faults.is_empty() {
         std::process::exit(2);
     }
-    if a.require {
-        if let Some(kind) = unmet_path(a.paths, &rows) {
-            eprintln!("gfx-bench: --require: no {kind} row was measured");
-            std::process::exit(2);
-        }
-        if rows.iter().any(|r| !r.meets(a.target_fps)) {
-            std::process::exit(1);
-        }
+    if a.require && rows.iter().any(|r| !r.meets(a.target_fps)) {
+        std::process::exit(1);
     }
 }
 
@@ -249,12 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn require_wants_a_row_of_each_asked_path() {
-        assert_eq!(unmet_path(Paths::Gpu, &[]), Some("gpu"));
-        assert_eq!(unmet_path(Paths::Gpu, &[row("cpu")]), Some("gpu"));
+    fn a_run_wants_a_row_of_each_asked_path() {
+        assert_eq!(unmet_path(Paths::Gpu, &[]), Some("gpu row"));
+        assert_eq!(unmet_path(Paths::Gpu, &[row("cpu")]), Some("gpu row"));
         assert_eq!(unmet_path(Paths::Gpu, &[row("gpu:NVIDIA")]), None);
-        assert_eq!(unmet_path(Paths::Software, &[row("gpu:llvmpipe")]), Some("sw"));
-        assert_eq!(unmet_path(Paths::All, &[]), Some("any"));
+        assert_eq!(unmet_path(Paths::Software, &[row("gpu:llvmpipe")]), Some("sw row"));
+        assert_eq!(unmet_path(Paths::All, &[]), Some("row"));
         assert_eq!(unmet_path(Paths::All, &[row("cpu")]), None);
     }
 
