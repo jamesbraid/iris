@@ -24,6 +24,8 @@ use crate::format::DeviceFormat;
 pub mod coreaudio;
 #[cfg(target_os = "android")]
 pub mod aaudio;
+#[cfg(all(test, not(target_os = "android")))]
+mod aaudio;
 pub mod file;
 pub mod null;
 #[cfg(all(unix, not(target_os = "android"), feature = "pulse"))]
@@ -107,7 +109,7 @@ pub trait Capture: Send + 'static {
     fn capture(&mut self, input: &[f32], info: &CaptureInfo);
 }
 
-/// A running stream. Dropping it stops the stream and joins its thread.
+/// A running stream. Dropping it stops rendering or capturing.
 pub trait StreamHandle: Send {
     /// What the stream plays to or records from, for messages.
     fn device(&self) -> String;

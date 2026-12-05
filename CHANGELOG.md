@@ -11,6 +11,13 @@ history; author dates can differ after rebases or cherry-picks. Historical
 feature names describe the build at the time, not flags to use today. Commit
 hashes are given where a change is easiest to understand by reading the commit.
 
+## December 2026
+
+### Audio
+
+- Android machines can start while an optional audio output initializes.
+  Playback begins when the device is ready.
+
 ## November 2026
 
 ### Bench rig

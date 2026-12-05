@@ -43,10 +43,22 @@ println!("{:?}", out.stats());
 | ALSA, native PipeWire backends | not started |
 | Input | interface only (`Capture`, `Backend::open_input`, `Input`) |
 
-On Android, `backend::aaudio::set_muted` silences output while the stream
-continues to consume guest frames. `output_error` reports the most recent
-open or reconnect error until a stream opens successfully or the last stream
-closes. Both apply to the runner process, which hosts one machine.
+On Android, optional outputs (`null_fallback = true`) return immediately and
+consume frames on their own clock while AAudio opens. Recording continues
+while those frames have no device to play them. The device callback takes
+over when playback starts. Required outputs still wait for initialization
+and return startup errors.
+
+One optional native driver can be live or closing per process. Stopping an
+output joins its renderer thread; a pending native call retains its callback
+state until it finishes and closes. Cancellation competes atomically with
+committing a start: a committed native call may finish after stop, but its
+callbacks stay silent and cannot use the stopped renderer.
+
+`backend::aaudio::set_muted` silences playback while the stream continues to
+consume guest frames. `output_error` reports the newest live output's open
+or reconnect error. A stopped output's late errors do not replace it. These
+controls apply to the runner process, which hosts one machine.
 
 ## How it works
 
