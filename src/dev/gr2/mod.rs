@@ -48,6 +48,9 @@ mod re3_tests;
 #[cfg(test)]
 #[path = "hq2_tests.rs"]
 mod hq2_tests;
+#[cfg(test)]
+#[path = "re3_scenes.rs"]
+mod re3_scenes;
 #[cfg(all(test, feature = "gr2-jit"))]
 #[path = "re3_jit_tests.rs"]
 mod re3_jit_tests;
