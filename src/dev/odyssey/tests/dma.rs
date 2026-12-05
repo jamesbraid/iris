@@ -783,6 +783,67 @@ fn a_dma_image_to_the_screen_stores_the_same_by_rows_as_by_pixels() {
     assert!(written, "some case stored pixels");
 }
 
+/// On the GPU unit a DMA image to the screen stores the same by rows as by pixels (rows that leave the view
+/// and a scaled put included), and only the first board takes the row path.
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_dma_image_to_the_gpu_unit_stores_the_same_by_rows_as_by_pixels() {
+    const SCREEN: u32 = 0x2000;
+    let gpu = match crate::wgpu::Gpu::new(&Default::default(), Box::new(|_| {})) {
+        Ok(g) => g,
+        Err(e) if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") => panic!("no GPU: {e}"),
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    let boards = || {
+        let (mut s, _, ram) = board_with_ram();
+        if !s.gpu_unit() {
+            s.enable_gpu(&gpu).expect("the GPU unit");
+        }
+        (s, ram)
+    };
+    let ((mut fast, fast_ram), (mut slow, slow_ram)) = (boards(), boards());
+    slow.slow_dma = true;
+    let mut seed = 0x9e37_79b9u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    // Fallback XRGB, RGBA and ABGR sources into 16-byte and 4-byte pixels; the last case is scaled.
+    let rects = [(200u32, 300u32, 3u32, 2u32), (0, 0, 1, 1), (5, 7, 300, 4), (1270, 10, 20, 3), (0, 4090, 5, 10)];
+    let mut cases = Vec::new();
+    for word4 in [0x8263_305au32, 0x8001_305a] {
+        for control in [0x3201_0000u32, 0x3201_004b, 0x3201_004c] {
+            cases.extend(rects.iter().map(|r| (word4, control, *r, false)));
+        }
+    }
+    cases.push((0x8263_305a, 0x3201_004b, rects[2], true));
+    for (case, (word4, control, (x, y, w, h), scaled)) in cases.into_iter().enumerate() {
+        let src: Vec<u8> = (0..w * h * 4).map(|_| next() as u8).collect();
+        for (s, ram) in [(&mut *fast, &fast_ram), (&mut *slow, &slow_ram)] {
+            for v in [select(reg::DEST_SELECT), SCREEN, 0x50, 0x0040_6d50, 0] {
+                s.mmio_write(ODSY_USER_CMD_FIFO, v as u64, 4);
+            }
+            if scaled {
+                s.tex_mut().scale_bias[0] = 2048;
+            }
+            ram.put(0x40_0ff0, &src);
+            put_table(ram, TABLE, [SCREEN, y << 16 | x, 0x50, h << 16 | w, word4, 0, w * 4, control], &[pte(0x40_0ff0, w * h * 4)]);
+            descriptor(s, TABLE);
+            s.gpu_sync();
+        }
+        let (a, b) = (fast.vram.ptr_shared(), slow.vram.ptr_shared());
+        let (a, b) = (a.words_at(0, a.size()), b.words_at(0, b.size()));
+        if let Some(i) = a.iter().zip(b).position(|(p, q)| p != q) {
+            panic!("case {case} ({w}x{h} at {x},{y}, word 4 {word4:#x}, control {control:#x}): word {:#x} is {:#018x} by rows, {:#018x} by pixels", 8 * i, a[i], b[i]);
+        }
+    }
+    let (rows, pixels) = (fast.dma_stats.snapshot().cells[0][4], slow.dma_stats.snapshot().cells[0][4]);
+    assert_eq!((rows.descriptors, pixels.descriptors), (31, 31));
+    assert_eq!((rows.fast_descriptors, pixels.fast_descriptors), (18, 0), "the in-view rows of the unscaled puts go by rows");
+}
+
 /// The DMA counters tell the row-store path from the per-pixel one, say why it was not taken, and
 /// separate destinations and source pixel sizes.
 #[test]

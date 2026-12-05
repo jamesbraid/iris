@@ -449,6 +449,18 @@ enum ByteOrder {
     Abgr,
 }
 
+impl ByteOrder {
+    /// A source word as the screen's RGBA word, opaque.
+    #[inline(always)]
+    fn word(self, v: u32) -> u32 {
+        match self {
+            ByteOrder::Rgba => v | 0xff,
+            ByteOrder::Xrgb => v << 8 | 0xff,
+            ByteOrder::Abgr => v.swap_bytes() | 0xff,
+        }
+    }
+}
+
 /// True when hdr is a backing-store page the model copies, bpp a texel.
 pub(super) fn dma_raw(hdr: &[u32], bpp: u32) -> bool {
     let fmt = hdr[dma::HDR_FORMAT];
@@ -554,7 +566,8 @@ impl Board {
         let form = if obj.is_some() && !known { write_form(hdr[dma::HDR_CONTROL] & write::CODE_MASK).filter(|f| f.bytes == bpp) } else { None };
         // A source with a component wider than a byte into a field that keeps more than a byte. (An 8-bit source takes the
         // screen path's own rule, which forces alpha.)
-        let deep_form = if obj.is_none() && to.is_deep() && !self.gpu_unit() && self.scale_bias_is_identity() {
+        let gpu = self.gpu_unit();
+        let deep_form = if obj.is_none() && to.is_deep() && !gpu && self.scale_bias_is_identity() {
             write_form(hdr[dma::HDR_CONTROL] & write::CODE_MASK).filter(|f| f.bytes == bpp && f.has_deep())
         } else {
             None
@@ -578,8 +591,9 @@ impl Board {
         } else {
             self.dma_code(hdr, bpp)
         };
-        // A 4-byte source onto the screen, unscaled: each row's words from a byte order (dma_put()).
-        let plain = obj.is_none() && bpp == 4 && !self.gpu_unit() && self.scale_bias_is_identity() && deep_form.is_none();
+        // A 4-byte source onto the screen, unscaled: each row's words from a byte order (dma_put()), stored
+        // as a run or, on the GPU unit, appended to its open blit run.
+        let plain = obj.is_none() && bpp == 4 && self.scale_bias_is_identity() && deep_form.is_none();
         #[cfg(test)]
         let plain = plain && !self.slow_dma;
         let order = match code {
@@ -589,6 +603,9 @@ impl Board {
             image::CODE_RGBA | image::CODE_RGBA12 => Some(ByteOrder::Rgba),
             _ => None,
         };
+        // A destination the unit cannot address keeps the per-pixel path, which rejects it.
+        let gpu_view = if gpu && order.is_some() { super::gpu_unit::Slot::own_view(&to).ok() } else { None };
+        let mut gpu_words: Vec<u32> = Vec::new();
         let Ok(n) = bus.entries(table, seq, &mut e) else {
             return;
         };
@@ -646,15 +663,28 @@ impl Board {
                 if let Some(o) = order {
                     let v = row[..(w * 4) as usize].chunks_exact(4).map(|p| u32::from_be_bytes(p.try_into().unwrap()));
                     let (ry, rx) = (y.wrapping_add(r) as i32, x as i32);
-                    let done = match o {
-                        ByteOrder::Rgba => to.store_run(ry, rx, v.map(|v| v | 0xff)),
-                        ByteOrder::Xrgb => to.store_run(ry, rx, v.map(|v| v << 8 | 0xff)),
-                        ByteOrder::Abgr => to.store_run(ry, rx, v.map(|v| v.swap_bytes() | 0xff)),
-                    };
-                    if done {
-                        fast_rows += 1;
-                        stored = Some((stored.map_or(ry, |s| s.0), ry));
-                        continue;
+                    if gpu {
+                        if let Some(view) = gpu_view.filter(|_| rx >= 0 && ry >= 0 && (ry as u32) < to.v.height && rx as u64 + w as u64 <= to.v.width as u64) {
+                            gpu_words.clear();
+                            gpu_words.extend(v.map(|v| o.word(v)));
+                            let key = super::gpu_unit::BlitKey { view: super::gpu_unit::BlitView::Own(view), ..super::gpu_unit::BlitKey::store(0, u32::MAX) };
+                            let slot = super::gpu_unit::Slot::none();
+                            self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").blit_row(&slot, &key, ry, rx, &gpu_words));
+                            fast_rows += 1;
+                            continue;
+                        }
+                    } else {
+                        // One closure a byte order, so the per-word match folds away.
+                        let done = match o {
+                            ByteOrder::Rgba => to.store_run(ry, rx, v.map(|v| ByteOrder::Rgba.word(v))),
+                            ByteOrder::Xrgb => to.store_run(ry, rx, v.map(|v| ByteOrder::Xrgb.word(v))),
+                            ByteOrder::Abgr => to.store_run(ry, rx, v.map(|v| ByteOrder::Abgr.word(v))),
+                        };
+                        if done {
+                            fast_rows += 1;
+                            stored = Some((stored.map_or(ry, |s| s.0), ry));
+                            continue;
+                        }
                     }
                 }
                 for c in 0..w {
@@ -696,7 +726,7 @@ impl Board {
             None
         } else if order.is_some() {
             (fast_rows < rows_done).then_some(DmaSlow::Rows)
-        } else if self.gpu_unit() {
+        } else if gpu {
             Some(DmaSlow::Gpu)
         } else if bpp != 4 {
             Some(DmaSlow::Size)
