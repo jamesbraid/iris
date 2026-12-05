@@ -464,6 +464,15 @@ fn copy_rect_handles_overlap_both_ways() {
 }
 
 #[test]
+fn zfill_starting_past_the_right_edge_fills_nothing() {
+    let mut r = bare_re3();
+    // On the last row the empty Z slice used to start past the end of the buffer and panic.
+    let y = FB_H as u64 - 1;
+    r.zfill(1300 | y << 16 | 1310 << 32 | (y + 1) << 48, 0xffff_ffff_0000_0001);
+    assert!(r.zbuf.iter().all(|&z| z == 0));
+}
+
+#[test]
 fn writebuf_then_readbuf_stream() {
     let mut r = bare_re3();
     setup(&mut r);

@@ -908,7 +908,7 @@ impl Re3 {
     /// RE3_OP_ZFILL: fill a rectangle of the Z/stencil buffer.
     pub fn zfill(&mut self, rect: u64, val: u64) {
         let f = |s: u32| ((rect >> s) & 0xffff) as usize;
-        let (x0, y0, x1, y1) = (f(0), f(16), f(32).min(FB_W), f(48).min(FB_H));
+        let (x0, y0, x1, y1) = (f(0).min(FB_W), f(16), f(32).min(FB_W), f(48).min(FB_H));
         let (value, mask) = (val as u32, (val >> 32) as u32);
         let pixels = y1.saturating_sub(y0) as u64 * x1.saturating_sub(x0) as u64;
         self.telemetry.snapshot.z_read_words =
