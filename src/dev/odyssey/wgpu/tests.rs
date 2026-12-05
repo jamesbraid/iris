@@ -22,7 +22,7 @@ use super::super::pipe::texture::{Latch, TexRegs, Unit, Wrap};
 use super::super::consts::tex;
 use super::super::view::DestViews;
 use super::super::vram::Vram;
-use super::{GpuRaster, Observation, Rec, Slot, TexSlot, DIRTY_BLOCK_SHIFT};
+use super::{GpuRaster, Observation, Rec, Slot, TexSlot, DIRTY_BLOCK_SHIFT, STAGE_WORDS};
 use crate::wgpu::{Gpu, GpuOptions};
 
 /// The test memory: 4 MB, a power of two.
@@ -888,6 +888,32 @@ fn blit_runs_store_as_the_cpu_paint_path() {
         }
         p.check(if byte { "blits into byte planes" } else { "blits" });
     }
+}
+
+/// `blit_row` stores as the CPU does, with rows that cross the end of a nearly full stage.
+#[test]
+fn blit_rows_store_as_the_cpu_paint_path() {
+    let Some(gpu) = gpu() else { return };
+    let mut rng = Lcg(50);
+    let mut p = Pair::new(&gpu, &mut rng, &RGBA_MODE);
+    let planes = p.planes();
+    let words = RasterWords::default();
+    let slot = Slot::clear(&planes, &words).unwrap();
+    let key = super::super::gpu_unit::BlitKey { view: super::super::gpu_unit::BlitView::Own(Slot::own_view(&planes.colour[0]).unwrap()), ..super::super::gpu_unit::BlitKey::store(0, u32::MAX) };
+    for round in 0..40 {
+        if round % 10 == 5 {
+            // The stage's last few words, so the next row runs past its end.
+            p.gpu.flush();
+            p.gpu.stage.resize(STAGE_WORDS - rng.range(1, 30) as usize, 0);
+        }
+        let (y, x0) = (rng.range(0, 255), rng.range(0, 100));
+        let row: Vec<u32> = (0..rng.range(1, 150)).map(|_| rng.next()).collect();
+        for (i, &w) in row.iter().enumerate() {
+            planes.colour[0].store_word(x0 + i as i32, y, w);
+        }
+        p.gpu.blit_row(&slot, &key, y, x0, &row);
+    }
+    p.check("blit rows");
 }
 
 /// The scan-out on the GPU against `Frame::compose`: random display

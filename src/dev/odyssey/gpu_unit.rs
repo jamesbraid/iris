@@ -268,6 +268,10 @@ mod stub {
             match *self {}
         }
 
+        pub fn blit_row(&mut self, _s: &Slot, _key: &super::BlitKey, _y: i32, _x0: i32, _words: &[u32]) {
+            match *self {}
+        }
+
         #[allow(clippy::too_many_arguments, reason = "a box, its word, its key and slot")]
         pub fn blit_fill(&mut self, _s: &Slot, _key: &super::BlitKey, _x0: i32, _y0: i32, _x1: i32, _y1: i32, _word: u32) {
             match *self {}
