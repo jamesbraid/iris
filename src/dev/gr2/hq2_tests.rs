@@ -450,7 +450,7 @@ fn xsgi_fin3_handshake_and_open_commands() {
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(text.contains("exec 2D_FG_ALU fg=0x0 planemask=0xffffff alu=3 flag=0x0"), "{text}");
-        assert!(text.contains("exec X_INIT_BLOCK [0x0, 0xffff, 0x0, 0x0, 0x0, 0x0] (6 words, not implemented)"), "{text}");
+        assert!(text.contains("exec X_FAST_LINE [0x0, 0xffff, 0x0, 0x0, 0x0, 0x0] (6 words, not implemented)"), "{text}");
         assert!(text.contains("exec 2D_PRIM_TERMINATOR 0x0"), "{text}");
         assert!(text.contains("exec 2D_SYNC 0 -> FIN3"), "{text}");
     }

@@ -92,9 +92,9 @@ pub const HQ_GL_FIN3: u32 = 0x155;
 // with the same property are modelled in `gl`.
 /// Finish flag 2, diagnostic only.
 pub const CMD_DIAG_FIN2: u32 = 1;
-/// Token (dropped), pattern, x1, y1, x2, y2; the start-up call sends 0xffff and zeros. Not drawn:
-/// the routine's end-point writes are not derived.
-pub const CMD_X_INIT_BLOCK: u32 = 354;
+/// The X server's fast-line routine: token (dropped), pattern, x1, y1, x2, y2; the start-up call sends
+/// 0xffff and four zeros. Not drawn: the end-point writes are not derived.
+pub const CMD_X_FAST_LINE: u32 = 354;
 /// The R3000 Indigo PROM's pixel transfer: the token word is the direction (1 = write, 0 = read), then x0, y0,
 /// x1, y1 on the data port. The pixels move through HQ2_GEDMA; the host polls FIN1.
 pub const CMD_PROM_PIXEL_XFER: u32 = 417;
@@ -419,7 +419,7 @@ pub fn token_name(index: u32) -> Option<&'static str> {
         340 => "2D_SCREEN_COPY", 342 => "2D_PUT_IMAGE", 343 => "2D_PUT_IMAGE_SHORT",
         X2D_IMAGE_TO_SHRAM => "2D_IMAGE_TO_SHRAM", 346 | 347 => "2D_STIPPLE_SPANS", X2D_STIPPLED_BOX => "2D_STIPPLED_BOX",
         349 => "2D_BITMAP_8W", 350 => "2D_BITMAP_12W", 351 => "2D_BITMAP_20W",
-        352 => "2D_BITMAP_36W", 354 => "X_INIT_BLOCK", X2D_PRIM_TERMINATOR => "2D_PRIM_TERMINATOR",
+        352 => "2D_BITMAP_36W", 354 => "X_FAST_LINE", X2D_PRIM_TERMINATOR => "2D_PRIM_TERMINATOR",
         0 => "GE_DATA", 1 => "GE_INIT", 10 => "GE_COLOR", 11 => "GE_FINISH0", 12 => "GE_PNT2I",
         13 => "GE_SBOXI", 14 => "GE_CMOV2I", 15 => "GE_DRAWCHAR", 20 => "GE_READPIXELS",
         21 => "GE_WRITEPIXELS", 22 => "GE_LOADRE", 26 => "GE_PIXWRITEMASK", 29 => "GE_READBLOCK",
@@ -748,7 +748,7 @@ impl Hq2Engine {
             HQ_GL_FIN3 | CMD_READBACK_KICK | CMD_SWAP_WAIT => 1,
             HQ_PCX_1E0 | HQ_PCX_1E6 => 1,
             CMD_DIAG_FIN2 => 1,
-            CMD_X_INIT_BLOCK => 6,
+            CMD_X_FAST_LINE => 6,
             CMD_PROM_PIXEL_XFER => 5,
             X2D_SESSION_START | X2D_AUX_PLANE_MASK | X2D_BIT_ZERO_COLOR | X2D_BIT_ONE_COLOR | X2D_PLANE_SELECT
             | X2D_CID_FIELD | X2D_PRIM_TERMINATOR => 1,
