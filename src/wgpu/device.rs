@@ -678,27 +678,15 @@ impl Gpu {
     /// One global barrier from compute and transfer writes to host reads, in an encoder of its own.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn host_read_barrier(&self) -> Option<wgpu::CommandBuffer> {
-        use ash::vk;
         type Vulkan = wgpu::hal::api::Vulkan;
         self.caps.host_import?;
         let mut enc = self.encoder("host-read barrier");
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ)];
         // SAFETY: the encoder is fresh and only touched through the raw API; its handle is not destroyed.
         let recorded = unsafe {
             self.device.as_hal::<Vulkan>().is_some_and(|device| {
                 enc.as_hal_mut::<Vulkan, _, _>(|e| {
                     e.is_some_and(|e| {
-                        device.raw_device().cmd_pipeline_barrier(
-                            e.raw_handle(),
-                            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                            vk::PipelineStageFlags::HOST,
-                            vk::DependencyFlags::empty(),
-                            &barrier,
-                            &[],
-                            &[],
-                        );
+                        cmd_host_read_barrier(device.raw_device(), e.raw_handle());
                         true
                     })
                 })
@@ -884,6 +872,17 @@ impl Gpu {
     }
 }
 
+/// Record into `cb` the barrier that makes shader and transfer writes visible to host reads.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn cmd_host_read_barrier(device: &ash::Device, cb: ash::vk::CommandBuffer) {
+    use ash::vk;
+    let barrier = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+    // SAFETY: `cb` is a command buffer in the recording state, owned by the caller.
+    unsafe {
+        device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &barrier, &[], &[]);
+    }
+}
+
 /// A device opened from `desc` that can import host memory, or None to open the plain one: the
 /// adapter cannot, or the open failed (logged).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1058,6 +1057,26 @@ pub(crate) mod import_tests {
         assert!(gpu.finish_barrier(gpu.encoder("no raw encoder"), false).is_none());
         assert!(gpu.check().unwrap_err().contains("host-read barrier"));
         assert_eq!(gpu.host_barriers_recorded(), 0);
+    }
+
+    /// Needs no adapter: the Vulkan call itself is observed, which the counters above cannot do.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn the_host_read_barrier_command_is_issued_with_the_right_masks() {
+        use ash::vk;
+        type Seen = (vk::PipelineStageFlags, vk::PipelineStageFlags, u32, vk::AccessFlags, vk::AccessFlags);
+        static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn record(_: vk::CommandBuffer, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, _: vk::DependencyFlags, n: u32, m: *const vk::MemoryBarrier<'_>, _: u32, _: *const vk::BufferMemoryBarrier<'_>, _: u32, _: *const vk::ImageMemoryBarrier<'_>) {
+            // SAFETY: the helper passes one memory barrier.
+            let m = unsafe { &*m };
+            SEEN.lock().push((src, dst, n, m.src_access_mask, m.dst_access_mask));
+        }
+        // SAFETY: every other entry stays a stub that panics if called.
+        let device = unsafe { ash::Device::load_with(|n| if n.to_bytes() == b"vkCmdPipelineBarrier" { record as *const std::ffi::c_void } else { std::ptr::null() }, vk::Device::null()) };
+        cmd_host_read_barrier(&device, vk::CommandBuffer::null());
+        let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+        assert_eq!(*SEEN.lock(), [(stages, vk::PipelineStageFlags::HOST, 1, writes, vk::AccessFlags::HOST_READ)]);
     }
 }
 
