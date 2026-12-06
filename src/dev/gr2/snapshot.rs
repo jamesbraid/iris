@@ -334,6 +334,7 @@ impl Gr2 {
         hq.validate_snapshot()?;
         validate_re3(&re3)?;
         hq.clear_runtime_diagnostics();
+        self.entry_probe_seen.store(false, Ordering::Relaxed);
 
         // SAFETY: validation is complete, workers are stopped, and these are
         // plain-data objects with no destructors or runtime-owned pointers.
@@ -521,6 +522,17 @@ mod tests {
         // One byte too long would overrun the context if the guard let it through.
         let err = restore_with_re3_image(&g, |v| v.push(0)).unwrap_err();
         assert!(err.contains("RE3 context image"), "{err}");
+    }
+
+    #[test]
+    fn restore_reopens_the_entry_probe_report() {
+        let g = live_gr2(Gr2Variant::Xz);
+        g.read32(GR2_BASE + 0x3f0014);
+        g.stop();
+        let (metadata, parts) = g.snapshot_parts().unwrap();
+        g.restore_snapshot_parts(&metadata, &parts).unwrap();
+        g.read32(GR2_BASE + 0x3f0014);
+        assert_eq!(g.entry_probe_reports(), 2);
     }
 
     #[test]

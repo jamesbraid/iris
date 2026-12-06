@@ -3880,16 +3880,53 @@ fn the_window_at_6c1c0_follows_the_board_configuration() {
 #[test]
 fn undecoded_accesses_read_zero_drop_and_are_counted() {
     let g = &Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
-    assert_eq!(g.write32(GR2_BASE + 0x3f0000, 0x1234), BUS_OK);
-    assert_eq!(g.read32(GR2_BASE + 0x3f0000).data, 0);
+    assert_eq!(g.write32(GR2_BASE + 0x3c0000, 0x1234), BUS_OK);
+    assert_eq!(g.read32(GR2_BASE + 0x3c0000).data, 0);
     assert_eq!(r32(g, 0), 0, "the store did not land on a decoded word");
     assert_eq!(g.undecoded_accesses(), (1, 1));
     for _ in 0..9 {
-        g.read32(GR2_BASE + 0x3f8000);
+        g.read32(GR2_BASE + 0x3f8004);
     }
     assert_eq!(g.undecoded_accesses(), (10, 1));
     let due: Vec<u32> = (1..=20).filter(|&n| report_due(n)).collect();
     assert_eq!(due, [1, 2, 4, 8, 16]);
+}
+
+/// The offsets an Entry board's probe touches in each of its four head windows read 0 and drop stores,
+/// and are not counted as undecoded; the next word of a head and the window's edges still are.
+#[test]
+fn entry_probe_offsets_are_answered_quietly() {
+    let g = &Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
+    for head in [0x3e0000, 0x3e8000, 0x3f0000, 0x3f8000] {
+        for off in [0x0, 0xc, 0x14, 0x800] {
+            assert_eq!(g.write32(GR2_BASE + head + off, 0x1234_5678), BUS_OK);
+            assert_eq!(g.read32(GR2_BASE + head + off).data, 0, "{head:#x} + {off:#x}");
+        }
+    }
+    assert_eq!(g.undecoded_accesses(), (0, 0));
+    for off in [0x3dfffc, 0x3f0004, 0x3f0010, 0x3f0804, 0x3ffffc] {
+        g.read32(GR2_BASE + off);
+        g.write32(GR2_BASE + off, 0);
+    }
+    assert_eq!(g.undecoded_accesses(), (5, 5));
+}
+
+/// The first probe access after a reset is logged, whichever offset and direction; later ones are not.
+#[test]
+fn entry_probe_is_reported_once_per_reset() {
+    let g = &Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
+    assert_eq!(g.entry_probe_reports(), 0);
+    g.write32(GR2_BASE + 0x3f000c, 0x1234_5678);
+    g.write32(GR2_BASE + 0x3f0000, 0);
+    g.read32(GR2_BASE + 0x3f0800);
+    g.read32(GR2_BASE + 0x3e0014);
+    assert_eq!(g.entry_probe_reports(), 1);
+    g.power_on();
+    g.read32(GR2_BASE + 0x3e0000);
+    g.read32(GR2_BASE + 0x3f8014);
+    assert_eq!(g.entry_probe_reports(), 2);
+    g.read32(GR2_BASE + 0x3f0004);
+    assert_eq!(g.entry_probe_reports(), 2, "an undecoded offset is not an Entry probe");
 }
 
 /// Drops every RE3 write: these tests read the interpreter's word accounting, not pixels.

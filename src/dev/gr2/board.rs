@@ -67,6 +67,12 @@ pub(super) const RE3_REGS: u32 = 0x6c200;
 pub(super) const RE3_REGS_END: u32 = 0x6c300;
 pub(super) const RE3_32: u32 = 0x6c600;
 
+/// Offsets 0, 0xc, 0x14 and 0x800 of the four 0x8000-spaced Entry head windows, the ones its probe
+/// touches: they read 0 and drop stores, and only the first access after a reset is logged.
+pub(super) fn entry_probe(off: u32) -> bool {
+    (0x3e0000..0x400000).contains(&off) && matches!(off & 0x7fff, 0 | 0xc | 0x14 | 0x800)
+}
+
 pub const SHRAM_WORDS: usize = 32768;
 /// shram word the PROM sets to 1 (UCODE_TP) once the textport microcode runs.
 pub const TP_PROBE_ID: usize = 0x7fff;
@@ -232,6 +238,10 @@ pub struct Gr2 {
     /// Reads and stores at offsets nothing decodes, for `undecoded_accesses`.
     pub(super) undecoded_reads: AtomicU32,
     pub(super) undecoded_writes: AtomicU32,
+    /// An Entry probe access was reported since the last reset (runtime-only, not in snapshots).
+    pub(super) entry_probe_seen: AtomicBool,
+    /// Reports logged so far; read by tests only.
+    entry_probe_reports: AtomicU32,
 
     pub(super) published_raster: PublishedRe3Telemetry,
     pub(super) presentation_frames: AtomicU64,
@@ -882,6 +892,19 @@ impl Gr2 {
         unsafe { (*self.re3.get()).jit.mode = mode };
     }
 
+    /// How many Entry probe reports have been logged (one per reset at most).
+    #[cfg(test)]
+    pub(super) fn entry_probe_reports(&self) -> u32 {
+        self.entry_probe_reports.load(Ordering::Relaxed)
+    }
+
+    fn report_entry_probe(&self, what: &str, off: u32) {
+        if !self.entry_probe_seen.swap(true, Ordering::Relaxed) {
+            self.entry_probe_reports.fetch_add(1, Ordering::Relaxed);
+            crate::dlog_guest!(crate::devlog::LogModule::Gr2, "GR2: {what} {off:#07x} is an Entry board's probe: answered as no board (reported once per reset)");
+        }
+    }
+
     /// How many reads and stores reached an offset nothing decodes (reads gave 0, stores were dropped).
     pub fn undecoded_accesses(&self) -> (u32, u32) {
         (self.undecoded_reads.load(Ordering::Relaxed), self.undecoded_writes.load(Ordering::Relaxed))
@@ -976,6 +999,10 @@ impl Gr2 {
             0x6c1c0..0x6c1e0 if self.probe.aux_window == AuxWindow::Legacy => r.ab1,
             RE3_REGS..RE3_REGS_END => return self.re3_read(((off - RE3_REGS) >> 2) as usize),
             0x6c600..0x6c604 => return self.re3_read(re3::RE3_HOST_DATA),
+            _ if entry_probe(off) => {
+                self.report_entry_probe("read", off);
+                0
+            }
             _ => {
                 // CLOCK, CC1 (must not echo the flat-panel probe), unused.
                 let n = self.undecoded_reads.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -1122,6 +1149,7 @@ impl Gr2 {
             0x6c1e0..0x6c200 if self.probe.aux_window == AuxWindow::Legacy => {}
             RE3_REGS..RE3_REGS_END => return self.re3_write(((off - RE3_REGS) >> 2) as usize, val),
             0x6c600..0x6c604 => return self.re3_write(re3::RE3_HOST_DATA, val),
+            _ if entry_probe(off) => self.report_entry_probe("store", off),
             _ => {
                 let n = self.undecoded_writes.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                 if report_due(n) {
@@ -1507,6 +1535,7 @@ impl Gr2 {
         self.fin2_progress.store(0, Ordering::Release);
         self.fin2_armed_ns.store(0, Ordering::Release);
         self.re3_cpu_writes.store(0, Ordering::Release);
+        self.entry_probe_seen.store(false, Ordering::Relaxed);
         self.published_raster.reset();
         self.presentation_frames.store(0, Ordering::Release);
         self.presentation_host_read_pixels.store(0, Ordering::Release);
