@@ -69,6 +69,133 @@ pub enum Note {
     FragmentsSuppressed = 4,
 }
 
+/// RAM the host lets the engine reach in place: the host address of RAM
+/// identity 0 and the bytes of RAM. Valid until the engine call returns.
+#[derive(Clone, Copy)]
+pub struct DirectRam {
+    base: *mut u8,
+    size: u64,
+}
+
+// SAFETY: a wide command lends the pointer to workers that touch disjoint
+// bytes, and joins them before the engine call returns.
+unsafe impl Send for DirectRam {}
+// SAFETY: as above.
+unsafe impl Sync for DirectRam {}
+
+impl DirectRam {
+    /// # Safety
+    /// `size` bytes from `base` stay mapped and writable while the value or a copy is used.
+    pub unsafe fn new(base: *mut u8, size: u64) -> Self {
+        Self { base, size }
+    }
+
+    /// The bytes of RAM.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Copy `out.len()` bytes from RAM identity `at`; false, copying nothing,
+    /// if they are not all RAM.
+    pub fn read(&self, at: u64, out: &mut [u8]) -> bool {
+        let inside = at
+            .checked_add(out.len() as u64)
+            .is_some_and(|end| end <= self.size);
+
+        if inside {
+            // SAFETY: inside the RAM the host keeps mapped from `base`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.base.add(at as usize),
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
+        }
+        inside
+    }
+
+    /// `read` of a length known at compile time, which needs no library copy.
+    #[inline]
+    pub fn read_array<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
+        at.checked_add(N as u64).filter(|&end| end <= self.size)?;
+        // SAFETY: inside the RAM the host keeps mapped from `base`.
+        Some(unsafe {
+            self.base
+                .add(at as usize)
+                .cast::<[u8; N]>()
+                .read_unaligned()
+        })
+    }
+
+    /// The big-endian pixel of `n` bytes (1, 2 or 4) at RAM identity `at`, with
+    /// no library copy for the sizes a pixel has; `None` if it is not all RAM.
+    #[inline]
+    pub fn read_pixel(&self, at: u64, n: usize) -> Option<u32> {
+        match n {
+            4 => self.read_array::<4>(at).map(u32::from_be_bytes),
+            2 => self
+                .read_array::<2>(at)
+                .map(|b| u32::from(u16::from_be_bytes(b))),
+            1 => self.read_array::<1>(at).map(|b| u32::from(b[0])),
+            _ => {
+                let mut data = [0u8; 4];
+
+                self.read(at, &mut data[..n])
+                    .then(|| u32::from_be_bytes(data) >> (32 - 8 * n))
+            }
+        }
+    }
+
+    /// The low `n` bytes of `value`, big-endian, to RAM identity `at`; false,
+    /// storing nothing, if they are not all RAM. The caller marks it written.
+    #[inline]
+    pub fn write_pixel(&self, at: u64, n: usize, value: u32) -> bool {
+        match n {
+            4 => self.write_array(at, value.to_be_bytes()),
+            2 => self.write_array(at, (value as u16).to_be_bytes()),
+            1 => self.write_array(at, [value as u8]),
+            _ => self.write(at, &value.to_be_bytes()[4 - n..]),
+        }
+    }
+
+    /// `write` of a length known at compile time. The caller marks it written.
+    #[inline]
+    pub fn write_array<const N: usize>(&self, at: u64, data: [u8; N]) -> bool {
+        let inside = at.checked_add(N as u64).is_some_and(|end| end <= self.size);
+
+        if inside {
+            // SAFETY: inside the RAM the host keeps mapped from `base`.
+            unsafe {
+                self.base
+                    .add(at as usize)
+                    .cast::<[u8; N]>()
+                    .write_unaligned(data);
+            }
+        }
+        inside
+    }
+
+    /// As `read`, for a store. The caller marks it written.
+    pub fn write(&self, at: u64, data: &[u8]) -> bool {
+        let inside = at
+            .checked_add(data.len() as u64)
+            .is_some_and(|end| end <= self.size);
+
+        if inside {
+            // SAFETY: as in `read`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    self.base.add(at as usize),
+                    data.len(),
+                );
+            }
+        }
+        inside
+    }
+}
+
 /// RAM as the board decodes it. Every address is a bus address.
 pub trait RamPort {
     /// RAM-relative identity of a bus range, equal across aliases; `None` unless it
@@ -77,6 +204,94 @@ pub trait RamPort {
     fn read(&mut self, bus: u64, data: &mut [u8]) -> bool;
     /// Store one contiguous run as a unit.
     fn write(&mut self, bus: u64, data: &[u8]) -> bool;
+    /// Whether the host serves runs; without them every access is as before.
+    fn runs(&self) -> bool {
+        false
+    }
+    /// Read a run in one call, or false with nothing copied if it is not served.
+    fn read_run(&mut self, _bus: u64, _data: &mut [u8]) -> bool {
+        false
+    }
+    /// As `read_run`, for a store marked dirty once.
+    fn write_run(&mut self, _bus: u64, _data: &[u8]) -> bool {
+        false
+    }
+    /// RAM to read and write in place by identity, if the host offers it.
+    fn ram(&mut self) -> Option<DirectRam> {
+        None
+    }
+    /// Mark `len` bytes at RAM identity `ram` written, as a store of them would.
+    fn mark(&mut self, _ram: u64, _len: u64) {}
+}
+
+/// A port that remembers where each 4 KiB page it has resolved sits in RAM for one command, since
+/// only a guest access can change the memory map; for a host that serves RAM in place.
+pub struct PageCache<'a, P> {
+    inner: &'a mut P,
+    /// Direct-mapped by page number: the bus page and its identity.
+    entries: [(u64, u64); 16],
+}
+
+impl<'a, P: RamPort> PageCache<'a, P> {
+    pub fn new(inner: &'a mut P) -> Self {
+        Self {
+            inner,
+            entries: [(u64::MAX, 0); 16],
+        }
+    }
+}
+
+impl<P: RamPort> RamPort for PageCache<'_, P> {
+    fn resolve(&mut self, bus: u64, len: u32) -> Option<u64> {
+        let (page, at) = (bus >> 12, bus & 0xfff);
+
+        if len == 0 || u64::from(len) > 0x1000 - at {
+            return self.inner.resolve(bus, len);
+        }
+        let entry = &mut self.entries[(page & 15) as usize];
+
+        if entry.0 != page {
+            match self.inner.resolve(page << 12, 0x1000) {
+                Some(identity) => *entry = (page, identity),
+                None => return self.inner.resolve(bus, len),
+            }
+        }
+        Some(entry.1 + at)
+    }
+
+    fn read(&mut self, bus: u64, data: &mut [u8]) -> bool {
+        self.inner.read(bus, data)
+    }
+
+    fn write(&mut self, bus: u64, data: &[u8]) -> bool {
+        self.inner.write(bus, data)
+    }
+
+    fn runs(&self) -> bool {
+        self.inner.runs()
+    }
+
+    fn read_run(&mut self, bus: u64, data: &mut [u8]) -> bool {
+        self.inner.read_run(bus, data)
+    }
+
+    fn write_run(&mut self, bus: u64, data: &[u8]) -> bool {
+        self.inner.write_run(bus, data)
+    }
+
+    fn ram(&mut self) -> Option<DirectRam> {
+        self.inner.ram()
+    }
+
+    fn mark(&mut self, ram: u64, len: u64) {
+        self.inner.mark(ram, len);
+    }
+}
+
+impl<P: NoteSink> NoteSink for PageCache<'_, P> {
+    fn note(&mut self, note: Note, args: [u64; 3]) {
+        self.inner.note(note, args);
+    }
 }
 
 pub trait NoteSink {
@@ -190,6 +405,27 @@ pub(crate) fn translate_byte<P: RamPort>(
         port,
         (u64::from(entry & 0xf_ffff) << 12) | u64::from(address & 0xfff),
         1,
+    )
+}
+
+/// `translate` of `length` bytes at `address`, which must be mapped and stay
+/// inside one page.
+pub(crate) fn translate_run<P: RamPort>(
+    port: &mut P,
+    tlb: &[u64; LINEAR_TLB_WORDS],
+    bank: u32,
+    address: u32,
+    length: u32,
+) -> Option<Span> {
+    let entry = page_entry(tlb, bank, u64::from(address));
+
+    if entry & ENTRY_VALID == 0 || entry & !ENTRY_MASK != 0 {
+        return None;
+    }
+    resolve(
+        port,
+        (u64::from(entry & 0xf_ffff) << 12) | u64::from(address & 0xfff),
+        length,
     )
 }
 
@@ -441,9 +677,15 @@ pub struct Host {
     pub(crate) read: Option<unsafe extern "C" fn(*mut c_void, u64, *mut c_void, c_uint) -> bool>,
     pub(crate) write: Option<unsafe extern "C" fn(*mut c_void, u64, *const c_void, c_uint) -> bool>,
     pub(crate) note: Option<unsafe extern "C" fn(*mut c_void, c_uint, u64, u64, u64)>,
+    pub(crate) read_run:
+        Option<unsafe extern "C" fn(*mut c_void, u64, *mut c_void, c_uint) -> bool>,
+    pub(crate) write_run:
+        Option<unsafe extern "C" fn(*mut c_void, u64, *const c_void, c_uint) -> bool>,
+    pub(crate) ram_base: Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> *mut u8>,
+    pub(crate) mark: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
 }
 
-const _: () = assert!(std::mem::size_of::<Host>() == 40);
+const _: () = assert!(std::mem::size_of::<Host>() == 72);
 
 pub(crate) struct CHost<'a>(pub(crate) &'a Host);
 
@@ -472,6 +714,49 @@ impl RamPort for CHost<'_> {
         self.0
             .write
             .is_some_and(|f| unsafe { f(self.0.opaque, bus, data.as_ptr().cast(), len) })
+    }
+
+    fn runs(&self) -> bool {
+        self.0.read_run.is_some() && self.0.write_run.is_some()
+    }
+
+    fn read_run(&mut self, bus: u64, data: &mut [u8]) -> bool {
+        let len = data.len() as c_uint;
+        // SAFETY: as above; `data` is `len` writable bytes.
+        self.0
+            .read_run
+            .is_some_and(|f| unsafe { f(self.0.opaque, bus, data.as_mut_ptr().cast(), len) })
+    }
+
+    fn write_run(&mut self, bus: u64, data: &[u8]) -> bool {
+        let len = data.len() as c_uint;
+        // SAFETY: as above; `data` is `len` readable bytes.
+        self.0
+            .write_run
+            .is_some_and(|f| unsafe { f(self.0.opaque, bus, data.as_ptr().cast(), len) })
+    }
+
+    fn ram(&mut self) -> Option<DirectRam> {
+        self.direct()
+    }
+
+    fn mark(&mut self, ram: u64, len: u64) {
+        if let Some(f) = self.0.mark {
+            // SAFETY: as above.
+            unsafe { f(self.0.opaque, ram, len) }
+        }
+    }
+}
+
+impl CHost<'_> {
+    fn direct(&self) -> Option<DirectRam> {
+        let mut size = 0;
+        // SAFETY: as above; `size` is writable.
+        let base = unsafe { (self.0.ram_base?)(self.0.opaque, &mut size) };
+
+        // SAFETY: the host's contract for `ram_base`: that much RAM is mapped
+        // from `base` until the engine call returns.
+        (!base.is_null()).then(|| unsafe { DirectRam::new(base, size) })
     }
 }
 
@@ -542,6 +827,44 @@ mod tests {
     const A: u32 = BUF_LIN_A << 2;
     const B: u32 = BUF_LIN_B << 2;
     const COPY_A_TO_B: u32 = MODE_COPY | BUF_LIN_A << 5 | B;
+
+    /// A pixel read or stored in place is the bytes the library copy moves, at
+    /// every size and at the end of RAM, and out of RAM it fails and stores nothing.
+    #[test]
+    fn a_pixel_in_place_is_what_a_copy_of_its_bytes_is() {
+        let mut ram: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        // SAFETY: `ram` outlives `direct` and is not resized.
+        let direct = unsafe { DirectRam::new(ram.as_mut_ptr(), 64) };
+
+        for n in [1usize, 2, 4] {
+            for at in [0u64, 1, 13, 60, 61, 62, 63, 64, 1 << 40] {
+                let mut data = [0u8; 4];
+                let want = direct
+                    .read(at, &mut data[..n])
+                    .then(|| data[..n].iter().fold(0u32, |v, &b| v << 8 | u32::from(b)));
+
+                assert_eq!(direct.read_pixel(at, n), want, "read {n} at {at}");
+            }
+            for at in [0u64, 7, 60, 61, 62, 63, 64, 1 << 40] {
+                let (before, mut copy) = (ram.clone(), ram.clone());
+                let value = 0xa1b2_c3d4u32;
+                let bytes = value.to_be_bytes();
+                let inside = at + n as u64 <= 64;
+
+                if inside {
+                    copy[at as usize..at as usize + n].copy_from_slice(&bytes[4 - n..]);
+                }
+                assert_eq!(
+                    direct.write_pixel(at, n, value),
+                    inside,
+                    "write {n} at {at}"
+                );
+                assert_eq!(ram, if inside { copy } else { before }, "write {n} at {at}");
+            }
+        }
+    }
 
     fn rig() -> (Board, TransferState) {
         let words = TransferState {
@@ -985,5 +1308,46 @@ mod tests {
 
         assert_eq!([copy, clip], [stop(OUT_OF_MEMORY); 2]);
         assert!(b.writes.is_empty());
+    }
+    #[test]
+    fn the_page_cache_resolves_as_the_host_does_with_fewer_host_calls() {
+        let (mut b, mut reference) = (Board::new(), Board::new());
+        let mut seed = 0x70a6_eca5_u64;
+        // One cache for every query, so hits, collisions between pages that
+        // share a slot, and entries left by earlier queries are all exercised.
+        let mut cache = PageCache::new(&mut b);
+
+        // Ranges inside a page, across pages and across the end of RAM, in
+        // each window.
+        for n in 0..200_000u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407 + n);
+            let window = [0, 0x4000_0000, 0x8000_0000, 0xc000_0000][(seed >> 60) as usize & 3];
+            let bus = window + ((seed >> 20) % (2 << 20));
+            let len = [1, 2, 4, 64, 4096, 4097, 65536][(seed >> 40) as usize % 7];
+
+            assert_eq!(
+                cache.resolve(bus, len),
+                reference.resolve(bus, len),
+                "{bus:#x} {len}"
+            );
+        }
+        // Pages 16 apart share a slot and differ only above the slot bits.
+        for (bus, want) in [
+            (0x1000, 0x1000),
+            (0x11000, 0x11000),
+            (0x1000, 0x1000),
+            (0x21000, 0x21000),
+        ] {
+            assert_eq!(cache.resolve(bus + 5, 1), Some(want + 5));
+        }
+        // A run of queries in one page shares a single host call.
+        let before = cache.inner.resolves;
+
+        for at in 0..4096 {
+            assert_eq!(cache.resolve(0x4000_5000 + at, 1), Some(0x5000 + at));
+        }
+        assert_eq!(cache.inner.resolves - before, 1);
     }
 }

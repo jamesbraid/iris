@@ -3,7 +3,7 @@
 //! A board for the unit tests: 1 MiB of RAM seen through three bus windows,
 //! as an unbanked board decodes it, with failures injected on request.
 
-use crate::mte::{Note, NoteSink, RamPort};
+use crate::mte::{DirectRam, Note, NoteSink, RamPort};
 
 pub const RAM: usize = 1 << 20;
 pub const WINDOWS: [u64; 3] = [0, 0x4000_0000, 0x8000_0000];
@@ -18,6 +18,11 @@ pub struct Board {
     pub fail_read_at: Option<usize>,
     pub fail_write_at: Option<usize>,
     pub fail_resolve_at: Option<usize>,
+    /// Offer RAM in place; stores made that way are listed in `marks`.
+    pub direct: bool,
+    pub marks: Vec<(u64, u64)>,
+    /// The bytes of RAM offered in place, if fewer than there are.
+    pub direct_limit: Option<u64>,
 }
 
 impl Board {
@@ -31,6 +36,9 @@ impl Board {
             fail_read_at: None,
             fail_write_at: None,
             fail_resolve_at: None,
+            direct: false,
+            marks: Vec::new(),
+            direct_limit: None,
         }
     }
 
@@ -78,10 +86,39 @@ impl RamPort for Board {
         self.writes.push((bus, data.to_vec()));
         true
     }
+
+    fn ram(&mut self) -> Option<DirectRam> {
+        // SAFETY: `ram` is not resized or dropped while a command runs.
+        self.direct.then(|| unsafe {
+            DirectRam::new(
+                self.ram.as_mut_ptr(),
+                self.direct_limit.unwrap_or(RAM as u64),
+            )
+        })
+    }
+
+    fn mark(&mut self, ram: u64, len: u64) {
+        self.marks.push((ram, len));
+    }
 }
 
 impl NoteSink for Board {
     fn note(&mut self, note: Note, args: [u64; 3]) {
         self.notes.push((note, args));
     }
+}
+
+/// Marked byte ranges as sorted runs, whatever calls made them.
+pub fn merged_marks(marks: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut sorted = marks.to_vec();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+
+    sorted.sort_unstable();
+    for (at, len) in sorted {
+        match out.last_mut() {
+            Some(last) if at <= last.0 + last.1 => last.1 = (at + len - last.0).max(last.1),
+            _ => out.push((at, len)),
+        }
+    }
+    out
 }

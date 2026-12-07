@@ -4,13 +4,15 @@
 //! planned pixel by pixel and checked for aliases before anything reaches RAM.
 
 use std::ffi::{c_uint, c_void, CStr};
+use std::sync::Mutex;
 
 use crate::color::{bad_blend_function, Output, BLEND_FUNC, DRAWMODE, WORDS};
+use crate::fork_join::{self, Wide};
 use crate::gl_depth::{Depth, NEED_DX, NEED_DY, NEED_START};
 use crate::gl_line::{Fragment, Line};
-use crate::gl_transfer::{gl_field, output, tile, Tile, Tlbs, DRAW_BLEND, VERTEX_GL};
+use crate::gl_transfer::{gl_field, output, Mapper, Through, Tile, Tlbs, DRAW_BLEND, VERTEX_GL};
 use crate::mte::{reserve, try_push, Note, NoteSink, Outcome, RamPort, OUT_OF_MEMORY};
-use crate::plan::{self, Pixel};
+use crate::plan::{self, Pixel, Proof};
 use crate::render::{
     alpha_pass, Clip, Refused, AA_START, ALPHATEST, BUFMODE_DST, CLIPMODE, COLORMASK,
     DRAW_ALPHA_TEST, DRAW_BIT_MASK, DRAW_GL, DRAW_LOGIC_OP, DRAW_SCISSOR, FG_COLOR, LOGICOP,
@@ -76,12 +78,6 @@ const TEXTURE_START: [usize; 9] = [
 ];
 const BAD_TEXTURE: &CStr = c"unsupported texture state";
 const BAD_TEXTURE_SAMPLE: &CStr = c"invalid texture sample";
-/// Draw bits that keep a texture-alpha triangle from the alpha rule: shade,
-/// stipple, pixel transfer, the unused bits, blend and depth or stencil.
-const DRAW_NOT_TEXTURE_ALPHA: u32 =
-    0x10000 | 0xe0000 | 0x20_0000 | 0x4000 | 0x1000 | 0x2000 | 0x400 | 5;
-/// Texture, alpha test and GL: what makes a texture-alpha triangle.
-const DRAW_TEXTURE_ALPHA: u32 = 0x40_8800;
 // A triangle's samples are the framebuffer at most, which the sampler admits.
 const _: () = assert!(FB_LIMIT as u32 * FB_LIMIT as u32 <= crate::texture::MAX_FRAGMENTS);
 
@@ -289,6 +285,112 @@ impl Shape {
     }
 }
 
+/// The sample indices of a command in drawing order: all of a rectangle's,
+/// and of a triangle only the covered ones, found a row at a time.
+enum Walk<'a> {
+    All(std::ops::Range<u32>),
+    Spans {
+        shape: &'a Shape,
+        row: u32,
+        rows: u32,
+        next: u32,
+        end: u32,
+    },
+}
+
+impl Iterator for Walk<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Walk::All(range) => range.next(),
+            Walk::Spans {
+                shape,
+                row,
+                rows,
+                next,
+                end,
+            } => {
+                while *next >= *end {
+                    if *row >= *rows {
+                        return None;
+                    }
+                    let start = *row * shape.width;
+                    let (low, high) = shape.span(*row).unwrap_or((1, 0));
+
+                    (*next, *end) = (start + low, start + high + 1);
+                    *row += 1;
+                }
+                *next += 1;
+                Some(*next - 1)
+            }
+        }
+    }
+}
+
+impl Shape {
+    /// Indices of the samples to draw, in order.
+    fn walk(&self) -> Walk<'_> {
+        if self.width == 0 {
+            return Walk::All(0..self.samples);
+        }
+        self.walk_rows(0..self.samples / self.width)
+    }
+
+    /// `walk` over the samples of rows `rows` only, as one worker's share.
+    fn walk_rows(&self, rows: std::ops::Range<u32>) -> Walk<'_> {
+        if self.opcode == OP_TRIANGLE && self.width != 0 {
+            Walk::Spans {
+                shape: self,
+                row: rows.start,
+                rows: rows.end,
+                next: 0,
+                end: 0,
+            }
+        } else {
+            Walk::All(rows.start * self.width..rows.end * self.width)
+        }
+    }
+
+    /// The first and last column of row `row` that `covers` accepts, if any:
+    /// each edge's test is linear in x, so it is a half line of columns.
+    fn span(&self, row: u32) -> Option<(u32, u32)> {
+        let y = i64::from(self.y0) + i64::from(self.dy) * i64::from(row);
+        let last = i64::from(self.x0) + i64::from(self.dx) * (i64::from(self.width) - 1);
+        let (mut low, mut high) = (i64::from(self.x0).min(last), i64::from(self.x0).max(last));
+
+        for i in 0..3 {
+            let (a, b) = (self.vertex[i], self.vertex[(i + 1) % 3]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            // The edge value is `constant + slope * x`, and passes from `want`.
+            let slope = -64 * dy;
+            let constant = dx * (64 * y - a[1]) + dy * a[0];
+            let want = i64::from(!(dy < 0 || (dy == 0 && dx > 0))) - constant;
+
+            if slope == 0 {
+                if want > 0 {
+                    return None;
+                }
+            } else if slope > 0 {
+                low = low.max(-(-want).div_euclid(slope));
+            } else {
+                high = high.min((-want).div_euclid(-slope));
+            }
+        }
+        if low > high {
+            return None;
+        }
+        let x0 = i64::from(self.x0);
+        let (first, end) = if self.dx > 0 {
+            (low - x0, high - x0)
+        } else {
+            (x0 - high, x0 - low)
+        };
+
+        Some((first as u32, end as u32))
+    }
+}
+
 /// The colour of sample `(x, y)` of a smooth triangle: four 21-bit accumulators
 /// (start plus x and y slopes), floored to eight bits and clamped.
 fn shade(p: &[u64; WORDS], (ax, ay): (i32, i32), (x, y): (i32, i32)) -> u32 {
@@ -323,16 +425,18 @@ unsafe extern "C" fn read_ram<P: RamPort>(
     data: *mut u8,
 ) -> bool {
     // SAFETY: the sampler's contract, as above.
-    let (port, buffer) = unsafe {
-        (
-            &mut *opaque.cast::<P>(),
-            std::slice::from_raw_parts_mut(data, size as usize),
-        )
+    let port = unsafe { &mut *opaque.cast::<P>() };
+    let buffer = if data.is_null() {
+        &mut []
+    } else {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(data, size as usize) }
     };
     let Some(found) = port.resolve(address, size) else {
         return false;
     };
-    if !port.read(address, buffer) {
+    // A null `data` asks for the range's identity only.
+    if !data.is_null() && !port.read(address, buffer) {
         return false;
     }
     // SAFETY: as above.
@@ -347,21 +451,22 @@ unsafe extern "C" fn read_ram<P: RamPort>(
 fn triangle_plane(p: &[u64; WORDS], shape: &Shape, depth: &mut Depth) -> Result<(), Refused> {
     let (ax, ay) = shape.anchor;
     let mut required = 0;
-    let covered = |i: u32| {
-        let (x, y) = shape.sample(i);
+    let covered = |i: u32| shape.sample(i);
 
-        shape.covers(x, y).then_some((x, y))
-    };
-
-    for (x, y) in (0..shape.samples).filter_map(covered) {
+    for (x, y) in shape.walk().map(covered) {
         required |=
             NEED_START | if x != ax { NEED_DX } else { 0 } | if y != ay { NEED_DY } else { 0 };
+        // Nothing more can be needed, and only the union is used.
+        if required == NEED_START | NEED_DX | NEED_DY {
+            break;
+        }
     }
     // An affine plane is never refused; one past the limit goes wide.
     depth.plane(p, required, true);
     if depth.extended
-        && (0..shape.samples)
-            .filter_map(covered)
+        && shape
+            .walk()
+            .map(covered)
             .any(|at| depth.at(Some(shape.anchor), at).is_none())
     {
         return Err(Refused::Dump(BAD_TRIANGLE_RANGE));
@@ -456,14 +561,9 @@ fn admit<P: RamPort>(
     let active = draw & DRAW_DEPTH_STENCIL != 0;
     let span = opcode == OP_RECT && draw & DRAW_SPAN != 0;
     let destination = p[BUFMODE_DST];
-    // A triangle may alpha-test only when textured with an RGBA buffer, plain
-    // or split; any other alpha-tested triangle fails the draw mask below.
-    let alpha_texture = opcode == OP_TRIANGLE
-        && draw & DRAW_TEXTURE_ALPHA == DRAW_TEXTURE_ALPHA
-        && draw & DRAW_NOT_TEXTURE_ALPHA == 0;
-    let split_form = destination & 0x3fe == 0x226;
-    let alpha_allowed =
-        alpha_texture && (destination & 0x3ff == 0x228 || (split_form && draw & 2 == 0));
+    // The alpha test applies to RGBA pixels: a plain 32-bit buffer or a split one.
+    let rgba = destination & 0x3ff == 0x228 || destination & 0x3fe == 0x226;
+    let alpha_allowed = rgba && draw & DRAW_TEXTURE != 0;
     let (allowed, shape) = match opcode {
         OP_RECT => (DRAW_RECT, rectangle(p, span)),
         OP_TRIANGLE => (
@@ -491,13 +591,7 @@ fn admit<P: RamPort>(
     let (Some(output), Some(shape)) = (output(destination as u32), shape) else {
         return Err(Refused::Dump(UNSUPPORTED_PRIMITIVE));
     };
-    // With depth on the mask admits the alpha bit, so a split-form request
-    // that is not a texture-alpha triangle needs its own refusal.
-    let split_refused = opcode == OP_TRIANGLE
-        && draw & DRAW_TEXTURE_ALPHA == DRAW_TEXTURE_ALPHA
-        && split_form
-        && !(alpha_texture && draw & 2 == 0);
-    if split_refused || draw & !allowed != 0 {
+    if draw & !allowed != 0 {
         return Err(Refused::Dump(UNSUPPORTED_PRIMITIVE));
     }
     let texture = if opcode == OP_TRIANGLE && draw & DRAW_TEXTURE != 0 {
@@ -512,7 +606,7 @@ fn admit<P: RamPort>(
             read_ram::<P>,
             std::ptr::null_mut(),
         )
-        .ok_or(Refused::Stop(BAD_TEXTURE))?;
+        .ok_or(Refused::Dump(BAD_TEXTURE))?;
         Some(Box::new(texture))
     } else {
         None
@@ -539,10 +633,7 @@ fn admit<P: RamPort>(
     if draw & DRAW_BLEND != 0 && bad_blend_function(p[BLEND_FUNC]) {
         return Err(Refused::Stop(BAD_BLEND));
     }
-    if alpha
-        && opcode == OP_TRIANGLE
-        && !(destination & 0x3ff == 0x228 || (alpha_texture && split_form && draw & 2 == 0))
-    {
+    if alpha && opcode == OP_TRIANGLE && !rgba {
         return Err(Refused::Stop(BAD_ALPHA_PRIMITIVE));
     }
     // A line's stipple runs in its walk; the planner steps a span's.
@@ -608,6 +699,280 @@ impl Admitted {
     }
 }
 
+/// What one sample of a plan came to.
+struct Planned {
+    /// The pixel to draw, if the sample draws anything.
+    pixel: Option<Pixel>,
+    /// The sample fell on an unmapped tile.
+    suppressed: bool,
+}
+
+const SKIPPED: Planned = Planned {
+    pixel: None,
+    suppressed: false,
+};
+
+/// Plan sample `i` of the command: its pixel, if it draws one. Reads RAM only through `m` and
+/// `texture`; stipple is the caller's. A triangle's sample must be one its walk visits.
+fn plan_fragment<M: Mapper>(
+    m: &mut M,
+    tlbs: &Tlbs,
+    (a, texture): (&Admitted, Option<&mut Texture>),
+    p: &[u64; WORDS],
+    i: u32,
+) -> Result<Planned, Refused> {
+    let bytes = a.output.bytes;
+    let fg = p[FG_COLOR] as u32;
+    let fragment = a.shape.fragments.get(i as usize).copied();
+    let (x, y) = fragment.map_or_else(|| a.shape.sample(i), |f| (f.x, f.y));
+    let mut mask = a.plane;
+    let mut color = fragment.map_or(fg, |f| f.color);
+    let mut alpha_ok = a.alpha_pass;
+
+    if fragment.is_some() {
+        alpha_ok = !a.alpha || alpha_pass(color, p[ALPHATEST] as u32);
+    }
+
+    if a.shape.opcode == OP_TRIANGLE {
+        debug_assert!(a.shape.covers(x, y));
+        if a.draw & DRAW_SHADE != 0 {
+            color = shade(p, a.shape.anchor, (x, y));
+        }
+        if let Some(texture) = texture {
+            m.bind(texture);
+            if !texture.sample(x, y, &mut color) {
+                return Err(Refused::Dump(BAD_TEXTURE_SAMPLE));
+            }
+        }
+        // A triangle's alpha test sees its own, textured colour.
+        alpha_ok = !a.alpha || alpha_pass(color, p[ALPHATEST] as u32);
+    }
+    let mut sample_depth = fragment.map_or(0, |f| f.depth);
+
+    if a.depth.active() && fragment.is_none() {
+        let anchor = (a.shape.opcode == OP_TRIANGLE).then_some(a.shape.anchor);
+
+        sample_depth = a.depth.at(anchor, (x, y)).ok_or(Refused::Stop(BAD_DEPTH))?;
+    }
+
+    if !(0..FB_LIMIT).contains(&x)
+        || !(0..FB_LIMIT).contains(&y)
+        || (a.draw & DRAW_SCISSOR != 0 && !a.scissor.contains(x - a.origin.0, y - a.origin.1))
+        || !a.screen_pass(x, y)
+    {
+        return Ok(SKIPPED);
+    }
+    for b in 0..bytes {
+        let lane = (x as u32 * bytes + b) & 3;
+
+        if a.draw & (1 << (6 - lane)) == 0 {
+            mask &= !(0xff << (8 * (bytes - 1 - b)));
+        }
+    }
+    let active = a.depth.active();
+
+    if (mask == 0 && !active) || !alpha_ok {
+        return Ok(SKIPPED);
+    }
+    let mut pixel = Pixel::default();
+    let mut suppressed = false;
+
+    // A fragment that fails the depth or stencil test draws no colour but
+    // may still update the depth bank.
+    if active {
+        match a.depth.sample(m, tlbs, (x, y), sample_depth, &mut pixel) {
+            None => return Err(Refused::Stop(BAD_SZ_MAPPING)),
+            Some(false) => mask = 0,
+            Some(true) => {}
+        }
+    }
+    if mask != 0 {
+        let at = (u64::from(x as u32) * u64::from(bytes), y as u32);
+
+        match m.tile(tlbs.render, a.output.bank, at, bytes) {
+            Tile::Mapped(bus, identity) => {
+                (pixel.destination, pixel.destination_id) = (bus, identity)
+            }
+            Tile::Invalid => {
+                suppressed = true;
+                if !active {
+                    return Ok(Planned {
+                        pixel: None,
+                        suppressed,
+                    });
+                }
+                mask = 0;
+            }
+            Tile::Bad => return Err(Refused::Stop(BAD_MAPPING)),
+        }
+    }
+    (pixel.mask, pixel.color, pixel.x, pixel.y) = (mask, color, x as u32, y as u32);
+    Ok(Planned {
+        pixel: Some(pixel),
+        suppressed,
+    })
+}
+
+/// The command, lent to workers while its own sampler, the one part with raw
+/// pointers, is out of it.
+struct Shared<'a>(&'a Admitted);
+
+// SAFETY: workers only read it, and `plan_wide` empties `texture` first.
+unsafe impl Sync for Shared<'_> {}
+
+impl Shared<'_> {
+    /// A method, so a closure captures the wrapper and not the field in it.
+    fn get(&self) -> &Admitted {
+        self.0
+    }
+}
+
+/// A forked sampler on its way to a worker.
+struct Forked(Texture);
+
+// SAFETY: the sampler's raw pointers are null or point at RAM that workers
+// read while the command holds it, and the fork is used by one thread.
+unsafe impl Send for Forked {}
+
+/// A plan: one list in sample order, or the lists of row ranges in order,
+/// proved on their workers not to alias and to be storable in parallel.
+enum Plan {
+    One(Vec<Pixel>),
+    Ranges(Vec<Vec<Pixel>>),
+}
+
+/// One worker's rows: its pixels, the fragments it found unmapped, and what
+/// the pixels prove about themselves.
+struct Part {
+    pixels: Vec<Pixel>,
+    suppressed: u32,
+    proof: Option<Proof>,
+}
+
+/// `plan_pixels` over `workers` threads, a range of rows each, each proving its own pixels alias
+/// nothing; the proofs are joined here. `None` leaves it to the one-thread plan.
+fn plan_wide<P: RamPort>(
+    m: &mut Through<P>,
+    tlbs: &Tlbs,
+    a: &mut Admitted,
+    p: &[u64; WORDS],
+    (workers, pixels): (usize, &mut Vec<Pixel>),
+) -> Option<(Plan, u32)> {
+    let shape = &a.shape;
+    let (width, rows) = (shape.width, shape.samples.checked_div(shape.width)?);
+
+    if !matches!(shape.opcode, OP_TRIANGLE | OP_RECT) || !shape.fragments.is_empty() || rows == 0 {
+        return None;
+    }
+    let far = |x0: i32, d: i32, n: u32| (x0 + d * (n as i32 - 1)).clamp(0, FB_LIMIT - 1) as u32;
+    let near = |x0: i32| x0.clamp(0, FB_LIMIT - 1) as u32;
+    let (xs, ys) = (
+        (near(shape.x0), far(shape.x0, shape.dx, width)),
+        (near(shape.y0), far(shape.y0, shape.dy, rows)),
+    );
+    let corners = (
+        (xs.0.min(xs.1), ys.0.min(ys.1)),
+        (xs.0.max(xs.1), ys.0.max(ys.1)),
+    );
+    let tiles = m.tiles.as_mut()?;
+
+    tiles.resolve_box(m.port, tlbs.render, a.output.bank, a.output.bytes, corners);
+    if a.depth.active() {
+        tiles.resolve_box(m.port, tlbs.render, 2, 4, corners);
+    }
+    if let Some(texture) = a.texture.as_deref_mut() {
+        m.bind(texture);
+        if !texture.place_all() {
+            return None;
+        }
+    }
+    let textured = a.texture.is_some();
+    let forks = Mutex::new(
+        (0..workers)
+            .filter_map(|_| a.texture.as_deref().map(|t| Forked(t.fork())))
+            .collect::<Vec<_>>(),
+    );
+    let step = rows.div_ceil(workers as u32 * 4);
+    let jobs: Vec<(u32, u32)> = (0..rows)
+        .step_by(step as usize)
+        .map(|row| (row * width, (row + step).min(rows) * width))
+        .collect();
+    let frozen = m.tiles.as_ref()?.frozen();
+    let (bytes, sz) = (a.output.bytes, a.depth.active());
+    let held = a.texture.take();
+    let shared = Shared(&*a);
+    let ran = fork_join::run(
+        workers,
+        jobs,
+        || forks.lock().ok().and_then(|mut f| f.pop()),
+        |lane: &mut Option<Forked>, (first, end)| -> Result<Part, Refused> {
+            let mut view = frozen;
+            let mut out = Vec::new();
+            let mut suppressed = 0;
+            let mut texture = lane.as_mut().map(|f| &mut f.0);
+
+            if textured && texture.is_none() {
+                return Err(Refused::Stop(fork_join::WORKER_FAILED));
+            }
+            for i in shared.get().shape.walk_rows(first / width..end / width) {
+                let planned = plan_fragment(
+                    &mut view,
+                    tlbs,
+                    (shared.get(), texture.as_deref_mut()),
+                    p,
+                    i,
+                )?;
+
+                suppressed += u32::from(planned.suppressed);
+                if let Some(pixel) = planned.pixel {
+                    try_push(&mut out, pixel).ok_or(Refused::Stop(OUT_OF_MEMORY))?;
+                }
+            }
+            let proof = Proof::new(&out, bytes, sz, view.ram_size());
+
+            Ok(Part {
+                pixels: out,
+                suppressed,
+                proof,
+            })
+        },
+    );
+
+    a.texture = held;
+    let (results, lanes) = ran.ok()?;
+    let used: Vec<&Texture> = lanes
+        .iter()
+        .filter_map(|l| l.as_ref().map(|f| &f.0))
+        .collect();
+
+    if textured && !Texture::within_caps(&used) {
+        return None;
+    }
+    let parts = results.into_iter().collect::<Result<Vec<_>, _>>().ok()?;
+    let suppressed = parts.iter().map(|part| part.suppressed).sum();
+    let mut joined = Proof::none();
+
+    for part in &parts {
+        joined = joined.and_then(|mut sofar| {
+            let next = part.proof.as_ref()?;
+
+            (sofar.join(next, sz) == Some(true)).then_some(sofar)
+        });
+    }
+    fork_join::ran_wide(0);
+    let storable = joined.is_some_and(|proof| proof.storable());
+    let lists: Vec<Vec<Pixel>> = parts.into_iter().map(|part| part.pixels).collect();
+
+    if storable {
+        return Some((Plan::Ranges(lists), suppressed));
+    }
+    pixels.try_reserve(lists.iter().map(Vec::len).sum()).ok()?;
+    for list in &lists {
+        pixels.extend_from_slice(list);
+    }
+    Some((Plan::One(std::mem::take(pixels)), suppressed))
+}
+
 /// Every pixel the command draws, in order, and how many fragments fell on
 /// an unmapped tile. Translates through the host as the C planner does.
 fn plan_pixels<P: RamPort>(
@@ -615,14 +980,21 @@ fn plan_pixels<P: RamPort>(
     tlbs: &Tlbs,
     a: &mut Admitted,
     p: &[u64; WORDS],
-) -> Result<(Vec<Pixel>, u32), Refused> {
-    let bytes = a.output.bytes;
+    wide: Wide,
+) -> Result<(Plan, u32), Refused> {
     let mut pixels =
         reserve::<Pixel>(a.shape.capacity as usize).ok_or(Refused::Stop(PLAN_ALLOCATION))?;
     let (mut suppressed, mut stipple) = (0, a.stipple);
-    let fg = p[FG_COLOR] as u32;
+    let mut m = Through::new(port);
 
-    for i in 0..a.shape.samples {
+    if wide.applies(a.shape.samples as usize) && a.stipple.is_none() {
+        if let Some(plan) = plan_wide(&mut m, tlbs, a, p, (wide.workers, &mut pixels)) {
+            return Ok(plan);
+        }
+    }
+    let mut texture = a.texture.take();
+
+    for i in a.shape.walk() {
         let foreground = stipple.is_none_or(|s| p[STIPPLE_PATTERN] & (1 << (31 - s.bit)) != 0);
 
         if let Some(s) = stipple.as_mut() {
@@ -632,95 +1004,14 @@ fn plan_pixels<P: RamPort>(
         if !foreground {
             continue;
         }
-        let fragment = a.shape.fragments.get(i as usize).copied();
-        let (x, y) = fragment.map_or_else(|| a.shape.sample(i), |f| (f.x, f.y));
-        let mut mask = a.plane;
-        let mut color = fragment.map_or(fg, |f| f.color);
-        let mut alpha_ok = a.alpha_pass;
+        let planned = plan_fragment(&mut m, tlbs, (a, texture.as_deref_mut()), p, i)?;
 
-        if fragment.is_some() {
-            alpha_ok = !a.alpha || alpha_pass(color, p[ALPHATEST] as u32);
+        suppressed += u32::from(planned.suppressed);
+        if let Some(pixel) = planned.pixel {
+            try_push(&mut pixels, pixel).ok_or(Refused::Stop(OUT_OF_MEMORY))?;
         }
-
-        if a.shape.opcode == OP_TRIANGLE {
-            if !a.shape.covers(x, y) {
-                continue;
-            }
-            if a.draw & DRAW_SHADE != 0 {
-                color = shade(p, a.shape.anchor, (x, y));
-            }
-            if let Some(texture) = a.texture.as_mut() {
-                texture.bind(std::ptr::from_mut(port).cast::<c_void>());
-                if !texture.sample(x, y, &mut color) {
-                    return Err(Refused::Stop(BAD_TEXTURE_SAMPLE));
-                }
-            }
-            // A triangle's alpha test sees its own, textured colour.
-            alpha_ok = !a.alpha || alpha_pass(color, p[ALPHATEST] as u32);
-        }
-        let mut sample_depth = fragment.map_or(0, |f| f.depth);
-
-        if a.depth.active() && fragment.is_none() {
-            let anchor = (a.shape.opcode == OP_TRIANGLE).then_some(a.shape.anchor);
-
-            sample_depth = a.depth.at(anchor, (x, y)).ok_or(Refused::Stop(BAD_DEPTH))?;
-        }
-
-        if !(0..FB_LIMIT).contains(&x)
-            || !(0..FB_LIMIT).contains(&y)
-            || (a.draw & DRAW_SCISSOR != 0 && !a.scissor.contains(x - a.origin.0, y - a.origin.1))
-            || !a.screen_pass(x, y)
-        {
-            continue;
-        }
-        for b in 0..bytes {
-            let lane = (x as u32 * bytes + b) & 3;
-
-            if a.draw & (1 << (6 - lane)) == 0 {
-                mask &= !(0xff << (8 * (bytes - 1 - b)));
-            }
-        }
-        let active = a.depth.active();
-
-        if (mask == 0 && !active) || !alpha_ok {
-            continue;
-        }
-        let mut pixel = Pixel::default();
-
-        // A fragment that fails the depth or stencil test draws no colour but
-        // may still update the depth bank.
-        if active {
-            match a.depth.sample(port, tlbs, (x, y), sample_depth, &mut pixel) {
-                None => return Err(Refused::Stop(BAD_SZ_MAPPING)),
-                Some(false) => mask = 0,
-                Some(true) => {}
-            }
-        }
-        if mask != 0 {
-            match tile(
-                port,
-                tlbs.render,
-                a.output.bank,
-                (u64::from(x as u32) * u64::from(bytes), y as u32),
-                bytes,
-            ) {
-                Tile::Mapped(bus, identity) => {
-                    (pixel.destination, pixel.destination_id) = (bus, identity)
-                }
-                Tile::Invalid => {
-                    suppressed += 1;
-                    if !active {
-                        continue;
-                    }
-                    mask = 0;
-                }
-                Tile::Bad => return Err(Refused::Stop(BAD_MAPPING)),
-            }
-        }
-        (pixel.mask, pixel.color, pixel.x, pixel.y) = (mask, color, x as u32, y as u32);
-        try_push(&mut pixels, pixel).ok_or(Refused::Stop(OUT_OF_MEMORY))?;
     }
-    Ok((pixels, suppressed))
+    Ok((Plan::One(pixels), suppressed))
 }
 
 fn run<P: RamPort + NoteSink>(
@@ -728,24 +1019,31 @@ fn run<P: RamPort + NoteSink>(
     tlbs: &Tlbs,
     p: &[u64; WORDS],
     start: Option<usize>,
+    wide: Result<Wide, &'static CStr>,
 ) -> Result<(), Refused> {
     let mut a = admit::<P>(p, tlbs.texture, start)?;
-    let (mut pixels, suppressed) = plan_pixels(port, tlbs, &mut a, p)?;
-
+    let wide = wide.map_err(Refused::Stop)?;
+    let (plan, suppressed) = plan_pixels(port, tlbs, &mut a, p, wide)?;
     let active = a.depth.active();
+    let (bytes, packer) = (a.output.bytes, (&a.output, p));
 
-    plan::validate(&pixels, a.output.bytes, false).ok_or(Refused::Stop(BAD_PLAN))?;
-    if active && !plan::sz_unaliased(&pixels, a.output.bytes) {
-        return Err(Refused::Stop(BAD_SZ_PLAN));
-    }
-    plan::execute_planned(
-        port,
-        &mut pixels,
-        a.output.bytes,
-        (&a.output, p),
-        (a.operation, active),
-    )
-    .map_err(Refused::Stop)?;
+    let done = match plan {
+        Plan::One(mut pixels) => {
+            plan::validate(&pixels, bytes, false).ok_or(Refused::Stop(BAD_PLAN))?;
+            if active && !plan::sz_unaliased(&pixels, bytes) {
+                return Err(Refused::Stop(BAD_SZ_PLAN));
+            }
+            plan::execute_planned(port, &mut pixels, bytes, packer, (a.operation, active))
+        }
+        Plan::Ranges(mut parts) => {
+            let ram = port.ram().ok_or(Refused::Stop(fork_join::WORKER_FAILED))?;
+            let flags = (a.operation, active, wide.workers);
+
+            plan::execute_parts(port, ram, &mut parts, bytes, packer, flags)
+        }
+    };
+
+    done.map_err(Refused::Stop)?;
     if suppressed != 0 {
         let kind = match a.shape.opcode {
             OP_POINT => 0,
@@ -767,7 +1065,18 @@ pub fn commit<P: RamPort + NoteSink>(
     p: &[u64; WORDS],
     start: Option<usize>,
 ) -> Outcome {
-    run(port, tlbs, p, start).map_or_else(Outcome::from, |()| Outcome::Ok)
+    run(port, tlbs, p, start, fork_join::wide()).map_or_else(Outcome::from, |()| Outcome::Ok)
+}
+
+/// `commit` over `wide` threads for the commands large enough to share.
+pub fn commit_wide<P: RamPort + NoteSink>(
+    port: &mut P,
+    tlbs: &Tlbs,
+    p: &[u64; WORDS],
+    start: Option<usize>,
+    wide: Wide,
+) -> Outcome {
+    run(port, tlbs, p, start, Ok(wide)).map_or_else(Outcome::from, |()| Outcome::Ok)
 }
 
 #[cfg(test)]
@@ -775,7 +1084,7 @@ mod tests {
     use super::*;
     use crate::mte::FAIL_ALLOCATION;
     use crate::render::{CLIPMODE, SCISSOR, SCRMASK};
-    use crate::testing::Board;
+    use crate::testing::{merged_marks, Board};
     use Outcome::{Stop, StopDump};
 
     const FRAME: usize = 2;
@@ -1430,6 +1739,61 @@ mod tests {
         assert_eq!(rig.stored().last(), Some(&(1, 1)));
     }
 
+    /// The row-by-row walk visits the samples the per-sample edge test accepts,
+    /// in the same order, for random triangles in all four traversal directions.
+    #[test]
+    fn the_span_walk_visits_the_covered_samples_in_order() {
+        let mut state = 0x7370_616e_7765_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let (mut drawn, mut empty, mut samples) = (0u32, 0u32, 0u64);
+
+        for n in 0..200_000 {
+            let reach = match n {
+                0 | 40_000 | 80_000 | 120_000 | 160_000 => 8_000,
+                _ if n % 500 == 0 => 300,
+                _ => 24,
+            };
+            let mut p = [0u64; WORDS];
+
+            p[PRIMITIVE] = 2 << 24 | (next() % 4) << 16;
+            for word in 0..6 {
+                let pixel = next() % reach;
+                // Corners on sample centres and half way, where ties are decided.
+                p[VERTEX_GL + word] = pixel * 64
+                    + match next() % 4 {
+                        0 => 0,
+                        1 => 32,
+                        _ => next() % 64,
+                    };
+            }
+            let spread = if reach == 8_000 { 4001 } else { 61 };
+            let origin =
+                |draw: &mut dyn FnMut() -> u64| (draw() % spread) as i64 - spread as i64 / 2;
+            let (ox, oy) = (origin(&mut next), origin(&mut next));
+            p[WINOFFSET_DST] = u64::from(ox as u16) << 16 | u64::from(oy as u16);
+
+            let Some(shape) = triangle(&p) else { continue };
+            let want: Vec<u32> = (0..shape.samples)
+                .filter(|&i| {
+                    let (x, y) = shape.sample(i);
+                    shape.covers(x, y)
+                })
+                .collect();
+
+            assert_eq!(shape.walk().collect::<Vec<u32>>(), want, "{p:x?}");
+            drawn += u32::from(!want.is_empty());
+            empty += u32::from(want.is_empty());
+            samples += want.len() as u64;
+        }
+        // Both outcomes and plenty of samples, or the comparison is idle.
+        assert!(drawn > 50_000 && empty > 5_000 && samples > 1_000_000);
+    }
+
     #[test]
     fn a_window_origin_moves_every_vertex() {
         let mut rig = triangle_rig(SMALL);
@@ -1644,6 +2008,31 @@ mod tests {
             rig.set(words);
             assert_eq!(rig.run(), expected);
             assert_eq!(rig.calls(), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn depth_control_bits_31_28_all_set_change_nothing_and_other_values_refuse() {
+        let run = |control: u64| {
+            let mut rig = deep(0x0700_0014);
+
+            rig.set(&[
+                (DRAWMODE, DRAW | 4 | 2),
+                (CONTROL, control),
+                (PLANE_START, 10 * 4096),
+            ]);
+            let outcome = rig.run();
+
+            let stored = rig.stored();
+
+            (outcome, rig.board.ram, stored)
+        };
+        let plain = run(3 << 25);
+
+        assert_eq!(plain.0, Outcome::Ok);
+        assert!(run(0xf000_0000 | 3 << 25) == plain);
+        for top in [1, 7, 8, 0xe] {
+            assert_eq!(run(top << 28 | 3 << 25).0, StopDump(UNSUPPORTED_CONTROLS));
         }
     }
 
@@ -2016,19 +2405,174 @@ mod tests {
     }
 
     #[test]
-    fn the_split_alpha_form_needs_no_depth_write_bit() {
+    fn an_alpha_triangle_draws_in_an_rgba_buffer_with_blend_and_depth() {
+        let blend = 1 << 10;
+        // The scene with the alpha bit set to `func`, or clear for `None`.
+        let scene = |buffer, draw, func: Option<u64>| {
+            let mut rig = textured(0x2371_b9d5);
+
+            rig.render[128] = (0x8000 | Z_FRAME as u64) << 48;
+            rig.set(&[
+                (
+                    DRAWMODE,
+                    DRAW | 1 << 15 | draw | u64::from(func.is_some()) << 11,
+                ),
+                (BUFMODE_DST, buffer),
+                (ALPHATEST, func.unwrap_or(0) << 8),
+                (CONTROL, 7 << 25),
+                (PLANE_START, 10 * 4096),
+            ]);
+            rig.ok();
+            rig
+        };
+
+        for (buffer, draw, drawn) in [
+            (0x228, blend, 10),
+            (0x226, blend, 10),
+            (0x227, blend | 4 | 2, 20),
+        ] {
+            let always = scene(buffer, draw, Some(7));
+            let bare = scene(buffer, draw, None);
+
+            // Ten colour words, and ten depth words when depth is on.
+            assert_eq!(always.stored().len(), drawn, "{buffer:#x}");
+            // ALWAYS adds nothing to the pixels and NEVER draws none.
+            assert!(always.board.ram == bare.board.ram, "{buffer:#x}");
+            assert!(
+                scene(buffer, draw, Some(0)).stored().is_empty(),
+                "{buffer:#x}"
+            );
+        }
+        // A buffer without the alpha test's RGBA pixels still refuses it.
         let mut rig = textured(0x2371_b9d5);
 
         rig.set(&[
-            (DRAWMODE, DRAW | 1 << 15 | 1 << 11 | 2),
-            (BUFMODE_DST, 0x226),
+            (DRAWMODE, DRAW | 1 << 15 | 1 << 11),
+            (BUFMODE_DST, 0x124),
             (ALPHATEST, 7 << 8),
         ]);
         assert_eq!(rig.run(), StopDump(UNSUPPORTED_PRIMITIVE));
-        assert_eq!(rig.calls(), (0, 0, 0));
-        rig.set(&[(DRAWMODE, DRAW | 1 << 15 | 1 << 11)]);
-        rig.ok();
-        assert_eq!(rig.stored().len(), 10);
+    }
+
+    /// The bytes a list of (start, length) ranges covers.
+    fn covered(ranges: impl Iterator<Item = (u64, usize)>) -> std::collections::BTreeSet<u64> {
+        ranges.flat_map(|(at, len)| at..at + len as u64).collect()
+    }
+
+    /// Drawing through RAM in place leaves the bytes a host store would, and
+    /// marks written exactly the bytes a store would have.
+    #[test]
+    fn drawing_in_place_stores_and_marks_what_a_host_store_would() {
+        let blend = 1 << 10;
+
+        for (buffer, draw) in [(0x228, blend), (0x226, blend), (0x227, blend | 4 | 2)] {
+            let mut by_store = textured(0x2371_b9d5);
+
+            by_store.render[128] = (0x8000 | Z_FRAME as u64) << 48;
+            by_store.set(&[
+                (DRAWMODE, DRAW | 1 << 15 | 1 << 11 | draw),
+                (BUFMODE_DST, buffer),
+                (ALPHATEST, 7 << 8),
+                (CONTROL, 7 << 25),
+                (PLANE_START, 10 * 4096),
+            ]);
+            let mut in_place = Rig {
+                board: Board::new(),
+                render: by_store.render,
+                linear: by_store.linear,
+                texture: by_store.texture,
+                p: by_store.p,
+            };
+
+            in_place.board.ram.copy_from_slice(&by_store.board.ram);
+            in_place.board.direct = true;
+            by_store.ok();
+            in_place.ok();
+            assert!(by_store.board.ram == in_place.board.ram, "{buffer:#x}");
+            assert!(!in_place.board.marks.is_empty());
+            assert_eq!(
+                covered(by_store.board.writes.iter().map(|(at, d)| (*at, d.len()))),
+                covered(
+                    in_place
+                        .board
+                        .marks
+                        .iter()
+                        .map(|&(at, len)| (at, len as usize))
+                ),
+                "{buffer:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_neighbor_q_matters_only_to_a_filter_that_reads_the_footprint() {
+        // A one-column sliver: Q is 1.0 here and zero one pixel to the right.
+        let sliver = [(64, 64), (70, 64), (64, 320)];
+        // (minimum, magnification) pairs, the mode word's bits 9:7 and 6.
+        for (minimum, magnification, drawn) in [
+            (0, 0, true),
+            (1, 1, true),
+            (0, 1, false),
+            (1, 0, false),
+            (2, 0, false),
+            (4, 1, false),
+        ] {
+            let mut rig = triangle_rig(sliver);
+
+            rig.texture[93 / 4] = 0x800a << 32;
+            rig.set(&[
+                (DRAWMODE, DRAW | 1 << 15),
+                (TEXTURE_MODE, 0x2a_802b | minimum << 7 | magnification << 6),
+                (TEXTURE_FORMAT, 0xaa00_000f_000f),
+                (TEXTURE_S, (1 << 43) + 0x800),
+                (TEXTURE_T, (1 << 43) + 0x800),
+                (TEXTURE_Q, 0x2000_0800),
+                (0x158 / 4, 0xe000_0000),
+            ]);
+            if drawn {
+                rig.ok();
+                assert!(!rig.stored().is_empty());
+                assert!(rig.stored().iter().all(|&(x, _)| x == 1));
+            } else {
+                assert_eq!(
+                    rig.run(),
+                    StopDump(BAD_TEXTURE_SAMPLE),
+                    "{minimum}{magnification}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn q_is_stepped_past_its_register_and_a_zero_q_still_refuses() {
+        let sliver = [(64, 64), (70, 64), (64, 320)];
+        // Mipmapped minimum filter, so the footprint is read. Q starts below
+        // 2^31 and passes it one pixel right, or one row down; or it is zero.
+        for (q, dqdx, dqdy, drawn) in [
+            (0x7000_0000, 0x2000_0000, 0, true),
+            (0x7000_0000, 0, 0x2000_0000, true),
+            (0x800, 0, 0, false),
+        ] {
+            let mut rig = triangle_rig(sliver);
+
+            rig.texture[93 / 4] = 0x800a << 32;
+            rig.set(&[
+                (DRAWMODE, DRAW | 1 << 15),
+                (TEXTURE_MODE, 0x2a_802b | 3 << 7 | 1 << 6),
+                (TEXTURE_FORMAT, 0xaa00_000f_000f),
+                (TEXTURE_S, (1 << 43) + 0x800),
+                (TEXTURE_T, (1 << 43) + 0x800),
+                (TEXTURE_Q, q),
+                (0x158 / 4, dqdx),
+                (0x15c / 4, dqdy),
+            ]);
+            if drawn {
+                rig.ok();
+                assert!(!rig.stored().is_empty());
+            } else {
+                assert_eq!(rig.run(), StopDump(BAD_TEXTURE_SAMPLE));
+            }
+        }
     }
 
     #[test]
@@ -2036,14 +2580,14 @@ mod tests {
         let mut rig = textured(0x2371_b9d5);
 
         rig.set(&[(TEXTURE_MODE, 0)]);
-        rig.refused_with(Stop(BAD_TEXTURE));
+        rig.refused_with(StopDump(BAD_TEXTURE));
         // The checks before it still come first, and those after it do not.
         rig.set(&[(PRIMITIVE, 2 << 24 | 1 << 20)]);
         rig.refused_with(StopDump(UNSUPPORTED_PRIMITIVE));
         rig = textured(0x2371_b9d5);
 
         rig.set(&[(TEXTURE_MODE, 0)]);
-        assert_eq!(rig.run_from(Some(AA_START[0])), Stop(BAD_TEXTURE));
+        assert_eq!(rig.run_from(Some(AA_START[0])), StopDump(BAD_TEXTURE));
     }
 
     #[test]
@@ -2051,18 +2595,18 @@ mod tests {
         let mut rig = textured(0x2371_b9d5);
 
         rig.board.fail_read_at = Some(0);
-        assert_eq!(rig.run(), Stop(BAD_TEXTURE_SAMPLE));
+        assert_eq!(rig.run(), StopDump(BAD_TEXTURE_SAMPLE));
         assert!(rig.board.writes.is_empty());
 
         // An unmapped texture page fails the same way without a read.
         rig = textured(0x2371_b9d5);
         rig.texture[93 / 4] = 0;
-        assert_eq!(rig.run(), Stop(BAD_TEXTURE_SAMPLE));
+        assert_eq!(rig.run(), StopDump(BAD_TEXTURE_SAMPLE));
         assert_eq!(rig.board.reads, 0);
 
         rig = textured(0x2371_b9d5);
         rig.board.fail_resolve_at = Some(0);
-        assert_eq!(rig.run(), Stop(BAD_TEXTURE_SAMPLE));
+        assert_eq!(rig.run(), StopDump(BAD_TEXTURE_SAMPLE));
     }
 
     #[test]
@@ -2101,5 +2645,108 @@ mod tests {
         rig.ok();
         assert_eq!(rig.board.notes, [(Note::FragmentsSuppressed, [2, 10, 0])]);
         assert_eq!(rig.calls(), (0, 0, 0));
+    }
+
+    fn next(rng: &mut u64) -> u64 {
+        *rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (*rng ^ (*rng >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A random triangle on a 2 by 2 tile screen over random RAM, its shading, texture, depth
+    /// test, logic op and tile mapping chosen by chance.
+    fn random_scene(seed: u64) -> Rig {
+        let rng = &mut { seed };
+        let mut rig = textured(0x2371_b9d5);
+        let draw = (DRAW & !0x78 | (1 + next(rng) % 15) << 3)
+            | if next(rng) % 2 == 0 { 1 << 16 } else { 0 }
+            | if next(rng) % 2 == 0 { 1 << 15 } else { 0 }
+            | if next(rng) % 2 == 0 { 4 | 2 } else { 0 }
+            | if next(rng) % 4 == 0 { 1 << 9 } else { 0 };
+
+        rig.board.direct = true;
+        for byte in rig.board.ram.iter_mut() {
+            *byte = next(rng) as u8;
+        }
+        rig.board.ram[0xa_fc00..0xa_fc04].copy_from_slice(&0x2371_b9d5u32.to_be_bytes());
+        rig.render = [0; 192];
+        for (bank, pages) in [(0, [2u64, 4, 5, 6]), (2, [3, 7, 8, 9])] {
+            for (n, index) in [0usize, 1, 16, 17].into_iter().enumerate() {
+                let page = match next(rng) % 16 {
+                    0 => continue,
+                    1 => pages[0],
+                    _ => pages[n],
+                };
+
+                rig.render[bank * 64 + index / 4] |= (0x8000 | page) << (48 - 16 * (index % 4));
+            }
+        }
+        rig.render[93 / 4] = 0x800a << 32;
+        let edges = (next(rng) % 4) << 16;
+        let mut vertices = vec![];
+
+        for i in 0..6 {
+            vertices.push((VERTEX_GL + i, next(rng) % (300 * 64)));
+        }
+        rig.set(&vertices);
+        rig.set(&[
+            (PRIMITIVE, 2 << 24 | edges),
+            (DRAWMODE, draw),
+            (CONTROL, (next(rng) % 8) << 25),
+            (PLANE_START, next(rng) % (1 << 28)),
+            (PLANE_DX, (next(rng) % (1 << 22)).wrapping_sub(1 << 21)),
+            (PLANE_DY, (next(rng) % (1 << 22)).wrapping_sub(1 << 21)),
+            (LOGICOP, next(rng) % 16),
+        ]);
+        for word in [0xe0 / 4, 0xf0 / 4, 0xf4 / 4, 0x100 / 4, 0x104 / 4] {
+            rig.set(&[(word, next(rng) & 0xffff_ffff)]);
+        }
+        for word in [0xf8 / 4, 0xfc / 4, 0x108 / 4, 0x10c / 4] {
+            rig.set(&[(word, next(rng) & 0xffff_ffff)]);
+        }
+        rig
+    }
+
+    /// Everything a command can change or say.
+    type Seen = (Outcome, Vec<u8>, Vec<(u64, u64)>, Vec<(Note, [u64; 3])>);
+
+    fn seen(seed: u64, wide: Wide) -> Seen {
+        let mut rig = random_scene(seed);
+        let tlbs = Tlbs {
+            render: &rig.render,
+            linear: &rig.linear,
+            texture: &rig.texture,
+        };
+        let outcome = commit_wide(&mut rig.board, &tlbs, &rig.p, None, wide);
+
+        (
+            outcome,
+            rig.board.ram,
+            merged_marks(&rig.board.marks),
+            rig.board.notes,
+        )
+    }
+
+    #[test]
+    fn a_triangle_gives_the_same_ram_marks_and_outcome_on_any_number_of_threads() {
+        let mut drawn = 0;
+
+        for seed in 0..400 {
+            let one = seen(seed, Wide::ONE);
+
+            drawn += usize::from(one.0 == Outcome::Ok);
+            for workers in [1, 2, 3, 8] {
+                assert!(
+                    one == seen(seed, Wide { workers, min: 0 }),
+                    "scene {seed} on {workers} threads"
+                );
+            }
+        }
+        // Most scenes draw, and the wide plan and execute are what ran.
+        assert!(drawn > 100, "{drawn}");
+        let [planned, executed] = fork_join::wide_runs();
+
+        assert!(planned > 100 && executed > 100, "{planned} {executed}");
     }
 }
