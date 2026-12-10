@@ -450,7 +450,7 @@ fn xsgi_fin3_handshake_and_open_commands() {
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(text.contains("exec 2D_FG_ALU fg=0x0 planemask=0xffffff alu=3 flag=0x0"), "{text}");
-        assert!(text.contains("exec X_FAST_LINE [0x0, 0xffff, 0x0, 0x0, 0x0, 0x0] (6 words, not implemented)"), "{text}");
+        assert!(text.contains("exec X_FAST_LINE segment 1 pattern=0xffff (0, 0)-(0, 0) not drawn"), "{text}");
         assert!(text.contains("exec 2D_PRIM_TERMINATOR 0x0"), "{text}");
         assert!(text.contains("exec 2D_SYNC 0 -> FIN3"), "{text}");
     }
@@ -3963,7 +3963,7 @@ fn strays(log: &[String]) -> usize {
 /// command is done at its last word, and the next DATA word is a stray, not an argument.
 #[test]
 fn unmodelled_commands_take_exactly_their_words() {
-    for (tok, n) in [(1u32, 1usize), (354, 6)] {
+    for (tok, n) in [(1u32, 1usize)] {
         let mut e = engine();
         let mut words = vec![(tok, 0)];
         words.extend((1..n).map(|_| (hq2::PUC_DATA, 0)));
@@ -3973,6 +3973,55 @@ fn unmodelled_commands_take_exactly_their_words() {
         let log = feed(&mut e, &[(hq2::PUC_DATA, 0)]);
         assert_eq!(strays(&log), 1, "token {tok}: word {} is not its argument", n + 1);
     }
+}
+
+/// Counts what reaches the RE3 and the finish flags.
+#[derive(Default)]
+struct CountSink {
+    writes: usize,
+    finishes: Vec<usize>,
+}
+impl hq2::Re3Sink for CountSink {
+    fn reg(&mut self, _: usize, _: u32) { self.writes += 1; }
+    fn copy(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) { self.writes += 1; }
+    fn finish(&mut self, flag: usize) { self.finishes.push(flag); }
+    fn read_image(&mut self, _: &hq2::ReadImage, _: hq2::ReadDest) { self.writes += 1; }
+    fn op(&mut self, _: u32, _: u64) { self.writes += 1; }
+    fn shram(&mut self, _: usize, _: u32) { self.writes += 1; }
+    fn gedma_out(&mut self, _: &[u32]) { self.writes += 1; }
+}
+
+/// Slot 354: the token word is dropped, then five words a segment (pattern, x1, y1, x2, y2) until the next
+/// token; the terminating 0xffff, 0, 0, 0, 0 group is one more. Nothing is drawn and no flag is raised, and the
+/// command after the list parses.
+#[test]
+fn fast_line_takes_five_words_a_segment_and_draws_nothing() {
+    let mut e = engine();
+    let mut sink = CountSink::default();
+    let mut log = Vec::new();
+    let mut feed = |e: &mut hq2::Hq2Engine, words: &[(u32, u32)]| {
+        for &(index, val) in words {
+            e.push(index, val, &mut sink, Some(&mut |s: String| log.push(s)));
+        }
+    };
+    let list = [[0x00ff, 10, 20, 110, 70], [0xaaaa, 300, 400, 5, 6], [0xffff, 0, 0, 0, 0]];
+    let mut words = vec![(hq2::CMD_X_FAST_LINE, 0)];
+    words.extend(list.iter().flatten().map(|&v| (hq2::PUC_DATA, v)));
+    words.push((hq2::X2D_PRIM_TERMINATOR, 0));
+    words.extend([(hq2::X2D_FG_ALU, 7), (hq2::PUC_DATA, 0xff), (hq2::PUC_DATA, 3), (hq2::PUC_DATA, 0)]);
+    feed(&mut e, &words);
+    assert_eq!(log, [
+        "X_FAST_LINE segment 1 pattern=0x00ff (10, 20)-(110, 70) not drawn",
+        "X_FAST_LINE segment 2 pattern=0xaaaa (300, 400)-(5, 6) not drawn",
+        "X_FAST_LINE segment 3 pattern=0xffff (0, 0)-(0, 0) not drawn",
+        "2D_PRIM_TERMINATOR 0x0",
+        "2D_FG_ALU fg=0x7 planemask=0xff alu=3 flag=0x0",
+    ]);
+    assert_eq!(e.unimplemented_commands(), [hq2::CMD_X_FAST_LINE], "reported once, however many segments");
+    assert_eq!(sink.writes, 0, "nothing reaches the RE3");
+    assert!(sink.finishes.is_empty(), "slot 354 raises no finish flag: {:?}", sink.finishes);
+    e.clear_runtime_diagnostics();
+    assert!(e.unimplemented_commands().is_empty(), "a reset forgets it, so the next list is reported again");
 }
 
 /// 133 takes 2 words a dispatch.
