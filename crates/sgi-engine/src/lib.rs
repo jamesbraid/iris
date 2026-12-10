@@ -75,7 +75,7 @@ pub mod state;
 pub mod tile_pool;
 
 pub use engine::*;
-pub use mem::{DirtyBlocks, DirtyRun, HostMem, Lent, MemFault, Swap, DIRTY_BLOCK};
+pub use mem::{DirtyBlocks, DirtyRun, HostMem, Lent, Mapped, MemFault, Swap, DIRTY_BLOCK};
 pub use gpu_loss::GpuLoss;
 pub use outbox::Outbox;
 pub use state::{Chunk, StateSink, StateSource, VecSource};
