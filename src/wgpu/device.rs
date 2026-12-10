@@ -215,6 +215,8 @@ struct Uploads {
     /// The slot being written.
     cur: usize,
     encoder: Option<wgpu::CommandEncoder>,
+    /// Work for the end of the next submission (`Gpu::trail`).
+    trailer: Option<wgpu::CommandBuffer>,
 }
 
 struct UploadSlot {
@@ -299,7 +301,7 @@ impl UploadSlot {
 
 impl Uploads {
     fn new() -> Uploads {
-        Uploads { slots: Vec::new(), cur: 0, encoder: None }
+        Uploads { slots: Vec::new(), cur: 0, encoder: None, trailer: None }
     }
 
     /// Room for `len` bytes (at most a slot): the slot and offset to write
@@ -629,6 +631,12 @@ impl Gpu {
         self.barriers_recorded.load(Ordering::Relaxed)
     }
 
+    /// Send `work` at the end of the next submission, instead of a second submit and wait. One
+    /// trailer is held: a second call before that submission replaces the first, unsent.
+    pub fn trail(&self, work: wgpu::CommandBuffer) {
+        self.uploads.lock().trailer = Some(work);
+    }
+
     fn submit_with(&self, encoder: wgpu::CommandEncoder, host_visible: bool) -> wgpu::SubmissionIndex {
         let mut u = self.uploads.lock();
         let index = self.submit_locked(&mut u, Some(encoder), host_visible);
@@ -653,10 +661,12 @@ impl Gpu {
                 s.sent = true;
             }
         }
+        // An upload-only submission leaves it for the one that has the work.
+        let tail = if encoder.is_some() { u.trailer.take() } else { None };
         let barrier = if host_visible { self.host_read_barrier() } else { None };
         let index = {
             let _going = self.submit_gate.read();
-            self.queue.submit(up.into_iter().chain(encoder.map(|e| e.finish())).chain(barrier))
+            self.queue.submit(up.into_iter().chain(encoder.map(|e| e.finish())).chain(tail).chain(barrier))
         };
         for s in &mut u.slots {
             if std::mem::take(&mut s.sent) {
@@ -1031,6 +1041,27 @@ pub(crate) mod import_tests {
         assert_eq!(gpu.read_vec(&dst, &[(0, 64)]).unwrap(), bytes);
         gpu.check().unwrap();
         assert_eq!(gpu.host_visible_submits(), 1);
+    }
+
+    /// A trailing buffer runs behind the next submission's work, and an upload-only submission leaves it.
+    #[test]
+    fn a_trailing_buffer_follows_the_next_submission_with_work() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let (a, b, c) = (gpu.buffer("a", 64, usage), gpu.buffer("b", 64, usage), gpu.buffer("c", 64, usage));
+        let bytes: Vec<u8> = (0..64).map(|i| i as u8 ^ 0x5a).collect();
+        gpu.write(&a, 0, &bytes);
+        let mut t = gpu.encoder("trail");
+        t.copy_buffer_to_buffer(&b, 0, &c, 0, 64);
+        gpu.trail(t.finish());
+        gpu.submit_locked(&mut gpu.uploads.lock(), None, false);
+        assert!(gpu.uploads.lock().trailer.is_some(), "an upload-only submission sent the trailer");
+        let mut enc = gpu.encoder("work");
+        enc.copy_buffer_to_buffer(&a, 0, &b, 0, 64);
+        let done = gpu.submit(enc);
+        gpu.wait(Some(done)).unwrap();
+        assert_eq!(gpu.read_vec(&c, &[(0, 64)]).unwrap(), bytes);
+        assert!(gpu.uploads.lock().trailer.is_none());
     }
 
     /// The barrier is recorded exactly when the device can import, and not otherwise.
