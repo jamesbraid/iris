@@ -117,6 +117,16 @@ impl<J: Default + Send + 'static, F: Fn(&J, Tile) + Send + Sync + 'static> TileP
     /// of two) and tiles `tile` pixels square (clamped to a power of two, 8
     /// to 256); they run `run` on each job for each tile it touches.
     pub fn new(name: &str, slots: usize, tile: u32, workers: usize, run: F) -> Arc<Self> {
+        Self::build(name, slots, tile, workers.max(1), run)
+    }
+
+    /// A pool with no threads: the producer runs the tiles, when it waits, drains or calls
+    /// `run_ready`.
+    pub fn inline(name: &str, slots: usize, tile: u32, run: F) -> Arc<Self> {
+        Self::build(name, slots, tile, 0, run)
+    }
+
+    fn build(name: &str, slots: usize, tile: u32, count: usize, run: F) -> Arc<Self> {
         assert!(slots.is_power_of_two() && slots >= 2, "a ring of {slots} slots");
         let tile = (tile.clamp(8, 256).next_power_of_two()) as i32;
         let grid = (GRID_SPAN / tile) as usize;
@@ -140,7 +150,7 @@ impl<J: Default + Send + 'static, F: Fn(&J, Tile) + Send + Sync + 'static> TileP
             threads: Mutex::new(Vec::new()),
         });
         let mut threads = r.threads.lock();
-        for i in 0..workers.max(1) {
+        for i in 0..count {
             let c = r.clone();
 
             threads.push(std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || c.run_worker()).expect("tile pool thread"));
@@ -270,6 +280,17 @@ impl<J: Send, F: Fn(&J, Tile) + Sync> TilePool<J, F> {
         if !tile.scheduled.swap(true, SeqCst) {
             self.ready.push(t as u32).expect("a tile on the ready queue once");
             self.pool.wake(false);
+        }
+    }
+
+    /// Run one ready tile on the calling thread; false when none is ready.
+    pub fn run_ready(&self) -> bool {
+        match self.ready.pop() {
+            Some(t) => {
+                self.run_tile(t);
+                true
+            }
+            None => false,
         }
     }
 
@@ -454,6 +475,32 @@ mod tests {
         pool.push(Job::default(), Rect { x0: 0, y0: 0, x1: 4, y1: 4 });
         pool.drain();
         assert_eq!((runs.load(SeqCst), told.lock().clone()), (2, vec!["a quad went wrong".to_string()]));
+        pool.stop();
+    }
+
+    /// A pool with no threads runs nothing until the producer drains or helps, and then runs the
+    /// tiles in order on the producer's own thread.
+    #[test]
+    fn an_inline_pool_runs_its_tiles_on_the_producer() {
+        let log: Arc<Mutex<Vec<(u32, std::thread::ThreadId)>>> = Arc::default();
+        let l = log.clone();
+        let pool = TilePool::inline("tile-test", 4, 64, move |j: &Job, _: Tile| l.lock().push((j.seq, std::thread::current().id())));
+        for seq in 0..3 {
+            pool.push(Job { seq, rect: (0, 0, 0, 0) }, Rect { x0: 0, y0: 0, x1: 4, y1: 4 });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(log.lock().is_empty(), "a job ran with no producer call");
+        assert!(pool.run_ready());
+        assert!(!pool.run_ready(), "the tile ran all its jobs");
+        assert!(pool.idle());
+        let me = std::thread::current().id();
+        assert_eq!(*log.lock(), (0..3).map(|s| (s, me)).collect::<Vec<_>>());
+        // A ring of four slots takes ten jobs: a full ring makes the producer run tiles.
+        for seq in 3..10 {
+            pool.push(Job { seq, rect: (0, 0, 0, 0) }, Rect { x0: 0, y0: 0, x1: 4, y1: 4 });
+        }
+        pool.drain();
+        assert_eq!(log.lock().iter().map(|e| e.0).collect::<Vec<_>>(), (0..10).collect::<Vec<_>>());
         pool.stop();
     }
 
