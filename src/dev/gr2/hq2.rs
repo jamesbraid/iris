@@ -748,7 +748,6 @@ impl Hq2Engine {
             HQ_GL_FIN3 | CMD_READBACK_KICK | CMD_SWAP_WAIT => 1,
             HQ_PCX_1E0 | HQ_PCX_1E6 => 1,
             CMD_DIAG_FIN2 => 1,
-            CMD_X_FAST_LINE => 6,
             CMD_PROM_PIXEL_XFER => 5,
             X2D_SESSION_START | X2D_AUX_PLANE_MASK | X2D_BIT_ZERO_COLOR | X2D_BIT_ONE_COLOR | X2D_PLANE_SELECT
             | X2D_CID_FIELD | X2D_PRIM_TERMINATOR => 1,
@@ -771,7 +770,7 @@ impl Hq2Engine {
             X2D_STIPPLED_BOX | X2D_STIPFILL_POW2 | X2D_STIPFILL_OTHER => 7,
             X2D_STIPPLE_SPANS_NARROW | X2D_STIPPLE_SPANS_32 => STREAM,
             X2D_SPAN_LIST | X2D_PATH_POINTS | X2D_PATH_POINTS_ALT | X2D_SEGMENT_LIST | X2D_LINE_QUADS
-            | X2D_DOT_LIST | X2D_POINT_LIST => STREAM,
+            | X2D_DOT_LIST | X2D_POINT_LIST | CMD_X_FAST_LINE => STREAM,
             X2D_FILL_BOXES => STREAM,
             X2D_TILE_FILL | X2D_TILE_FILL_RAGGED => 7,
             X2D_PUT_IMAGE | X2D_PUT_IMAGE_SHORT | PIXDMA_TO_SCREEN
@@ -977,6 +976,7 @@ impl Hq2Engine {
             X2D_SPAN_LIST => 3,
             X2D_PATH_POINTS | X2D_PATH_POINTS_ALT | X2D_DOT_LIST | X2D_POINT_LIST => 2,
             X2D_SEGMENT_LIST | X2D_LINE_QUADS | X2D_STIPPLE_SPANS_NARROW | X2D_STIPPLE_SPANS_32 => 4,
+            CMD_X_FAST_LINE => 5,
             _ => 0,
         };
         if group != 0 {
@@ -987,6 +987,10 @@ impl Hq2Engine {
                 self.stream_words = 0;
                 self.stream_items += 1;
                 let a = self.args;
+                if self.cmd == CMD_X_FAST_LINE {
+                    self.fast_line_segment(done);
+                    return;
+                }
                 let stippled = matches!(self.cmd, X2D_STIPPLE_SPANS_NARROW | X2D_STIPPLE_SPANS_32);
                 let fg = if stippled { self.s2d.color_on } else { self.s2d.fg };
                 if self.stream_items == 1 {
@@ -1072,6 +1076,20 @@ impl Hq2Engine {
                 f(format!("2D_FILL_BOXES box {} ({}, {})-({}, {}) mode={:#x} fg={:#x} pm={:#x} aux={:#x} alu={} cid={:#x}",
                     self.stream_items, b[0], b[1], b[2], b[3], s.mode, s.fg, s.planemask, s.aux_mask, s.alu, s.cid_write));
             }
+        }
+    }
+
+    /// Slot 354: a segment is pattern, x1, y1, x2, y2. It is taken and not drawn: the RE3 values per pass, the pass
+    /// count and the coordinate format are unknown (the terminating 0xffff, 0, 0, 0, 0 group is one more segment).
+    fn fast_line_segment(&mut self, done: &mut Option<&mut dyn FnMut(String)>) {
+        let a = self.args;
+        if self.first_report(CMD_X_FAST_LINE) {
+            crate::dlog_dev!(crate::devlog::LogModule::Gr2,
+                "HQ2: slot 354 (X_FAST_LINE) pixel output is unimplemented: its segments are consumed and nothing is drawn");
+        }
+        if let Some(f) = done.as_mut() {
+            f(format!("X_FAST_LINE segment {} pattern={:#06x} ({}, {})-({}, {}) not drawn",
+                self.stream_items, a[1], a[2] as i32, a[3] as i32, a[4] as i32, a[5] as i32));
         }
     }
 
