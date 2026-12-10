@@ -58,9 +58,10 @@ impl Outbox {
         }
     }
 
-    /// The pump ran: the next post or wake calls `notify` again.
+    /// The pump ran: the next post or wake calls `notify` again. A swap, not a store, so a later
+    /// read of what a `wake` caller published is ordered after it.
     pub fn rearm(&self) {
-        self.notified.store(false, Ordering::Release);
+        self.notified.swap(false, Ordering::AcqRel);
     }
 
     pub fn post(&self, e: Event) {
@@ -214,5 +215,51 @@ mod tests {
         assert_eq!(o.swaps_dropped(), 10, "room again after a drain");
         o.drain(&mut v, usize::MAX);
         assert_eq!(v.iter().filter(|e| matches!(e, Event::Swap { .. })).count(), SWAP_MAX + 1);
+    }
+
+    /// A wake that follows a pump's `rearm` is never lost: a pump that rearms and then reads the
+    /// published value either sees it or is notified again.
+    #[test]
+    fn a_wake_racing_a_rearm_is_not_lost() {
+        use std::sync::atomic::AtomicU64;
+        const ROUNDS: u64 = 200_000;
+        let kicks = Arc::new(AtomicU64::new(0));
+        let k = kicks.clone();
+        let out = Arc::new(Outbox::new(Some(Box::new(move || {
+            k.fetch_add(1, Ordering::Release);
+        }))));
+        let data = Arc::new(AtomicU64::new(0));
+        let seen = Arc::new(AtomicU64::new(0));
+        let pump = {
+            let (out, data, seen, kicks) = (out.clone(), data.clone(), seen.clone(), kicks.clone());
+            std::thread::spawn(move || {
+                let mut handled = 0;
+                while seen.load(Ordering::Relaxed) < 2 * ROUNDS {
+                    let now = kicks.load(Ordering::Acquire);
+                    if now == handled {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    handled = now;
+                    out.rearm();
+                    seen.store(data.load(Ordering::Relaxed), Ordering::Release);
+                }
+            })
+        };
+        for r in 1..=ROUNDS {
+            data.store(2 * r - 1, Ordering::Relaxed);
+            out.wake();
+            for _ in 0..(r % 64) {
+                std::hint::spin_loop();
+            }
+            data.store(2 * r, Ordering::Relaxed);
+            out.wake();
+            let t = std::time::Instant::now();
+            while seen.load(Ordering::Acquire) < 2 * r {
+                assert!(t.elapsed().as_secs() < 5, "round {r}: a wake was lost");
+                std::hint::spin_loop();
+            }
+        }
+        pump.join().unwrap();
     }
 }
