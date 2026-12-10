@@ -113,9 +113,10 @@ fn the_fuel_plugs_a_usb_keyboard_and_mouse_only_when_configured_on() {
     let dir = TempPath::dir("fuel-usb");
     // The OHCI controller is device 5 of head F; its root ports' status registers are at 0x54
     // and 0x58 of its first BAR, and a port is powered by writing 0x100 there.
-    let ports = |usb_input| {
+    let ports = |usb_input, keyboard: bool| {
         let mut cfg = fuel_config(&dir);
         cfg.fuel.usb_input = usb_input;
+        cfg.headless = !keyboard;
         with_machine(cfg, |m| {
             let win = Head::new(m.nodes[0].chip.pio(), 15).map_bar(5, 0x10, 0x0300_0000);
             win.write32(0x54, 0x100);
@@ -127,27 +128,29 @@ fn the_fuel_plugs_a_usb_keyboard_and_mouse_only_when_configured_on() {
             (status, ps2.mouse_enabled())
         })
     };
-    let (status, mouse) = ports(true);
+    let (status, mouse) = ports(true, true);
     for s in status {
         assert_eq!(s & 1, 1, "device connected");
         assert_eq!(s & 0x200, 0x200, "low speed");
     }
     assert!(!mouse, "the USB mouse answers for the host's pointer");
-    let (status, mouse) = ports(false);
+    let (status, _) = ports(true, false);
+    assert_eq!(status.map(|s| s & 1), [0, 1], "headless leaves the keyboard's port empty and keeps the mouse");
+    let (status, mouse) = ports(false, true);
     assert_eq!(status.map(|s| s & 1), [0, 0], "nothing plugged in");
     assert!(mouse, "without the USB pair the PS/2 mouse does");
 }
-/// `[machine] audio_card` fits the ICE1724 at device 2 of head F, its two I/O BARs reachable once
-/// placed; without it the slot is empty.
+/// An `ice1724` entry puts the ICE1724 in the slot it names, here device 2 of head F, its two I/O
+/// BARs reachable once placed; without one the slot is empty.
 #[test]
-fn the_fuel_takes_the_audio_card_at_device_2() {
+fn the_fuel_takes_the_audio_card_in_a_slot() {
     let dir = TempPath::dir("fuel-audio");
-    let slot = |audio| {
+    let slot = |audio: bool| {
         let mut cfg = fuel_config(&dir);
-        cfg.fuel.audio = audio;
+        cfg.devices.extend(audio.then(|| crate::devices::ConfiguredDevice::new("xio15/pci0/2", crate::devices::DeviceModel::Ice1724)));
         cfg.no_audio = true;
         with_machine(cfg, |m| {
-            let read = m.nodes[0].chip.pio().read32(pio_widget(15, 0x2_0000 + (u64::from(crate::ip35::AUDIO_CARD_DEVICE) << 12)));
+            let read = m.nodes[0].chip.pio().read32(pio_widget(15, 0x2_0000 + (2 << 12)));
             ((read.status == BUS_OK).then_some(read.data), m.io.monitor.iter().any(|d| d.audio_report().is_some()))
         })
     };
@@ -156,10 +159,37 @@ fn the_fuel_takes_the_audio_card_at_device_2() {
     assert!(id.is_none_or(|id| id == u32::MAX) && !report, "empty without the key");
 }
 
+/// The check agrees with the constructor: an NVMe card is refused before the machine is built.
+#[test]
+fn an_nvme_card_is_refused_by_the_check() {
+    let dir = TempPath::dir("fuel-nvme");
+    let mut cfg = fuel_config(&dir);
+    cfg.devices.push(crate::devices::ConfiguredDevice::from_table(toml::from_str("type = \"nvme\"\npath = \"n.img\"").unwrap()).unwrap());
+    assert!(cfg.validate().unwrap_err().contains("the Fuel takes no NVMe card yet"));
+}
+
+/// A Fibre Channel adapter in a slot of head F is built, with the disk placed on its loop,
+/// and not dropped the way every machine but the Octane used to.
+#[test]
+fn a_fibre_channel_adapter_in_a_slot_is_built_with_its_loop() {
+    let dir = TempPath::dir("fuel-fibre");
+    let entry = |text: &str| crate::devices::ConfiguredDevice::from_table(toml::from_str(text).unwrap()).unwrap();
+    let disk = TempPath::file("fuel-fibre-disk", &[0u8; 4096]);
+    let mut cfg = fuel_config(&dir);
+    cfg.devices.extend([
+        entry("type = \"qla2200\"\nat = \"xio15/pci0/2\"\nname = \"fc\""),
+        entry(&format!("type = \"hdd\"\nat = \"fc/loop5\"\npath = {:?}", disk.to_string_lossy())),
+    ]);
+    with_machine(cfg, |m| {
+        let id = |device: u64| m.nodes[0].chip.pio().read32(pio_widget(15, 0x2_0000 + (device << 12))).data;
+        assert_eq!(id(2) & 0xffff, 0x1077, "the adapter answers in the slot");
+    });
+}
+
 /// A Fuel with `graphics` in its graphics slot.
-fn fuel_with_graphics(dir: &TempPath, graphics: crate::config::GraphicsBoard) -> crate::config::MachineConfig {
+fn fuel_with_graphics(dir: &TempPath, graphics: Option<crate::config::GraphicsBoard>) -> crate::config::MachineConfig {
     let mut cfg = fuel_config(dir);
-    cfg.graphics.board = (graphics != crate::config::GraphicsBoard::None).then_some(graphics);
+    cfg.set_graphics(graphics.map(crate::devices::BoardConfig::new));
     cfg
 }
 /// A Fuel IRIX inventory lists its VPro under xtalk/13: the processor must
@@ -168,7 +198,7 @@ fn fuel_with_graphics(dir: &TempPath, graphics: crate::config::GraphicsBoard) ->
 fn the_vpro_answers_at_widget_13_with_its_link_alive() {
     let dir = TempPath::dir("fuel-vpro-id");
     for (graphics, revision) in [(crate::config::GraphicsBoard::V12, 0xa), (crate::config::GraphicsBoard::V10, 0xa)] {
-        with_machine(fuel_with_graphics(&dir, graphics), move |m| {
+        with_machine(fuel_with_graphics(&dir, Some(graphics)), move |m| {
             let pio = m.nodes[0].chip.pio();
             let identity = pio.read32(VPRO_PIO | (ODSY_IDENTITY + 4));
             assert_eq!(identity.status, BUS_OK);
@@ -186,7 +216,7 @@ fn the_monitor_resolves_vpro_commands_only_with_a_vpro() {
     let dir = TempPath::dir("vpro-monitor");
     for (what, plain) in [("Fuel", fuel_config(&dir)), ("Tezro", tezro_config(&dir, 1))] {
         let mut with_vpro = plain.clone();
-        with_vpro.graphics.board = Some(crate::config::GraphicsBoard::V12);
+        with_vpro.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::V12)));
         for (cfg, vpro) in [(with_vpro, true), (plain, false)] {
             let seen = with_machine(cfg, |m| {
                 let has = |command: &str| m.io.monitor.iter().any(|d| d.register_commands().iter().any(|(c, _)| c == command));
@@ -205,11 +235,11 @@ fn a_vpro_interrupt_packet_sets_and_clears_the_pending_bit_its_address_names() {
     use crate::config::{GraphicsBoard, MachineProfile};
     let dir = TempPath::dir("vpro-irq");
     let mut fuel = fuel_config(&dir);
-    fuel.graphics.board = Some(GraphicsBoard::V12);
+    fuel.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
     let mut tezro = tezro_config(&dir, 1);
-    tezro.graphics.board = Some(GraphicsBoard::V12);
+    tezro.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
     let mut vbrick = headless(&dir, MachineProfile::Onyx3000Ip35);
-    vbrick.graphics.board = Some(GraphicsBoard::V12);
+    vbrick.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
     vbrick.onyx3000.l1_port = Some(0);
     for (what, cfg, node, widget) in [("Fuel", fuel, 0, 13), ("Tezro", tezro, 0, 12), ("V-brick", vbrick, 1, 8)] {
         with_machine(cfg, move |m| {
@@ -237,7 +267,7 @@ fn a_vpro_interrupt_packet_sets_and_clears_the_pending_bit_its_address_names() {
 #[test]
 fn a_graphics_link_reset_resets_the_vpro() {
     let dir = TempPath::dir("fuel-vpro-reset");
-    with_machine(fuel_with_graphics(&dir, crate::config::GraphicsBoard::V12), |m| {
+    with_machine(fuel_with_graphics(&dir, Some(crate::config::GraphicsBoard::V12)), |m| {
         let pio = m.nodes[0].chip.pio();
         let destination = VPRO_PIO | (ODSY_INT_DEST_LOWER + 4);
         assert_eq!(pio.write32(destination, 0x55), BUS_OK);
@@ -251,9 +281,9 @@ fn a_graphics_link_reset_resets_the_vpro() {
 #[test]
 fn a_fuel_without_graphics_has_no_widget_13() {
     let dir = TempPath::dir("fuel-no-vpro");
-    with_machine(fuel_with_graphics(&dir, crate::config::GraphicsBoard::None), |m| {
+    with_machine(fuel_with_graphics(&dir, None), |m| {
         let pio = m.nodes[0].chip.pio();
-        assert!(m.io.display.is_none());
+        assert!(m.io.displays.is_empty());
         assert_ne!(pio.read32(VPRO_PIO | 4).status, BUS_OK);
         assert_eq!(pio.read32(pio_widget(0, VPRO_LINK_STATUS)).data & (1 << 31), 0);
     });
@@ -264,7 +294,7 @@ fn a_fuel_without_graphics_has_no_widget_13() {
 #[test]
 fn processor_interface_graphics_registers_keep_their_writes() {
     let dir = TempPath::dir("fuel-pi-graphics");
-    with_machine(fuel_with_graphics(&dir, crate::config::GraphicsBoard::V12), |m| {
+    with_machine(fuel_with_graphics(&dir, Some(crate::config::GraphicsBoard::V12)), |m| {
         // Slot A's credit counter and bias; PI1 keeps its own block.
         assert_eq!(pi_regs(m, 0).write64(0x308, 100), BUS_OK);
         assert_eq!(pi_regs(m, 0).write64(0x310, 0x1000 | 68), BUS_OK);

@@ -14,7 +14,7 @@ use crate::dev::l1::L1;
 use crate::dev::ps2::Ps2Controller;
 use crate::dev::serial_host::CiSerialBackend;
 use crate::dev::widths::{self, access_widths};
-use crate::devlog::{init_devlog, LogModule};
+use crate::devlog::{LogDevice, LogModule};
 use crate::gdb_stub::CpuDebug;
 use crate::gfx_display::GfxDisplay;
 use crate::hptimer::TimerManager;
@@ -767,8 +767,8 @@ pub struct BoardIo {
     pub disc_changer: Option<Arc<dyn DiscChanger>>,
     /// The `scratch = true` volume.
     pub scratch: Option<PathBuf>,
-    /// The graphics board's window, when the product has one.
-    pub display: Option<Arc<dyn GfxDisplay>>,
+    /// The graphics boards' windows, head 0 first.
+    pub displays: Vec<Arc<dyn GfxDisplay>>,
     /// What the graphics board's status bar shows.
     pub status: Option<Arc<crate::status::MachineStatus>>,
     /// IP35 only: per-processor batch hook on a node of several.
@@ -778,6 +778,20 @@ pub struct BoardIo {
     /// IP35 only: told of the machine's processors once they exist.
     #[allow(clippy::type_complexity)]
     pub cpus: Option<Box<dyn Fn(&[Arc<dyn CpuDevice>]) + Send + Sync>>,
+}
+
+impl BoardIo {
+    /// Start, stop, reset and give commands to `cards` with the board's other devices.
+    pub fn with_cards(mut self, cards: &Arc<crate::devices::AttachedCards>) -> Self {
+        self.devices.extend(cards.devices());
+        self.monitor.extend(cards.devices());
+        let (reset, cards) = (std::mem::replace(&mut self.reset, Box::new(|| {})), cards.clone());
+        self.reset = Box::new(move || {
+            cards.power_on();
+            reset();
+        });
+        self
+    }
 }
 
 /// One IP27 or IP35 machine: its node boards, L1s, processors and board I/O. Each family builds it
@@ -839,7 +853,7 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Machine
             }
         }
         let monitor = Monitor::new();
-        monitor.register_device(init_devlog());
+        monitor.register_device(Arc::new(LogDevice));
         monitor.register_device(Arc::new(crate::cpu::cpu_monitor::CpuMonitor::new(cpus.clone())));
         if let Some(status) = &io.status {
             monitor.register_device(status.clone());
@@ -1002,15 +1016,12 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Worksta
     fn set_lifecycle(&mut self, state: GuestState) {
         self.lifecycle = state;
     }
-    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>> {
-        self.io.display.clone()
+    fn display(&self, n: usize) -> Option<Arc<dyn GfxDisplay>> {
+        self.io.displays.get(n).cloned()
     }
     // The chips and node memory keep no saved state, so a snapshot would not restore the machine.
-    fn save_snapshot(&mut self, _name: &str) -> Result<(), String> {
-        Err(format!("snapshots of the {} are not supported yet: the node chips and node memory have no saved state", self.name))
-    }
-    fn load_snapshot(&mut self, _name: &str) -> Result<(), String> {
-        Err(format!("snapshots of the {} are not supported yet: the node chips and node memory have no saved state", self.name))
+    fn snapshot_refusal(&self) -> Option<String> {
+        Some(format!("snapshots of the {} are not supported yet: the node chips and node memory have no saved state", self.name))
     }
     fn register_monitor_device(&self, device: Arc<dyn Device>) {
         self.monitor.register_device(device);
@@ -1059,6 +1070,15 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Worksta
     }
     fn disk_activity(&self) -> Vec<Vec<crate::scsi::DiskCounts>> {
         self.with_disks(|buses| buses.iter().map(|b| b.activity()).collect())
+    }
+    fn read_disk(&self, bus: usize, id: u8, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.with_disks(|buses| {
+            buses.get(bus).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such disk bus"))?
+                .read_media(id, offset, buf)
+        })
+    }
+    fn disk_size(&self, bus: usize, id: u8) -> Option<u64> {
+        self.with_disks(|buses| buses.get(bus).and_then(|b| b.media_size(id)))
     }
     fn flush_disks(&self) -> std::io::Result<()> {
         self.with_disks(|buses| buses.iter().try_for_each(|b| b.flush()))

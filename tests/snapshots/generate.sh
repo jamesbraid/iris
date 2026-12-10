@@ -24,19 +24,18 @@ head -c $prom /dev/zero > prom.bin
 # The old build prints the port it was asked for, not the one it bound, so
 # this picks one.
 port=$((20000 + RANDOM % 20000))
+# The O2's display is part of the machine; the others leave theirs out.
+gfx=; [ "$machine" != o2 ] && gfx=', { type = "none", at = "graphics" }'
 cat > iris.toml <<EOT
 headless = true
 no_audio = true
 prom = "prom.bin"
 banks = [$bank, 0, 0, 0]
 monitor_port = $port
-serial_port_a = $((port + 1))
-serial_port_b = $((port + 2))
+devices = [ { type = "serial", at = "serial1", backend = "tcp:$((port + 1))" }, { type = "serial", at = "serial2", backend = "tcp:$((port + 2))" }$gfx ]
 scsi = {}
 [machine]
 profile = "$profile"
-[graphics]
-board = "none"
 EOT
 "$bin" --config iris.toml > out.log 2>&1 &
 pid=$!

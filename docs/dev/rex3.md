@@ -56,7 +56,7 @@ REX3 handles colors as multi-part values to enable highly precise, drift-free Go
     *   `0x0210` **SLOPERED**, `0x0214` **SLOPEALPHA**, `0x0218` **SLOPEGRN**, `0x021C` **SLOPEBLUE**: Color delta per pixel for shading. Written format is `s(7)12.11` (sign bit, 7 unused, 12 integer, 11 fraction). Can be written as signed magnitude and the hardware converts it to two's complement.
 *   **Special Colors:**
     *   `0x0018` **COLORBACK**: Background color used for opaque stippling (drawing "off" bits as solid) or as a constant destination blend color.
-    *   `0x001C` **COLORVRAM**: Fastclear color. Injected into VRAM during hardware blockfill passes.
+    *   `0x001C` **COLORVRAM**: Fastclear color. Injected into VRAM during hardware blockfill passes. Write it after DRAWMODE1's RGBMODE and DRAWDEPTH: in RGB mode it is a 24-bit BGR colour, packed to the plane depth like any other RGB write (1:2:1 at 4 bits, 2:3:3 at 8, 4:4:4 at 12, without dither); in CI mode it is the index itself.
 
 ### 6. Stipple, Pattern, & Host Data Registers
 *   `0x0008` **LSMODE**: Line stipple mode register. Sets length (`LSLENGTH`) and repeat factor (`LSREPEAT`).
@@ -392,8 +392,5 @@ missing interrupt and the no-poll burst respectively.
   window renderer (`wgpu` feature). Its resident raster (`resident.rs`,
   `direct.rs`, with `rex3_plane.rs` and `rex3_frame.rs`) is built for tests
   only; `graphics.raster = "wgpu"` is refused on Newport.
-- `src/dev/ng1/rex3_gpu.rs` — the experimental host-GPU flat-fill engine
-  (`rex-gpu` feature, live only with `IRIS_REX3_GPU`); the CPU renderer stays
-  the default.
 - `clanker/rex3/` — findings: CIDMATCH is a mask, blend alpha, host and line alpha, fastclear and CID,
   GFIFO batching, HOSTRW batching, LINE+HOST not being JIT-able.

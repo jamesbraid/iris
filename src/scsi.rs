@@ -9,7 +9,7 @@
 //! [`crate::block_node`]. Which chip carries the commands, and what each
 //! machine says its drives are ([`ScsiIdentity`]), belong to the
 //! controllers. [`ScsiBus`] (`bus.rs`) is the id-to-target table each
-//! controller owns; `attach.rs` puts the `[scsi.N]` tables on it.
+//! controller owns; `attach.rs` puts the config's SCSI devices on it.
 
 use std::io;
 
@@ -21,15 +21,16 @@ pub use bus::{DiskActivity, DiskCounts, ScsiBus, ScsiIdentities, ScsiTarget, Tar
 
 use crate::block_node::{Background, ChangerNode, Removable, BlockNode};
 
-/// Attach the tables of a machine whose Ethernet is built in, and return its scratch
+/// Attach the SCSI devices of a machine whose Ethernet is built in, and return its scratch
 /// image. A `daynaport` entry is refused, naming `machine`.
-pub fn attach_without_daynaport<'a>(
+pub fn attach_without_daynaport(
     cfg: &crate::config::MachineConfig,
     table: &str,
     machine: &str,
-    route: &dyn Fn(u8) -> Result<&'a ScsiBus, String>,
+    resolved: &crate::topology::DevicePlacement,
+    buses: &[&ScsiBus],
 ) -> Result<Option<std::path::PathBuf>, String> {
-    let attached = attach_from_config(cfg, Some(table), route)?;
+    let attached = attach_from_config(cfg, Some(table), resolved, buses)?;
     match attached.daynaports.first() {
         Some(d) => Err(format!("{}: kind = \"daynaport\" is not available on the {machine}", crate::config::scsi_label(d.controller, d.id))),
         None => Ok(attached.scratch),
@@ -217,6 +218,38 @@ pub struct ScsiDevice {
     released: Option<Media>,
     /// The bus's counters for this id, from the moment it is attached.
     activity: Option<std::sync::Arc<bus::DiskActivity>>,
+    /// [`ScsiTarget::media_generation`]: moves on every command that is not
+    /// known to leave the medium alone, and on every overlay or disc change.
+    changes: u64,
+}
+
+/// Commands that never change what the medium holds. Anything else counts as
+/// a change for [`ScsiTarget::media_generation`], so a command added later is
+/// safe until it is listed here.
+fn leaves_media_alone(op: u8) -> bool {
+    matches!(
+        op,
+        scsi_cmd::TEST_UNIT_READY
+            | scsi_cmd::REQUEST_SENSE
+            | scsi_cmd::INQUIRY
+            | scsi_cmd::READ_CAPACITY_10
+            | scsi_cmd::SERVICE_ACTION_IN_16
+            | scsi_cmd::READ_6
+            | scsi_cmd::READ_10
+            | scsi_cmd::READ_16
+            | scsi_cmd::MODE_SENSE_6
+            | scsi_cmd::MODE_SENSE_10
+            | scsi_cmd::READ_BUFFER
+            | scsi_cmd::PREVENT_ALLOW_MEDIUM_REMOVAL
+            | scsi_cmd::SYNCHRONIZE_CACHE_10
+            | scsi_cmd::SYNCHRONIZE_CACHE_16
+            | scsi_cmd::RESERVE_6
+            | scsi_cmd::RELEASE_6
+            | scsi_cmd::VERIFY_10
+            | scsi_cmd::SET_CD_SPEED
+            | scsi_cmd::READ_TOC_PMA_ATIP
+            | scsi_cmd::GET_CONFIGURATION
+    )
 }
 
 impl Drop for ScsiDevice {
@@ -271,6 +304,7 @@ impl ScsiDevice {
             background,
             released: None,
             activity: None,
+            changes: 0,
         }
     }
 
@@ -292,6 +326,7 @@ impl ScsiDevice {
             background: None,
             released: None,
             activity: None,
+            changes: 0,
         }
     }
 
@@ -337,13 +372,6 @@ impl ScsiDevice {
     /// Capacity of the loaded medium, in bytes (0 with none).
     pub fn size(&self) -> u64 {
         self.media.node().size()
-    }
-
-    /// Set the logical block size, as a controller does for its own
-    /// convention after a bus reset (the O2's: an SGI CD-ROM in 512-byte
-    /// blocks).
-    pub fn set_logical_block_size(&mut self, n: u64) {
-        self.logical_block_size = n;
     }
 
     /// The logical block size a device powers up with: 2048 for a CD-ROM,
@@ -413,12 +441,6 @@ impl ScsiDevice {
             data[8..16].copy_from_slice(&self.identity.vendor);
             data[16..32].copy_from_slice(&self.identity.product);
             data[32..36].copy_from_slice(&self.identity.revision);
-
-            /*println!("SCSI: INQUIRY LUN={} AllcLen={} Type={:02x} Vendor={} Product={} Rev={}",
-                lun, alloc_len, data[0],
-                String::from_utf8_lossy(&data[8..16]),
-                String::from_utf8_lossy(&data[16..32]),
-                String::from_utf8_lossy(&data[32..36]))*/
         } else {
             // SPC-2 8.2.5: PQ=011b (device server not capable of supporting a physical
             // device on this LUN), PDT=0x1F (unknown/no device type). Linux's
@@ -1096,8 +1118,6 @@ impl ScsiDevice {
 
         // TOC LBAs are always in physical CD sectors (2048 bytes each).
         let total_lba = (self.size() / self.phys_block_size) as u32;
-        //eprintln!("SCSI READ TOC: format={} msf={} total_lba={} (current block_size={})",
-        //    format, msf, total_lba, self.logical_block_size);
 
         match format {
             0 => {
@@ -1175,7 +1195,6 @@ impl ScsiDevice {
     /// (drives power on as HDD to support older SGI systems that can't boot from CD).
     /// Block size is NOT changed — that is controlled by MODE SELECT only.
     fn exec_sgi_hd2cdrom(&mut self, _cdb: &[u8]) -> Result<ScsiResponse, std::io::Error> {
-        //eprintln!("SCSI SGI_HD2CDROM: no-op");
         Ok(ScsiResponse { status: 0x00, data: vec![] })
     }
 
@@ -1210,6 +1229,9 @@ impl ScsiTarget for ScsiDevice {
         }
 
         crate::dlog!(crate::devlog::LogModule::Scsi, "SCSI target cmd {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
+        if !leaves_media_alone(req.cdb[0]) {
+            self.changes += 1;
+        }
         let lun = (req.cdb[1] >> 5) & 0x7;
 
         // For most commands, only LUN 0 is valid
@@ -1268,7 +1290,7 @@ impl ScsiTarget for ScsiDevice {
             scsi_cmd::SGI_EJECT => self.exec_sgi_eject(&req.cdb)?,
             scsi_cmd::SGI_HD2CDROM => self.exec_sgi_hd2cdrom(&req.cdb)?,
             _ => {
-                eprintln!("SCSI: Unimplemented command {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
+                crate::notice!(req.cdb[0], "SCSI: Unimplemented command {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
                 self.check_condition(0x05, 0x20, 0x00) // Illegal Request: Invalid Command Operation Code
             }
         };
@@ -1287,6 +1309,25 @@ impl ScsiTarget for ScsiDevice {
         self.activity = Some(activity);
     }
 
+    fn read_media(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if !self.media.present() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no medium"));
+        }
+        let node = self.media.node_mut();
+        if offset.checked_add(buf.len() as u64).map_or(true, |end| end > node.size()) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past the end of the medium"));
+        }
+        node.read(offset, buf)
+    }
+
+    fn media_size(&self) -> Option<u64> {
+        self.media.present().then(|| self.media.node().size())
+    }
+
+    fn media_generation(&self) -> u64 {
+        self.changes
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         if self.is_cdrom() {
             return Ok(());
@@ -1300,6 +1341,7 @@ impl ScsiTarget for ScsiDevice {
     /// Returns a coarse count of what was committed. The concrete behaviour is
     /// [`BlockNode::commit`] — including the CHD handle close/reopen.
     fn cow_commit(&mut self) -> io::Result<usize> {
+        self.changes += 1;
         self.media.node_mut().commit()
     }
 
@@ -1308,6 +1350,7 @@ impl ScsiTarget for ScsiDevice {
     /// reopens a fresh overlay over the untouched base. No-op if not overlaid.
     /// The concrete behaviour is [`BlockNode::rollback`].
     fn cow_reset(&mut self) -> io::Result<()> {
+        self.changes += 1;
         self.media.node_mut().rollback()
     }
 
@@ -1321,6 +1364,7 @@ impl ScsiTarget for ScsiDevice {
     /// Replace the COW overlay with the contents of `source` and adopt
     /// `dirty` as the dirty sector set. No-op on non-COW / no-media devices.
     fn cow_import(&mut self, source: &std::path::Path, dirty: Vec<u64>) -> io::Result<()> {
+        self.changes += 1;
         self.media.node_mut().import_overlay(source, dirty)
     }
 
@@ -1337,12 +1381,14 @@ impl ScsiTarget for ScsiDevice {
     /// answers with its tray empty, until [`ScsiTarget::reattach_chd`].
     fn take_pending_chd_sync(&mut self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         let pending = self.media.node_mut().release_for_sync()?;
+        self.changes += 1;
         // Nothing talks to the disk once the guest has stopped.
         self.released = Some(std::mem::replace(&mut self.media, Media::Changer(ChangerNode::empty())));
         Some(pending)
     }
 
     fn reattach_chd(&mut self) -> io::Result<()> {
+        self.changes += 1;
         match self.released.take() {
             Some(media) => {
                 self.media = media;
@@ -1357,6 +1403,8 @@ impl ScsiTarget for ScsiDevice {
         if !self.is_cdrom() {
             return None;
         }
+        // Whoever has the tray may change the disc.
+        self.changes += 1;
         match &mut self.media {
             Media::Changer(c) => Some(c),
             Media::Fixed(..) => None,

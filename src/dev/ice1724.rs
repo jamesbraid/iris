@@ -87,10 +87,10 @@
 //!   0x40. A configuration read of a register nothing describes (BARs 2 and
 //!   3, 0x40, 0x41, 0x43, 0x60) reads 0 and ignores writes, and is logged;
 //!   so is a whole-dword write there, but a narrower write is not seen.
-//! * The sample clock runs on host time, less the time the machine was
-//!   stopped, not on the emulated CPU's progress. A jump of more than a
-//!   second is not replayed through memory; the engine resumes at the
-//!   present.
+//! * The sample clock runs on the machine clock, which holds still while
+//!   the machine is stopped, not on the emulated CPU's progress. A jump of
+//!   more than a second is not replayed through memory; the engine resumes
+//!   at the present.
 //! * Hold-up approximation, an emulator policy with no hardware
 //!   counterpart: a timer more than one flow tick behind its deadline means
 //!   the host held up the timer thread, so the card's clock is set back to
@@ -118,7 +118,7 @@
 //! * `dropped_frames` counts frames played into a host ring left with no
 //!   room.
 //! * The interleaved engine's slots, and the S/PDIF engine, play through one
-//!   host stream as wide as `[audio] channels` asks (8, 6, 4 or 2, the
+//!   host stream as wide as the `audio` entry's `channels` asks (8, 6, 4 or 2, the
 //!   default; any other value is taken as 2). Which speaker a slot drives is
 //!   not established; the
 //!   model takes the usual host orders: 2 slots front left and right; 4
@@ -734,7 +734,7 @@ pub struct Inner {
     clock: CardClock,
     /// Brings the engines up to date; counts machine time.
     timer: Timer,
-    /// `[audio]` settings once host output is enabled.
+    /// `audio` entry's settings once host output is enabled.
     audio_cfg: Mutex<Option<AudioConfig>>,
     sink: Mutex<Option<PcmOut>>,
     /// The frames the engines skipped; what they moved is `State::stats`.
@@ -912,7 +912,7 @@ impl Inner {
     // ---- host audio ----
 
     /// Open the host stream, once, when output is enabled. It is as wide as
-    /// `[audio] channels` asks; the card folds its slots down to that.
+    /// the `audio` entry's `channels` asks; the card folds its slots down to that.
     fn open_sink(&self) {
         let Some(cfg) = self.audio_cfg.lock().clone() else { return };
         // Read before the sink lock: engines take the state lock, then the
@@ -1826,9 +1826,6 @@ impl Device for Ice1724 {
     }
     fn is_running(&self) -> bool {
         self.inner.armed.load(Ordering::SeqCst)
-    }
-    fn get_clock(&self) -> u64 {
-        0
     }
 
     fn audio_frames(&self) -> Option<u64> {

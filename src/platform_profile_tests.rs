@@ -21,7 +21,7 @@ mod tests {
 
     fn minimal_cfg() -> MachineConfig {
         let mut cfg = MachineConfig::default();
-        cfg.scsi.clear();
+        cfg.devices.clear();
         cfg
     }
 
@@ -43,7 +43,15 @@ mod tests {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = profile;
         cfg.virtio_serial.enabled = true;
+        cfg.resolve_slots().expect("a slot for the card");
         cfg
+    }
+
+    fn serial_options(c: &mut MachineConfig) -> &mut crate::config::VirtioSerialConfig {
+        c.devices.iter_mut().find_map(|d| match &mut d.device {
+            crate::devices::DeviceModel::VirtioSerial(v) => Some(v),
+            _ => None,
+        }).expect("a virtio_serial entry")
     }
 
     #[test]
@@ -51,24 +59,34 @@ mod tests {
         for p in [MachineProfile::IndyIp24, MachineProfile::Indigo2Ip22, MachineProfile::Indigo2Ip28, MachineProfile::OctaneIp30] {
             virtio_cfg(p).validate().unwrap_or_else(|e| panic!("{p:?}: {e}"));
         }
-        assert!(virtio_cfg(MachineProfile::O2Ip32).validate().is_err(), "not wired on the O2");
+    }
+
+    /// The O2, Fuel, Origin 3200 and Onyx 3000 have no spare slot for virtio.
+    #[test]
+    fn virtio_serial_is_refused_where_the_board_has_no_spare_slot() {
+        for p in [MachineProfile::O2Ip32, MachineProfile::FuelIp34, MachineProfile::Origin3200Ip35, MachineProfile::Onyx3000Ip35] {
+            let mut cfg = minimal_cfg();
+            cfg.machine.profile = p;
+            cfg.virtio_serial.enabled = true;
+            assert!(cfg.resolve_slots().unwrap_err().contains("virtio"), "{p:?}");
+        }
     }
 
     #[test]
     fn virtio_serial_refuses_a_taken_slot_and_bad_ports() {
-        use crate::config::{VirtioGioSlot, VirtioSerialPort};
-        let mut c = virtio_cfg(MachineProfile::Indigo2Ip28);
-        c.virtio_serial.slot = VirtioGioSlot::Exp0;
-        c.test_device = true;
-        assert!(c.validate().is_err());
+        use crate::config::VirtioSerialPort;
+        let mut c = MachineConfig::from_toml_str(
+            "test_device = true\n[machine]\nprofile = \"indigo2_ip28\"\n[virtio_serial]\nenabled = true\nslot = \"exp0\"",
+        ).unwrap();
+        assert!(c.resolve_slots().unwrap_err().contains("gio0 is taken by the test_device"));
 
         let mut c = virtio_cfg(MachineProfile::IndyIp24);
         let port = |n: &str| VirtioSerialPort { name: Some(n.into()), ..Default::default() };
-        c.virtio_serial.ports = vec![port("a"), port("a")];
+        serial_options(&mut c).ports = vec![port("a"), port("a")];
         assert!(c.validate().unwrap_err().contains("used twice"));
-        c.virtio_serial.ports = (0..32).map(|i| port(&format!("p{i}"))).collect();
+        serial_options(&mut c).ports = (0..32).map(|i| port(&format!("p{i}"))).collect();
         assert!(c.validate().unwrap_err().contains("at most 31"));
-        c.virtio_serial.ports = vec![VirtioSerialPort { tcp_port: Some(1), socket: Some("/x".into()), ..Default::default() }];
+        serial_options(&mut c).ports = vec![VirtioSerialPort { tcp_port: Some(1), socket: Some("/x".into()), ..Default::default() }];
         assert!(c.validate().unwrap_err().contains("exclusive"));
     }
 
@@ -98,7 +116,7 @@ mod tests {
     fn impact_solid_on_indigo2_validates() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::Indigo2Ip22;
-        cfg.graphics.board = Some(GraphicsBoard::SolidImpact);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::SolidImpact)));
         cfg.validate().expect("Solid IMPACT on Indigo2");
     }
 
@@ -106,7 +124,7 @@ mod tests {
     fn impact_on_indy_validates() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::IndyIp24;
-        cfg.graphics.board = Some(GraphicsBoard::SolidImpact);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::SolidImpact)));
         cfg.validate().expect("Solid IMPACT on Indy");
     }
 
@@ -114,7 +132,7 @@ mod tests {
     fn newport_on_ip28_validates() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::Indigo2Ip28;
-        cfg.graphics.board = Some(GraphicsBoard::Newport);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
         cfg.validate().expect("Newport on IP28");
     }
 
@@ -122,38 +140,32 @@ mod tests {
     fn xz_on_ip28_validates() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::Indigo2Ip28;
-        cfg.graphics.board = Some(GraphicsBoard::Xz);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Xz)));
         cfg.validate().expect("XZ on IP28");
     }
 
     #[test]
-    fn impact_keywords_parse() {
-        assert_eq!("solidimpact".parse::<GraphicsBoard>().unwrap(), GraphicsBoard::SolidImpact);
-        assert_eq!("impact:solid".parse::<GraphicsBoard>().unwrap(), GraphicsBoard::SolidImpact);
-        assert_eq!("highimpact".parse::<GraphicsBoard>().unwrap(), GraphicsBoard::HighImpact);
-        assert_eq!("impact:high".parse::<GraphicsBoard>().unwrap(), GraphicsBoard::HighImpact);
-        assert_eq!("maximpact".parse::<GraphicsBoard>().unwrap(), GraphicsBoard::MaxImpact);
-        assert_eq!("impact:max".parse::<GraphicsBoard>().unwrap(), GraphicsBoard::MaxImpact);
+    fn impact_models_parse_short_or_long() {
+        for (names, board) in [(["solid", "solidimpact"], GraphicsBoard::SolidImpact), (["high", "highimpact"], GraphicsBoard::HighImpact), (["max", "maximpact"], GraphicsBoard::MaxImpact)] {
+            for name in names {
+                assert_eq!(name.parse::<GraphicsBoard>().unwrap(), board, "{name}");
+            }
+            assert_eq!(board.as_str(), names[0], "the short form is written");
+        }
     }
 
     #[test]
-    fn cli_graphics_keywords() {
+    fn the_old_graphics_flag_still_parses_so_it_can_be_translated() {
         use clap::Parser;
         let cli = Cli::try_parse_from(["iris", "--graphics", "impact:high"]).unwrap();
-        let cfg = cli.apply(MachineConfig::default());
-        assert_eq!(cfg.graphics.board, Some(GraphicsBoard::HighImpact));
-
-        let cli = Cli::try_parse_from(["iris", "--board", "solidimpact"]).unwrap();
-        let cfg = cli.apply(MachineConfig::default());
-        assert_eq!(cfg.graphics.board, Some(GraphicsBoard::SolidImpact));
+        assert_eq!(cli.graphics.as_deref(), Some("impact:high"));
     }
 
     #[test]
     fn xz_on_indy_validates() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::IndyIp24;
-        cfg.graphics.board = Some(GraphicsBoard::Xz);
-        cfg.graphics.heads = 1;
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Xz)));
         cfg.validate().expect("XZ board on Indy");
     }
 
@@ -161,7 +173,7 @@ mod tests {
     fn xz_on_indigo2_validates() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::Indigo2Ip22;
-        cfg.graphics.board = Some(GraphicsBoard::Xz);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Xz)));
         cfg.validate().expect("XZ board on Indigo2");
     }
 
@@ -169,16 +181,16 @@ mod tests {
     fn extreme_on_indy_rejected() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::IndyIp24;
-        cfg.graphics.board = Some(GraphicsBoard::Extreme);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Extreme)));
         let err = cfg.validate().unwrap_err();
-        assert!(err.contains("indigo2_ip22"), "got: {err}");
+        assert!(err.contains("no free slot for a graphics board"), "got: {err}");
     }
 
     #[test]
     fn dual_head_indigo2_validates() {
         let mut cfg = minimal_cfg();
         cfg.machine.profile = MachineProfile::Indigo2Ip22;
-        cfg.graphics.heads = 2;
+        cfg.set_dual_head(true);
         cfg.validate().expect("dual-head Indigo2");
     }
 

@@ -93,8 +93,8 @@ struct Regs {
     /// machine clock, which holds still while the machine is stopped.
     saved_count: u64,
     epoch_ns: u64,
-    /// The largest count handed out: CPU threads on different sockets read the host clock a few
-    /// hundred ns apart, but one counter never goes back.
+    /// The largest count handed out: CPU threads on different sockets read the machine clock (host
+    /// TSC) a few hundred ns apart, but one counter never goes back.
     last_count: std::cell::Cell<u64>,
     widget_control: u32,
     widget_request_timeout: u32,
@@ -324,9 +324,7 @@ impl Heart {
         }
         let mut u = self.unsupported.lock();
         if !u.iter().any(|&(o, s, w)| o == off && s as usize == size && w == write) {
-            if trace() {
-                eprintln!("ip30: HEART: unsupported {size}-byte {} at {off:#x}", if write { "write" } else { "read" });
-            }
+            crate::dlog!(LogModule::Heart, "heart: unsupported {size}-byte {} at {off:#x}", if write { "write" } else { "read" });
             u.push((off, size as u8, write));
             if u.len() == 64 {
                 self.unsupported_full.store(true, Ordering::Relaxed);
@@ -493,9 +491,7 @@ impl Heart {
                     // ECC generation and forced writes plant errors in
                     // memory, which this model does not do.
                     if val & (MODE_ECC_GENERATE | MODE_ECC_DOUBLE | MODE_ECC_FORCE_WRITE) != 0 {
-                        if trace() {
-                            eprintln!("ip30: HEART: mode {val:#x} asks for ECC error injection");
-                        }
+                        crate::dlog!(LogModule::Heart, "heart: mode {val:#x} asks for ECC error injection");
                         drop(r);
                         self.note(off, size, true);
                         r = self.regs.lock();
@@ -734,11 +730,6 @@ impl crate::traits::Resettable for Heart {
     }
 }
 
-fn trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("IRIS_IP30_TRACE").is_some())
-}
-
 /// HEART has no thread. Its counter holds while the machine is stopped
 /// because the machine clock does.
 impl crate::traits::Device for Heart {
@@ -747,9 +738,6 @@ impl crate::traits::Device for Heart {
     fn start(&self) {}
     fn is_running(&self) -> bool {
         true
-    }
-    fn get_clock(&self) -> u64 {
-        0
     }
 
     fn register_commands(&self) -> Vec<(String, String)> {
@@ -805,7 +793,7 @@ impl crate::traits::Device for Heart {
 }
 
 // HEART's state for a snapshot: its registers, the counter and the
-// MicroLAN. The counter runs on the host clock: it is saved as its value
+// MicroLAN. The counter runs on the machine clock: it is saved as its value
 // and how far into its tick it was, and resumes from there at the load, as
 // the CPU's Count does, so the guest sees no jump. A MicroLAN slot in
 // progress keeps its deadline in machine time, which a restore puts back first. After a load HEART drives every

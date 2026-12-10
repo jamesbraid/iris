@@ -9,6 +9,7 @@ use crate::hptimer::TimerManager;
 use crate::pci::PciDma;
 use crate::traits::Device;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const BAR: u64 = 0x1300_0000;
 
@@ -662,7 +663,10 @@ fn the_clock_stands_still_while_paused() {
 /// A card on the real clock with the machine's timers, started, and a
 /// status ring programmed; the schedule is not started yet.
 fn timed_card() -> (Rad1, Arc<Ram>, Arc<TimerManager>) {
-    let tm = Arc::new(TimerManager::new());
+    timed_card_on(Arc::new(TimerManager::new()))
+}
+
+fn timed_card_on(tm: Arc<TimerManager>) -> (Rad1, Arc<Ram>, Arc<TimerManager>) {
     let (r, ram) = dma_card_on(tm.clone());
     Device::start(&r);
     wr(&r, 0x500, 0x30_0000);
@@ -684,7 +688,6 @@ fn a_status_completion_fires_from_the_timer_with_no_guest_access() {
     let (r, ram, _tm) = timed_card();
     // 3300 units of the 33 MHz status clock: 100 us.
     wr(&r, 0x5c, 0x40003 | (3300 << 2));
-    assert!(r.status.is_armed());
     assert!(wait_done(&r, 2), "completions arrive unprompted");
     assert_eq!(word(&ram, 0x30_0000 + SLOT_STRIDE + SLOT_DONE_OFFSET), SLOT_DONE_WORD);
     Device::stop(&r);
@@ -710,7 +713,8 @@ fn stopping_ends_the_status_timer_and_starting_resumes_it() {
 /// Stopping the status engine removes its timer.
 #[test]
 fn stopping_the_status_engine_removes_its_timer() {
-    let (r, _ram, _tm) = timed_card();
+    // Stepped clock: a real timer clears `is_armed` while its callback runs.
+    let (r, _ram, _tm) = timed_card_on(stepped());
     wr(&r, 0x5c, 0x40003 | (3300 << 2));
     assert!(r.status.is_armed());
     wr(&r, 0x5c, STATUS_STOP);
@@ -725,19 +729,36 @@ fn the_output_pump_runs_only_while_the_channel_does() {
     let (r, _ram, _tm) = timed_card();
     program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
     wr(&r, 0x58, 0x2000_0001);
-    assert!(r.state.lock().audio_timer.is_none(), "no host audio, no pump");
+    assert!(!r.state.lock().pumping, "no host audio, no pump");
     wr(&r, 0x58, 0x2000_0000);
     r.enable_output(crate::config::AudioConfig::default());
     wr(&r, 0x58, 0x2000_0001);
-    assert!(r.state.lock().audio_timer.is_some());
+    assert!(r.state.lock().pumping);
     // The pump moves frames the guest never asked about.
     assert!(until(|| r.state.lock().chan[CH_OUT].frames > 0), "the pump never ran");
     Device::stop(&r);
-    assert!(r.state.lock().audio_timer.is_none(), "stop removes it");
+    assert!(!r.state.lock().pumping, "stop removes it");
     Device::start(&r);
-    assert!(r.state.lock().audio_timer.is_some(), "start re-arms it");
+    assert!(r.state.lock().pumping, "start re-arms it");
     wr(&r, 0x58, 0x2000_0000);
-    assert!(r.state.lock().audio_timer.is_none());
+    assert!(!r.state.lock().pumping);
+    Device::stop(&r);
+}
+
+/// The pump is a deadline on the machine clock: it does not run until the clock reaches it.
+#[test]
+fn the_output_pump_waits_for_the_machine_clock() {
+    let board = crate::test_board::Stepped::new();
+    let (r, _ram) = dma_card_on(board.tm.clone());
+    Device::start(&r);
+    program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
+    r.enable_output(crate::config::AudioConfig::default());
+    wr(&r, 0x58, 0x2000_0001);
+    assert!(r.state.lock().pumping);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(r.state.lock().chan[CH_OUT].frames, 0, "nothing is pumped before the clock moves");
+    board.step(PUMP_NS * 5);
+    assert!(r.state.lock().chan[CH_OUT].frames > 0, "the pump runs once the clock does");
     Device::stop(&r);
 }
 
@@ -1577,13 +1598,14 @@ fn a_tone_in_guest_memory_reaches_the_host_on_a_stepped_clock() {
 }
 
 /// The real output pump and the resampling to a file's 48 kHz, which the
-/// stepped tests skip. It waits for frames, not for a time, so a loaded host
-/// only makes it slower.
+/// stepped tests skip. It waits for the card's frames and for the file thread
+/// to render some of them, so a stalled host thread only makes it slower.
 #[test]
 fn a_tone_reaches_a_file_through_the_real_pump() {
     use crate::host_audio::test_signal::*;
     let (left, right) = (5.0 * 44100.0 / 512.0, 10.0 * 44100.0 / 512.0);
-    let (r, ram) = dma_card_on(Arc::new(TimerManager::new()));
+    let tm = Arc::new(TimerManager::new());
+    let (r, ram) = dma_card_on(tm.clone());
     {
         let mut m = ram.0.lock().unwrap();
         for (n, f) in tones(512, 44100, left, right, 16000.0).chunks_exact(2).enumerate() {
@@ -1599,6 +1621,9 @@ fn a_tone_reaches_a_file_through_the_real_pump() {
     program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
     wr(&r, 0x58, 0x2000_0001);
     assert!(until(|| r.state.lock().chan[CH_OUT].frames >= 8820), "the pump never moved the ring");
+    // The card's count follows host time, so a stalled file thread would leave an empty file.
+    assert!(until(|| r.sink.lock().as_ref().and_then(|sk| sk.host.as_ref()).is_some_and(|o| o.stats().played >= 4800)),
+        "the file thread never rendered the tone");
     // The frames played before the DAC mute are counted in the same step.
     let loud = {
         let _tick = r.tick_pass.lock();

@@ -60,7 +60,10 @@ jobs:
       run: rustup show
     - name: Install dependencies
       if: runner.os == 'Linux'
-      run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev ${{ matrix.os == 'ubuntu-24.04' && 'pulseaudio pulseaudio-utils' || '' }}
+      # libgtk-4-dev and libadwaita-1-dev: the workspace holds the GTK front
+      # end (iris-gui/frontends/gtk4), whose toolkit is a Linux-only
+      # dependency, so `cargo build --workspace` needs them here.
+      run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libgtk-4-dev libadwaita-1-dev ${{ matrix.os == 'ubuntu-24.04' && 'pulseaudio pulseaudio-utils' || '' }}
     # Pull requests restore main's cache but never save their own, so they
     # cannot push main's entries out of the repository's 10 GB cache quota.
     - uses: Swatinem/rust-cache@v2
@@ -78,6 +81,11 @@ jobs:
     - name: Build
       if: ${{ !matrix.gates }}
       run: cargo build --workspace --verbose
+    # No test set enables `wgpu`, so the GPU raster's own code is only
+    # compiled here, on the platforms with Metal and Direct3D.
+    - name: Check the wgpu feature
+      if: runner.os != 'Linux'
+      run: cargo check -p iris --lib --features wgpu
     # The VPro fragment pipeline's SIMD kernels against their scalar
     # formulas, on every level the runner's CPU has (src/dev/odyssey/pipe/
     # lanes.rs): deterministic, so they gate everywhere. macos-26 and
@@ -227,5 +235,10 @@ jobs:
         [ "$(scripts/dist/version.sh release v1.2.3)" = 1.2.3 ]
         [ "$(scripts/dist/version.sh nightly 2026-01-05)" = nightly.2026.01.05 ]
         ! scripts/dist/version.sh release v1.2 2>/dev/null
+        [ "$(scripts/dist/version.sh appstore-build 7)" = 20261129.7 ]
+        scripts/dist/version.sh appstore >/dev/null
+        [ "$(scripts/dist/version.sh appstore 20270101)" = 20270101 ]
+        ! scripts/dist/version.sh appstore 2.0 2>/dev/null
+        ! scripts/dist/version.sh appstore 20260824.1231 2>/dev/null
     - name: Release notes render
       run: scripts/dist/release-notes.sh --channel nightly --version nightly.2026.01.05 --tag nightly

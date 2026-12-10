@@ -19,12 +19,11 @@ No separate build is required — the same `iris` / `iris-gui` binary supports I
 - **NVRAM and MAC:** the Indigo2 keeps its PROM environment and Ethernet address
   in a 93CS56 serial EEPROM, not the Indy's DS1386. It is loaded from `nveeprom`
   (default `nveeprom.bin`, `--nveeprom`) and written back with the monitor's
-  `nveeprom save` or automatically on normal Stop. `[network] mac` is
+  `nveeprom save` or automatically on normal Stop. The `mac` of the `net` device at `ethernet` is
   injected into a blank slot before boot; an existing MAC is retained.
-- **SCSI:** two WD33C93A controllers. A device goes on the second one as
-  `[scsi.16+N]` (so `[scsi.17]` is id 1 there, and id 1 can be on both), or
-  with `controller = 1` in its `[scsi.N]` section; `scsi0` / `scsi1` in the
-  monitor address each controller.
+- **SCSI:** two WD33C93A controllers. A device goes on the second one at
+  `scsi1/tN` (so `scsi1/t1` is id 1 there, and id 1 can be on both);
+  `scsi0` / `scsi1` in the monitor address each controller.
 - **Interrupts:** INT2 and the fullhouse cascade are modelled; the IRIX kernel
   never hooks GIO interrupt 2, so vertical retrace is delivered the way the
   table below describes.
@@ -38,7 +37,7 @@ No separate build is required — the same `iris` / `iris-gui` binary supports I
 | IOC sys_id | `0x26` | `0x11` |
 | MAP bits 6–7 | GIO expansion IRQs | GFX DRAIN0/1 feedback |
 | Primary vblank IRQ | L1 `VERTICAL_RETRACE` (extio `SG_RETRACE` on fullhouse) | same — MAP `GFX_DRAIN0` is FIFO drain only |
-| Graphics | Newport or GR2 XZ @ `0x1F000000` | Newport XL, GR2 XZ/Extreme, or IMPACT |
+| Graphics | Newport or GR2 XZ @ `0x1F000000` | Newport XL, GR2 XZ (early `xz` or late `elan`), Extreme, or IMPACT |
 | Audio | HAL2 (shared A2 architecture) | HAL2 |
 
 ## Boot checklist
@@ -53,7 +52,7 @@ No separate build is required — the same `iris` / `iris-gui` binary supports I
 
 With **Guest** display resolution, iris bootstraps **1280×1024** on fullhouse at Start so the GUI shows a framebuffer before IRIX programs VC2 (the PROM often delays or skips graphics initialisation on Indigo2-class hardware).
 
-7. Dual-head (`graphics.heads = 2`): guest `hinv` shows two XL boards; iris-gui shows side-by-side heads; CI `screenshot` accepts `"head": 0` or `1`
+7. Dual-head (a `newport` device entry at `gio0`): guest `hinv` shows two XL boards; iris-gui shows side-by-side heads; CI `screenshot` accepts `"head": 0` or `1`
 
 ## Headless smoke (CI)
 
@@ -89,15 +88,39 @@ Shared GIO interrupt lines (FIFO full, graphics, retrace) are latched in the IOC
 
 ## GR2 and IMPACT graphics
 
-Set `[graphics] board` to `xz`, `extreme`, `solidimpact`, `highimpact`, or
-`maximpact`. The GUI exposes the same choices in General. GR2 and IMPACT have
+Add a `[[devices]]` entry of type `express` (`model` `xz`, `elan` or `extreme`) or
+`impact` (`model` `solid`, `high` or `max`). The GUI exposes the same choices in General. GR2 and IMPACT have
 command interpreters, software rasterizers, and a display path; they are no
-longer preview stubs. Require `heads = 1` and `resolution = "guest"` for these
-boards. There is no separate `[impact]` section. See
+longer preview stubs. Neither takes a Newport resolution preset. An Indigo2's second Newport goes beside either, as SGI's
+dual-head guides have an XL beside an Extreme (007-9206-003). There is no separate `[impact]` section. See
 [GR2 graphics](graphics/gr2-xz-extreme.md) and [MGRAS design](../clanker/mgras/DESIGN.md).
+
+An `impact` entry at `gio0` adds a second IMPACT of any model beside any first board, in the second GIO graphics slot
+(a 2 MB window at `0x1F400000`). It raises the same three GIO interrupts as the first, reported through the slot's own
+bits of the extended I/O word, and each board answers monitor commands by slot (`mgras gio0 status`). An Indy has no
+such slot. The model decodes the same 1 MB there and does not mirror it; whether the board does, what the slot's
+byte-order bits do to its DMA, and which board a CPU-control graphics reset reaches are not known.
 
 For the R10000 Indigo2 profile and larger RAM banks, see
 [Indigo2 IP28](indigo2-ip28.md). IP28 has its own built-in PROM.
+
+## IRIX 4.0.5H
+
+IRIX 4.0.5H, the first release for the Indigo2, boots its miniroot with this in
+the machine's file:
+
+```toml
+[machine]
+profile = "indigo2_ip22"
+gio_timeout_aborts = false
+```
+
+Its graphics probe reads the second graphics slot (`0x1F400000`) whether or not
+a board is there, with no protection against a bus error. The PROM (5.1 Rev B
+and 5.3 Rev E alike) enables GIO bus time-outs, so the empty slot answers with
+a bus error and 4.0.5H panics before it prints anything. The key keeps GIO
+time-outs from aborting the read. 4.0.5H also predates the year 2000: it shows
+the date in 1920.
 
 ## Remaining gaps
 

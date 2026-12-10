@@ -249,7 +249,7 @@ struct Chips {
 /// present differently stays a shared constant above.
 pub struct ProductSpec {
     pub product: Product,
-    /// The name `[graphics] board` and a recording's board record use.
+    /// The name a `kona` entry's `model` and a recording's board record use.
     pub name: &'static str,
     /// The name the guest's `hinv` prints for the board.
     pub label: &'static str,
@@ -360,7 +360,8 @@ pub const PRODUCTS: [ProductSpec; 4] = [
         texture_code: 4,
         raster_word: IR3_RASTER_WORD,
         chips: IR3_CHIPS,
-        hosts: &[Host::Onyx2Rack, Host::Onyx300, Host::Onyx3000, Host::Onyx350],
+        // The deskside is inferred: the Onyx2 upgrade errata name no chassis, and the IR4 addendum fits GE16-4 boards there.
+        hosts: &[Host::Onyx2Deskside, Host::Onyx2Rack, Host::Onyx300, Host::Onyx3000, Host::Onyx350],
     },
     // InfiniteReality4 from the Onyx 350 capture; board set 6 and class word 2 are the 6.5.30
     // kernel's classes (software expectation). The RM11's one-wire name reads RM10, as captured.

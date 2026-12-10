@@ -529,7 +529,7 @@ impl Vino {
         for i in 0..4usize {
             let word_addr = addr.wrapping_add((i as u32) * 4);
             let word = { let _r = mem.read32(word_addr as u64); if _r.is_ok() { _r.data } else {
-                    eprintln!("VINO: descriptor_fetch read error at {:#010x}", word_addr);
+                    crate::notice!(word_addr, "VINO: descriptor_fetch read error at {:#010x}", word_addr);
                     0
                 }
             };
@@ -1013,7 +1013,7 @@ impl Vino {
                 reg::I2C_CONTROL => st.i2c_ctrl,
                 reg::I2C_DATA    => st.i2c_data,
                 _ => {
-                    eprintln!("VINO: unknown read at offset {:#06x}", offset);
+                    crate::notice!(offset, "VINO: unknown read at offset {:#06x}", offset);
                     0
                 }
             }
@@ -1067,7 +1067,7 @@ impl Vino {
             reg::CH_FIFO_READ      => chan.fifo_gio_ptr,
             reg::CH_FIFO_WRITE     => chan.fifo_video_ptr,
             _ => {
-                eprintln!("VINO: unknown channel read at ch_off {:#06x}", off);
+                crate::notice!(off, "VINO: unknown channel read at ch_off {:#06x}", off);
                 0
             }
         }
@@ -1174,7 +1174,7 @@ impl Vino {
                 }
             }
             _ => {
-                eprintln!("VINO: unknown write at offset {:#06x} = {:#010x}", offset, val);
+                crate::notice!(offset, "VINO: unknown write at offset {:#06x} = {:#010x}", offset, val);
             }
         }
     }
@@ -1219,7 +1219,7 @@ impl Vino {
             reg::CH_FIFO_READ      => { /* read-only, ignore */ }
             reg::CH_FIFO_WRITE     => { /* read-only, ignore */ }
             _ => {
-                eprintln!("VINO: unknown channel write at ch_off {:#06x} = {:#010x}", off, val);
+                crate::notice!(off, "VINO: unknown channel write at ch_off {:#06x} = {:#010x}", off, val);
             }
         }
     }
@@ -1405,12 +1405,11 @@ impl Device for Vino {
     fn stop(&self) { Vino::stop(self); }
     fn start(&self) { Vino::start(self); }
     fn is_running(&self) -> bool { self.running.load(std::sync::atomic::Ordering::Relaxed) }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![(
             "vino".to_string(),
-            "vino debug <on|off> | vino status".to_string(),
+            "vino status".to_string(),
         )]
     }
 
@@ -1419,25 +1418,11 @@ impl Device for Vino {
         let arg0 = args.get(0).copied().unwrap_or("");
 
         match arg0 {
-            "debug" => {
-                let arg1 = args.get(1).copied().unwrap_or("");
-                match arg1 {
-                    "on" => {
-                        crate::devlog::devlog().enable(LogModule::Vino);
-                        writeln!(writer, "VINO debug on").map_err(|e| e.to_string())?;
-                    }
-                    "off" => {
-                        crate::devlog::devlog().disable(LogModule::Vino);
-                        writeln!(writer, "VINO debug off").map_err(|e| e.to_string())?;
-                    }
-                    _ => return Err("Usage: vino debug <on|off>".to_string()),
-                }
-            }
             "status" => {
                 let st = self.state.lock();
                 let log = devlog_is_active(LogModule::Vino);
 
-                writeln!(writer, "VINO Status  (debug {})", if log { "on" } else { "off" })
+                writeln!(writer, "VINO Status  (log {})", if log { "on" } else { "off" })
                     .map_err(|e| e.to_string())?;
 
                 let d0_status = self.source_d0.lock()
@@ -1495,7 +1480,7 @@ impl Device for Vino {
                         .map_err(|e| e.to_string())?;
                 }
             }
-            _ => return Err("Usage: vino debug <on|off> | vino status".to_string()),
+            _ => return Err("Usage: vino status".to_string()),
         }
         Ok(())
     }

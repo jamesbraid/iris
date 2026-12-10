@@ -7,8 +7,8 @@ Newport is the graphics board of the Indy (IP24) and the Indigo2 XL (IP22). Its
 drawing chip is REX3. Iris models two planes of 2048 x 1024 words, an RGB plane and an auxiliary one. Video timing is VC2, the window-ID cross-map is XMAP9, the
 colour map is CMAP, and the RAMDAC is Bt445. The guest reaches the drawing engine
 through an 8 KB register window. A draw is one register write, or a run of them,
-followed by a GO. The machine can give a second head (`graphics.heads = 2`),
-which is a second `Rex3`. `graphics.resolution` forces a video mode (`1024x768`, `1280x960` or `1280x1024`) at start instead of leaving VC2 to the guest; the default is `guest`.
+followed by a GO. The machine can give a second head (a `newport` device entry at `gio0`),
+which is a second `Rex3`. A `newport` entry's `resolution` forces a video mode (`1024x768`, `1280x960` or `1280x1024`) at start instead of leaving VC2 to the guest; the default is `guest`.
 
 The board keeps the FIFO shape the README describes. Stores go into a ring, and
 one thread drains it and does the drawing. A separate thread composes the screen
@@ -141,10 +141,7 @@ data, and the stepping rules for blocks, spans and lines. A STEPZ GO steps the
 iterators over one pixel and leaves the pattern as the guest set it
 (`execute_stepz_go`).
 
-There are two host-GPU paths. `rex-gpu` (`rex3_gpu.rs`) is a prototype behind its
-own feature. It draws on the GPU for replays (`REX3_REPLAY_ENGINE=gpu`), and
-`IRIS_REX3_GPU=<backend>` turns on an experimental live renderer; the CPU renderer
-stays the default. The `wgpu` feature composes the display on the GPU for the
+The `wgpu` feature composes the display on the GPU for the
 window (`Ng1Scanout`, in `wgpu/`, used from `src/ui.rs`) when `renderer = "wgpu"`
 is set. That path does not change what the processor does.
 
@@ -219,22 +216,22 @@ The `rex` family:
 - `rex status`, `rex diag`, `rex fbdump [DIR]`
 - `rex jit on|off|status|list`, `rex jit disable|enable <dm0> <dm1> [cm]` (only with `rex-jit`)
 - `rex shaders list`
-- `rex debug on|off [DEV]`, `rex cmap on|off`
+- `rex cmap on|off`
 - `rex trace <file> [gfifo,cpu|all]`, `rex trace off|flush`
 - `rex rec <file>`, `rex rec mark|off`
 
 `rex trace` and `rex rec` need a build with the `gputrace` feature, which `developer`
-turns on. A `developer` build also has `block debug` and `draw debug`.
+turns on. A `developer` build also has `draw debug`, and `log rex3` logs each draw (what `block debug` wrote to `block.log`).
 
 The device commands: `vc2 status|ramdump`, `xmap status|dump`,
-`cmap status|dump`, `bt445 status|identity`, `dcb debug`, `disp status|debug|compositor`.
+`cmap status|dump`, `bt445 status|identity`, `disp status|debug|compositor`.
 
 ## Tests and benchmarks
 
 - `rex3_tests.rs`: unit tests that start the real processor thread through
   `make_rex3`, drive it through the bus, and read the frame buffers directly.
 - `rex3_rec.rs`: a replayable recording of every bus access and DMA, with hash
-  checkpoints. `rex rec <file>` or `IRIS_REX3_REC=<file>` writes one. The ignored
+  checkpoints. `rex rec <file>` (or `--startup "rex rec <file>"`) writes one. The ignored
   test `rex3_replay_file` replays the file named by `REX3_REPLAY`, and needs
   `gputrace`. `REX3_REPLAY_ENGINE=interp|jit|gpu` picks the draw path.
 - `rex3_corpus.rs` and `testdata/`: a synthetic set of seven recordings with a
@@ -242,15 +239,13 @@ The device commands: `vc2 status|ramdump`, `xmap status|dump`,
   and, with `rex-jit`, the compiled shaders. `rex3_replay_testdata` replays them;
   `testdata/README.md` has the commands.
 - Smaller test sets sit beside the code: `rex3_shape.rs`, `rex3_jit_queue.rs`,
-  `vc2_timings.rs`, `wgpu/tests.rs`, `tests/rex3_dirty.rs`, and `rex3_gpu.rs`
-  (behind `rex-gpu`).
+  `vc2_timings.rs`, `wgpu/tests.rs` and `tests/rex3_dirty.rs`.
 - The resident raster, direct scanout, CPU-plane protection, frame ordering
   and capture tests are in `wgpu/resident_tests.rs`, `wgpu/direct_tests.rs`
   and `rex3_plane_tests.rs`; [TESTING.md](../../TESTING.md) describes the
   required hardware gate.
 - Benchmarks are ignored tests in `rex3_tests.rs` (the `gfifo_*` ones and
   `dispatch_lookup_cost`). Run them with `--ignored`.
-- `examples/rex3_gpu_probe.rs` probes the host-GPU path.
 
 Design notes for this board are in `clanker/rex3/`. The published documents for
 its chips are in `docs/datasheets/indy/`: `rex3.pdf`, `vc2.pdf`, `xmap9.pdf`, `bt445_ramdac.pdf`

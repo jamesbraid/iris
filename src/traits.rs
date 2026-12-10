@@ -367,11 +367,6 @@ pub trait BusDevice: Send + Sync {
     }
 }
 
-pub trait FifoDevice: Send + Sync {
-    fn read_fifo(&self) -> u8;
-    fn write_fifo(&self, val: u8, notify: bool);
-}
-
 /// Status bits returned by DMA read/write/advance operations.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct DmaStatus(pub u32);
@@ -426,6 +421,11 @@ pub trait DmaClient: Send + Sync {
         std::thread::sleep(timeout.min(std::time::Duration::from_micros(100)));
         false
     }
+    /// Whether the channel is running now. Default: always.
+    fn is_active(&self) -> bool { true }
+    /// Call `f(active)` on each change of the channel's active state. HPC3 calls it with
+    /// the channel's lock held, so `f` may take only locks no one holds while taking that one.
+    fn on_active_change(&self, _f: Box<dyn Fn(bool) + Send + Sync>) {}
 }
 
 /// What a receive channel can take now. The emulator's host side uses it to
@@ -589,7 +589,6 @@ pub trait Device: Send + Sync {
     fn stop(&self);
     fn start(&self);
     fn is_running(&self) -> bool;
-    fn get_clock(&self) -> u64;
 
     fn signal(&self, _signal: Signal) {}
 

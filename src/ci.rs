@@ -66,10 +66,9 @@ pub struct CiServer {
     /// machine is dropped, so a CI command can never reach a freed machine.
     machine: MachineSlot,
     ci_serial: Arc<CiSerialBackend>,
-    /// Optional in case --headless is also passed (no REX3). Screenshot
+    /// Optional in case the machine has no graphics board. Screenshot
     /// commands return an error in that case.
-    display: Option<Arc<dyn GfxDisplay>>,
-    display_head1: Option<Arc<dyn GfxDisplay>>,
+    displays: Vec<Arc<dyn GfxDisplay>>,
     /// In-flight command connections; bounded so long waits cannot exhaust
     /// threads/file descriptors.
     connections: AtomicUsize,
@@ -129,8 +128,7 @@ pub fn start_server(
 ) -> Result<Arc<CiServer>, String> {
     let ci_serial = machine.get_ci_serial()
         .ok_or_else(|| "CI mode: CiSerialBackend not installed on the machine".to_string())?;
-    let display = machine.get_display();
-    let display_head1 = machine.get_display_head1();
+    let displays: Vec<_> = (0..).map_while(|n| machine.display(n)).collect();
 
     let path = socket_path.to_string();
     // Bind before the server exists: its drop removes the socket file, and a
@@ -155,8 +153,7 @@ pub fn start_server(
         socket_path: path.clone(),
         machine: machine.machine_slot(),
         ci_serial,
-        display,
-        display_head1,
+        displays,
         connections: AtomicUsize::new(0),
     });
 
@@ -353,10 +350,21 @@ fn cmd_rtc_save(server: &CiServer, args: &Value) -> Response {
     }
 }
 
+/// The `id` arg as a drive: a slot such as `scsi1/t4`, or the older number.
+fn drive_arg(args: &Value) -> Result<usize, String> {
+    let spec = match args.get("id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => return Err("missing 'id' arg".into()),
+    };
+    let profile = crate::machine::emulator_profile().ok_or("no machine")?;
+    crate::topology::drive_id(profile, &spec)
+}
+
 fn cmd_cdrom_eject(server: &CiServer, args: &Value) -> Response {
-    let id = match args.get("id").and_then(|v| v.as_u64()) {
-        Some(n) => n as usize,
-        None => return Response::err("cdrom-eject: missing 'id' arg"),
+    let id = match drive_arg(args) {
+        Ok(id) => id,
+        Err(e) => return Response::err(format!("cdrom-eject: {e}")),
     };
     let result = server.with_machine_result(|m| {
         m.disc_changer().ok_or("no CD-ROM controller")?.eject_disc(id)
@@ -368,9 +376,9 @@ fn cmd_cdrom_eject(server: &CiServer, args: &Value) -> Response {
 }
 
 fn cmd_cdrom_load(server: &CiServer, args: &Value) -> Response {
-    let id = match args.get("id").and_then(|v| v.as_u64()) {
-        Some(n) => n as usize,
-        None => return Response::err("cdrom-load: missing 'id' arg"),
+    let id = match drive_arg(args) {
+        Ok(id) => id,
+        Err(e) => return Response::err(format!("cdrom-load: {e}")),
     };
     let path = match args.get("path").and_then(|v| v.as_str()) {
         Some(p) => p.to_string(),
@@ -640,16 +648,8 @@ fn cmd_serial_read(server: &CiServer) -> Response {
 
 fn cmd_screenshot(server: &CiServer, args: &Value) -> Response {
     let head = args.get("head").and_then(|v| v.as_u64()).unwrap_or(0);
-    let display = match head {
-        0 => server.display.as_ref(),
-        1 => server.display_head1.as_ref(),
-        _ => return Response::err("screenshot: head must be 0 or 1"),
-    };
-    let Some(display) = display else {
-        return Response::err(format!(
-            "screenshot: display head {} not present (headless or graphics.heads < 2?)",
-            head
-        ));
+    let Some(display) = server.displays.get(head as usize) else {
+        return Response::err(format!("screenshot: display head {head} not present (no graphics board, or the machine has fewer heads)"));
     };
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return Response::err("screenshot: missing 'path' arg");
@@ -1033,8 +1033,8 @@ fn cmd_diff(args: &Value) -> Response {
     let mut devices_changed: Vec<&'static str> = Vec::new();
     let mut devices_unchanged: Vec<&'static str> = Vec::new();
     for &base in &device_bases {
-        let va = snap_a.read_state(base, sv_a).ok();
-        let vb = snap_b.read_state(base, sv_b).ok();
+        let va = snap_a.read_state(base).ok();
+        let vb = snap_b.read_state(base).ok();
         match (va, vb) {
             (Some(va), Some(vb)) => {
                 if va == vb { devices_unchanged.push(base); }
@@ -1044,8 +1044,8 @@ fn cmd_diff(args: &Value) -> Response {
         }
     }
     // REX3 separately because it's optional.
-    let rex_a = snap_a.read_state("rex3", sv_a).ok();
-    let rex_b = snap_b.read_state("rex3", sv_b).ok();
+    let rex_a = snap_a.read_state("rex3").ok();
+    let rex_b = snap_b.read_state("rex3").ok();
     let rex3_changed = match (rex_a, rex_b) {
         (Some(va), Some(vb)) => Some(va != vb),
         (None, None)         => None,

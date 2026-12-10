@@ -83,7 +83,7 @@ boots to a usable system: shell, networking, X11, the works.
 - IRIX 5.3 works too
 - **Indy IP24:** X11 / Newport (REX3) graphics works, with mouse and keyboard input
   (IntelliMouse wheel included), HAL2 audio, and IndyCam video-in through VINO.
-  Experimental live rendering on the host GPU via `rex-gpu` (`IRIS_REX3_GPU`).
+  Experimental live rendering on the host GPU (`graphics.raster = "wgpu"`).
 - **Indigo2 IP22:** Newport, GR2 XZ/Extreme, and IMPACT graphics; two SCSI controllers
 - **Indigo2 IP28:** R10000, IMPACT graphics, and up to 1 GB with two 512 MB banks
 - **O2 IP32:** CRIME/MACE, GBE display, R5000/R10000/R12000, up to 1 GB, two SCSI buses, networking
@@ -92,18 +92,18 @@ boots to a usable system: shell, networking, X11, the works.
 - **Origin 200/2000, Onyx2 IP27:** SN0 NUMA machines; Onyx2 supports InfiniteReality graphics
 - **Fuel IP34:** IP35 platform, R14000, IOC3, ISP12160, L1 console, VPro optional,
   PS/2 or USB (`[machine] usb_input`) keyboard and mouse, optional ICE1724 audio
-  (`[machine] audio_card`)
+  (an `ice1724` device)
 - **Tezro IP53:** IP35 platform, up to 4 R16000 CPUs, PIC/PXBOW, IOC4, ISP12160, VPro optional,
-  ICE1724 audio (`[machine] audio_card`)
+  ICE1724 audio (an `ice1724` device)
 - **Origin 3200 / Onyx 3000 IP35:** R12000 C-bricks and Fibre Channel storage;
   Onyx 3000 adds InfiniteReality3 or VPro V12 graphics; optional ICE1724 audio
-  (`[machine] audio_card`)
+  (an `ice1724` device)
 - R4400, R5000, R10000, R12000, R14000, R16000 CPUs, selected per machine at runtime
 - A built-in PROM for every machine (the stock SGI images, packed into the
   binary); `prom` names a file to run instead
 - Sound on every machine that has it (HAL2, the O2's MACE audio, RAD, ICE1724)
   through the `iris-audio` crate: PulseAudio or PipeWire on Linux, WASAPI on
-  Windows, CoreAudio on macOS, or into a WAV file (`[audio] file`)
+  Windows, CoreAudio on macOS, or into a WAV file (an `audio` entry's `file:PATH`)
 - Cranelift JIT compiler for MIPS to host code (`jitv2`, optional, experimental) with
   persistent compiled-page cache, GPR register caching in loops, and faster FPU/inline paths;
   plus a REX3 draw pipeline of 400+ precompiled specialised draw functions and an
@@ -128,10 +128,13 @@ boots to a usable system: shell, networking, X11, the works.
 - Virtio-serial (multi-port, TCP/Unix sockets) and virtio-9p (a host directory
   the guest mounts) on the Indy, Indigo2, Octane and Tezro, for guests with drivers
 - Headless mode and a CI control socket (`iris-ci`) for automation
-- Optional egui front-end (`iris-gui`) with machine management, a Performance
-  tab for tuning the host cost on small machines, a built-in VNC server, and a
+- Optional desktop front-end with machine management, a Performance tab for
+  tuning the host cost on small machines, a built-in VNC server, and a
   benchmark tab; machines use the CLI TOML schema in isolated folders with
-  relative paths
+  relative paths. Each platform's download carries its own native shell over one
+  shared core: `iris-gtk` (GTK 4) on Linux, `iris-appkit` on macOS and
+  `iris-win32` on Windows. The older egui `iris-gui` still builds from a
+  checkout and runs anywhere
 - DaynaPort SCSI/Link Ethernet (Indy, Indigo2, Octane) and the N64 development
   board (Ultra64, in a GIO slot), both enabled per machine in the config
 - Other guests: Linux (Debian 7, Gentoo), NetBSD and OpenBSD have had SCSI,
@@ -261,8 +264,7 @@ is incomplete; that guide states the limits.
 ### CI control socket and `iris-ci`
 
 Use [STORAGE.md](STORAGE.md#ci-control-socket-and-iris-ci) for Unix/TCP setup,
-commands, serial capture, and scripts. `--ci` keeps offscreen graphics alive
-unless `--headless` is explicitly selected.
+commands, serial capture, and scripts. `--ci` keeps offscreen graphics alive.
 
 ### Scratch volume — file injection without networking
 

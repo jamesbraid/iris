@@ -30,9 +30,8 @@ What you can inspect depends on how iris was built:
 |---|---|
 | plain `--release` | Everything in this document except the **[DEV]** items. Breakpoints and the traceback work. |
 | `lightning` (official releases) | Strips breakpoint checks and the traceback buffer for speed: breakpoints and `dt` do nothing. Inspection commands still work. |
-| `developer` (`cargo run --profile developer --features developer`) | Adds the undo buffer, `si`, instruction tracing (`debug`, `trace`), `jitcheck`, per-module logging, graphics traces, and the `[DEV]` commands. The CPU starts **paused**: type `start`. Cannot be combined with `lightning`. |
+| `developer` (`cargo run --profile developer --features developer`) | Adds the undo buffer, `si`, instruction tracing (`log mips`, `trace`), `jitcheck`, per-module logging, graphics traces, and the `[DEV]` commands. The CPU starts **paused**: type `start`. Cannot be combined with `lightning`. |
 | `--features gputrace` | Graphics traces and recordings (`rex/gr2/mgras/vpro trace`, `rex/mgras rec`) without the rest of `developer`; works with `lightning`. `vpro rec` needs no feature. |
-| `--features rex-gpu` | Experimental REX3 wgpu/WGSL path for recording replay, and for the live renderer only when `IRIS_REX3_GPU` is set; implies `gputrace`, `rex-dirty-upload` and `wgpu`. The CPU framebuffer stays canonical. |
 | `--features jitv2` | The `j2` commands. `jitv2_lockstep` checks every JIT instruction against the interpreter. |
 | `--features perfetto` | Perfetto timeline traces ([docs/perfetto.md](docs/perfetto.md)). |
 
@@ -87,7 +86,7 @@ it forever.
 
 **[DEV]** below marks commands that need a `developer` build. Most are
 accepted in every build but do nothing without the feature; `si`, the CPU's
-`trace start|stop|status`, `block`, `draw` and `jitcheck` (which also needs
+`trace start|stop|status`, `draw` and `jitcheck` (which also needs
 `jitv2`) are not registered at all without it and answer "Unknown command".
 
 ## Command reference
@@ -96,6 +95,7 @@ accepted in every build but do nothing without the feature; `si`, the CPU's
 
 | Command | Description |
 |---|---|
+| `config show` / `config dump PATH` | The config the machine was built from as an iris.toml with only what differs from the machine's defaults; `dump` writes it to a new file and refuses to replace one |
 | `machine-start` | Start the CPU and all peripherals. Idempotent: prints the transition it performed, e.g. `machine-start: halted -> starting -> running`, or `machine-start: running (no change)` |
 | `machine-stop` | Stop the CPU and all peripherals. Idempotent: prints `machine-stop: running -> halted` |
 | `machine-status [json]` | Guest state (`idle`, `starting`, `running`, `halted`) and whether the monitor is accepting commands; `json` emits one object |
@@ -279,7 +279,6 @@ exception of that class is taken. `ex tlb on` stops on every TLB exception.
 | `undo on` / `undo off` | Enable / disable the undo buffer, which records stores to the machine's RAM **[DEV]** |
 | `undo [n]` / `u` | Step back `n` instructions, reversing register and memory changes **[DEV]** |
 | `undo clear` / `undo resize <n>` | Clear / resize the undo history **[DEV]** |
-| `debug <on\|off\|file <path>>` | Print every executed instruction, or write them to a file **[DEV]** |
 | `trace start <path>` / `trace stop` / `trace status` | Record full per-instruction architectural state to a file **[DEV]** |
 | `idleprof <on\|off\|report [n]\|stats>` | Sample the PC to find idle and spin loops (`idle-pause` builds); `stats` prints park counters |
 | `idle <on\|off\|status>` | Turn idle parking on or off at runtime, or show park counters (`wake_peer`: parks a multiprocessor ended early because another CPU was busy; `wake_slice`: parks that ended on their time bound with no line pending — on a multiprocessor after a slice with every CPU idle, to poll the run queue; on a uniprocessor after 100 ms with no interrupt (a PROM or standalone tool polling with every board source disabled), after which it parks 1 ms at a time until a line wakes it again; `alone`: idle-looking windows not parked because no other CPU was in the same loop; `probes`: batches jitv2 ran interpreted to look inside a compiled loop; `known_parks`: parks decided from a learned compiled exit signature; `learned`: probe runs whose signature was learned; `wake_kick`: parks ended because another CPU asked this one to poll; `kicks`: such requests; then interrupt wakes by Cause.IP line and by CPU), the CPUs seen, idle and parked, and the detector's last window (`idle-pause` builds) |
@@ -295,7 +294,6 @@ accesses with suspicion.
 |---|---|
 | `tlb dump` | All TLB entries (48 on R4400/R5000, 64 on R10000) |
 | `tlb trans <vaddr> [asid]` | Translate through the TLB, optionally with another ASID |
-| `tlb debug <on\|off>` | Log TLB operations **[DEV]** |
 | `l1i <check\|dump> <addr\|index>` | L1 instruction cache |
 | `l1d <check\|dump> <addr\|index>` | L1 data cache. For `check`, an address from `0x80000000` up is virtual, except one above 4 GB in the machine's memory, which is physical. `l1i` and `l2` read addresses the same way |
 | `l1d wb <vaddr> <size>` / `l1d pwb <paddr> <size>` | Write cached L1D data back to RAM (virtual / physical range) |
@@ -365,8 +363,6 @@ interpreter), `--features jitv2_smc_check` (writes onto executing pages), and
 | `scsi next <id> <ord>` | Move a disc to position 1 (next on eject) |
 | `scsi defer <on\|off>` | Deferred SCSI status interrupts |
 | `scsi dayna` | DaynaPort MAC, addresses and counters (any controller) |
-| `scsi wdt [N]` / `scsi wdt file <path>` | WD33C93A transaction ring: last `N` / all to a file **[DEV]** |
-| `scsi debug <on\|off>` | Per-command trace **[DEV]** |
 | `scsi0 ...` / `scsi1 ...` | The same, for controller 0 / controller 1 (Indigo2 and O2) |
 | `scsi2 ...` / `cow2 ...` | The same, for the Fibre Channel adapter's loop (its disks are by loop ID); `scsi2 notes` lists what the driver did that the model does not decode |
 | `cow status` / `cow commit [id]` / `cow reset [id]` | Copy-on-write overlays (`cow1 ...` on a second controller) |
@@ -375,13 +371,13 @@ interpreter), `--features jitv2_smc_check` (writes onto executing pages), and
 On the O2 the controllers are Adaptec 7880s: `scsi regs` shows that chip's
 interrupt status, queues and command totals, whether its worker thread is
 running (commands run on it, off the CPU's thread), any completions held
-for a paused sequencer and NetBSD's doorbell, and `wdt`, `defer` and `debug`
-are not there. Ids are per controller, as in the `[scsi.N]` tables
-(`[scsi.17]` is id 1 on controller 1, so `scsi1 eject 1`).
+for a paused sequencer and NetBSD's doorbell, and `defer`
+are not there. Ids are per controller, as in the slots of the `[[devices]]` entries
+(`scsi1/t1` is id 1 on controller 1, so `scsi1 eject 1`).
 
 On the Octane the controllers are ISP1040s: `scsi notes` (`scsi1 notes`)
-shows the command total and anything odd the driver did; `regs`, `wdt`,
-`defer` and `debug` are not there. It also has `heart status`
+shows the command total and anything odd the driver did; `regs`
+and `defer` are not there. It also has `heart status`
 (interrupt bits, mask, counter, bank descriptors), `heart unsupported`
 (HEART registers touched but not modelled) and `ip30 memcfg|bridge|gfx|xbow|unmapped`
 (the banks as HEART places them, the Bridge's interrupt routing, the graphics
@@ -391,9 +387,9 @@ nothing is mapped at, with the PC; a device's own refusal is not listed). The
 
 On the Fuel the one controller is a two-channel ISP12160: `scsi` (or
 `scsi0`) and `cow` act on channel 0, `scsi1` and `cow1` on channel 1, and
-ids run 0 to 15 on each (`[scsi.17]` is id 1 on channel 1). `scsi notes`
+ids run 0 to 15 on each (`scsi1/t1` is id 1 on channel 1). `scsi notes`
 shows the whole chip's command total and anything odd the driver did, and
-has no `scsi1` form; `regs`, `wdt`, `defer` and `debug` are not there. The
+has no `scsi1` form; `regs` and `defer` are not there. The
 Tezro's ISP12160 answers the same way.
 
 Queue position `[0]` is the mounted disc, `[1]` the next on eject. A disc
@@ -402,6 +398,10 @@ TEST UNIT READY; IRIX's `mediad` may still need a manual remount
 (`clanker/irix/cdrom-changer-eject-no-mediad-remount.md`).
 
 ### Graphics
+
+With a second board of one kind (a second VPro or IMPACT in an Octane or Tezro, an Indigo2's second
+head) a command for that board takes its slot first: `vpro slot_cd status`, `mgras gio0 rec FILE`,
+`rex gio0 trace FILE`. A bare command is the first board.
 
 Traces and recordings need `developer` or `--features gputrace`. The
 graphics debugging workflow (test programs, pixel checks, offline replay) is
@@ -414,27 +414,20 @@ in the `irix-gfx-loop` skill (`clanker/skills/irix-gfx-loop/SKILL.md`).
 | `rex status` | All REX3 drawing registers; on the GPU raster also a `TELEMETRY` line (batches and flush reasons, copies by path and pixels, snapshot bytes, state-slot words changed per slot and command generation time with `IRIS_REX3_GPU_STATS` set, GFIFO pressure, waits) |
 | `rex jit <on\|off\|status\|list>` | REX3 shader JIT (`rex-jit`): switch, counters, compiled and failed shaders |
 | `rex jit <disable\|enable> <dm0> <dm1>` | Take one draw mode out of (or back into) JIT dispatch |
-| `rex trace <file> [gfifo,cpu\|all]` / `rex trace off\|flush` | Annotated register trace (also `IRIS_REX3_TRACE=<file>`) |
-| `rex rec <file>[.txt]` / `rex rec mark\|off` | Replayable bus recording (also `IRIS_REX3_REC=<file>`); optional replay with `REX3_REPLAY=<file> cargo test -p iris --lib --features gputrace rex3_replay_file -- --ignored`, `REX3_REPLAY_ENGINE=resident` with `--features wgpu` for the GPU raster (`raster = "wgpu"`; prints its telemetry), or `REX3_REPLAY_ENGINE=gpu` and Cargo `--features rex-gpu` for the older experimental host-GPU path. Recording itself needs the CPU raster |
+| `rex trace <file> [gfifo,cpu\|all]` / `rex trace off\|flush` | Annotated register trace (`--startup "rex trace <file>"` for one before the CPU runs) |
+| `rex rec <file>[.txt]` / `rex rec mark\|off` | Replayable bus recording (`--startup "rex rec <file>"` for one from power-on); optional replay with `REX3_REPLAY=<file> cargo test -p iris --lib --features gputrace rex3_replay_file -- --ignored`, `REX3_REPLAY_ENGINE=resident` with `--features wgpu` for the GPU raster (`raster = "wgpu"`; prints its telemetry). Recording itself needs the CPU raster |
 | `rex fbdump [DIR]` | Framebuffers as files in `DIR` (default `.`) |
 | `rex cmap <on\|off>` | CMAP access trace |
-| `rex debug <on\|off>` | REX3 register trace **[DEV]** |
-| `vc2 status` / `vc2 ramdump` / `vc2 debug <on\|off>` | VC2 video timing and cursor state / RAM dump / trace **[DEV]** |
-| `xmap status` / `xmap debug <on\|off>` | XMAP9 state / trace **[DEV]** |
-| `cmap status` / `cmap debug <on\|off>` | CMAP state / trace **[DEV]** |
-| `bt445 status` / `bt445 identity` / `bt445 debug <on\|off>` | RAMDAC state, with the PLL's pixel clock and the video timing decoded from it and the VC2's tables / reset the palette to a linear ramp / trace **[DEV]** |
-| `dcb debug <on\|off>` | Display control bus trace **[DEV]** |
-| `rex1`, `vc21`, `xmap1`, `cmap1`, `bt4451`, `dcb1`, `disp1` | The Newport commands above on the second head (`graphics.heads = 2`): `vc21 status`, `rex1 status`. The first head then also answers to `rex0`, `vc20` and so on; the plain names always mean the first head |
+| `vc2 status` / `vc2 ramdump` | VC2 video timing and cursor state / RAM dump |
+| `xmap status` | XMAP9 state |
+| `cmap status` | CMAP state |
+| `bt445 status` / `bt445 identity` | RAMDAC state, with the PLL's pixel clock and the video timing decoded from it and the VC2's tables / reset the palette to a linear ramp |
+| `rex SLOT ...`, `vc2 SLOT ...`, `xmap SLOT ...` and so on | With a second Newport head (a `newport` entry at `gio0`) each head answers the commands above after its slot: `rex gio0 status`, `vc2 gio0 status`. A bare command means the first head |
 | `disp status` / `disp debug <on\|off>` | Display timing and framebuffer state |
 | `disp compositor <gl\|sw>` | Switch between the GL and software compositor |
-| `block debug <on\|off>` | Block/span draw logging to `block.log` **[DEV]** |
+| `display verify <on\|off>` | IMPACT and VPro boards: compose the frames a board would have left standing and compare them with the one on screen; a difference is a change the board did not see, reported on stderr with a count every 600 checks. Slows the display |
+| `log rex3 on` | In a developer build, each draw's mode, coordinates and colours, and the HOSTRW words that feed it **[DEV]** |
 | `draw debug <on\|off>` | Draw a debug overlay on the framebuffer **[DEV]** |
-
-GPU replay also accepts `REX3_GPU_BACKEND=auto|vulkan|metal|dx12`. It prints
-the selected adapter and coverage/transfer counters, synchronizes before every
-CPU fallback, and rejects a run that submits no draw on the GPU. The current
-subset and standalone hardware-probe command are documented in
-[FEATURES.md](FEATURES.md).
 
 Build with `--features rex-dirty-upload` to make Newport framebuffer snapshot
 copies and GL source-texture uploads use conservative 64x32 RGB/auxiliary
@@ -484,8 +477,8 @@ upload, composition, and readback slices and byte/tile/rectangle counters; see
 | `mgras jit` | Raster JIT (`gr4-jit`) state |
 | `mgras fbdump [dir]` | Planes and the screen as PNG and raw files |
 | `mgras shot <file.png>` / `mgras dump <file>` | Screenshot / the board state image that replay checkpoints hash (waits for the board to go idle) |
-| `mgras trace <file> [hq,rss,cpu,tex\|all]` / `mgras trace flush\|off` | Annotated trace (also `IRIS_MGRAS_TRACE=<file>`) |
-| `mgras rec <file>` / `mgras rec mark\|off` | Replayable recording; replay with `MGRAS_REPLAY=<file> cargo test --release --lib mgras_replay_file` |
+| `mgras trace <file> [hq,rss,cpu,tex\|all]` / `mgras trace flush\|off` | Annotated trace (`--startup "mgras trace <file>"` for one from power-on) |
+| `mgras rec <file>` / `mgras rec mark\|off` | Replayable recording (`--startup "mgras rec <file>"` for one from power-on); replay with `MGRAS_REPLAY=<file> cargo test --release --lib mgras_replay_file` |
 | `mgras tram <page> [row] [width]` | One row of texture RAM: the 32-bit texel cells of a level `width` texels wide (default 32) at `page`, as nibbles in TRAM order |
 | `rss [regs]` / `rss pix <x> <y> [w] [h]` | Raster registers (decoded IR, each engine's backlog) / raw pixels |
 
@@ -522,8 +515,8 @@ guest. `y = 0` is the top display line throughout.
 | `vpro unimp` | Offsets and command words the board reported as not modelled |
 | `vpro refusals [reset]` | Bus accesses answered busy, by reason, offset and width, with the longest time one access was kept retrying |
 | `vpro gpu [trace on\|off]` | With `[graphics] raster = "wgpu"`: the GPU raster unit's counters (records and batches, how the batches were submitted, bytes uploaded and read back, waits, readbacks and copies the copy kernel took) and the GPU scan-out's (frames composed, bytes read back; with `renderer = "wgpu"` frames are presented from the GPU and only screenshots, frame requests and VNC read them back); `trace on` counts readbacks by the board function that caused them from then on, shown under the counters. The same lines appear in `vpro status`. On the GPU unit the commands that read board memory (`pix`, `raw`, `peek`, `shot`, `fbdump`, `hash`, `mem` and the state commands) first read the unit's memory back into the board's copy, when the board can be quiesced |
-| `vpro trace <file> [fifo,draw,cpu,dma\|all]` / `vpro trace flush\|off` / `vpro trace` | Annotated trace (`gputrace` builds; also `IRIS_ODSY_TRACE=<file>` from power-on): `FIFO` lines are command words as the parser completes them, named, with their operands as words and as floats where the word carries floats, plus copy rects, pattern and matrix loads, image boxes and bursts, queries and unknown words; `DRAW` lines each assembled primitive sent to the raster unit (`draw TRIANGLES n=3 ctx=1 textured depth queued cost 96`) and each clear; `CPU` lines every bus access that is not a command store, repeats collapsed; `DMA` lines the page-table descriptors. `IRIS_ODSY_TRACE` also traces an offline replay of a `vpro rec` recording (see `src/dev/odyssey/testdata/README.md`). `flush` writes the buffer out (it is written at most twice a second otherwise); alone, the trace's state |
-| `vpro rec <file>` / `vpro rec mark\|off` / `vpro rec` | Replayable recording (record.rs; also `IRIS_ODSY_REC=<file>` from power-on): every bus store and load and the DMA reads, gzip. A start, a `mark` and `off` wait for the board to go idle and write the memory hash (`vpro hash`) into the file, so a replay can check board memory at those points; a recording started mid-session cannot reproduce the live memory and says so when replayed, but still replays deterministically. Alone, the recording's state. Replay: `VPRO_REPLAY=<file> cargo test --release --lib odyssey::golden::replay -- --nocapture` (see `src/dev/odyssey/testdata/README.md`) |
+| `vpro trace <file> [fifo,draw,cpu,dma\|all]` / `vpro trace flush\|off` / `vpro trace` | Annotated trace (`gputrace` builds; `--startup "vpro trace <file>"` from power-on): `FIFO` lines are command words as the parser completes them, named, with their operands as words and as floats where the word carries floats, plus copy rects, pattern and matrix loads, image boxes and bursts, queries and unknown words; `DRAW` lines each assembled primitive sent to the raster unit (`draw TRIANGLES n=3 ctx=1 textured depth queued cost 96`) and each clear; `CPU` lines every bus access that is not a command store, repeats collapsed; `DMA` lines the page-table descriptors. `VPRO_REPLAY_TRACE=<file>` traces an offline replay of a `vpro rec` recording (see `src/dev/odyssey/testdata/README.md`). `flush` writes the buffer out (it is written at most twice a second otherwise); alone, the trace's state |
+| `vpro rec <file>` / `vpro rec mark\|off` / `vpro rec` | Replayable recording (record.rs; `--startup "vpro rec <file>"` from power-on): every bus store and load and the DMA reads, gzip. A start, a `mark` and `off` wait for the board to go idle and write the memory hash (`vpro hash`) into the file, so a replay can check board memory at those points; a recording started mid-session cannot reproduce the live memory and says so when replayed, but still replays deterministically. Alone, the recording's state. Replay: `VPRO_REPLAY=<file> cargo test --release --lib odyssey::golden::replay -- --nocapture` (see `src/dev/odyssey/testdata/README.md`) |
 
 **InfiniteReality (KONA)**
 
@@ -582,9 +575,8 @@ devices are [listed below](#sgi-o2-ip32).
 | `mc regs` | Memory Controller registers, including MEMCFG; CTRLD also lists its write count and last 16 values written |
 | `mc dma` | VDMA (graphics DMA) state |
 | `mc dma xlate [vaddr] [w]` | Walk the VDMA address translation for `vaddr` (default MEMADR) without side effects; `w` = the transfer writes memory |
-| `mc vdma <on\|off>` | VDMA trace to `vdma.log` |
-| `eeprom <on\|off\|dump\|r <word>\|w <word> <val>>` | CPU/MC boot-configuration EEPROM (93C56; cache size etc.) |
-| `nveeprom <on\|off\|dump\|r <word>\|w <word> <val>\|save [file]>` | Indigo2 NVRAM EEPROM (93CS56: PROM environment and MAC) |
+| `eeprom <dump\|r <word>\|w <word> <val>>` | CPU/MC boot-configuration EEPROM (93C56; cache size etc.) |
+| `nveeprom <dump\|r <word>\|w <word> <val>\|save [file]>` | Indigo2 NVRAM EEPROM (93CS56: PROM environment and MAC) |
 | `hpc3 status` | HPC3 state |
 | `pdma status` / `pdma chain <addr>` | PBUS DMA channels / decode a descriptor chain at a physical address |
 | `pdma dump <on\|off\|hal\|scsi\|enet\|MASK>` | PDMA trace **[DEV]** |
@@ -593,20 +585,19 @@ devices are [listed below](#sgi-o2-ip32).
 | `rtc status` / `rtc dump` | RTC registers (and any `[rtc_offset]`) / NVRAM bytes |
 | `rtc save [file]` | Save the RTC NVRAM |
 | `rtc r <offset>` / `rtc w <offset> <val>` | Read / write NVRAM bytes |
-| `rtc debug <on\|off>` | RTC trace **[DEV]** |
-| `pit status` / `pit debug <on\|off>` | 8254 timer state / trace **[DEV]** |
+| `pit status` | 8254 timer state |
 | `audio status` | Every sound card's frames moved and skipped (stale, dry, ring full) and its host stream, or `No audio device.` |
-| `ice1724 [status]` | The ICE1724 audio card (`[machine] audio_card`; Tezro, Fuel, Origin 3200, Onyx 3000): the interrupt line (high or low, for how long, rises), the interrupt status and mask registers, the engine start, pause and FIFO-error bits, the pending timer, per engine whether it runs, its buffer address, size, position, interrupt interval, frames moved, times its interrupt fired and latched, and when the guest last read its position; frame and converter counts, PCI command and status |
+| `ice1724 [status]` | The ICE1724 audio card (an `ice1724` device; Tezro, Fuel, Origin 3200, Onyx 3000): the interrupt line (high or low, for how long, rises), the interrupt status and mask registers, the engine start, pause and FIFO-error bits, the pending timer, per engine whether it runs, its buffer address, size, position, interrupt interval, frames moved, times its interrupt fired and latched, and when the guest last read its position; frame and converter counts, PCI command and status |
 | `ice1724 regs` | Hex dump of the controller (CCS, BAR0) and multi-channel (MT, BAR1) registers |
 | `ice1724 log [n]` | The guest's last 64 (or n) register accesses, oldest first, with their age on the card clock; a run of the same access with the same value is one line with a count |
 | `ice1724 clear` | Start the counts and the access log again |
 | `envy ...` | The same as `ice1724 ...` (the chip is the Envy24HT) |
-| `ps2 status` / `ps2 debug <on\|off>` | PS/2 controller state / keyboard and mouse trace |
+| `ps2 status` | PS/2 controller state |
 | `ps2 type <ascii>` / `ps2 enter` / `ps2 esc` | Type text / press Enter / press Esc (Esc stops PROM autoboot). On the Origin 3200 and Onyx 3000, and on a Fuel with `[fuel] usb_input = true`, these, `ps2 key` and `ps2 mouse` go to the USB keyboard and mouse, and `ps2 status` still shows the PS/2 side |
 | `ps2 key <shift\|ctrl\|alt> <down\|up>` | Hold or release a modifier |
 | `ps2 mouse <dx> <dy> [buttons]` | Relative mouse motion with an optional button mask (1 left, 2 right, 4 middle) |
-| `serial status` | SCC channel A/B registers and FIFOs |
-| `vino status` / `vino debug <on\|off>` | VINO registers, channel state, descriptor cache / register and I2C trace |
+| `serial status` | SCC channel A/B registers and FIFOs (Indy, Indigo2) |
+| `vino status` | VINO registers, channel state, descriptor cache |
 
 `nveeprom save` (Indigo2) and `rtc save` (Indy) persist PROM changes before
 a forced termination; a normal stop saves them automatically.
@@ -615,14 +606,13 @@ a forced termination; a normal stop saves them automatically.
 
 | Command | Description |
 |---|---|
-| `ports` | Every host socket iris is listening on, with what it is for: the monitor, port forwards (TCP and UDP), VNC, the GDB stub, the CI socket, serial and virtio console sockets, the O2 control port |
+| `ports` | Every host socket iris is listening on, with what it is for: the monitor, port forwards (TCP and UDP), VNC, the GDB stub, the CI socket, serial and virtio console sockets |
+| `devices` | The machine's slots as a tree, on every machine: what is in each slot, where it came from (`built-in`, `default` or `config`) and what each serial port is connected to now: the part and port on the board (`SCC channel B`, `IOC4 0`, `L1`), the console, TCP and Unix sockets with their client counts, the CI socket, the serial log, or a serial device (`hostserial` with the rate and framing it is set to and its modem lines, `midi_synth` with the messages and notes it has played, `midi_raw`). The monitor draws plain ASCII, with no colour |
 | `seeq status` | SEEQ 8003 ethernet state |
 | `net status [tcp\|udp\|icmp\|all]` | NAT connection table |
 | `net interfaces` | Host interfaces available for PCAP |
-| `net debug <tcp\|udp\|icmp> <on\|off>` | Per-packet trace **[DEV]** |
 
-`IRIS_TFTP_TRACE` and `IRIS_RSH_TRACE` log the TFTP and rsh services
-([FEATURES.md](FEATURES.md#environment-and-diagnostic-controls)).
+`log net` also logs the built-in TFTP and rsh services.
 
 ### Physical bus
 
@@ -631,30 +621,56 @@ a forced termination; a normal stop saves them automatically.
 | `phys mem <addr> [n]` / `mm` | Dump physical memory |
 | `phys dis <addr> [n]` / `md` | Disassemble physical memory |
 | `phys map` | The decode table: pages by kind (untouched, filled but not yet mapped, shared, private), memory in use, slots faulted in, and the table as runs of devices. Every machine on `Physical` has the `phys` commands (Indy, Indigo2, O2, Octane, Fuel) |
-| `phys trace <on\|off>` / `trace <on\|off>` | Log physical bus accesses. In a developer build `trace` is the CPU's instruction trace, so use `phys trace` |
-| `phys error <on\|off>` | Stop on bus errors |
-| `phys hole <on\|off>` | Stop on accesses to unmapped addresses |
 | `phys bench` / `bench` | Memory write benchmark: fills the first fully mapped 64 MB of RAM (overwrites it) |
 
 ### Logging
 
-Per-module logging, printed to every monitor connection or to a file. Messages
-on hot paths are compiled in only in a developer build: that is most of the
-Indy and Indigo2 modules (`net hpc3 seeq hal2 mc rex3 pdma vino dcb cmap scc
-gr2`, much of `ioc` and `mips`) and part of `odyssey`. The other modules log
+Per-module logging, printed to every monitor connection or to a file. A trace
+point is `module.event`, as in `l1d.miss`; a module with no events is one point.
+Messages on hot paths are compiled in only in a developer build: that is most
+of the Indy and Indigo2 modules (`net hpc3 seeq hal2 mc rex3 pdma vino dcb cmap
+scc gr2`, much of `ioc` and `mips`) and part of `odyssey`. The other modules log
 in every build.
 
 | Command | Description |
 |---|---|
 | `log status` | Each module's state |
-| `log <module\|all> <on\|off>` | Enable / disable |
-| `log <module> mask <cat\|hex>` | Category mask |
-| `log <module> file <path\|off>` | Send a module's log to a file |
+| `log <points> <on\|off>` | Enable / disable |
+| `log <points> file <path\|off>` | Send those modules' log to a file instead of the monitor; one file at a time, shared by every module sent to it (`log all file off` closes it). The file is written out on `log status`, on stop, exit and panic, and when it closes; a killed process loses what was still buffered |
+
+`<points>` is comma-separated globs over `module.event`, where a bare module is
+all its events, `all` is everything and a leading `-` removes: `heart`,
+`l1*.miss`, `heart,l1d.*,-l1d.hit`. The same patterns work as `--log` and
+`[debug] log` at startup, which print to stderr. The same grammar picks the
+classes of the `perfetto` categories, of the `rex`, `gr2`, `mgras`, `vpro` and
+O2 `trace` commands (`all,-jit`) and of the `exception` command (`bus,tlb`); a
+name that matches nothing is an error. The GUI applies `[debug] log` at Start
+and does not turn points off again at the next Start.
+
+A term can also be a slot, as `--list-slots` shows them (`hpc3/c1`, `xio15/pci0/2`, `slot_b`, `scsi0/t1`): it selects the
+points of the devices at or under it, and `-` removes them. `NAME.*` forces the slot where NAME is also a module (`hpc3`
+alone is the module). The WD33C93A controllers and their DMA channels are per slot; modules every instance shares, such as
+`odyssey`, `nvme` and the ISP1040 `scsi`, are selected whole whichever slot names them. A slot with nothing of its own
+takes its parent's, and one with nothing traceable is an error.
+
+Messages a guest can trigger over and over that a user should always see (an
+unmodelled register polled, a refused store, a bus error) are notices, not
+trace points: they print on stderr in every build, the first four times per place
+and register, then at each power of two with a count.
+
+`log mips.tlb on` prints each TLBR, TLBWI, TLBWR and TLBP **[DEV]**.
+`log mips.insn on` prints every instruction `run` and
+`step` execute (`log mips file <path>` writes them to a file instead) **[DEV]**.
+A device's trace is its module: `log ps2 on`, `log scsi on`, `log rtc on`.
+`log net` traces packets, `log ioc` the 8254 timer and the IOC3's unimplemented registers, and `log phys` accesses
+that reach the black hole or a bus-error region and, in a developer build,
+every physical bus access. The `hit` category of `l1i` and `l1d` also needs a
+developer build.
 
 Modules (`help` lists them too): `net hpc3 seeq hal2 mc rex3 mips ioc scsi
 pdma vino dcb vc2 cmap xmap bt445 scc ps2 rtc eeprom l1i l1d l2c ultra scsi1
 nveeprom gr2 rad1 odyssey bedrock hub pci bridge heart nvme l1 usb module kona
-ice1724`. `scsi1` is the Indigo2's second SCSI controller, `nveeprom` its NVRAM
+ice1724 phys o2audio`. `scsi1` is the Indigo2's second SCSI controller, `nveeprom` its NVRAM
 EEPROM, `ultra` the N64 development board, `gr2` the GR2 board, `rad1` the RAD1
 audio of the Octane and the Onyx2's MediaIO card, `odyssey` the VPro and `kona`
 the InfiniteReality pipe. `hub`
@@ -666,16 +682,19 @@ configuration cycle on a PCI bus (MACE's, the Octane Bridge's) and
 whether a function answered it. `bridge` logs the Octane Bridge's
 register and translation-table accesses by name, and any transfer a PCI
 function started that reached no memory, and each interrupt pin's edges
-and the HEART vector it sets or clears. `heart` logs HEART's register
+and the HEART vector it sets or clears, and the interrupt packets and DMA it drops or
+refuses. `heart` logs HEART's register
 accesses, one counter read in 256 with the host's clock, and every
-interrupt vector raised or lowered. Mask categories: `pdma` —
-`hal enet scsi`; `mips` — `insn tlb mem fpu cp0`; `l1i`/`l1d`/`l2c` — `hit
-miss op`; `nvme` — `state admin regs io` ([docs/nvme.md](docs/nvme.md#tracing));
-every module also takes `on`/`all`, `off`/`none` or a hex mask.
+interrupt vector raised or lowered, and on the Octane every access nothing
+answers. `o2audio` logs the O2's audio register accesses and codec writes. `mc` logs each VDMA
+transfer (mode, block shape, the µTLB, each chunk, the host time it took) in every build,
+and in a developer build the rest of the memory controller.
+Events: `pdma` — one per HPC3 channel, `hal0`..`hal7`, `scsi0`, `scsi1`,
+`enet0`, `enet1`; `mips` — `insn tlb mem fpu`; `l1i`/`l1d`/`l2c` — `hit
+miss op`; `nvme` — `state admin regs io` ([docs/nvme.md](docs/nvme.md#tracing)).
 `bedrock` covers the devices of the Bedrock node (Fuel, Tezro, Origin 3200,
 Onyx 3000), `l1` their L1 system controller and `usb` the OHCI USB controller. `ice1724` logs the Tezro's audio
 controller's accesses and values nothing establishes.
-`IRIS_DEBUG_LOG` or `[debug] debug_log` set the same thing at startup.
 
 ### Performance and locks
 
@@ -693,7 +712,7 @@ See [docs/perfetto.md](docs/perfetto.md) for categories and analysis.
 
 ### N64 development board
 
-With `[ultra64] enabled = true`: `ultra status | send <hex> | reset | r
+With an `ultra64` device: `ultra status | send <hex> | reset | r
 <offset> | w <offset> <val> | dump <offset> <size> | disasm <offset> <count>
 | load <path> [offset]`. See [HELP.md](HELP.md#n64-development-board-ultra64).
 
@@ -705,11 +724,16 @@ its SCSI controllers answer to `scsi`/`cow` and `scsi1`/`cow1` as described unde
 
 | Command | Description |
 |---|---|
-| `crime status` / `crime regs` / `crime irqlog [on\|off\|n]` / `crime touched` | CRIME interrupts, mask and memory banks / registers / the last *n* interrupt-register accesses (recorded only after `crime irqlog on`, which clears the old log; never in a `lightning` build) / registers the guest used (not kept in a `lightning` build) |
-| `re status` / `re notes` | CRIME rendering engine state / notes on unusual commands |
+| `crime status` / `crime regs` / `crime touched` | CRIME interrupts, mask and memory banks / registers / registers the guest used (not kept in a `lightning` build). `crime trace FILE irq` records the interrupt-register accesses (needs `gputrace`, on with `developer`) |
+| `re status` / `re notes` | CRIME rendering engine state (primitives drawn, busy or idle, interface buffer level, render-state versions started, the threads it draws on and the bin size) / notes on unusual commands |
+| `re regs <offset> [count]` | Dump the engine's register file as it stands, `count` doublewords from `offset` (hex, from `0x15000000`): TLBs at `1000`, pixel state at `2000`, MTE at `3000` |
 | `re trace <file> [re,cpu,gbe,crime,irq\|all]` / `re trace off\|flush` | Annotated trace (`gputrace` builds). One trace shared by the O2's graphics blocks, also as `gbe trace` and `crime trace`: interface buffer entries with each primitive decoded (`re`), RE register reads (`cpu`), GBE accesses, shadow latches and timing interrupts (`gbe`), CRIME registers (`crime`). `irq` adds CRIME's interrupt registers, which `all` leaves out because IRIX writes the mask on every spl change |
 | `re rec <file>` / `re rec off` | Record the engine's writes, after every register as it stands, in the form the offline replay reads (`gputrace` builds). Memory the CPU wrote is not in it |
 | `re dither [on\|off]` | Show or set whether the engine dithers, to compare renderings; on by default |
+| `re texbits [1-16] [frac\|trunc\|level]` | Show or set how many bits a bilinear texture weight keeps (default 4, as the real O2), and whether a filtered texel keeps its fraction into the texture env or is cut to 8 bits (`trunc`, the default: after the mip blend; `level`: at each level too), to compare filtering with a real O2 |
+| `re jit [on\|off\|sync]` | The fragment kernels: their mode, kernels built in, compiled, queued and failed, and primitives (triangles, lines, points and fills) drawn by a kernel, by the interpreter while theirs compiled, and by the interpreter because no kernel covers them; or set the mode (`on` compiles in the background) |
+| `re jit keys <file>` | Add the key of every kernel in use, built in or compiled, to `<file>` (one per line, merged with what is there), for `tools/gen_crm_kernels.py` to build into the binary |
+| `re texenv [round\|trunc]` | Show or set whether the texture env's products divide to nearest or truncated, to compare with a real O2 |
 | `gbe status` | GBE display engine: timing, the four timing-interrupt lines and what runs the frame, frame buffer, tiles |
 | `isa status` | MACE ISA interrupts |
 | `pci status` / `pci config <slot>` | The PCI bus (on the O2 with MACE's registers; the Octane has it too) / a function's configuration space |
@@ -722,22 +746,17 @@ its SCSI controllers answer to `scsi`/`cow` and `scsi1`/`cow1` as described unde
 | `rtc status` / `rtc dump` / `rtc r <reg>` / `rtc w <reg> <val>` | DS1687 RTC |
 | `onewire status` | MACE identity register and the ID chip holding the MAC address |
 
-`o2 <command>` runs the same commands `[o2] control_port` serves, one per line:
+`o2 <command>` is the O2's own diagnostics, one reply line each (`ok ...` or `err ...`). Screen shots, typing, keys and the mouse are the shared `screen`, `ptr` and `key` commands, as on every machine.
 
 | Command | Description |
 |---|---|
-| `o2 shot PATH` | Screen shot (PNG) |
 | `o2 status` | GBE display state |
 | `o2 pixel X Y` | One screen pixel |
-| `o2 type TEXT` | Type on the PS/2 keyboard (`\r` is Enter) |
-| `o2 key\|keydown\|keyup NAME` | Press, hold or release a key |
-| `o2 mouse DX DY [BUTTONS]` / `o2 click [BUTTON]` | Move the mouse / click |
 | `o2 pc` / `o2 regs` | CPU PC / registers as last published |
 | `o2 peek ADDR LEN PATH` | Physical memory to a file (up to 1 MB) |
-| `o2 retrace PATH` | Recorded rendering-engine primitives (`IRIS_IP32_RE_TRACE`) |
 | `o2 scsi PATH` | The SCSI controllers' recent commands |
 | `o2 unmapped` | Bus accesses that reached no device (the first 64 distinct), with the PC that made each (not kept in a `lightning` build) |
-| `o2 ps2log PATH` / `o2 crimelog PATH` | PS/2 traffic / CRIME interrupt-register accesses recorded since `crime irqlog on` |
+| `o2 ps2log PATH` | PS/2 traffic |
 
 ## Recipes
 

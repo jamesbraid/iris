@@ -147,6 +147,10 @@ pub const T_IRIS_SETCPOS: u32 = 0x0d0;
 /// setcpos use the same screen space: writepixels places its row at
 /// getcpos - getorigin.
 pub const T_PEEK_WIN_ORIGIN: u32 = 0x0cd;
+/// getgpos: token 0; Finish; the mailbox holds the current graphics
+/// position (the last move / draw point) in clip coordinates, x y z w as
+/// floats (IRIX 4.0.5's 0x0CF, seen from irisstep).
+pub const T_IRIS_GETGPOS: u32 = 0x0ce;
 /// Current colour readback (IRIS GL gRGBcolor, getcolor; blast per frame):
 /// token 0; Finish; the mailbox holds R, G, B as the RE3's 8.11 iterator
 /// values (libgl takes (w >> 11) & 0xff of each; getcolor masks R with the
@@ -246,6 +250,10 @@ pub const T_AUX_PLANE_MASK: u32 = 0x003;
 /// swaptmesh: swap the two vertices a tmesh (bgntmesh =
 /// 0x046, IDX_VERTEX_ROUTINE|0x047) keeps; the next vertex makes a triangle with them.
 pub const T_IRIS_SWAPTMESH: u32 = 0x04b;
+/// fullscrn / endfullscrn (IRIX 4.0.5): 0 = draw anywhere on the screen,
+/// 1 = back to the window. The window rectangle that follows (0x1E5) says
+/// the same, so the HLE takes no action.
+pub const T_IRIS_FULLSCRN: u32 = 0x012;
 pub const T_IRIS_SBOXFI: u32 = 0x4053;
 pub const T_IRIS_CHAR16: u32 = 0x069;
 pub const T_IRIS_CHAR16_TALL: u32 = 0x06a;
@@ -326,7 +334,11 @@ pub const T_READ_DIRECTION: u32 = 0x0bc;
 /// buffer: 0, 0 = front; 0, 1 = back; 1, n = with aux buffers; 2, 0 = the
 /// Z buffer (depth and stencil reads).
 pub const T_READ_SOURCE: u32 = 0x10a;
+/// Where the host reads small GL answers (getcpos, get colour, the read
+/// mailbox): shram word 0x4022, or 0x3C00 under IRIX 4.0.5's microcode
+/// (jot's colour reads and gr_osview's getcpos read only there).
 const READBACK_SHRAM: usize = 0x4022;
+const READBACK_SHRAM_405: usize = 0x3c00;
 
 // Vertex routines (IDX_VERTEX_ROUTINE token) and Begin/End tokens.
 const VR_CLOSE_POLY: u32 = 0x065;
@@ -800,6 +812,9 @@ fn port_words(index: u32) -> Option<u32> {
         T_POINT_XYZ | T_IRIS_PDR if index & (IDX_VERTEX_CONSUME | IDX_VERTEX_ROUTINE) != 0 || conv != 0 => Some(match conv { 1 => 3, 2 => 2, _ => 4 }),
         T_IRIS_INDEX | T_CUR_INDEX if conv == 6 => Some(1),
         T_IRIS_DRAW | T_IRIS_CMOV if conv != 0 => Some(match conv { 1 => 3, 2 => 2, _ => 4 }),
+        // draw4 (x, y, z, w) on the bare token: IRIX 4.0.5's curve
+        // evaluation sends its points this way.
+        T_IRIS_DRAW if index & !0x1ff == 0 => Some(4),
         T_CUR_RGBA if index & !0x1ff != 0 => Some(match conv { 3 => 3, 4 => 4, _ => 1 }),
         T_IRIS_COLOR => Some(match conv { 3 => 3, 4 => 4, _ => 1 }),
         _ if index & !0x1ff != 0 => None,
@@ -880,6 +895,10 @@ impl GlCx {
 }
 
 impl Hq2Engine {
+    fn readback_shram(&self) -> usize {
+        if self.ucode_405 != 0 { READBACK_SHRAM_405 } else { READBACK_SHRAM }
+    }
+
     /// 0x1E1 save main: the image the kernel now reads from HQ2_GEDMA.
     pub(super) fn gl_cx_save(&mut self, out: &mut dyn Re3Sink) {
         out.gedma_out(&self.gl_ctx.save);
@@ -921,7 +940,7 @@ impl Hq2Engine {
         // for packed pixels, where OpenGL is the only sender.
         let (w, rows) = (a[2].min(2048), a[3].min(4096));
         let wpr = if self.gl.pix_pack != 0 && a[4] != 0 { a[4].min(2048) } else { w };
-        let rows = rows.min((0x8000 - READBACK_SHRAM as u32) / wpr.max(1));
+        let rows = rows.min((0x8000 - self.readback_shram() as u32) / wpr.max(1));
         let mut s2d = self.s2d;
         s2d.buf_select = self.gl.pix_pack;
         s2d.buf_offset = 0;
@@ -935,7 +954,7 @@ impl Hq2Engine {
             decode: self.gl_read_decode(),
             bottom_up: true,
         };
-        out.read_image(&req, ReadDest::Shram(READBACK_SHRAM));
+        out.read_image(&req, ReadDest::Shram(self.readback_shram()));
     }
 
     /// 0x0AC pixel DMA read (lrectread, glReadPixels KDMA): x on the token;
@@ -1134,7 +1153,7 @@ impl Hq2Engine {
             T_DEPTH_CLEAR => 3,
             T_IRIS_SETCPOS | T_PIXEL_SCALE => 3,
             T_READ_BOX => 7,
-            T_PEEK_WIN_ORIGIN | T_IRIS_GET_COLOR | T_PIX_START | T_PIX_END => 1,
+            T_PEEK_WIN_ORIGIN | T_IRIS_GET_COLOR | T_IRIS_GETGPOS | T_PIX_START | T_PIX_END => 1,
             T_PIX_RECT => 5,
             T_PIXEL_COPY => 7,
             T_SET_RASTER_POS => 4,
@@ -1143,7 +1162,7 @@ impl Hq2Engine {
             T_BITMAP_HUGE => (BITMAP_HDR + 33) as u32,
             T_IRIS_SBOXF | T_IRIS_SBOXFI | T_IRIS_SBOX | T_IRIS_SBOXI => 4,
             T_AUX_PLANE_MASK => 1,
-            T_IRIS_SWAPTMESH => 1,
+            T_IRIS_SWAPTMESH | T_IRIS_FULLSCRN => 1,
             T_USER_PLANE_SELECT => 2,
             T_USER_PLANE_EQN => 5,
             T_STENCIL_ON => 7,
@@ -1274,7 +1293,8 @@ impl Hq2Engine {
                 self.gl_glyph(tok, b, out);
             }
             T_IRIS_DRAW => {
-                let v = [num(b[0]), num(b[1]), if conv == 2 { 0.0 } else { num(b[2]) }, 1.0];
+                let w = if conv == 0 && n >= 4 { num(b[3]) } else { 1.0 };
+                let v = [num(b[0]), num(b[1]), if conv == 2 { 0.0 } else { num(b[2]) }, w];
                 let wv = g.transform(v);
                 let (p, pen) = (g.pen_at, g.pen);
                 g.pen_at = wv;
@@ -1391,6 +1411,7 @@ impl Hq2Engine {
         }
         self.gl.ensure_init();
         let a = self.args;
+        let rb = self.readback_shram();
         let g = &mut self.gl;
         match cmd {
             T_WIN_BOX => {
@@ -1468,16 +1489,17 @@ impl Hq2Engine {
             T_PEEK_COLOR => {
                 let c = g.color;
                 for (k, v) in c.iter().enumerate() {
-                    out.shram(READBACK_SHRAM + k, v.to_bits());
+                    out.shram(rb + k, v.to_bits());
                 }
             }
             T_PEEK_NORMAL => {
                 let n = g.normal;
                 for (k, v) in n.iter().enumerate() {
-                    out.shram(READBACK_SHRAM + k, v.to_bits());
+                    out.shram(rb + k, v.to_bits());
                 }
             }
             T_IRIS_MOVE => g.pen = 0,
+            T_IRIS_FULLSCRN => {}
             T_USER_PLANE_SELECT => if a[1] < 6 {
                 let bit = 1 << a[1];
                 g.clip.user_on = if a[0] & 1 != 0 { g.clip.user_on | bit } else { g.clip.user_on & !bit };
@@ -1521,12 +1543,17 @@ impl Hq2Engine {
                 g.rpos = [g.cpos[0] as f32, g.cpos[1] as f32];
             }
             T_PEEK_WIN_ORIGIN => {
-                out.shram(READBACK_SHRAM, g.win[0] as u32);
-                out.shram(READBACK_SHRAM + 1, g.win[1] as u32);
+                out.shram(rb, g.win[0] as u32);
+                out.shram(rb + 1, g.win[1] as u32);
             }
             T_IRIS_GET_COLOR => {
                 for (k, w) in g.to_fixed(g.color).into_iter().enumerate() {
-                    out.shram(READBACK_SHRAM + k, w);
+                    out.shram(rb + k, w);
+                }
+            }
+            T_IRIS_GETGPOS => {
+                for (k, v) in g.pen_at.h.into_iter().enumerate() {
+                    out.shram(rb + k, v.to_bits());
                 }
             }
             T_PIX_START | T_PIX_END => self.pix_n = 0,
@@ -1562,19 +1589,19 @@ impl Hq2Engine {
             T_IRIS_GETCPOS => {
                 // Screen coordinates (IRIS GL getcpos; writepixels subtracts
                 // getorigin to place its row).
-                out.shram(READBACK_SHRAM, g.win[0].wrapping_add(g.cpos[0]) as u32);
-                out.shram(READBACK_SHRAM + 1, g.win[1].wrapping_add(g.cpos[1]) as u32);
+                out.shram(rb, g.win[0].wrapping_add(g.cpos[0]) as u32);
+                out.shram(rb + 1, g.win[1].wrapping_add(g.cpos[1]) as u32);
                 // Status: negative = invalid (IRIS GL's getcpos keeps its old
                 // values), zero = nothing to draw (writepixels returns
                 // at once: mandel's window stayed grey), positive = valid.
-                out.shram(READBACK_SHRAM + 2, if g.cpos[2] != 0 { 0x8000_0000 } else { 1 });
+                out.shram(rb + 2, if g.cpos[2] != 0 { 0x8000_0000 } else { 1 });
             }
             T_PEEK_RASTER_COLOR => {
                 // The raster colour (the position
                 // is kept by libglcore).
                 let c = g.cpos_color;
                 for (k, v) in c.iter().enumerate() {
-                    out.shram(READBACK_SHRAM + k, v.to_bits());
+                    out.shram(rb + k, v.to_bits());
                 }
             }
             T_SET_RASTER_POS => {
@@ -1715,6 +1742,8 @@ impl Hq2Engine {
             T_SOFT_FRAGMENT => format!("GL_SOFT_FRAGMENT window ({}, {}) z {:#x} rgba ({:.3}, {:.3}, {:.3}, {:.3})",
                 a[0] as i32 - FRAGMENT_BIAS, a[1] as i32 - FRAGMENT_BIAS, a[2], f(a[3]), f(a[4]), f(a[5]), f(a[6])),
             T_IRIS_MOVE => "IRISGL_MOVE".to_string(),
+            T_IRIS_FULLSCRN => format!("IRISGL_FULLSCRN {}", if a[0] == 0 { "on" } else { "off" }),
+            T_IRIS_GETGPOS => format!("IRISGL_GETGPOS -> {:?}", g.pen_at.h),
             T_PEEK_WIN_ORIGIN => format!("GL_PEEK_WIN_ORIGIN -> ({}, {})", g.win[0], g.win[1]),
             T_IRIS_GET_COLOR => {
                 let c = g.to_fixed(g.color);
@@ -1727,14 +1756,14 @@ impl Hq2Engine {
             T_IRIS_SETCPOS => format!("IRISGL_SETCPOS ({}, {}) {:#x}", a[0] as i32, a[1] as i32, a[2]),
             T_IRIS_GETCPOS => format!("IRISGL_GETCPOS -> screen ({}, {}){}", g.win[0].wrapping_add(g.cpos[0]), g.win[1].wrapping_add(g.cpos[1]),
                 if g.cpos[2] != 0 { " invalid" } else { "" }),
-            T_PEEK_COLOR | T_PEEK_NORMAL | T_PEEK_RASTER_COLOR => format!("{} -> shram[{:#x}]", super::index_label(cmd), READBACK_SHRAM),
+            T_PEEK_COLOR | T_PEEK_NORMAL | T_PEEK_RASTER_COLOR => format!("{} -> shram[{:#x}]", super::index_label(cmd), self.readback_shram()),
             T_PEEK_ACK => "GL_PEEK_ACK".to_string(),
             T_PIXEL_COPY => format!("GL_COPY_PIXELS ({}, {}) {}x{} -> ({}, {}) zoom {} x {} from bank {}",
                 a[4] as i32, a[1] as i32, a[6], a[3], a[5] as i32, a[2] as i32, g.pzoom[0], g.pzoom[1],
                 (g.swap ^ (g.read_src[1] & 1)) & 1),
             T_PIXEL_SCALE => format!("GL_PIXEL_ZOOM {} x {} ({})", f(a[1]), f(a[2]), f(a[0])),
             T_READ_BOX => format!("GL_READ_BOX ({}, {}) {}x{} [{:#x} {:#x} {:#x}] {} -> shram[{:#x}], FIN3",
-                a[0] as i32, a[1] as i32, a[2], a[3], a[4], a[5], a[6], self.gl_read_desc(), READBACK_SHRAM),
+                a[0] as i32, a[1] as i32, a[2], a[3], a[4], a[5], a[6], self.gl_read_desc(), self.readback_shram()),
             T_SET_RASTER_POS if self.last_total < 4 => format!("GL_SET_RASTER_POS (colour only) colour ({:.3}, {:.3}, {:.3})",
                 g.cpos_color[0], g.cpos_color[1], g.cpos_color[2]),
             T_SET_RASTER_POS => format!("GL_SET_RASTER_POS -> window ({:.2}, {:.2}){} colour ({:.3}, {:.3}, {:.3})",

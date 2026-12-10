@@ -228,6 +228,15 @@ fn fifo_backpressure_never_duplicates_64bit_stores() {
     assert_eq!(pixel(g, 1, 1), 5);
 }
 
+/// A trace that cannot start is an error, so `--startup "gr2 trace PATH"` fails the build.
+#[test]
+#[cfg(not(feature = "engine-crate"))]
+fn a_trace_that_cannot_start_is_an_error() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    let err = g.cmd_gr2(&["trace", "/nonexistent-dir/gr2.log"], &mut Vec::new()).unwrap_err();
+    assert!(err.to_string().starts_with("gr2 trace /nonexistent-dir/gr2.log:"), "{err}");
+}
+
 #[test]
 #[cfg(feature = "gputrace")]
 fn trace_captures_annotated_hq_and_re3_traffic() {
@@ -394,6 +403,28 @@ fn prom_pixel_transfer_rectangle_edges() {
     assert_eq!((r32(g, 0x6a040) & 4, pixel(g, 5, 5)), (4, 0));
 }
 
+/// IRIX 4.0.5's start writes the microcode start argument to FIFO word 0
+/// instead of PUC_DATA, then waits for FIN2 the same way.
+#[test]
+fn irix_405_start_argument_on_fifo_word_zero_raises_fin2() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    start_405(g);
+}
+
+/// Start the microcode the IRIX 4.0.5 way, which also selects its token
+/// numbering, and wait for the FIN2 that answers it.
+fn start_405(g: &Gr2) {
+    w32(g, 0x6a070, 0);
+    w32(g, 0x6a078, 0);
+    w32(g, 0x6a04c, 0);
+    cmd(g, 0, 1);
+    let t = std::time::Instant::now();
+    while r32(g, 0x6a040) & 2 == 0 {
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "FIN2 never set");
+    }
+    w32(g, 0x6a04c, 0);
+}
+
 /// XMAP5 mode table is byte-addressed (addrlo = DID * 4), as the kernel's
 /// retrace buffer swap writes it.
 #[test]
@@ -418,7 +449,7 @@ fn xsgi_fin3_handshake_and_open_commands() {
     let g = &live_gr2(Gr2Variant::Xz);
     let path = std::env::temp_dir().join(format!("gr2_open_test_{}.log", std::process::id()));
     let mut sink: Vec<u8> = Vec::new();
-    #[cfg(not(feature = "engine-crate"))]
+    #[cfg(all(feature = "gputrace", not(feature = "engine-crate")))]
     g.cmd_gr2(&["trace", path.to_str().unwrap(), "hq"], &mut sink).unwrap();
 
     cmd(g, 0x14c, 0);
@@ -445,7 +476,7 @@ fn xsgi_fin3_handshake_and_open_commands() {
     #[cfg(not(feature = "engine-crate"))]
     g.cmd_gr2(&["trace", "off"], &mut sink).unwrap();
     // The decoded commands are checked through the trace, which needs it.
-    #[cfg(feature = "gputrace")]
+    #[cfg(all(feature = "gputrace", not(feature = "engine-crate")))]
     {
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -1005,6 +1036,23 @@ fn readback_kick_sets_fin3() {
     w32(g, 0x6b000, 0);
     cmd(g, CMD_SWAP_WAIT, 0);
     cmd(g, CMD_READBACK_KICK, 0);
+    let t = std::time::Instant::now();
+    while r32(g, 0x6a040) & 1 == 0 {
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "FIN3 never set");
+    }
+    w32(g, 0x6b000, 0);
+    assert_eq!(r32(g, 0x6a040) & 1, 0);
+}
+
+/// IRIX 4.0.5 IRIS GL finish (pandora, the xdm login): FIFO 0xa4 = 0, spin
+/// on version bit 0, ack at the FIN3 port.
+#[test]
+fn irisgl_405_finish_sets_fin3() {
+    use super::hq2::*;
+    let g = &live_gr2(Gr2Variant::Xz);
+    start_405(g);
+    w32(g, 0x6b000, 0);
+    cmd(g, IRISGL_405_FINISH, 0);
     let t = std::time::Instant::now();
     while r32(g, 0x6a040) & 1 == 0 {
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "FIN3 never set");
@@ -2237,6 +2285,61 @@ fn iris_move_draw_and_getcpos() {
     assert_eq!((sh(0), sh(1), sh(2)), (64 + 33, 660 + 44, 1));
 }
 
+/// IRIX 4.0.5's curve evaluation (the curve demo): after the move, the
+/// points go on the bare 0x05D, four words each (x, y, z, w), divided by w.
+#[test]
+fn iris_draw4_on_the_bare_token() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    start_405(g);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    for v in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.0f32] { cmd(g, 0x037, fl(v)); }
+    cmd(g, 0x6913, 0x0000_ff00);
+    cmd(g, 0x05b, 0);
+    for x in [20.0f32, 20.5, 0.] { cmd(g, 0x85d, fl(x)); }
+    for x in [240.0f32, 41.0, 0., 2.0] { cmd(g, 0x05d, fl(x)); } // (120, 20.5)
+    for x in [120.0f32, 80.5, 0., 1.0] { cmd(g, 0x05d, fl(x)); }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 60, 20), 0xff00, "first segment, w = 2 divided out");
+    assert_eq!(gl_px(g, 120, 50), 0xff00, "second segment");
+    assert_eq!(gl_px(g, 60, 50), 0, "lines only");
+}
+
+/// IRIX 4.0.5's library reads GL answers at shram 0x3C00, not 0x4022
+/// (gr_osview's getcpos, jot's colour reads); zeros there gave gr_osview
+/// NaN matrices and an empty window.
+#[test]
+fn irix_405_getcpos_answers_at_3c00() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    start_405(g);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    for v in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.0f32] { cmd(g, 0x037, fl(v)); }
+    for x in [33.0f32, 44.0, 0.0] { cmd(g, 0x866, fl(x)); }
+    cmd(g, 0x068, 0);
+    g.wait_idle();
+    let sh = |i: u32| r32(g, (0x3c00 + i) * 4);
+    assert_eq!((sh(0), sh(1), sh(2)), (64 + 33, 660 + 44, 1));
+}
+
+/// getgpos (later numbering 0x0CE; 4.0.5 sends 0x0CF): the current
+/// graphics position, the last move / draw point in clip coordinates.
+#[test]
+fn iris_getgpos_returns_the_clip_position_of_the_pen() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    start_405(g);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    let m = [0.5, 0., 0., 0., 0., 0.25, 0., 0., 0., 0., 1., 0., 0.1, 0.2, 0.3, 1.0f32];
+    for v in m { cmd(g, 0x036, fl(v)); } // single-mode matrix, as 4.0.5 sends it
+    cmd(g, 0x05b, 0);
+    for x in [2.0f32, 4.0, 1.0] { cmd(g, 0x85d, fl(x)); }
+    cmd(g, 0x0cf, 0); // 4.0.5 numbering
+    g.wait_idle();
+    let sh = |i: u32| f32::from_bits(r32(g, (0x3c00 + i) * 4));
+    assert_eq!((sh(0), sh(1), sh(2), sh(3)), (1.1, 1.2, 1.3, 1.0));
+}
+
 /// gr_osview text: cmov, then 0x069 glyphs (w << 16 | h, orig, move, flags,
 /// 9 words of 16-bit rows, low half first, top row first; flags bit 0 clear
 /// = one padding slot first). The position advances by xmove.
@@ -2338,6 +2441,23 @@ fn iris_sboxf_fills_box() {
     assert_eq!(gl_px(g, 45, 25), 0, "sboxf right of the box");
     assert_eq!(gl_px(g, 95, 55), 0xffffff, "sboxfi inside");
     assert_eq!(gl_px(g, 95, 65), 0, "sboxfi above the box");
+}
+
+/// IRIX 4.0.5's libgl sends DATA to FIFO word 0, with the same modifier
+/// bits as later releases put on word 479: sboxfi is 0x4053 x1, then
+/// 0x4000 y1, x2, y2 (the xdm login window's fill).
+#[test]
+fn iris_405_sboxfi_takes_its_corners_on_word_zero() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    for v in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.0f32] { cmd(g, 0x037, fl(v)); }
+    cmd(g, 0x6913, 0x00ff_ffff);
+    cmd(g, 0x4053, 100);
+    for v in [50, 90, 60] { cmd(g, 0x4000, v); }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 95, 55), 0xffffff, "inside");
+    assert_eq!(gl_px(g, 95, 65), 0, "above the box");
 }
 
 /// IRIS GL tmesh with swaptmesh (0x04B), the fan idiom from the IRIS GL
@@ -2631,6 +2751,25 @@ fn gl_pixel_dma_lrectwrite_ci16() {
     g.wait_idle();
     assert_eq!(gl_px(g, 101, 51) & 0xfff, 0x300, "first pixel covers 2x2");
     assert_eq!(gl_px(g, 102, 50) & 0xfff, 0x301);
+}
+
+/// IRIX 4.0.5's libgl sends the same pixel DMA as 0x0B5 on 0x0B6 (pandora's
+/// login icons, 16-bit colour indices); the kernel waits for FIN2 after it.
+#[test]
+fn gl_pixel_dma_0b6_draws_and_finishes() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    start_405(g);
+    gl_setup_window(g);
+    cmd(g, 0x004, 10);
+    cmd(g, 0x005, 0xfff);
+    w32(g, 0x6a04c, 0);
+    cmd(g, 0x0b6, 4);
+    for v in [10, 4, 2, 2, 0, 0] { w32(g, 0x40000, v); }
+    for v in [0x0204_0205, 0x0206_0207, 0x0210_0211, 0x0212_0213] { w32(g, 0x6a068, v); }
+    assert_eq!(r32(g, 0x6a040) & 2, 2, "FIN2 after the last row");
+    g.wait_idle();
+    assert_eq!(gl_px(g, 4, 11) & 0xfff, 0x204);
+    assert_eq!(gl_px(g, 5, 10) & 0xfff, 0x211);
 }
 
 /// A window partly off the left and bottom of the screen: 0x1E5 carries a
@@ -4018,5 +4157,21 @@ fn raster_position_takes_four_words_or_one() {
 fn line_and_subpixel_tokens_have_their_labels() {
     for (tok, name) in [(0x016, "GL_LINE_STIPPLE_PATTERN"), (0x017, "GL_LINE_WIDTH"), (0x018, "GL_LINE_STIPPLE"), (0x020, "GL_POINT_SIZE")] {
         assert_eq!(hq2::index_label(tok), name);
+    }
+}
+
+/// IRIX 4.0.5's token numbering: one higher than later releases in
+/// 0x0A0..=0x0DC (zclear, finish, pixel DMA, read done, lighting), unchanged
+/// below, modifier bits kept.
+#[test]
+fn irix_405_tokens_map_down_by_one() {
+    use super::hq2::remap_405;
+    assert_eq!(remap_405(0x0a0), 0x09f);
+    assert_eq!(remap_405(0x0a4), 0x0a3);
+    assert_eq!(remap_405(0x0b6), 0x0b5);
+    assert_eq!(remap_405(0x0dc), 0x0db);
+    assert_eq!(remap_405(0x40dc), 0x40db);
+    for t in [0x000, 0x037, 0x083, 0x09e, 0x0dd, 0x1df, 0x4000, 0x6913] {
+        assert_eq!(remap_405(t), t);
     }
 }

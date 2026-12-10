@@ -23,10 +23,9 @@ pub(crate) fn headless(dir: &std::path::Path, profile: crate::config::MachinePro
     cfg.prom = prom_path.to_string_lossy().into_owned();
     cfg.nvram = dir.join("nvram.bin").to_string_lossy().into_owned();
     cfg.headless = true;
-    cfg.network.mode = crate::config::NetMode::Off;
+    cfg.set_net(crate::config::NetMode::Off, None);
     cfg.monitor_port = Some(0);
-    cfg.serial_port_a = Some(0);
-    cfg.serial_port_b = Some(0);
+    crate::dev::serial_host::tests::free_ports(&mut cfg);
     cfg
 }
 
@@ -394,9 +393,6 @@ impl Device for Marker {
     fn is_running(&self) -> bool {
         false
     }
-    fn get_clock(&self) -> u64 {
-        0
-    }
 }
 
 /// A machine starts its board's devices in order and stops them in reverse: markers before and
@@ -420,7 +416,7 @@ fn a_machine_starts_its_board_devices_in_order_and_stops_them_in_reverse() {
     let dir = TempPath::dir("sn-device-order");
     let origin200 = crate::ip27::test_support::config(MachineProfile::Origin200Ip29, &dir, 1);
     let mut tezro = crate::ip35::test_support::tezro_config(&dir, 2);
-    tezro.graphics.board = Some(GraphicsBoard::V12);
+    tezro.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
     crate::display_stop_tests::big_stack(move || {
         let mut m = crate::ip27::test_support::machine(&origin200).unwrap();
         let watch = m.io.devices.last().unwrap().clone();
@@ -490,4 +486,19 @@ fn a_dropped_machine_frees_its_processors_and_nodes() {
         assert!(cpus.iter().all(|c| c.upgrade().is_none()), "a processor outlives the Origin 3200");
         assert!(chips.iter().all(|c| c.upgrade().is_none()), "a node chip outlives the Origin 3200");
     });
+}
+
+/// IRIX counts the Timekeeper's year cell from 1970 on the IP27 machines and 1968 on the IP35 ones.
+#[test]
+fn each_family_counts_the_timekeeper_year_from_its_own_base() {
+    use crate::test_temp::TempPath;
+    let (o200, fuel) = (TempPath::dir("sn-year-origin200"), TempPath::dir("sn-year-fuel"));
+    let (o200_cfg, fuel_cfg) = (crate::ip27::test_support::config(crate::config::MachineProfile::Origin200Ip29, &o200, 1), crate::ip35::test_support::fuel_config(&fuel));
+    crate::display_stop_tests::big_stack(move || {
+        drop(crate::ip27::test_support::machine(&o200_cfg).unwrap());
+        drop(crate::ip35::test_support::machine(&fuel_cfg).unwrap());
+    });
+    let year = |d: &TempPath| std::fs::read(d.join("nvram.bin")).unwrap()[0x7fff];
+    let bcd = |b: u8| u32::from(b >> 4) * 10 + u32::from(b & 15);
+    assert_eq!(bcd(year(&o200)) + 1970, bcd(year(&fuel)) + 1968);
 }

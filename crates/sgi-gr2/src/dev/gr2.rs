@@ -18,6 +18,8 @@ pub mod ge7;
 pub mod gr2comp;
 #[path = "../../../../src/dev/gr2/hq2.rs"]
 pub mod hq2;
+#[path = "../../../../src/dev/gr2/microcode.rs"]
+pub mod microcode;
 #[path = "../../../../src/dev/gr2/re3.rs"]
 pub mod re3;
 #[path = "../../../../src/dev/gr2/rows.rs"]

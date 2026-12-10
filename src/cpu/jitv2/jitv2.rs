@@ -378,6 +378,28 @@ pub const COMPILE_QUEUE_CAPACITY: usize = 2048;
 /// waits seconds behind that compile's backlog, measured with jitcov on IP28).
 pub const HOT_PROMOTE_ARRIVALS: u32 = 256;
 
+/// How many arrivals the dispatch gate folds into a page's shared hot-lane
+/// counter at a time.
+///
+/// The counter lives in the page, and the page is shared with the compile
+/// worker: writing it on every arrival put a shared atomic write on the CPU
+/// thread's hot path, where it ping-ponged with the worker's copy of the same
+/// cache line. The CPU counts arrivals in a field of its own instead and
+/// folds the total in batches, so every arrival is still counted — the
+/// promotion threshold is unchanged — and the shared line is written once
+/// per batch.
+///
+/// The bound is per CPU: each CPU holds up to `HOT_ARRIVAL_BATCH - 1`
+/// arrivals it has not folded yet, so with N CPUs on one page the shared
+/// counter lags the true total by up to N × (`HOT_ARRIVAL_BATCH - 1`), and a
+/// batch that spans a wait boundary (the page's request completes while CPUs
+/// still hold part of a batch) carries up to that many into the *next* wait,
+/// so the page can be promoted early by that much out of
+/// `HOT_PROMOTE_ARRIVALS` (15 per CPU of 256 at the defaults). The threshold
+/// is a heuristic — how hard a page is being executed — so this does not
+/// change what it is for.
+pub const HOT_ARRIVAL_BATCH: u32 = 16;
+
 /// Requests the hot lane holds (see `CompileQueue::hot`), shared by every CPU
 /// and worker of the machine. A tunable: few, so a page that turns hot waits
 /// behind few compiles, not pages that were hot a backlog ago; a refused
@@ -668,11 +690,6 @@ fn new_bitmap_all_set() -> EntryBitmap {
 #[inline]
 fn bitmap_test(bm: &EntryBitmap, offset: usize, order: Ordering) -> bool {
     bm[offset >> 6].load(order) & (1u64 << (offset & 63)) != 0
-}
-
-#[inline]
-fn bitmap_set(bm: &EntryBitmap, offset: usize, order: Ordering) {
-    bm[offset >> 6].fetch_or(1u64 << (offset & 63), order);
 }
 
 /// Test-and-set a single bit; returns `true` iff this call is the one that
@@ -1014,6 +1031,9 @@ pub struct PhysicalCodePage {
     /// published yet. Never null. Validity is owned by `compiled`'s bits together with `entry_gen`
     /// matching `current_gen()` — see `is_runnable`.
     func: std::sync::atomic::AtomicPtr<()>,
+    /// Whether `func` is compiled code. Not read off `func`: a function has no
+    /// single address across codegen units. Written under `publish_lock`.
+    holds_code: std::sync::atomic::AtomicBool,
     /// The FR mode `func` was compiled for. Distinct from the pin (`fr1`),
     /// which is the mode the *next* compile targets: the two disagree while a
     /// page used under both modes waits for its recompile. `publish` needs
@@ -1556,6 +1576,7 @@ impl PhysicalCodePage {
             denied: new_bitmap_all_set(),
             compiled: new_bitmap(),
             func: std::sync::atomic::AtomicPtr::new(NO_CODE as *mut ()),
+            holds_code: std::sync::atomic::AtomicBool::new(false),
             func_fr1: std::sync::atomic::AtomicBool::new(false),
             tenancy: AtomicU32::new(0),
             referenced: std::sync::atomic::AtomicBool::new(false),
@@ -1609,6 +1630,7 @@ impl PhysicalCodePage {
         // page permanently denylisted everywhere).
         for word in self.denied.iter() { word.store(u64::MAX, Ordering::Relaxed); }
         self.func.store(NO_CODE as *mut (), Ordering::Relaxed);
+        self.holds_code.store(false, Ordering::Relaxed);
         self.func_fr1.store(false, Ordering::Relaxed);
         self.code_epoch.store(0, Ordering::Relaxed);
         // The snapshot describes the `func` just dropped — see
@@ -1711,17 +1733,6 @@ impl PhysicalCodePage {
         self.fr1.load(Ordering::Relaxed)
     }
 
-    /// Return every offset to eligible-for-compile, discarding the sticky
-    /// denylist. For the FR-mode-flip case on the flush-survivor path: the
-    /// denylist records decisions made while compiling for the OLD mode, so
-    /// once the page is re-pinned those verdicts no longer describe the code
-    /// that will actually be generated. `publish` has its own equivalent for
-    /// the real-invalidation case (new bytes deserve a fresh chance, §13.6).
-    #[inline]
-    pub fn reset_denied(&self) {
-        for word in self.denied.iter() { word.store(u64::MAX, Ordering::Relaxed); }
-    }
-
     /// Record that an in-function FR-guard bail observed live FR = `fr1` and
     /// that this page's pin should be corrected to it at the next compile.
     /// Called from `jit_kill_entry` (mips_exec.rs), which already holds both
@@ -1745,8 +1756,20 @@ impl PhysicalCodePage {
     /// compile time — a page is normally dispatched in its pinned mode, and
     /// re-deriving unconditionally would let an unrelated dispatch re-pin a
     /// page that was never mismatched.
+    ///
+    /// The read-only fast path is the steady state: nothing is outstanding
+    /// and the page is pinned, so the mode is simply the pinned one. Both
+    /// swaps below wrote shared state on every arrival, which ping-ponged
+    /// their cache lines with the compile worker; a re-pin requested between
+    /// the fast path's load and its return is not lost — it stays outstanding
+    /// and the next arrival consumes it.
     #[inline]
     pub fn take_fr_repin(&self, live_fr1: bool) -> bool {
+        if self.fr_repin.load(Ordering::Relaxed) == FR_REPIN_NONE
+            && !self.fr_unpinned.load(Ordering::Relaxed)
+        {
+            return self.fr1.load(Ordering::Relaxed);
+        }
         match self.fr_repin.swap(FR_REPIN_NONE, Ordering::Relaxed) {
             FR_REPIN_FR0 => { self.fr1.store(false, Ordering::Relaxed); false }
             FR_REPIN_FR1 => { self.fr1.store(true, Ordering::Relaxed); true }
@@ -1991,9 +2014,10 @@ impl PhysicalCodePage {
     }
 
     /// Whether `func` is real code rather than the `jit_no_code` stub.
+    /// Advisory outside `publish_lock`: a publish can change it right after the read.
     #[inline]
     pub fn has_code(&self) -> bool {
-        self.func.load(Ordering::Relaxed) != NO_CODE as *mut ()
+        self.holds_code.load(Ordering::Relaxed)
     }
 
     /// The page's compiled function, or `jit_no_code` if unpublished. Callers must
@@ -2087,16 +2111,29 @@ impl PhysicalCodePage {
         self.compiled[offset_word >> 6].fetch_and(!(1u64 << (offset_word & 63)), Ordering::Release);
     }
 
-    /// Mark `offset_word` as a requested entry point (§13.2) — unconditional,
-    /// not a test-and-set: unlike the old per-offset `ENTRY_SCHEDULED` flag,
-    /// `requested` bits are meant to accumulate and stay set across however
-    /// many compile passes it takes to eventually get covered (§13.3's
-    /// coalescing), not be claimed by a single "first caller" and cleared
-    /// per-offset once decided. Idempotent — setting an already-set bit is a
-    /// no-op.
+    /// Mark `offset_word` as a requested entry point (§13.2) — the bit
+    /// accumulates and stays set across however many compile passes it takes
+    /// to eventually get covered (§13.3's coalescing); it is not claimed by a
+    /// single "first caller" and cleared per-offset once decided. Idempotent
+    /// — setting an already-set bit is a no-op.
+    ///
+    /// Test-then-set, not an unconditional `fetch_or`: the steady state is
+    /// an arrival at an offset that is *already* requested (the compile that
+    /// would cover it has not run yet), and the unconditional read-modify-
+    /// write put a shared cache-line write on the CPU thread's hot path
+    /// there. That write invalidates the compile worker's copy of the same
+    /// line — the worker clears these very bits when it publishes — and the
+    /// two then ping-pong the line for every arrival. The load below is
+    /// enough to skip the write; the `fetch_or` still does the actual set,
+    /// so two CPUs racing on a fresh offset both end up with it requested.
     #[inline]
     pub fn mark_requested(&self, offset_word: usize) {
-        bitmap_set(&self.requested, offset_word, Ordering::Relaxed);
+        let word = offset_word >> 6;
+        let bit = 1u64 << (offset_word & 63);
+        if self.requested[word].load(Ordering::Relaxed) & bit != 0 {
+            return;
+        }
+        self.requested[word].fetch_or(bit, Ordering::Relaxed);
     }
 
     /// Whether `offset_word` currently has a live `requested` bit — i.e. some
@@ -2118,16 +2155,30 @@ impl PhysicalCodePage {
     /// triggered this particular call. Distinct from `mark_requested`: this
     /// gate is purely about not flooding the queue with redundant page-level
     /// sends, not about tracking which offsets are wanted.
+    ///
+    /// The plain load first is an optimization, not the decision: the steady
+    /// state is "a request is already in flight", and the unconditional
+    /// `swap` wrote the shared flag on every arrival (ping-ponging its cache
+    /// line with the compile worker that clears it). The `swap` below is
+    /// still the test-and-set that picks the one caller that sends.
     #[inline]
     pub fn try_schedule_page(&self) -> bool {
+        if self.page_scheduled.load(Ordering::Relaxed) {
+            return false;
+        }
         !self.page_scheduled.swap(true, Ordering::Relaxed)
     }
 
-    /// Read-only peek at the page-level in-flight flag — diagnostic use
-    /// (`j2 pcp`) only. Never use this to decide whether to send a
-    /// `CompileRequest`: that's `try_schedule_page`'s test-and-set job, and a
-    /// plain load-then-branch here would race it (two callers could both
-    /// observe `false` and both send).
+    /// Read-only peek at the page-level in-flight flag. Used by `j2 pcp`, and
+    /// by the dispatch gate's per-CPU hot-lane counting
+    /// (`MipsExecutor::jitv2_note_arrival` / `jitv2_fold_arrivals`) to skip
+    /// counting arrivals for a page whose request is over: a stale answer
+    /// there only misplaces a few arrivals of a heuristic count.
+    ///
+    /// Never use this to decide whether to send a `CompileRequest`: that's
+    /// `try_schedule_page`'s test-and-set job, and a plain load-then-branch
+    /// here would race it (two callers could both observe `false` and both
+    /// send).
     #[inline]
     pub fn is_scheduled(&self) -> bool {
         self.page_scheduled.load(Ordering::Relaxed)
@@ -2167,6 +2218,48 @@ impl PhysicalCodePage {
     #[inline]
     pub fn note_waiting_arrival(&self) -> bool {
         self.hot_wait.fetch_add(1, Ordering::Relaxed) + 1 >= HOT_PROMOTE_ARRIVALS
+            && !self.promoted.swap(true, Ordering::Relaxed)
+    }
+
+    /// Count `n` arrivals at this page while its request is already queued.
+    ///
+    /// The dispatch gate counts arrivals here so a page that is executed
+    /// hard while its request sits in a full FIFO gets promoted to the hot
+    /// lane. Counting them one at a time put a shared atomic write on the
+    /// CPU thread's hot path, where it ping-ponged with the compile worker's
+    /// copy of the same cache line. The caller counts per CPU instead (a
+    /// field of its own, not shared) and folds the total in here, so the
+    /// total counted is the same — the promotion threshold is unchanged —
+    /// but the shared line is written once per batch instead of once per
+    /// arrival.
+    ///
+    /// The one bounded exception is a batch that spans a wait boundary: if
+    /// the page's request completes while CPUs still hold part of a batch,
+    /// those arrivals are folded into the *next* wait, so the page can be
+    /// promoted early by up to `HOT_ARRIVAL_BATCH - 1` arrivals per CPU out
+    /// of `HOT_PROMOTE_ARRIVALS`.
+    ///
+    /// This only counts. The promotion is a separate step
+    /// ([`Self::take_hot_promotion`]): the caller that counts the arrivals
+    /// is the one that can put the request on the hot lane, and it must be
+    /// the page it is on.
+    #[inline]
+    pub fn note_waiting_arrivals(&self, n: u32) {
+        self.hot_wait.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Whether this page is due for the hot lane: its arrival count has
+    /// reached [`HOT_PROMOTE_ARRIVALS`] and it has not been promoted yet.
+    ///
+    /// Returns `true` exactly once per wait — the caller then puts a copy of
+    /// the request on the hot lane.
+    #[inline]
+    pub fn take_hot_promotion(&self) -> bool {
+        // `promoted` first: it stays set for the rest of the wait, so the
+        // steady state is one load and no write. The count is read second,
+        // and the swap below only happens when the page is actually due.
+        !self.promoted.load(Ordering::Relaxed)
+            && self.hot_wait.load(Ordering::Relaxed) >= HOT_PROMOTE_ARRIVALS
             && !self.promoted.swap(true, Ordering::Relaxed)
     }
 
@@ -2293,8 +2386,9 @@ impl PhysicalCodePage {
     /// all-allowed (§13.6): a page-gen bump means the bytes are provably
     /// different from whatever got denied last time.
     ///
-    /// For code that lives in no rotating arena (the stub, a test's
-    /// function); compiled code goes through [`Self::publish_from`].
+    /// A null `func` publishes no code: the page keeps `jit_no_code`. For code
+    /// in no rotating arena (a test's function); compiled code goes through
+    /// [`Self::publish_from`].
     pub fn publish(
         &self,
         new_entries: &[u64; BITMAP_WORDS],
@@ -2354,10 +2448,12 @@ impl PhysicalCodePage {
         // because no concurrent reader trusts it without first Acquire-
         // loading `entry_gen` (via `is_runnable`) and observing it equal
         // to current_gen(); `publish_lock` excludes any concurrent writer of
-        // these same three fields.
-        self.func.store(func as *mut (), Ordering::Release);
+        // these same four fields.
+        let real = !func.is_null();
+        self.func.store(if real { func as *mut () } else { NO_CODE as *mut () }, Ordering::Release);
+        self.holds_code.store(real, Ordering::Relaxed);
         self.func_fr1.store(fr1, Ordering::Relaxed);
-        self.code_epoch.store(if func == NO_CODE as *const () { 0 } else { arena.epoch() }, Ordering::Relaxed);
+        self.code_epoch.store(if real { arena.epoch() } else { 0 }, Ordering::Relaxed);
         self.compiles_since_flush.fetch_add(1, Ordering::Relaxed);
         self.instr_count.store(instr_count as u32, Ordering::Relaxed);
         self.code_size.store(code_size, Ordering::Relaxed);
@@ -2487,6 +2583,7 @@ impl PhysicalCodePage {
         }
         for word in self.compiled.iter() { word.store(0, Ordering::Release); }
         self.func.store(NO_CODE as *mut (), Ordering::Release);
+        self.holds_code.store(false, Ordering::Relaxed);
         self.func_fr1.store(false, Ordering::Relaxed);
         self.code_epoch.store(0, Ordering::Relaxed);
         self.instr_count.store(0, Ordering::Relaxed);
@@ -3066,6 +3163,7 @@ impl Jitv2 {
 
     /// Keep an uncached page of a frame apart from its cached page, in space 0.
     /// Before any page is claimed.
+    #[cfg(test)]
     pub fn split_uncached_code(&mut self) {
         let frames = self.spaces[0].frames;
         self.set_space(0, frames, true);
@@ -4710,7 +4808,7 @@ mod tests {
 
         assert!(page.retire_code(a.epoch()));
         assert!(!page.is_runnable(0) && !page.is_runnable(2) && !page.has_code());
-        assert_eq!(page.func(), NO_CODE as *const (), "never null: a CPU may be about to call it");
+        assert!(func_is_stub(&page), "never null: a CPU may be about to call it");
         assert!(!page.is_requested(7), "entry requests go with the code");
         assert!(!page.has_compile_snapshot(), "nothing may re-validate the function that went");
         assert!(!page.retire_code(a.epoch()), "nothing left to take");
@@ -4722,6 +4820,12 @@ mod tests {
         // The same code from an arena that is still in use lands.
         assert!(page.publish_from(&b, page.tenancy(), &bits, 0x2000 as *const (), gen, 3, 64, false));
         assert_eq!(page.code_epoch(), b.epoch());
+    }
+
+    /// The page's `func` is callable and sends the CPU to the interpreter.
+    fn func_is_stub(page: &PhysicalCodePage) -> bool {
+        let stub: JitFn = unsafe { std::mem::transmute(page.func()) };
+        unsafe { stub(std::ptr::null_mut()) == crate::cpu::mips_exec::EXEC_FALLBACK }
     }
 
     fn claimed_page(fr1: bool) -> Box<PhysicalCodePage> {
@@ -4969,6 +5073,45 @@ mod tests {
             assert!(!page.note_waiting_arrival());
         }
         assert!(page.note_waiting_arrival(), "re-arms after the compile");
+    }
+
+    /// The batched counter must reach the same threshold as the one-at-a-time
+    /// one, and promote exactly once per wait: the dispatch gate counts
+    /// arrivals per CPU and folds them in batches, so the shared counter
+    /// moves in steps and the promotion lands on the first check after the
+    /// threshold is reached.
+    #[test]
+    fn a_batch_of_arrivals_reaches_the_same_promotion_threshold() {
+        let page = PhysicalCodePage::new(1, std::ptr::null());
+        assert!(page.try_schedule_page(), "first request queues");
+        // Every batch but the last stays short of the threshold.
+        let mut counted = 0u32;
+        while counted + HOT_ARRIVAL_BATCH < HOT_PROMOTE_ARRIVALS {
+            page.note_waiting_arrivals(HOT_ARRIVAL_BATCH);
+            counted += HOT_ARRIVAL_BATCH;
+            assert!(!page.take_hot_promotion(), "not hot yet");
+        }
+        // The last batch crosses it.
+        page.note_waiting_arrivals(HOT_PROMOTE_ARRIVALS - counted);
+        assert!(page.take_hot_promotion(), "promoted at the threshold");
+        assert!(!page.take_hot_promotion(), "and only once per wait");
+        page.clear_scheduled(); // a compile for the page completed
+        page.note_waiting_arrivals(HOT_PROMOTE_ARRIVALS);
+        assert!(page.take_hot_promotion(), "re-arms after the compile");
+    }
+
+    /// A batch that does not cross the threshold must not promote, and the
+    /// count it folds in must be the count the one-at-a-time path would
+    /// have reached — the threshold is on arrivals, not on calls.
+    #[test]
+    fn a_batch_below_the_threshold_does_not_promote() {
+        let page = PhysicalCodePage::new(1, std::ptr::null());
+        assert!(page.try_schedule_page());
+        page.note_waiting_arrivals(HOT_PROMOTE_ARRIVALS - 1);
+        assert!(!page.take_hot_promotion());
+        // The next arrival reaches the threshold exactly.
+        page.note_waiting_arrivals(1);
+        assert!(page.take_hot_promotion(), "the threshold counts arrivals");
     }
 
     #[test]
@@ -6099,7 +6242,7 @@ mod tests {
         assert_eq!(jit.page_at(at(0, 2), &dev, false), Some(slot));
         let page = &jit.pages[slot as usize];
         assert!(!page.has_code() && !page.is_runnable(0) && !page.is_requested(5) && !page.is_denylisted(9));
-        assert_eq!(page.func(), NO_CODE as *const ());
+        assert!(func_is_stub(&page));
     }
 
     #[test]
@@ -6427,7 +6570,6 @@ mod tests {
         }
         fn start(&self) {}
         fn is_running(&self) -> bool { self.running.load(Ordering::SeqCst) }
-        fn get_clock(&self) -> u64 { 0 }
     }
 
     /// A worker retires an arena and asks the CPU to pass a batch boundary;
@@ -6563,7 +6705,6 @@ mod tests {
         fn stop(&self) {}
         fn start(&self) {}
         fn is_running(&self) -> bool { true }
-        fn get_clock(&self) -> u64 { 0 }
     }
 
     /// Every word decodes as `ADDIU r1, r0, 1` — a real, compilable

@@ -134,7 +134,7 @@ space, the eight device windows and the flash; see §7.
 
 A GM10 (SI with texture: HQ4 in front of IMPACT) on snorlax. The register
 block is at the start of the widget's space (OpenBSD's `impact_xbow.c` maps
-2 MB at offset 0). iris fits its IMPACT or VPro board at widget 11 instead.
+2 MB at offset 0). iris puts its IMPACT board there too and a VPro at widget 11.
 
 ## 4. HEART's processor-side registers (0x0FF0_0000)
 
@@ -462,7 +462,7 @@ noted with the PC for `ip30 unmapped`.
 | 0x1F70_0000 | device window 3: RAD, `dev/rad1.rs` |
 | 0x1FC0_0000 – 0x1FFF_FFFF | `dev/sflash.rs`: the boot flash with its command set; the CPU's cached view (`CachedFlashLines`) keeps the PROM's cached stores into it. `[octane] flash` keeps the part between runs |
 | 0x2000_0000 up | `dev/heart_mem.rs`: SDRAM as MEMCFG places it, each 32 MB unit a view of one run of a bank, its first 16 KB a bus error to uncached processor accesses; `remap_banks` redraws the table and the ppmem window when a descriptor is written |
-| widgets 9, 10, 12, 13, 14 | bus error, unless an `[[xio_board]]` fills the port |
+| widgets 9, 10, 12, 13, 14 | bus error, unless a `pci_shoehorn` or `pci_cage` device fills the port |
 
 An Octane whose memory runs past 4 GB gets a 16 GB ppmem window in place of the
 usual 4 GB one, so all of it is reached directly and the JIT compiles code
@@ -489,8 +489,8 @@ Where IRIS differs from the notes above, or settles what they leave open:
   counters, so code rewritten at the exception vectors is recompiled. Whether
   bus masters reach 0x2000_0000..+16 KB is not known; the DMA view does. See
   `clanker/devices/ip30-low-memory-aliases-sdram.md`.
-- The graphics board is Solid IMPACT by default, on widget 11, not snorlax's
-  GM10 on widget 12; the other IMPACT and VPro boards sit there too. The
+- The graphics board is Solid IMPACT by default, on widget 12 like snorlax's
+  GM10; the other IMPACT boards sit there too and a VPro on widget 11. The
   Crossbow link to it is up when a board is fitted.
 - The Crossbow reports revision 1.3 where snorlax's is 1.2, or 1.4 with a V10
   or V12, which shipped only in the Octane2.
@@ -516,6 +516,6 @@ what the PROM insists on along the way, are in
 | OpenBSD/sgi (ISC): `sgi/ip30.h`, `ip30_machdep.c`, `xbow/xbow.c`, `widget.h`, `xheart.c`, `xheartreg.h`, `xbridge.c`, `xbridgereg.h`, `pci/iocreg.h`, `dev/dsrtc.c` | the window arithmetic, the probe order, HEART's interrupt handling and counter, the Bridge's PCI spaces in the large window, DMA constraints, where the RTC and NICs are |
 | Linux: `arch/mips/sgi-ip30/*`, `include/asm/sgi/heart.h`, `asm/xtalk/xwidget.h`, `asm/pci/bridge.h`, `arch/mips/pci/pci-xtalk-bridge.c`, `asm/sn/ioc3.h` | the HEART structure, the interrupt levels and pins, the Bridge setup sequence, DMA addressing, the IOC3's PCI quirks, the console address |
 | SGI Crossbow ASIC specification 12.0, Bridge ASIC specification 4.0, Xbridge 0.5 (`docs/datasheets/octane/*.pdf`, scans) | the chips' own descriptions, for anything the headers leave unexplained |
-| PROM 4.17 under IRIS (`IRIS_IP30_TRACE=1`) and `hinv`, `/hw` on snorlax | what the PROM programs and in what order; the widget and PCI population |
+| PROM 4.17 under IRIS (`log heart on`) and `hinv`, `/hw` on snorlax | what the PROM programs and in what order; the widget and PCI population |
 
 No leaked IRIX source was used.

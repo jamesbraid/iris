@@ -70,7 +70,7 @@ config-jit-cache-tip =
 config-jit-cache-dir = JIT cache folder
 config-jit-cache-dir-hint = Default location
 
-config-newport-heads = Newport heads
+config-newport-heads = Second Newport head
 config-newport-dual-subtitle =
 
 config-prom = PROM image
@@ -93,10 +93,9 @@ config-autosave-subtitle =
 config-host-ports = Host ports
 config-port-monitor = Monitor console
 config-port-monitor-tip = Connect with telnet to 127.0.0.1 on this port.
-config-port-serial1 = Serial port 1 (console)
-config-port-serial1-tip = The PROM and IRIX console.
-config-port-serial2 = Serial port 2
-config-port-serial2-tip =
+# $line is the port's name, such as serial1.
+config-port-serial = Serial { $line }
+config-port-serial-tip = Connect with telnet to 127.0.0.1 on this port.
 # $port is the default port number.
 config-port-default-tip = Use { $port }.
 config-ports-conflict = Two of these use the same port. Only the first to start gets it.
@@ -106,6 +105,9 @@ config-host-ports-subtitle =
 
 config-rtc = Real-time clock
 config-rtc-subtitle =
+# The six signed offsets and the preview below them are the egui app's form,
+# which edits [rtc_offset] unit by unit. The other shells set the moment the
+# clock starts at instead (config-rtc-at).
 config-rtc-years = Years
 config-rtc-months = Months
 config-rtc-days = Days
@@ -114,7 +116,14 @@ config-rtc-minutes = Minutes
 config-rtc-seconds = Seconds
 # $time is a date and time such as "2001-05-17 09:30:00".
 config-rtc-preview = Guest clock starts at { $time } UTC
-config-rtc-reset = Reset
+config-rtc-at = Guest clock starts at
+config-rtc-at-help =
+    In UTC, as the machine's clock chip keeps it. It is held as a shift from the host clock rather than a
+    fixed moment, so a date eighteen years back stays eighteen years back tomorrow. IRIX setting the time
+    itself still works, and a machine that has set its own clock keeps that instead.
+config-rtc-utc = UTC
+config-rtc-reset = Use the host clock
+config-rtc-already-host = The guest clock already starts at the host's time.
 config-rtc-clamped = The clock chip only holds 1970 to 2039, so the time will be clamped.
 config-rtc-running-subtitle =
 config-rtc-applies-subtitle =
@@ -183,7 +192,6 @@ config-scsi-id = SCSI ID { $id }
 config-scsi-controller = Controller { $controller }
 config-scsi-controller-id = SCSI { $controller }:{ $id }
 # $key is the number of the [scsi.N] table.
-config-scsi-key-taken = The [scsi.{ $key }] table holds a target on another controller. Remove it there, or give it the key 16 + id in the configuration.
 config-scsi-attach = Add device
 config-scsi-type = Type
 config-scsi-type-disk = Hard disk
@@ -209,6 +217,8 @@ config-scsi-scratch = Scratch disk
 config-scsi-scratch-size = Scratch size (MB)
 config-scsi-changer = Extra discs in the changer
 config-scsi-disc-remove-tip = Remove this disc
+# $n is the slot in the changer, from 1.
+config-scsi-changer-slot = Disc { $n }
 config-scsi-add-disc = Add disc
 
 ## Network
@@ -241,7 +251,7 @@ config-forward-host = Host port
 config-forward-guest = to guest port
 config-forward-bind-local = This computer only
 config-forward-bind-any = All interfaces
-config-forward-add = Add forward
+config-forward-add = Add Forward
 config-forward-telnet = Telnet (host 2323 to guest 23)
 config-forward-telnet-tip = Log in with telnet localhost 2323. The guest needs telnetd running.
 config-forward-ftp = FTP (host 2121 to guest 21)
@@ -253,6 +263,9 @@ config-forward-vnc-tip = The host side is 5901 because macOS Screen Sharing uses
 config-forward-xdmcp = XDMCP (host 11177 to guest 177, UDP)
 config-forward-xdmcp-tip = Remote X login. Open to your whole network, and X servers must be pointed at port 11177.
 config-forward-custom = Custom
+config-forward-taken = This guest port is forwarded already.
+config-forward-port-zero = A port is a number from 1 to 65535.
+config-forward-host-taken = Host port { $port } is already forwarded.
 config-forwards-subtitle =
 
 config-tftp = TFTP server
@@ -281,8 +294,6 @@ config-nfs-dir = Shared folder
 config-nfs-version = NFS version
 config-nfs-v2 = v2 (IRIX 5.3)
 config-nfs-v3 = v3 (IRIX 6.x)
-config-nfs-appstore-grant = The shared folder must be one the app can access. Grant a disk folder first (File > Grant a disk folder…), or choose a folder above.
-config-nfs-appstore-shared = Or use a “shared” folder inside a granted disk folder:
 # Stands in for the server address in the mount command until one is set.
 config-nfs-ip-placeholder = <NFS IP>
 config-nfs-mount = On the guest, mount it with:
@@ -370,8 +381,8 @@ config-debug-gl-capture = OpenGL capture
 config-debug-gl-capture-tip = Faster for GL demos in the GUI.
 config-debug-audio-subtitle =
 config-debug-no-idle = Keep the CPU running when idle
-config-debug-log = Device log
-config-debug-log-hint = all, or e.g. mc,mips
+config-debug-log = Trace points
+config-debug-log-hint = all, or e.g. mc,l1d.*,-l1d.hit
 config-debug-profiles = Build profiles
 config-debug-rebuild-cli = Rebuild Premiere CLI…
 config-debug-rebuild-cli-tip =
@@ -447,8 +458,6 @@ config-o2-section = O2 options
 config-o2-section-subtitle =
 config-o2-mouse = PS/2 mouse
 config-o2-mouse-tip = A mouse on the O2's second PS/2 port, alongside the graphics console.
-config-o2-control-port = Control port
-config-o2-control-port-tip = A TCP port on 127.0.0.1 for driving the machine from a script: screenshots, keys, the mouse. Leave it 0 for none.
 config-o2-arcs-fpu = FPU in ARCS
 config-o2-arcs-fpu-tip = Report the FPU to the PROM firmware. Off for a machine IRIX 6.5 must run without one.
 
@@ -463,10 +472,9 @@ extra-raster-threads = Raster threads
 extra-tile = Raster tile size
 extra-graphics-flash = Graphics flash file
 extra-connections = Serial, network and input settings
-extra-socket-a = Serial A Unix socket
-extra-socket-b = Serial B Unix socket
-extra-log-a = Serial A log file
-extra-log-b = Serial B log file
+# $line is the port's name, such as serial1.
+extra-serial-socket = Serial { $line } Unix socket
+extra-serial-log = Serial { $line } log file
 extra-stream = Ethernet stream peer
 extra-rx-hold = Hold received Ethernet frames when the receive ring is full
 extra-aspect = Lock display aspect ratio
@@ -481,8 +489,6 @@ extra-l1-log = Separate L1 log file
 extra-l1-revision = L1 firmware revision
 extra-brick-serial = Brick serial
 extra-ps2 = Fit PS/2 keyboard and mouse
-extra-port-c = IOC4 serial C TCP port
-extra-port-d = IOC4 serial D TCP port
 extra-c-bricks = C-bricks
 extra-emu-id = Emulator instance ID
 extra-expansion = Expansion boards and storage
@@ -492,17 +498,14 @@ extra-console = Guest console
 extra-tcp-port = TCP port (0 = unset)
 extra-socket = Unix socket path
 extra-add-port = Add virtio port
-extra-widget = Widget (0 = automatic)
+extra-slot = Slot
 extra-add-xio = Add XIO PCI board
-extra-nvme-fit = Fit an NVMe disk
+extra-nvme-add = Add NVMe disk
 extra-nvme = NVMe disk image
 extra-overlay = Copy-on-write overlay
-extra-bridge = Use PCI bridge
 extra-fc = Fit Fibre Channel adapter
 extra-write-cache = Write cache
 extra-add-disk = Add Fibre Channel disk
-extra-board = Board index
-extra-slot = PCI slot
 extra-complete = Complete configuration (TOML)
 extra-complete-help = Edit any supported configuration key, including optional tables and diagnostic settings. Apply validates the draft before saving it. See FEATURES.md for keys and supported hardware.
 extra-stale = Settings changed since this draft was opened. Reload the current settings before applying.
@@ -522,7 +525,6 @@ extra-log-timestamps = Log timestamps
 extra-network-mode = Network backend
 extra-jit-compile = JIT compile mode
 extra-console-select = Console
-extra-gio-slot = GIO slot
 extra-xio-kind = Board
 extra-usb-input = Use a USB keyboard and mouse instead of PS/2
 extra-tezro-audio = Fit the audio card (ICE1724)

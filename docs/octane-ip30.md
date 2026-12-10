@@ -37,7 +37,7 @@ only it has. (`[machine] flash` is the older spelling, still read.)
 # prom = "IP30prom.bin"      # optional: overrides the built-in 4.17 PROM
 nvram = "nvram.bin"           # the DS1685 clock's NVRAM: the PROM's settings
 banks = [128]                 # MB in each HEART bank
-headless = true               # no window; console=d in the NVRAM for a serial console
+headless = true               # no window, no keyboard
 serial_log = "serial.log"
 nat_subnet = "192.0.2.0/24"
 
@@ -46,15 +46,20 @@ profile = "octane_ip30"
 cpu = "r10000"
 flash = "flash-ip30.bin"      # keep the PROM's flash records between runs
 
-[graphics]
-# board = "maximpact"         # "solidimpact" (default), "highimpact", "maximpact", "v6", "v8", "v10", "v12" or "none"
+# The graphics board is a device entry: type = "impact" (default model "solid"; "high", "max"),
+# type = "vpro" (model "v6", "v8", "v10" or "v12"), or type = "none" at = "graphics".
+[[devices]]                   # headless: no board
+type = "none"
+at   = "graphics"
 
 [[port_forward]]
 proto = "tcp"
 host_port = 2323
 guest_port = 23
 
-[scsi.1]
+[[devices]]
+type = "hdd"
+at   = "scsi0/t1"
 path = "irix6530.raw"
 overlay = true
 ```
@@ -99,10 +104,10 @@ console.
 
 ## Disks
 
-The `[scsi.N]` tables list the devices on the two ISP1040s: `N` 1-15 is the
-id on the internal bus (controller 0), `N` = 16 + id that id on the external
-bus (controller 1), or use `controller = 1`. IRIX expects its system disk at
-id 1 on controller 0. Raw images and `overlay = true` work as on the other
+The `[[devices]]` entries list the devices on the two ISP1040s: `scsi0/t1` to `scsi0/t15` are the
+ids on the internal bus (controller 0), `scsi1/t1` to `scsi1/t15` those on the external
+bus (controller 1). IRIX expects its system disk at
+`scsi0/t1`. Raw images and `overlay = true` work as on the other
 machines ([STORAGE.md](../STORAGE.md)). The controller's own firmware is
 stored and never run; SCSI commands go to iris's shared target model. The
 monitor's `scsi` and `cow` commands reach controller 0 (`scsi1`, `cow1` the
@@ -119,36 +124,42 @@ segments, which the PROM loads one after another, so a Linux kernel put in
 the volume header with `mkvh` boots from disk (`--no-split` copies a file
 unchanged). Loading over the network (`bootp()vmlinux`) has no such limit.
 
-More storage goes on an option board in a spare XIO slot (`[[xio_board]]`, a
-PCI shoehorn or the PCI module; see [pci.md](pci.md#option-boards-in-xio-slots)):
-an [NVMe controller](nvme.md) with `[nvme]`, or a
-[Fibre Channel adapter](fibre-channel.md) with a loop of disks with
-`[fibre_channel]`.
+More storage goes on an option board in a spare XIO slot (a `pci_shoehorn` or
+`pci_cage` device, the PCI module; see [pci.md](pci.md#option-boards-in-xio-slots)):
+an [NVMe controller](nvme.md) (`type = "nvme"`), or a
+[Fibre Channel adapter](fibre-channel.md) with a loop of disks (`type = "qla2200"`).
 
 ## Shared directory and virtio-serial
 
-The onboard Bridge has two free PCI slots, which iris uses for virtio devices
-that need a guest driver (IRIX has none of its own):
+The onboard Bridge has four free PCI devices (4 to 7). iris uses 5 to 7 for virtio devices
+that need a guest driver (IRIX has none of its own); device 4's INTA is the IOC3's SuperIO
+interrupt pin, so nothing takes it. A virtio entry with no `at` takes them in the order
+7, 5, 6; `at = "xio15/pci0/N"` picks one:
 
-- `[virtio_9p] enabled = true` puts a host directory on Bridge slot 5, which a
+- A `virtio_9p` device puts a host directory on the Bridge, which a
   guest with a 9P2000.L driver mounts by its `tag`. `owners = "passthrough"`
   with `uid_map` and `gid_map` shows the host's owners instead of one
   configured `uid` and `gid`. It needs a Unix host. See
-  [virtio-9p.md](dev/virtio-9p.md).
-- `[virtio_serial] enabled = true` puts a multiport console on Bridge slot 4,
+  [virtio-9p.md](dev/virtio-9p.md). A snapshot is refused while one is present.
+- A `virtio_serial` device puts a multiport console on the Bridge,
   its ports served on host TCP ports or Unix sockets. See
-  [virtio-serial.md](dev/virtio-serial.md). An Octane with virtio-serial
-  cannot take a snapshot.
+  [virtio-serial.md](dev/virtio-serial.md). A snapshot keeps it. Bytes the
+  host had not yet delivered are not saved.
 
 ## Console, keyboard and mouse
 
-The console is IOC3's first serial port on TCP 127.0.0.1 (`serial_port_a`,
-8880 unless set), and `serial_log` copies what it sends to a file, adding to
+The console is IOC3's first serial port, `serial1`, on TCP 127.0.0.1 (8880
+unless a `serial` device says otherwise), and `serial_log` copies what it sends to a file, adding to
 an existing log unless `serial_log_overwrite` is set; the second port is
-`serial_port_b`. The PROM's `console` variable picks between the
-serial and graphics consoles; `headless` only removes the window.
+`serial2`. The PROM's `console` variable picks between the
+serial and graphics consoles; `headless` removes the window and unplugs the
+keyboard. With no keyboard the Octane PROM sends its console to serial itself.
+A power-on with blank NVRAM stops at "Diagnostics failed. [Press any key to
+continue.]" until one key arrives on `serial1`. Whether real hardware stops there
+too is unknown.
 
-A PS/2 keyboard and mouse are always plugged into IOC3's two PS/2 ports;
+A PS/2 keyboard and mouse are plugged into IOC3's two PS/2 ports (the keyboard
+is left out under `headless`);
 the iris window (or iris-gui) and the monitor's `ps2` commands type and
 move them. The PROM and IRIX run the keyboard in scan code set 3. How the
 controller works and what each driver does with it is in
@@ -160,25 +171,57 @@ and red for red.
 
 ## Graphics
 
-The graphics board sits on widget 11: the same raster chips as the Indigo2
-IP28's IMPACT boards behind the Octane's XIO host interface (the HQ4), with
-interrupts and DMA through HEART. `[graphics] board` (or `--graphics`) picks
+An IMPACT board sits on widget 12, slot A, where real Octanes report it
+(OCTANE Dual Head Installation Guide, 007-3531-002); a VPro sits on widget 11,
+`slot_ab`. The IMPACT is the same raster chips as the Indigo2 IP28's IMPACT
+boards behind the Octane's XIO host interface (the HQ4), with interrupts and
+DMA through HEART. A device entry (`--device impact,model=max`) picks
 the board, as on the other machines:
 
 | Value | The PROM's name | GEs / REs | Texture |
 |---|---|---|---|
-| `solidimpact` (default) | SI | 1 / 1 | none |
-| `highimpact` | SI with texture option | 1 / 1 | 4 TRAMs |
-| `maximpact` | MXI | 2 / 2 | 4 TRAMs per RE |
-| `v6` (also `vpro:v6`) | V6 | (VPro, BUZZ A) | in its 32 MB board memory |
-| `v8` (also `vpro:v8`) | V8 | (VPro, BUZZ A) | in its 128 MB board memory |
-| `v10` (also `vpro:v10`) | V10 | (VPro, BUZZ B) | in its 32 MB board memory |
-| `v12` (also `vpro:v12`) | V12 | (VPro, BUZZ B) | in its 128 MB board memory |
+| `type`, `model` | The PROM's name | GEs / REs | Texture |
+|---|---|---|---|
+| `impact`, `solid` (default) | SI | 1 / 1 | none |
+| `impact`, `high` | SI with texture option | 1 / 1 | 4 TRAMs |
+| `impact`, `max` | MXI | 2 / 2 | 4 TRAMs per RE |
+| `vpro`, `v6` | V6 | (VPro, BUZZ A) | in its 32 MB board memory |
+| `vpro`, `v8` | V8 | (VPro, BUZZ A) | in its 128 MB board memory |
+| `vpro`, `v10` | V10 | (VPro, BUZZ B) | in its 32 MB board memory |
+| `vpro`, `v12` | V12 | (VPro, BUZZ B) | in its 128 MB board memory |
 
 The two textured boards are new and less tested than the SI. Its screen is the iris window
 and what iris-ci screenshots show; the keyboard and mouse are IOC3's PS/2
-ports. `board = "none"` leaves the port empty, and the machine
+ports. `type = "none"` at `graphics` leaves the port empty, and the machine
 then runs on its serial console with no window.
+
+An Octane takes graphics boards in any XIO slot, one device to a slot. SGI's
+Dual Head module (Octane2 Dual Head Installation Guide, 007-4493-001) is the
+real case: the first board sits in `slot_ab` (`xio11`) and a
+`vpro` entry at `slot_cd` (`xio10`) adds the second. The guide gives no port numbers: 11 for
+`slot_ab` is from a measured Octane2, and 10 for `slot_cd` is inferred from it. iris does not enforce what
+SGI limits for power, cooling or fit (the module's lack of room for another XIO
+board, two processors, an IRIX release, no VPro beside an IMPACT), so the pair
+takes one processor or two and any board may sit beside any other. The board in
+`slot_ab` is head 0 and the one in `slot_cd` head 1 (the higher port first is a guess; iris-ci `screenshot head=1`,
+a second window, the GUI's side-by-side view). With two boards the monitor takes
+a slot first, `vpro slot_cd status`, and a bare `vpro` means the first. A
+two-processor Octane cannot be saved to a snapshot yet.
+
+A second IMPACT goes the same way: an `impact` entry at `slot_b`, `slot_c` or
+`slot_d` adds a board to the default one, or to the one another entry names, and
+is head 1. SGI's guides allow only a Solid IMPACT as the secondary, in slot B,
+or in slot C when B holds a flex-cabled option board, and never in slot D, which
+an SSI or MXI primary covers (007-3531-002, 007-3613-001); iris does not enforce
+this, so any IMPACT may go in any slot. The monitor addresses the boards by
+slot, `mgras slot_b status`, a bare `mgras` meaning the first.
+
+```toml
+[[devices]]
+type  = "impact"
+model = "solid"
+at    = "slot_b"
+```
 
 `v6`, `v8`, `v10` and `v12` are the four Octane VPro boards on the same
 port: a port of the VPro (Odyssey) model in jamesbraid/qemu-sgi-origami
@@ -200,15 +243,15 @@ the built-in 4.17 is new enough for all four.
 
 The IOC3 Ethernet (an ICS1890 PHY at MII address 1) is on iris's NAT
 gateway, with the usual settings: `nat_subnet`, `[nfs]`, `[[port_forward]]`,
-`[network] mac` and `tftp_dir`. The gateway answers on host .1 of
+`tftp_dir`, and the `mac` of the `net` device at `ethernet`. The gateway answers on host .1 of
 `nat_subnet`, or, until the first packet routes, on whatever address in its
 /24 the guest asks for: an IRIX disk configured as 192.0.2.2 with a default
 route of 192.0.2.3 works with `nat_subnet = "192.0.2.0/24"` unchanged. When
-`[network] mac` is unset the station address is 08:00:69:12:34:56; set your
-own if more than one Octane shares a network. `[network] mode = "off"`
-unplugs the Ethernet; `pcap` bridges it onto a host interface instead, with
-no NAT services. `mode = "stream"` with `stream = "tcp:IP:PORT"` or
-`"unix:PATH"` puts it on a private segment served by another program. Both
+the `mac` is unset the station address is 08:00:69:12:34:56; set your
+own if more than one Octane shares a network. A `none` device at `ethernet`
+unplugs the Ethernet; `backend = "pcap"` bridges it onto a host interface instead, with
+no NAT services. `backend = "stream:tcp:IP:PORT"` or
+`"stream:unix:PATH"` puts it on a private segment served by another program. Both
 are described in [NETWORKING.md](../NETWORKING.md).
 
 ## Inspecting the machine
@@ -223,7 +266,7 @@ The monitor (`monitor_port`) has, besides the usual CPU and device commands:
   `heart unsupported`: HEART registers a guest touched that are not modelled.
 - `scsi notes`: what the ISP1040 driver did that the model noted.
 
-`IRIS_IP30_TRACE=1` prints failed accesses and unsupported HEART registers as
+`log heart on` logs failed accesses and unsupported HEART registers as
 they happen.
 
 ## Threads

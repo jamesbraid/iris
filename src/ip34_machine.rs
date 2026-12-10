@@ -1,7 +1,7 @@
 //! The Fuel (IP34 board, IP35 software platform): an R14000 on Bedrock, XBridge and the base I/O,
 //! selected with `[machine] profile = "fuel_ip34"`; `[fuel]` selects the console and flash. The
-//! IOC3 carries PS/2 (default) and the OHCI controller can take a USB pair. `[graphics] board`
-//! "v12" or "v10" puts a VPro at crossbar widget 13. The node's approximations are in `ip35::node`.
+//! IOC3 carries PS/2 (default) and the OHCI controller can take a USB pair. A `vpro` entry
+//! with `model` "v12" or "v10" puts a VPro at crossbar widget 13. The node's approximations are in `ip35::node`.
 //!
 //! # What is approximated here
 //!
@@ -22,14 +22,16 @@ use crate::dev::ioc3::{IP34, IP34_NO_PS2};
 use crate::dev::isp12160::Isp12160;
 use crate::dev::l1::{L1Config, L1};
 use crate::dev::odyssey::Odyssey;
+use crate::dev::battery_clock::YearBase;
 use crate::dev::timekeeper::Timekeeper;
-use crate::dev::xbridge::{XBridge, HEAD_E, HEAD_F};
+use crate::dev::xbridge::{XBridge, HEAD_E, HEAD_F, PCI_ROUTING};
 use crate::hptimer::TimerManager;
-use crate::ip35::{attach_ioc3, attach_usb, attach_vpro, fit_audio_card, xbridge_on};
+use crate::ip35::{attach_ioc3, attach_usb, attach_vpro, xbridge_on};
 use crate::ip35::node::NodeSpec;
-use crate::ip35::serial::connect_serial_ports;
+use crate::dev::serial_dev::connect_l1_board;
 use crate::sn::BoardIo;
 use crate::pci::DevFn;
+use crate::topology::MachineSlotKind;
 use crate::sn::NodeBoard;
 use crate::traits::Resettable;
 use std::path::{Path, PathBuf};
@@ -69,16 +71,15 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     let status = crate::status::MachineStatus::new(heartbeat.clone(), fasttick.clone());
     status.set_scsi_wide(true);
     let graphics = cfg.graphics_board();
-    let vpro = (graphics != GraphicsBoard::None)
-        .then(|| attach_vpro(cfg, bedrock, WIDGET_VPRO, bedrock.interrupt_sender(WIDGET_VPRO, None), &status, gpu.share(cfg)?, |vpro| Ok(xbridge.attach_widget(WIDGET_VPRO, vpro))))
+    let vpro = graphics
+        .map(|_| attach_vpro(cfg, bedrock, WIDGET_VPRO, bedrock.interrupt_sender(WIDGET_VPRO, None), &status, gpu.share(cfg)?, |vpro| Ok(xbridge.attach_widget(WIDGET_VPRO, vpro))))
         .transpose()?;
-    eprintln!("iris: {}", if vpro.is_some() { graphics.label() } else { "no graphics" });
+    eprintln!("iris: {}", graphics.map_or("no graphics", GraphicsBoard::label));
     let mut io = build_baseio(cfg, &l1s[0], &xbridge, clock, timers, heartbeat, vpro.clone())?;
     io.status = Some(status);
     io.fasttick = Some(fasttick);
-    fit_audio_card(cfg, xbridge.bus(HEAD_F), timers, &mut io);
     if let Some(vpro) = vpro {
-        io.display = Some(vpro.display());
+        io.displays.push(vpro.display());
         io.monitor.push(vpro.clone());
         io.devices.push(vpro.clone());
         let base_reset = std::mem::replace(&mut io.reset, Box::new(|| {}));
@@ -88,6 +89,37 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
         });
     }
     Ok(io)
+}
+
+/// The ISP12160 on head F.
+const SCSI_DEVICE: u8 = 1;
+
+/// Head E's bus: the two slots of the 66 MHz bus. Which device numbers they
+/// are is inferred: one owner-installed card was seen at device 2.
+pub(crate) const HEAD_E_SLOTS: &[(u8, MachineSlotKind, Option<&str>)] = &[(1, MachineSlotKind::PCI_SLOT, None), (2, MachineSlotKind::PCI_SLOT, None)];
+
+/// Head F's bus: the base I/O (ISP12160 at 1, IOC3 at 4, USB at 5), the two
+/// slots of the 33 MHz bus at 2 and 3 (inferred, as head E's).
+pub(crate) const HEAD_F_SLOTS: &[(u8, MachineSlotKind, Option<&str>)] = &[
+        (SCSI_DEVICE, MachineSlotKind::Fixed("isp12160"), None),
+        (2, MachineSlotKind::PCI_SLOT, None),
+        (3, MachineSlotKind::PCI_SLOT, None),
+        (4, MachineSlotKind::Fixed("ioc3"), None),
+        (5, MachineSlotKind::Fixed("ohci"), None),
+    ];
+
+/// The Fuel's slots.
+pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>) {
+    crate::topology::open_slot(s, &format!("xio{WIDGET_VPRO}"), &[crate::topology::DeviceFamily::Gfx], &["graphics"]);
+    crate::topology::boards(s, &format!("xio{WIDGET_VPRO}"), &[GraphicsBoard::V10, GraphicsBoard::V12], None);
+    crate::topology::sole_board(s, &format!("xio{WIDGET_VPRO}"), "a Fuel has one graphics slot and no external XIO port (007-4480-001 p. 26)");
+    crate::topology::pci_bus_slots(s, &format!("xio{HEAD_E}/pci0"), "Fuel XBridge head E", HEAD_E_SLOTS);
+    crate::topology::pci_bus_slots(s, &format!("xio{HEAD_F}/pci0"), "Fuel XBridge head F", HEAD_F_SLOTS);
+    // The ISP12160's two channels.
+    for c in [0, 1] {
+        crate::topology::scsi_bus_slots(s, &format!("xio{HEAD_F}/pci0/{SCSI_DEVICE}/c{c}"), "isp12160 channel", 15);
+    }
+    crate::topology::open_slot(s, &format!("xio{HEAD_F}/pci0/4/ethernet"), &[crate::topology::DeviceFamily::Net], &["ethernet"]);
 }
 
 /// The Fuel's base I/O on its XBridge's head F: the ISP12160, the IOC3 and the OHCI controller. A
@@ -101,16 +133,18 @@ fn build_baseio(
     heartbeat: Arc<AtomicU64>,
     vpro: Option<Arc<Odyssey>>,
 ) -> Result<BoardIo, String> {
-    let timekeeper = Arc::new(Timekeeper::with_nvram_file(Path::new(&cfg.nvram), timers.clock().clone())?);
+    // IRIX on the Fuel counts the Timekeeper's year cell from 1968.
+    let timekeeper = Arc::new(Timekeeper::with_nvram_file(Path::new(&cfg.nvram), YearBase::From(1968), timers.clock().clone())?);
     let pci = xbridge.bus(HEAD_F);
     let board = if cfg.fuel.ps2_input { &IP34 } else { &IP34_NO_PS2 };
-    let (ioc3, serial) = attach_ioc3(timers, cfg, pci, board, l1, &timekeeper, cfg.fuel.l1_port.unwrap_or(8882), "machine.l1_port", cfg.fuel.l1_log.clone());
+    let ioc3 = attach_ioc3(timers, pci, board, l1, &timekeeper);
     let eth = ioc3.eth().expect("the Fuel's IOC3 has Ethernet").clone();
     let scsi = Arc::new(Isp12160::new(Isp12160::new_bus(), Isp12160::new_bus(), timers));
     scsi.set_heartbeat(heartbeat.clone());
     ioc3.set_heartbeat(heartbeat);
-    pci.attach(DevFn { device: 1, function: 0 }, scsi.clone());
-    let usb = attach_usb(pci, &ioc3, timers, cfg.fuel.usb_input)?;
+    pci.attach(DevFn { device: SCSI_DEVICE, function: 0 }, scsi.clone());
+    let mut resolved = crate::topology::DevicePlacement::new(cfg)?;
+    let usb = attach_usb(pci, &ioc3, timers, cfg.fuel.usb_input, resolved.keyboard().is_some())?;
     let (reset_ioc3, reset_scsi, reset_usb) = (ioc3.clone(), scsi.clone(), usb.clone());
     let reset_vpro = vpro.as_ref().map(Arc::downgrade);
     xbridge.set_reset_output(Arc::new(move |port| {
@@ -127,19 +161,28 @@ fn build_baseio(
         }
     }));
     let (table, product) = (cfg.machine.profile.table_name().unwrap_or_default(), cfg.machine.profile.product_name().unwrap_or_default());
-    let scratch = crate::scsi::attach_without_daynaport(cfg, table, product, &|channel| {
-        scsi.bus_for_channel(channel).ok_or_else(|| format!("controller {channel} (a {product} has channels 0 and 1)"))
-    })?;
-    let console_index = cfg.fuel.console.index();
-    connect_serial_ports(cfg, "Fuel", &serial, console_index)?;
-    let console = cfg.ci.then(|| serial[console_index].ci.clone());
+    let buses = [0, 1].map(|c| scsi.bus_for_channel(c).expect("the ISP12160 has two channels"));
+    for head in [HEAD_E, HEAD_F] {
+        resolved.bind_pci(&format!("xio{head}/pci0"), xbridge.bus(head).clone())?;
+    }
+    let scratch = crate::scsi::attach_without_daynaport(cfg, table, product, &resolved, &buses)?;
+    let cards = Arc::new(resolved.build_cards(cfg, timers)?);
+    let console = connect_l1_board(
+        cfg,
+        "Fuel",
+        ["IOC3 A", "IOC3 B"],
+        (cfg.fuel.l1_port, cfg.fuel.l1_log.as_deref()),
+        [&|b| l1.set_serial_backend(b), &|b| ioc3.set_serial_backend(0, b), &|b| ioc3.set_serial_backend(1, b)],
+    )?;
     scsi.register_locks();
     ioc3.register_locks();
     xbridge.register_locks();
     let (reset_xbridge, reset_ioc3, reset_scsi, reset_usb, reset_clock) = (xbridge.clone(), ioc3.clone(), scsi.clone(), usb.clone(), timekeeper.clone());
     let disks = scsi.clone();
+    let monitor: Vec<Arc<dyn crate::traits::Device>> = vec![scsi.clone(), ioc3.ps2(), crate::pci::pci_host_commands("XBridge", &[xbridge.bus(HEAD_E), pci], None)];
+    let devices: Vec<Arc<dyn crate::traits::Device>> = vec![ioc3.clone(), scsi.clone(), usb];
     Ok(BoardIo {
-        devices: vec![ioc3.clone(), scsi.clone(), usb],
+        devices,
         reset: Box::new(move || {
             reset_xbridge.power_on();
             reset_ioc3.power_on();
@@ -148,7 +191,7 @@ fn build_baseio(
             reset_clock.power_on();
         }),
         at_batch: None,
-        monitor: vec![scsi.clone(), ioc3.ps2(), crate::pci::pci_host_commands("XBridge", &[xbridge.bus(HEAD_E), pci], None)],
+        monitor,
         ps2: ioc3.ps2(),
         flush_nvram: Box::new(move || timekeeper.flush_nvram()),
         console,
@@ -156,11 +199,12 @@ fn build_baseio(
         disks: Box::new(move |f| f(&(0..2).filter_map(|channel| disks.bus_for_channel(channel)).collect::<Vec<_>>())),
         disc_changer: Some(scsi),
         scratch,
-        display: None,
+        displays: Vec::new(),
         status: None,
         fasttick: None,
         cpus: None,
-    })
+    }
+    .with_cards(&cards))
 }
 
 /// The processors a Fuel can be built with, the default first: the R14000A

@@ -4,8 +4,7 @@
 //! A [`SerialBackend`] is a TCP console, a Unix-socket console, the in-process CI backend, a file
 //! tee, or nothing. Every machine's UARTs (the Indy's and Indigo2's Z85C30,
 //! the O2's MACE 16550s, the IOC3's and IOC4's ports, the L1 console) take
-//! one, and [`console_backends`] picks them for the machines whose consoles
-//! are configured the same way.
+//! one, which [`open_line`] makes from the ends a port is configured with.
 //!
 //! A backend never refuses a byte and never makes a UART wait. The log tee
 //! and the CI capture take every byte first; each socket client then has its
@@ -25,14 +24,108 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
+use polling::AsSource;
 
 use crate::config::MachineConfig;
 use crate::dev::serial_log::SerialLog;
+use crate::hptimer::TimerManager;
 use crate::net::telnet::IAC;
+use crate::net::wake::{host_io, Watched};
+
+/// Parity of a serial line's characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Parity {
+    #[default]
+    None,
+    Odd,
+    Even,
+}
+
+/// How the guest has framed and clocked a serial line, as its UART registers say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineConfig {
+    /// Bits per second, or `None` when the UART is clocked from a pin whose
+    /// rate the emulator cannot see (an external clock, as a Macintosh MIDI
+    /// interface supplies).
+    pub baud: Option<u32>,
+    /// 5 to 8.
+    pub data_bits: u8,
+    pub parity: Parity,
+    /// 1 or 2 (1.5 is reported as 2).
+    pub stop_bits: u8,
+}
+
+impl Default for LineConfig {
+    fn default() -> Self {
+        Self { baud: Some(9600), data_bits: 8, parity: Parity::None, stop_bits: 1 }
+    }
+}
+
+impl std::fmt::Display for LineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.baud {
+            Some(b) => write!(f, "{b}")?,
+            None => write!(f, "ext-clock")?,
+        }
+        let p = match self.parity {
+            Parity::None => 'N',
+            Parity::Odd => 'O',
+            Parity::Even => 'E',
+        };
+        write!(f, " {}{}{}", self.data_bits, p, self.stop_bits)
+    }
+}
+
+/// The modem-control outputs the guest drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModemOut {
+    pub dtr: bool,
+    pub rts: bool,
+    /// Sending a break (the line held at space).
+    pub brk: bool,
+}
+
+/// The modem-status inputs the guest reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModemIn {
+    pub cts: bool,
+    pub dcd: bool,
+    pub dsr: bool,
+    pub ri: bool,
+}
+
+impl ModemIn {
+    /// What a line with nothing that drives the inputs shows: a socket or a
+    /// log is always "connected and clear to send".
+    pub const IDLE: ModemIn = ModemIn { cts: true, dcd: true, dsr: true, ri: false };
+}
 
 pub trait SerialBackend: Send + Sync {
     /// Send a byte. Never blocks and never refuses.
     fn send_byte(&self, byte: u8);
+    /// The guest changed the line's rate or framing. A backend wired to a
+    /// real port programs the port to match; others ignore it.
+    fn set_line(&self, _line: LineConfig) {}
+    /// The guest changed DTR, RTS or break.
+    fn set_modem(&self, _out: ModemOut) {}
+    /// The modem-status inputs, polled from the UART's receive loop.
+    fn modem_in(&self) -> ModemIn {
+        ModemIn::IDLE
+    }
+    /// The machine's timers, for a backend that polls the host on the machine clock.
+    fn bind_timers(&self, _tm: &Arc<TimerManager>) {}
+    /// True for a line that carries a device's own bytes (a host serial port,
+    /// an emulated peripheral), which the UART must pass through untouched.
+    /// False for a console a person types at, where the UART may apply its
+    /// console conveniences.
+    fn raw(&self) -> bool {
+        false
+    }
+    /// What the host end is, for the monitor's `serial`: where it listens and
+    /// who is connected, or the device and the line it is set to.
+    fn describe(&self) -> String {
+        "a host end".into()
+    }
     /// Write out what socket clients have queued, one write each. The UART's
     /// receive thread or service loop calls it every poll.
     fn flush(&self) {}
@@ -164,6 +257,9 @@ pub(crate) struct NullBackend;
 
 impl SerialBackend for NullBackend {
     fn send_byte(&self, _byte: u8) {}
+    fn describe(&self) -> String {
+        "nothing".into()
+    }
     fn recv_byte(&self) -> io::Result<u8> {
         Err(io::Error::new(io::ErrorKind::WouldBlock, "null"))
     }
@@ -188,6 +284,24 @@ impl SerialBackend for TeeBackend {
     fn send_byte(&self, byte: u8) {
         self.log.write(&[byte]);
         self.inner.send_byte(byte);
+    }
+    fn set_line(&self, line: LineConfig) {
+        self.inner.set_line(line);
+    }
+    fn set_modem(&self, out: ModemOut) {
+        self.inner.set_modem(out);
+    }
+    fn modem_in(&self) -> ModemIn {
+        self.inner.modem_in()
+    }
+    fn bind_timers(&self, tm: &Arc<TimerManager>) {
+        self.inner.bind_timers(tm);
+    }
+    fn raw(&self) -> bool {
+        self.inner.raw()
+    }
+    fn describe(&self) -> String {
+        format!("{}; log {}", self.inner.describe(), self.log.name())
     }
     fn flush(&self) {
         self.inner.flush();
@@ -226,7 +340,7 @@ pub(crate) fn bind_unix_socket(path: &Path) -> io::Result<UnixListener> {
 
 /// A listening socket and what its clients are.
 pub(crate) trait Listen: Send + Sync {
-    type Stream: Read + Write + Send;
+    type Stream: Read + Write + Send + AsSource;
     /// Whether clients speak telnet (offered character mode, output escaped)
     /// or raw bytes.
     const TELNET: bool;
@@ -234,9 +348,11 @@ pub(crate) trait Listen: Send + Sync {
     const MAX: usize;
     /// Take one waiting client, non-blocking.
     fn accept(&self) -> io::Result<Self::Stream>;
+    /// Where it listens, for the monitor.
+    fn describe_addr(&self) -> String;
 }
 
-impl Listen for TcpListener {
+impl Listen for Watched<TcpListener> {
     type Stream = TcpStream;
     const TELNET: bool = true;
     const MAX: usize = usize::MAX;
@@ -251,13 +367,17 @@ impl Listen for TcpListener {
         let _ = socket.set_nodelay(true);
         Ok(socket)
     }
+
+    fn describe_addr(&self) -> String {
+        self.local_addr().map_or_else(|_| "tcp ?".into(), |a| format!("tcp {a}"))
+    }
 }
 
 /// A Unix socket's listener and the file it removes when it goes.
 #[cfg(unix)]
 pub(crate) struct UnixLine {
     path: std::path::PathBuf,
-    listener: UnixListener,
+    listener: Watched<UnixListener>,
 }
 
 #[cfg(unix)]
@@ -271,6 +391,10 @@ impl Listen for UnixLine {
         socket.set_nonblocking(true)?;
         Ok(socket)
     }
+
+    fn describe_addr(&self) -> String {
+        format!("unix {}", self.path.display())
+    }
 }
 
 #[cfg(unix)]
@@ -282,12 +406,22 @@ impl Drop for UnixLine {
 }
 
 /// One socket client.
-struct Conn<S> {
-    stream: S,
+struct Conn<S: AsSource> {
+    /// Joined to the host-IO thread's poller, so input wakes it.
+    stream: Watched<S>,
     /// Set for a telnet client.
     telnet: Option<crate::net::telnet::TelnetFilter>,
     /// Output and telnet replies, in order, that the socket has not taken.
     queue: ClientQueue,
+}
+
+impl<S: AsSource + Write> Conn<S> {
+    /// One flush pass; while output is left, the host-IO thread retries when the socket can take more.
+    fn flush(&mut self) -> io::Result<()> {
+        let r = self.queue.flush(&mut self.stream);
+        self.stream.set_interest(true, self.queue.queued());
+        r
+    }
 }
 
 /// A serial line served on a listening socket. Every connected client (up to
@@ -302,7 +436,7 @@ pub(crate) struct SocketBackend<L: Listen> {
     dropped: AtomicU64,
 }
 
-pub(crate) type TcpSocketBackend = SocketBackend<TcpListener>;
+pub(crate) type TcpSocketBackend = SocketBackend<Watched<TcpListener>>;
 /// A Unix socket line: raw bytes, no telnet, one client at a time (the next
 /// waits in the listen queue until the first hangs up), for scripts.
 #[cfg(unix)]
@@ -318,6 +452,19 @@ impl SerialBackend for FanoutBackend {
         for b in &self.0 {
             b.send_byte(byte);
         }
+    }
+    fn set_line(&self, line: LineConfig) {
+        for b in &self.0 {
+            b.set_line(line);
+        }
+    }
+    fn set_modem(&self, out: ModemOut) {
+        for b in &self.0 {
+            b.set_modem(out);
+        }
+    }
+    fn describe(&self) -> String {
+        self.0.iter().map(|b| b.describe()).collect::<Vec<_>>().join(" + ")
     }
     fn flush(&self) {
         for b in &self.0 {
@@ -351,6 +498,7 @@ impl<L: Listen> SocketBackend<L> {
     fn accept_waiting(&self, conns: &mut Vec<Conn<L::Stream>>) {
         while conns.len() < L::MAX {
             let Ok(stream) = self.listener.accept() else { break };
+            let Ok(stream) = Watched::new(stream, &host_io().wake, true, false) else { continue };
             let mut c = Conn {
                 stream,
                 telnet: L::TELNET.then(crate::net::telnet::TelnetFilter::new),
@@ -365,7 +513,7 @@ impl<L: Listen> SocketBackend<L> {
     /// Write out what every client has queued; one that has gone is dropped.
     fn flush_all(&self, conns: &mut Vec<Conn<L::Stream>>) {
         conns.retain_mut(|c| {
-            let kept = c.queue.flush(&mut c.stream).is_ok();
+            let kept = c.flush().is_ok();
             if !kept {
                 self.dropped.fetch_add(c.queue.dropped(), Ordering::Relaxed);
             }
@@ -374,7 +522,7 @@ impl<L: Listen> SocketBackend<L> {
     }
 }
 
-impl SocketBackend<TcpListener> {
+impl SocketBackend<Watched<TcpListener>> {
     /// Bind a TCP serial backend. Returns `None` (rather than panicking) if the
     /// port can't be bound — most commonly because a stale emulator process from
     /// an earlier crash is still holding it. Callers fall back to a NullBackend
@@ -393,6 +541,10 @@ impl SocketBackend<TcpListener> {
             return None;
         }
         let port = listener.local_addr().map(|a| crate::ports::register("tcp", a, "serial port")).ok();
+        // Joined to the host-IO thread's poller, so a connecting client wakes it.
+        let listener = Watched::new(listener, &host_io().wake, true, false)
+            .inspect_err(|e| log::warn!("serial TCP backend disabled: {e}"))
+            .ok()?;
         Some(Self::with(listener, port))
     }
 }
@@ -404,6 +556,7 @@ impl SocketBackend<UnixLine> {
         let path = path.as_ref().to_path_buf();
         let listener = bind_unix_socket(&path)?;
         listener.set_nonblocking(true)?;
+        let listener = Watched::new(listener, &host_io().wake, true, false)?;
         crate::workstation::remove_at_exit(&path);
         let port = crate::ports::register("unix", path.display(), "serial port");
         Ok(Self::with(UnixLine { path, listener }, Some(port)))
@@ -417,6 +570,9 @@ impl<L: Listen> SerialBackend for SocketBackend<L> {
         let pair = [IAC, byte];
         let unit = if L::TELNET && byte == IAC { &pair[..] } else { &pair[1..] };
         for c in self.conns.lock().iter_mut() {
+            if !c.queue.queued() {
+                host_io().wake.notify(); // the host-IO thread writes it out
+            }
             c.queue.push(unit);
         }
     }
@@ -432,6 +588,11 @@ impl<L: Listen> SerialBackend for SocketBackend<L> {
     fn dropped(&self) -> u64 {
         let live: u64 = self.conns.lock().iter().map(|c| c.queue.dropped()).sum();
         self.dropped.load(Ordering::Relaxed) + live
+    }
+
+    fn describe(&self) -> String {
+        let n = self.conns.lock().len();
+        format!("{}, {n} client{}", self.listener.describe_addr(), if n == 1 { "" } else { "s" })
     }
 
     fn recv_byte(&self) -> io::Result<u8> {
@@ -458,7 +619,7 @@ impl<L: Listen> SerialBackend for SocketBackend<L> {
                                 if !reply.is_empty() {
                                     c.queue.push(&reply);
                                     // Nothing else flushes it while the guest is idle.
-                                    let _ = c.queue.flush(&mut c.stream);
+                                    let _ = c.flush();
                                 }
                                 data
                             }
@@ -554,6 +715,7 @@ impl CiSerialBackend {
     pub fn push_host(&self, data: &[u8]) {
         let mut q = self.host_to_guest.lock();
         q.extend(data.iter().copied());
+        host_io().wake.notify();
     }
 
     /// Drain everything the guest has produced since the last call. Empties
@@ -623,6 +785,12 @@ fn find_subseq(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 impl SerialBackend for CiSerialBackend {
+    fn describe(&self) -> String {
+        match self.log.lock().as_ref() {
+            Some(log) => format!("CI control socket; log {}", log.name()),
+            None => "CI control socket".into(),
+        }
+    }
     fn send_byte(&self, byte: u8) {
         self.guest_to_host.lock().push(byte);
         if let Some(log) = self.log.lock().as_ref() {
@@ -679,138 +847,144 @@ pub fn open_log_at(cfg: &MachineConfig, path: Option<&str>, tag: &str) -> Option
 /// Returns `None` when the socket cannot be made, with the reason on stderr,
 /// as a TCP port that is taken does.
 #[cfg(unix)]
-pub fn unix_serial_backend(path: &str, label: &str, setting: &str) -> Option<Arc<dyn SerialBackend>> {
+pub fn unix_serial_backend(path: &str, label: &str) -> Option<Arc<dyn SerialBackend>> {
     match UnixSocketBackend::new(path) {
         Ok(b) => {
             eprintln!("iris: {label} on socket {path}");
             Some(Arc::new(b))
         }
         Err(e) => {
-            eprintln!("iris: {label}: socket {path}: {e} ({setting})");
+            eprintln!("iris: {label}: socket {path}: {e}");
             None
         }
     }
 }
 
 #[cfg(not(unix))]
-pub fn unix_serial_backend(path: &str, label: &str, setting: &str) -> Option<Arc<dyn SerialBackend>> {
-    eprintln!("iris: {label}: socket {path}: Unix sockets need a Unix host ({setting})");
+pub fn unix_serial_backend(path: &str, label: &str) -> Option<Arc<dyn SerialBackend>> {
+    eprintln!("iris: {label}: socket {path}: Unix sockets need a Unix host");
     None
 }
 
-/// Where one serial line is served on the host.
-pub struct SerialLine<'a> {
-    /// Names the line in messages, e.g. "Octane serial port 1".
-    pub label: &'a str,
-    /// The TCP port, or `None` for a line with no listener.
-    pub tcp_port: Option<u16>,
-    /// The setting that chose `tcp_port`, for the message when it is taken.
-    pub tcp_setting: &'a str,
-    /// A Unix socket to serve the line on as well, from the `socket_setting`
-    /// key.
-    pub socket: Option<&'a str>,
-    pub socket_setting: &'a str,
+/// One host end of a serial line, as a `backend` string names it.
+pub(crate) enum End {
+    Tcp(u16),
+    Unix(String),
+    Log(String),
 }
 
-/// Wire one serial line: TCP on `tcp_port` plus the Unix socket when one is
-/// set, teed to `log`. The line that carries the CI control socket's console
-/// (`ci`) is not served on TCP (so several `--ci` instances coexist); with a
-/// socket, its output goes to both the control socket's buffer and the
-/// socket, and either may type. Returns the backend, and whether a host end
-/// could be made; without one the backend only logs.
-pub fn serial_line(
-    line: &SerialLine,
-    log: Option<Arc<SerialLog>>,
-    ci: Option<&Arc<CiSerialBackend>>,
-) -> (Arc<dyn SerialBackend>, bool) {
-    let socket = line.socket.and_then(|path| unix_serial_backend(path, line.label, line.socket_setting));
-    if let Some(ci) = ci {
-        if let Some(log) = log {
-            ci.set_log(log);
+/// Read a line's `backend` strings: `tcp:PORT` (telnet on 127.0.0.1, 0 takes any free port), `unix:PATH` (raw) or
+/// `log:PATH` (a transcript).
+pub(crate) fn ends(backend: &[String]) -> Result<Vec<End>, String> {
+    backend
+        .iter()
+        .map(|b| match crate::backend::split(b)? {
+            ("tcp", port) => port.parse().map(End::Tcp).map_err(|_| format!("backend \"{b}\": {port} is not a TCP port")),
+            ("unix", path) => Ok(End::Unix(path.into())),
+            ("log", path) => Ok(End::Log(path.into())),
+            (kind, _) => Err(format!("backend \"{b}\": a serial line takes tcp, unix or log, not {kind}")),
+        })
+        .collect()
+}
+
+/// What the console port has besides its ends: under `--ci` the in-process backend, and `serial_log`.
+pub(crate) struct Console<'a> {
+    pub ci: Option<&'a Arc<CiSerialBackend>>,
+    pub log: Option<Arc<SerialLog>>,
+}
+
+/// Open the host `ends` of one port. The CI backend stands in for the console's `default` TCP end; a `default` end on any
+/// other port takes any free port under `--ci`, so parallel runs never collide.
+pub(crate) fn open_line(cfg: &MachineConfig, label: &str, ends: &[End], default: bool, console: Option<Console>) -> Arc<dyn SerialBackend> {
+    let (ci, console_log) = console.map_or((None, None), |c| (c.ci, c.log));
+    let mut backends: Vec<Arc<dyn SerialBackend>> = ci.iter().map(|c| (*c).clone() as _).collect();
+    let mut logs = Vec::new();
+    for end in ends {
+        match end {
+            End::Tcp(_) if default && ci.is_some() => {}
+            End::Tcp(port) => match tcp_serial_backend(if cfg.ci && default { 0 } else { *port }) {
+                Some((b, p)) => {
+                    eprintln!("iris: {label} on 127.0.0.1:{p}");
+                    backends.push(b);
+                }
+                None => eprintln!("iris: {label}: port {port} unavailable; is another iris using it?"),
+            },
+            End::Unix(path) => backends.extend(unix_serial_backend(path, label)),
+            End::Log(path) => logs.extend(open_log_at(cfg, Some(path), label)),
         }
-        return match socket {
-            Some(socket) => (Arc::new(FanoutBackend(vec![ci.clone(), socket])), true),
-            None => (ci.clone(), true),
-        };
     }
-    let mut ends: Vec<Arc<dyn SerialBackend>> = Vec::new();
-    if let Some(port) = line.tcp_port {
-        match tcp_serial_backend(port) {
-            Some((b, p)) => {
-                eprintln!("iris: {} on 127.0.0.1:{p}", line.label);
-                ends.push(b);
-            }
-            None => eprintln!(
-                "iris: {}: port {port} unavailable; is another iris using it? ({})",
-                line.label, line.tcp_setting
-            ),
-        }
+    match (ci, console_log) {
+        (Some(ci), Some(log)) => ci.set_log(log),
+        (_, log) => logs.extend(log),
     }
-    ends.extend(socket);
-    let served = !ends.is_empty();
-    let backend: Arc<dyn SerialBackend> = match ends.len() {
+    let mut backend: Arc<dyn SerialBackend> = match backends.len() {
         0 => null_serial_backend(),
-        1 => ends.remove(0),
-        _ => Arc::new(FanoutBackend(ends)),
+        1 => backends.remove(0),
+        _ => Arc::new(FanoutBackend(backends)),
     };
-    match log {
-        Some(log) => (Arc::new(TeeBackend::new(backend, log)), served),
-        None => (backend, served),
+    for log in logs {
+        backend = Arc::new(TeeBackend::new(backend, log));
     }
-}
-
-/// The host ends of a machine's two serial ports: `(console, second)`.
-///
-/// The console is the CI backend in CI mode, otherwise TCP on
-/// `serial_port_a` (nothing, if the port is taken), either teed to
-/// `serial_log`. The second port serves TCP on `serial_port_b`, teed to
-/// `serial_log_b`, or is `None` when nothing could serve it, so the caller
-/// leaves it unwired. In CI mode neither port is served on TCP, so several
-/// `--ci` instances coexist. Each also takes a Unix socket, `serial_socket_a` and
-/// `serial_socket_b`.
-pub fn console_backends(
-    cfg: &MachineConfig,
-    tag: &str,
-    ci: Option<&Arc<CiSerialBackend>>,
-) -> (Arc<dyn SerialBackend>, Option<Arc<dyn SerialBackend>>) {
-    let [port_a, port_b] = cfg.serial_ports();
-    let log = open_log(cfg, tag);
-    let label = format!("{tag} serial port 1");
-    let (console, _) = serial_line(
-        &SerialLine {
-            label: &label,
-            tcp_port: Some(port_a),
-            tcp_setting: "serial_port_a",
-            socket: cfg.serial_socket_a.as_deref(),
-            socket_setting: "serial_socket_a",
-        },
-        log,
-        ci,
-    );
-    let label = format!("{tag} serial port 2");
-    let log = open_log_at(cfg, cfg.serial_log_b.as_deref(), &label);
-    let (second, served) = serial_line(
-        &SerialLine {
-            label: &label,
-            tcp_port: ci.is_none().then_some(port_b),
-            tcp_setting: "serial_port_b",
-            socket: cfg.serial_socket_b.as_deref(),
-            socket_setting: "serial_socket_b",
-        },
-        log,
-        None,
-    );
-    (console, served.then_some(second))
+    backend
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
-    /// The console is the CI backend in CI mode and TCP otherwise, either
-    /// teed to the same log, and the second port comes up on its own outside
-    /// CI mode only. The log adds to what is there, or starts over with
-    /// `serial_log_overwrite`.
+    /// A byte typed at a TCP console reaches a pump, so the socket woke the host-IO thread.
+    #[test]
+    fn a_byte_typed_at_a_tcp_console_wakes_the_host_io_thread() {
+        let (b, port) = tcp_serial_backend(0).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = b.recv_byte(); // accepts the client
+        let (tx, rx) = std::sync::mpsc::channel();
+        let b2 = b.clone();
+        let _pump = host_io().add(move || b2.recv_byte().is_ok_and(|x| tx.send(x).is_ok()));
+        client.write_all(b"x").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), b'x');
+    }
+
+    /// Output the guest queues reaches a client with nothing polling, and what a stalled client left
+    /// behind follows once it reads, with no more output to prompt it.
+    #[test]
+    fn queued_output_is_written_out_by_the_host_io_thread() {
+        use socket2::{Domain, SockRef, Socket, Type};
+        let b = Arc::new(TcpSocketBackend::new(("127.0.0.1", 0)).unwrap());
+        let c = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        c.set_recv_buffer_size(4096).unwrap();
+        c.connect(&b.listener.local_addr().unwrap().into()).unwrap();
+        let mut client: TcpStream = c.into();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let _ = b.recv_byte();
+        SockRef::from(&*b.conns.lock()[0].stream).set_send_buffer_size(4096).unwrap();
+        let b2 = b.clone();
+        let _pump = host_io().add(move || {
+            b2.flush();
+            false
+        });
+        let sent: Vec<u8> = (0..CLIENT_BACKLOG / 2).map(|i| (i % 200) as u8).collect();
+        let head = crate::net::telnet::TelnetFilter::initial_handshake().len();
+        sent.iter().for_each(|&x| b.send_byte(x));
+        let mut got = vec![0; head + sent.len()];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(got[head..], sent[..]);
+    }
+
+    /// Give every port that listens by default any free host port, so tests running side by side do not collide.
+    pub(crate) fn free_ports(cfg: &mut MachineConfig) {
+        for (n, _) in crate::dev::serial_dev::ports(cfg.machine.profile).iter().filter(|p| p.1.is_some()) {
+            cfg.devices.push(crate::devices::ConfiguredDevice::from_arg(&format!("serial@serial{n},backend=tcp:0")).unwrap());
+        }
+    }
+
+    /// `ends` of a port, as a test names them.
+    fn line(cfg: &MachineConfig, backend: &[&str], default: bool, console: Option<Console>) -> Arc<dyn SerialBackend> {
+        open_line(cfg, "Test", &ends(&backend.iter().map(|b| b.to_string()).collect::<Vec<_>>()).unwrap(), default, console)
+    }
+
+    /// The console is the CI backend under CI and TCP otherwise, either teed to the same log, which adds to the file or
+    /// starts over with `serial_log_overwrite`. Any other port's default listener takes a free port under CI.
     #[test]
     fn the_console_is_ci_or_tcp_and_both_log_the_same_bytes() {
         let dir = std::env::temp_dir().join(format!("iris-serial-host-{}", std::process::id()));
@@ -819,26 +993,24 @@ pub(crate) mod tests {
         std::fs::write(&log, "stale").unwrap();
         let mut cfg = MachineConfig::default();
         cfg.serial_log = Some(log.to_string_lossy().into_owned());
-        cfg.serial_port_a = Some(0);
-        cfg.serial_port_b = Some(0);
+        cfg.ci = true;
 
         let ci = Arc::new(CiSerialBackend::new());
-        let (console, second) = console_backends(&cfg, "Test", Some(&ci));
-        console.send_byte(b'c');
+        let console = |cfg: &MachineConfig, ci| line(cfg, &["tcp:8880"], true, Some(Console { ci, log: open_log(cfg, "Test") }));
+        let b = console(&cfg, Some(&ci));
+        b.send_byte(b'c');
         assert_eq!(ci.drain_guest(), b"c");
         assert_eq!(std::fs::read(&log).unwrap(), b"stalec", "added to what was there");
-        drop(console);
+        drop(b);
         cfg.serial_log_overwrite = true;
-        let (console, _) = console_backends(&cfg, "Test", Some(&ci));
-        console.send_byte(b'c');
+        console(&cfg, Some(&ci)).send_byte(b'c');
         assert_eq!(std::fs::read(&log).unwrap(), b"c", "started over");
-        assert!(second.is_none(), "CI mode serves no TCP port, so the second port stays unwired");
+        let second = line(&cfg, &["tcp:8881"], true, None).describe();
+        assert!(second.starts_with("tcp 127.0.0.1:") && !second.contains(":8881"), "{second}");
 
-        drop(console);
-        let (console, second) = console_backends(&cfg, "Test", None);
-        assert!(second.is_some());
-        console.send_byte(b't');
-        assert_eq!(std::fs::read(&log).unwrap(), b"t");
+        cfg.ci = false;
+        let b = console(&cfg, None);
+        assert!(b.describe().contains("127.0.0.1:8880"), "{}", b.describe());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -849,28 +1021,14 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("iris-serial-host-line-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let log_path = dir.join("tcp.log");
-        let log = SerialLog::create(&log_path, Default::default()).unwrap();
-        let (backend, served) = serial_line(
-            &SerialLine { label: "Test", tcp_port: Some(0), tcp_setting: "port", socket: None, socket_setting: "socket" },
-            Some(log),
-            None,
-        );
-        assert!(served);
-        backend.send_byte(b't');
-        assert_eq!(std::fs::read(&log_path).unwrap(), b"t");
-
-        let log_path = dir.join("none.log");
-        let log = SerialLog::create(&log_path, Default::default()).unwrap();
-        let (backend, served) = serial_line(
-            &SerialLine { label: "Test", tcp_port: None, tcp_setting: "port", socket: None, socket_setting: "socket" },
-            Some(log),
-            None,
-        );
-        assert!(!served);
-        backend.send_byte(b'n');
-        assert_eq!(std::fs::read(&log_path).unwrap(), b"n");
-        assert!(backend.recv_byte().is_err());
+        let cfg = MachineConfig::default();
+        for (backend, name) in [(&["tcp:0"][..], "tcp"), (&[][..], "none")] {
+            let log_path = dir.join(format!("{name}.log"));
+            let log = SerialLog::create(&log_path, Default::default()).unwrap();
+            let b = line(&cfg, backend, false, Some(Console { ci: None, log: Some(log) }));
+            b.send_byte(b't');
+            assert_eq!(std::fs::read(&log_path).unwrap(), b"t", "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -948,13 +1106,8 @@ pub(crate) mod tests {
         let sock = dir.join("console.sock");
         let log_path = dir.join("console.log");
         let log = SerialLog::create(&log_path, Default::default()).unwrap();
-        let path = sock.to_string_lossy().into_owned();
-        let (backend, served) = serial_line(
-            &SerialLine { label: "Test", tcp_port: Some(0), tcp_setting: "port", socket: Some(&path), socket_setting: "socket" },
-            Some(log),
-            None,
-        );
-        assert!(served);
+        let unix = format!("unix:{}", sock.display());
+        let backend = line(&MachineConfig::default(), &["tcp:0", &unix], false, Some(Console { ci: None, log: Some(log) }));
 
         let mut client = UnixStream::connect(&sock).unwrap();
         // The socket accepts on the guest's receive poll.
@@ -1013,13 +1166,11 @@ pub(crate) mod tests {
         let sock = dir.join("console.sock");
         let log_path = dir.join("console.log");
         let mut cfg = MachineConfig::default();
-        cfg.serial_log = Some(log_path.to_string_lossy().into_owned());
-        cfg.serial_port_a = Some(0);
-        cfg.serial_port_b = Some(0);
-        cfg.serial_socket_a = Some(sock.to_string_lossy().into_owned());
-
+        cfg.ci = true;
         let ci = Arc::new(CiSerialBackend::new());
-        let (console, _) = console_backends(&cfg, "Test", Some(&ci));
+        let log = SerialLog::create(&log_path, Default::default()).unwrap();
+        let unix = format!("unix:{}", sock.display());
+        let console = line(&cfg, &["tcp:0", &unix], false, Some(Console { ci: Some(&ci), log: Some(log) }));
         let mut client = UnixStream::connect(&sock).unwrap();
         let _ = console.recv_byte();
         console.send_byte(b'k');
@@ -1043,25 +1194,21 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The second port has its own log and socket; with neither TCP nor a
-    /// socket to serve it, it is left unwired.
+    /// A port's log and socket ends serve it as the console's do; a TCP port that is taken leaves it wired to nothing.
     #[cfg(unix)]
     #[test]
-    fn the_second_port_has_its_own_socket_and_log() {
+    fn a_ports_socket_and_log_ends_serve_it() {
         let dir = temp_dir("second");
         let sock = dir.join("b.sock");
         let log_path = dir.join("b.log");
         let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut cfg = MachineConfig::default();
-        cfg.serial_port_a = Some(0);
-        cfg.serial_port_b = Some(busy.local_addr().unwrap().port());
-        let (_, second) = console_backends(&cfg, "Test", None);
-        assert!(second.is_none(), "a taken port with no socket leaves the port unwired");
+        let cfg = MachineConfig::default();
+        let taken = format!("tcp:{}", busy.local_addr().unwrap().port());
+        assert_eq!(line(&cfg, &[&taken], false, None).describe(), "nothing", "a taken port with no socket leaves the port wired to nothing");
 
-        cfg.serial_socket_b = Some(sock.to_string_lossy().into_owned());
-        cfg.serial_log_b = Some(log_path.to_string_lossy().into_owned());
-        let (_, second) = console_backends(&cfg, "Test", None);
-        let second = second.expect("the socket serves the port");
+        let ends = [format!("unix:{}", sock.display()), format!("log:{}", log_path.display())];
+        let second = line(&cfg, &[&ends[0], &ends[1]], false, None);
+        assert!(second.describe().starts_with("unix "), "the socket serves the port");
         let mut client = UnixStream::connect(&sock).unwrap();
         let _ = second.recv_byte();
         second.send_byte(b'b');
@@ -1223,7 +1370,7 @@ pub(crate) mod tests {
         let slow_end = slow.local_addr().unwrap();
         for c in b.conns.lock().iter() {
             if c.stream.peer_addr().unwrap() == slow_end {
-                SockRef::from(&c.stream).set_send_buffer_size(4096).unwrap();
+                SockRef::from(&*c.stream).set_send_buffer_size(4096).unwrap();
             }
         }
         let dir = temp_dir("stall");

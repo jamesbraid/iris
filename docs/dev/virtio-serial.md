@@ -19,15 +19,15 @@ chooses a transport:
 |---|---|---|---|
 | Indy (IP24) | virtio-mmio v2 | GIO expansion slot 1 (`0x1F600000`), or slot 0 (`0x1F400000`) | `GioExp1` / `GioExp0` (IOC local/mappable) |
 | Indigo2 (IP22), Indigo2 IMPACT (IP28) | virtio-mmio v2 | same two slots | the slot's EXT_IO fan-out line (`GioS1Graphics` / `GioS0Graphics`) |
-| Octane (IP30) | virtio-pci (modern) | Bridge slot 7, or `bridge_slot` (4 to 7) | INTB, the Bridge's pin 3, in slot 7; INTA in any other slot |
-| Tezro (IP53) | virtio-pci (modern) | bus 1 of the IO9's PIC, device 1 | INTA through the PIC |
+| Octane (IP30) | virtio-pci (modern) | the Bridge's extra slots, device 7 first | INTB, the Bridge's pin 3, in slot 7; INTA in any other slot |
+| Tezro (IP53) | virtio-pci (modern) | bus 1 of the IO9's PIC, the first extra slot | INTA through the PIC |
 | O2 (IP32) | virtio-pci (modern) | **not wired** | the MACE PCI router has no route for a spare slot |
 
 The Indy and Indigo2 have no PCI bus, so they get the memory-mapped transport
 in a 64 KB window of an empty GIO expansion slot (an empty slot otherwise
 answers with a GIO timeout, so nothing real is displaced). Slot 1 is the
 default. Slot 0 is shared with `test_device` and the Ultra64 board; slot 1 is
-shared with the second Newport head (`graphics.heads = 2`). A clash is refused
+shared with the second Newport head (a `newport` entry at `gio0`). A clash is refused
 when the configuration is validated.
 
 The O2's transport is complete and tested but the machine does not use it: its
@@ -136,8 +136,8 @@ holds for virtio-9p on PCI.
 
 ## Limits
 
-- **No snapshot support yet**: a restored snapshot leaves the device idle and
-  a running driver has to reset it.
+- A snapshot keeps the device's registers, queue positions and port state. Control
+  messages waiting for the guest are not saved.
 - Host input is picked up by polling every 5 ms while there is traffic and
   50 ms when idle; a guest is not woken the instant a byte arrives.
 - The interrupt routing on the Indigo2 (the EXT_IO fan-out) follows the same

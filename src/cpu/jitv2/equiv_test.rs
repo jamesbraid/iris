@@ -3060,6 +3060,49 @@ mod tests {
         assert_branch_matches_interpreter(regimm_branch_layout(crate::cpu::mips_isa::RT_BGEZAL, 1), gpr);
     }
 
+    /// Branches whose condition always holds (`analyzer::branch_always_taken`)
+    /// are emitted with no not-taken arm: the slot runs, Likely or not, and
+    /// the link is written for `bal`. Registers hold values a real compare
+    /// would see as unequal or negative, so a JIT that still tested them
+    /// would diverge.
+    #[test]
+    fn always_taken_branches_match_interpreter() {
+        use crate::cpu::mips_isa::{OP_BEQ, OP_BEQL, OP_BLEZ, OP_BLEZL, RT_BGEZ, RT_BGEZAL, RT_BGEZALL, RT_BGEZL};
+        let mut gpr = [0u64; 32];
+        gpr[1] = 0xFFFF_FFFF_FFFF_FFFF;
+        gpr[2] = 5;
+        assert_branch_matches_interpreter(cond_branch_layout(OP_BEQ, 0, 0), gpr);
+        assert_branch_matches_interpreter(cond_branch_layout(OP_BEQ, 1, 1), gpr);
+        assert_branch_matches_interpreter(cond_branch_layout(OP_BLEZ, 0, 2), gpr);
+        assert_branch_matches_interpreter(regimm_branch_layout(RT_BGEZ, 0), gpr);
+        assert_branch_matches_interpreter(regimm_branch_layout(RT_BGEZAL, 0), gpr);
+        assert_likely_taken_matches_interpreter(cond_branch_layout(OP_BEQL, 0, 0), gpr);
+        assert_likely_taken_matches_interpreter(cond_branch_layout(OP_BLEZL, 0, 0), gpr);
+        assert_likely_taken_matches_interpreter(regimm_likely_layout(RT_BGEZL, 0), gpr);
+        assert_likely_taken_matches_interpreter(regimm_likely_layout(RT_BGEZALL, 0), gpr);
+    }
+
+    /// An always-taken branch whose target is in the region, with a word
+    /// after the slot that only the (absent) not-taken edge reaches. The
+    /// region is the branch, its slot, the target and a `jr`; word 2 is
+    /// `break`, so running it would raise an exception.
+    #[test]
+    fn always_taken_branch_continues_to_in_region_target() {
+        use crate::cpu::mips_isa::{OP_ADDIU, OP_BEQ, OP_SPECIAL};
+        let page = vec![
+            (0, make_i(OP_BEQ, 0, 0, 2)),          // b word 3
+            (1, make_i(OP_ADDIU, 0, 5, 1)),        // slot: r5 = 1
+            (2, 0x0000_000D),                      // break: never runs
+            (3, make_i(OP_ADDIU, 5, 6, 2)),        // r6 = r5 + 2
+            (4, (OP_SPECIAL << 26) | (31 << 21) | 0x08), // jr ra
+            (5, make_i(OP_ADDIU, 6, 7, 3)),        // slot: r7 = r6 + 3
+        ];
+        let mut gpr = [0u64; 32];
+        gpr[31] = 0xFFFF_FFFF_8000_0400;
+        let pc = 0xFFFF_FFFF_8000_0000u64;
+        assert_jit_matches_interpreter_page(&page, gpr, pc, 0, 5, 16);
+    }
+
     #[test]
     fn bltzal_bgezal_not_taken_match_interpreter() {
         let mut gpr = [0u64; 32];
@@ -4221,7 +4264,7 @@ mod tests {
         let page = unsafe { &*exec.pcp };
         let mut entries = [0u64; crate::cpu::jitv2::BITMAP_WORDS];
         entries[0] = 1;
-        assert!(page.publish(&entries, crate::cpu::jitv2::NO_CODE as *const (), page.current_gen(), 0, 0, false));
+        assert!(page.publish(&entries, std::ptr::null(), page.current_gen(), 0, 0, false));
         assert!(page.is_runnable(0) && !page.has_code());
         exec.core.pc = pc;
         exec.core.gpr[1] = 0;
@@ -5725,6 +5768,141 @@ mod tests {
         assert_eq!(jit.cp0_epc, pc, "EPC must be the BRANCH's address (word 0, pc - 4), not the slot's own address -- this fault happened while word 1 was inlined as word 0's delay slot");
         assert_ne!(jit.cp0_cause & crate::cpu::mips_core::CAUSE_BD, 0, "BD must be set -- word 1 was executing as a delay slot on this, its 1st (inlined-slot) pass");
         assert_eq!(jit.gpr[2], 0x7FFF_FFFF, "rd must be untouched when the slot's own add traps");
+    }
+
+    /// A loop whose head is the delay slot of a branch in front of the loop,
+    /// with that head also an entry point of the compiled function:
+    ///
+    /// ```text
+    /// w0: bne   r5, r0, w5        pre-loop branch (r5 = 0: not taken)
+    /// w1: add   r2, r2, r3        w0's delay slot, loop head, entry point
+    /// w2: addiu r4, r4, -1
+    /// w3: bne   r4, r0, w1        back-edge
+    /// w4: addiu r3, r3, 1         w3's delay slot
+    /// w5: ori   r7, r0, 0x55
+    /// ```
+    ///
+    /// w1 is reached four ways: inlined as w0's slot (BD = 1 at compile
+    /// time), by the back-edge (its internal copy, compile-time pc, BD = 0),
+    /// by the dispatch Switch as a plain entry, and by the dispatch Switch
+    /// as some other branch's delay slot (its external copy, live pc/BD and
+    /// the foreign-slot check). The interpreter's reference for the last
+    /// case runs a real `beq r0, r0, w5` at w0, whose slot is w1.
+    fn run_slot_loop_head_case(gpr: [u64; 32], entry_word: u16, foreign_slot: bool, interp_steps: usize) -> CoreSnapshot {
+        use crate::cpu::mips_isa::*;
+        let base = 0xFFFF_FFFF_8000_1000u64;
+        let page_base = base as u32;
+        let add = make_r(OP_SPECIAL, 2, 3, 2, 0, FUNCT_ADD);
+        let page = vec![
+            (0u16, make_i(OP_BNE, 5, 0, 4)),
+            (1u16, add),
+            (2u16, make_i(OP_ADDIU, 4, 4, 0xFFFF)),
+            (3u16, make_i(OP_BNE, 4, 0, 0xFFFD)),
+            (4u16, make_i(OP_ADDIU, 3, 3, 1)),
+            (5u16, make_i(OP_ORI, 0, 7, 0x55)),
+        ];
+        let interp = if foreign_slot {
+            let mut ipage = page.clone();
+            ipage[0] = (0u16, make_i(OP_BEQ, 0, 0, 4));
+            run_interpreter_page(&ipage, gpr, base, interp_steps)
+        } else {
+            run_interpreter_page(&page, gpr, base + entry_word as u64 * 4, interp_steps)
+        };
+
+        let mut page_words = [0u32; ENTRIES_PER_PAGE];
+        for &(word, raw) in &page { page_words[word as usize] = raw; }
+        let mut analyzer = Analyzer::new();
+        // Heads w0, w2, w3, w5 (w1 is promoted from slot to head for free):
+        // w6 is left out, so the region ends after w5.
+        let (walked, non_empty) = analyzer.walk_bounded(&page_words, 0, page_base, 4);
+        assert!(non_empty);
+        assert!(walked[1].visited && !walked[1].is_slot_only, "w1 must be both w0's slot and a head");
+        assert!(walked[1].is_branch_target, "the back-edge must land on w1");
+        let mut instrs_owned = *walked;
+        instrs_owned[1].is_entry_point = true;
+        let mut codegen = Codegen::new();
+        let jit_fn: JitFn = codegen.compile_region(&mut instrs_owned, 0, true, true)
+            .expect("region must compile");
+
+        let (exec, mem) = seeded_executor(gpr, base + entry_word as u64 * 4);
+        let mut exec = Box::new(exec);
+        for &(word, raw) in &page { mem.set_word(base + (word as u64) * 4, raw); }
+        if foreign_slot {
+            assert_eq!(entry_word, 1);
+            exec.core.in_delay_slot = true;
+            exec.core.delay_slot_target = base + 5 * 4;
+        }
+        exec.install_jit_hooks();
+        unsafe { jit_fn(&mut exec.core as *mut MipsCore) };
+        std::mem::forget(codegen);
+        assert!(!exec.core.in_delay_slot, "no delay slot may be left armed");
+        let jit = CoreSnapshot::capture(&exec.core);
+        assert_eq!(jit, interp, "JIT and interpreter diverged (entry w{entry_word}, foreign slot {foreign_slot})");
+        jit
+    }
+
+    fn slot_loop_head_gpr(r2: u64, r3: u64) -> [u64; 32] {
+        let mut gpr = [0u64; 32];
+        gpr[2] = r2;
+        gpr[3] = r3;
+        gpr[4] = 2; // two iterations
+        gpr
+    }
+
+    #[test]
+    fn loop_head_in_a_delay_slot_entered_before_the_branch() {
+        // w0, w1 (slot), w2, w3, w4, then w1 (back-edge), w2, w3, w4, w5.
+        let jit = run_slot_loop_head_case(slot_loop_head_gpr(1, 2), 0, false, 10);
+        assert_eq!(jit.gpr[2], 1 + 2 + 3);
+        assert_eq!(jit.gpr[7], 0x55);
+        assert_eq!(jit.pc, 0xFFFF_FFFF_8000_1000 + 6 * 4);
+    }
+
+    #[test]
+    fn loop_head_in_a_delay_slot_entered_at_the_head() {
+        // w1 (external copy), w2, w3, w4, w1 (internal copy), w2, w3, w4, w5.
+        let jit = run_slot_loop_head_case(slot_loop_head_gpr(1, 2), 1, false, 9);
+        assert_eq!(jit.gpr[2], 1 + 2 + 3);
+    }
+
+    #[test]
+    fn loop_head_in_a_delay_slot_entered_as_a_foreign_slot() {
+        // Interpreter: w0 (beq), w1 (its slot). JIT: w1 armed as a foreign
+        // slot, then the function leaves for the pending target, w5.
+        let jit = run_slot_loop_head_case(slot_loop_head_gpr(1, 2), 1, true, 2);
+        assert_eq!(jit.gpr[2], 3);
+        assert_eq!(jit.gpr[4], 2, "the loop body must not run");
+        assert_eq!(jit.pc, 0xFFFF_FFFF_8000_1000 + 5 * 4);
+    }
+
+    #[test]
+    fn loop_head_in_a_delay_slot_faults_on_the_slot_pass() {
+        let jit = run_slot_loop_head_case(slot_loop_head_gpr(0x7FFF_FFFF, 1), 0, false, 2);
+        assert_eq!(jit.cp0_epc, 0xFFFF_FFFF_8000_1000, "EPC is the branch");
+        assert_ne!(jit.cp0_cause & crate::cpu::mips_core::CAUSE_BD, 0);
+    }
+
+    #[test]
+    fn loop_head_in_a_delay_slot_faults_on_the_back_edge_pass() {
+        // First pass 1 + 0x7FFFFFFE; w4 makes r3 0x7FFFFFFF; second overflows.
+        let jit = run_slot_loop_head_case(slot_loop_head_gpr(1, 0x7FFF_FFFE), 0, false, 6);
+        assert_eq!(jit.cp0_epc, 0xFFFF_FFFF_8000_1000 + 4, "EPC is the loop head itself");
+        assert_eq!(jit.cp0_cause & crate::cpu::mips_core::CAUSE_BD, 0);
+    }
+
+    #[test]
+    fn loop_head_in_a_delay_slot_faults_on_the_back_edge_pass_after_an_external_entry() {
+        // w1 (external), w2, w3, w4, w1 (internal, faults).
+        let jit = run_slot_loop_head_case(slot_loop_head_gpr(1, 0x7FFF_FFFE), 1, false, 5);
+        assert_eq!(jit.cp0_epc, 0xFFFF_FFFF_8000_1000 + 4);
+        assert_eq!(jit.cp0_cause & crate::cpu::mips_core::CAUSE_BD, 0);
+    }
+
+    #[test]
+    fn loop_head_in_a_delay_slot_faults_as_a_foreign_slot() {
+        let jit = run_slot_loop_head_case(slot_loop_head_gpr(0x7FFF_FFFF, 1), 1, true, 2);
+        assert_eq!(jit.cp0_epc, 0xFFFF_FFFF_8000_1000, "EPC is the foreign branch");
+        assert_ne!(jit.cp0_cause & crate::cpu::mips_core::CAUSE_BD, 0);
     }
 
     /// Counterpart to `overflow_in_delay_slot_traps_with_epc_and_bd_matching_interpreter`

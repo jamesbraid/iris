@@ -8,15 +8,14 @@ use std::fs::OpenOptions;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::net::{TcpListener, TcpStream};
-use std::time::{Duration, Instant};
 use crate::hptimer::{Timer, TimerManager};
 use crate::irq::IrqLine;
-use std::thread;
+use crate::net::wake::{host_io, HostPump};
 use std::io::Write as IoWrite;
 use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, Device, Resettable, Saveable};
 use crate::snapshot::{get_field, toml_u8, u8_slice_to_toml, load_u8_slice, hex_u8};
 use crate::devlog::LogModule;
-use crate::dev::serial_host::{NullBackend, SerialBackend};
+use crate::dev::serial_host::{LineConfig, ModemIn, ModemOut, NullBackend, Parity, SerialBackend};
 
 pub mod scc_regs {
     pub const WR0: u8 = 0; // Command/Pointer
@@ -114,9 +113,29 @@ pub mod wr5 {
 pub mod wr14 {
     pub const BRG_ENABLE: u8 = 1 << 0;
     pub const BRG_SOURCE_PCLK: u8 = 1 << 1;
-    pub const LOCAL_LOOPBACK: u8 = 1 << 3;
-    pub const AUTO_ECHO: u8 = 1 << 4;
+    pub const AUTO_ECHO: u8 = 1 << 3;
+    pub const LOCAL_LOOPBACK: u8 = 1 << 4;
 }
+
+// Bit definitions for Register WR11 (Clock Mode): the transmit clock source.
+pub mod wr11 {
+    pub const TX_CLOCK_SHIFT: u8 = 3;
+    pub const CLOCK_RTXC: u8 = 0;
+    pub const CLOCK_TRXC: u8 = 1;
+    pub const CLOCK_BRG: u8 = 2;
+}
+
+// Bit definitions for Register WR15 (External/Status interrupt enables).
+pub mod wr15 {
+    pub const DCD_IE: u8 = 1 << 3;
+    pub const CTS_IE: u8 = 1 << 5;
+}
+
+/// The SCC's bus clock (PCLK), which the baud-rate generator may count.
+pub const PCLK_HZ: u32 = 10_000_000;
+/// The clock on the RTxC pins (3.672 MHz on the Indy and Indigo2), which IRIX
+/// feeds the baud-rate generator from.
+pub const RTXC_HZ: u32 = 3_672_000;
 
 pub struct Channel {
     pub regs: [u8; 16],
@@ -136,6 +155,14 @@ pub struct Channel {
     tx_shift: Option<u8>,
     /// When the last character finishes, in machine ns, so a burst is paced back to back.
     tx_clock: u64,
+    /// The modem inputs as last seen, so a change can raise the
+    /// external/status interrupt and a reset keeps showing the levels.
+    modem_in: ModemIn,
+    /// An external/status interrupt is latched (cleared by the Reset
+    /// Ext/Status Interrupts command).
+    ext_pending: bool,
+    /// The line state the backend was last told.
+    line_sent: Option<(LineConfig, ModemOut)>,
 }
 
 impl Channel {
@@ -154,9 +181,88 @@ impl Channel {
             tx_int_pending: false,
             tx_shift: None,
             tx_clock: 0,
+            modem_in: ModemIn::IDLE,
+            ext_pending: false,
+            line_sent: None,
         };
         c.update_tx_delay();
         c
+    }
+
+    /// RR0's DCD and CTS bits for these input levels.
+    fn modem_bits(m: ModemIn) -> u8 {
+        (if m.dcd { rr0::DCD_STATE } else { 0 }) | (if m.cts { rr0::CTS_STATE } else { 0 })
+    }
+
+    /// The backend's modem inputs: shown in RR0, and a change in an input
+    /// WR15 watches latches the external/status interrupt.
+    pub fn apply_modem_in(&mut self, m: ModemIn) {
+        if m == self.modem_in {
+            return;
+        }
+        let changed = Self::modem_bits(m) ^ Self::modem_bits(self.modem_in);
+        self.modem_in = m;
+        self.status = (self.status & !(rr0::DCD_STATE | rr0::CTS_STATE)) | Self::modem_bits(m);
+        let wr15 = self.regs[scc_regs::WR15 as usize];
+        let watched = (if wr15 & wr15::DCD_IE != 0 { rr0::DCD_STATE } else { 0 }) | (if wr15 & wr15::CTS_IE != 0 { rr0::CTS_STATE } else { 0 });
+        if changed & watched != 0 {
+            self.ext_pending = true;
+        }
+        self.update_ip();
+    }
+
+    /// The line's rate and framing and the modem outputs, as the registers
+    /// set them. The rate follows WR11's transmit clock: the baud-rate
+    /// generator (fed from PCLK or RTxC per WR14), the RTxC pin directly, or
+    /// the TRxC pin, an external clock whose rate is unknown here.
+    pub fn line_state(&self) -> (LineConfig, ModemOut) {
+        let r = &self.regs;
+        let wr4 = r[scc_regs::WR4 as usize];
+        let wr5 = r[scc_regs::WR5 as usize];
+        let wr14 = r[scc_regs::WR14 as usize];
+        let mult: u32 = match (wr4 >> wr4::CLOCK_MODE_SHIFT) & 3 {
+            0 => 1,
+            1 => 16,
+            2 => 32,
+            _ => 64,
+        };
+        let tc = ((r[scc_regs::WR13 as usize] as u32) << 8) | r[scc_regs::WR12 as usize] as u32;
+        // WR4's stop-bit field at 0 is a synchronous mode (and the state after
+        // reset): no asynchronous rate to give a host port.
+        let async_mode = (wr4 >> 2) & 3 != 0;
+        let baud = match (r[scc_regs::WR11 as usize] >> wr11::TX_CLOCK_SHIFT) & 3 {
+            _ if !async_mode => None,
+            wr11::CLOCK_BRG if wr14 & wr14::BRG_ENABLE != 0 => {
+                let src = if wr14 & wr14::BRG_SOURCE_PCLK != 0 { PCLK_HZ } else { RTXC_HZ };
+                Some(src / (2 * (tc + 2) * mult))
+            }
+            wr11::CLOCK_RTXC => Some(RTXC_HZ / mult),
+            _ => None,
+        };
+        let data_bits = match (r[scc_regs::WR3 as usize] >> 6) & 3 {
+            0 => 5,
+            1 => 7,
+            2 => 6,
+            _ => 8,
+        };
+        let parity = match wr4 & 3 {
+            1 => Parity::Odd,
+            3 => Parity::Even,
+            _ => Parity::None,
+        };
+        let stop_bits = if (wr4 >> 2) & 3 >= 2 { 2 } else { 1 };
+        let out = ModemOut { dtr: wr5 & wr5::DTR != 0, rts: wr5 & wr5::RTS != 0, brk: wr5 & wr5::SEND_BREAK != 0 };
+        (LineConfig { baud, data_bits, parity, stop_bits }, out)
+    }
+
+    /// The line state if it differs from what the backend was last told.
+    fn line_change(&mut self) -> Option<(LineConfig, ModemOut)> {
+        let now = self.line_state();
+        if self.line_sent == Some(now) {
+            return None;
+        }
+        self.line_sent = Some(now);
+        Some(now)
     }
 
     fn update_tx_delay(&mut self) {
@@ -181,9 +287,11 @@ impl Channel {
     pub fn reset(&mut self) {
         self.tx_shift = None;
         self.reg_ptr = 0;
-        self.status = rr0::TX_BUFFER_EMPTY;
+        // The modem inputs are pins, not register state: a reset keeps showing them.
+        self.status = rr0::TX_BUFFER_EMPTY | Self::modem_bits(self.modem_in);
         self.regs.fill(0);
         self.tx_int_pending = false;
+        self.ext_pending = false;
         self.update_ip();
         self.update_tx_delay();
     }
@@ -260,6 +368,7 @@ impl Channel {
                 0 => {}, // Null
                 1 => {}, // Point High (handled above)
                 2 => { // Reset Ext/Status Interrupts
+                    self.ext_pending = false;
                 },
                 3 => self.reset(), // Channel Reset
                 4 => { // Enable Interrupt on Next Rx Character
@@ -284,6 +393,11 @@ impl Channel {
         let wr1 = self.regs[1];
         let mut ip = 0;
 
+        // External/Status interrupt (bit 0 in the local IP group).
+        if (wr1 & wr1::EXT_INT_EN) != 0 && self.ext_pending {
+            ip |= 1 << 0;
+        }
+
         // Rx Interrupt (Bit 2 in local IP group)
         // Check if Rx Interrupts enabled (WR1 bits 4,3 != 00)
         if (wr1 & 0x18) != 0 && !self.rx_queue.is_empty() {
@@ -307,8 +421,7 @@ impl Channel {
         self.ip_num.store(ip, Ordering::SeqCst);
         
         if let Some(line) = &self.irq {
-            let other = self.ip_other.load(Ordering::SeqCst);
-            line.set((ip | other) != 0);
+            line.set(ip != 0);
         }
     }
 
@@ -366,18 +479,15 @@ pub struct Z85c30 {
     // so `Z85c30` stays `Clone` and the swap is thread-safe.
     backend_a: Arc<Mutex<Arc<dyn SerialBackend>>>,
     backend_b: Arc<Mutex<Arc<dyn SerialBackend>>>,
-    // In-process injection queue for channel B (tty1, the IRIX serial console).
-    // Bytes queued via `inject_b` are delivered to the guest by the channel-B
-    // RX thread ahead of any socket input, so a host action (e.g. the GUI's
-    // "Send IRIX halt") can type at the console without opening a loopback TCP
-    // client. Independent of whichever backend is installed.
-    inject_b: Arc<Mutex<VecDeque<u8>>>,
     // Bounded mirror of channel-B (IRIX serial console) guest output. Lets an
     // in-process reader — the GUI's network probe — scrape the console without
     // opening the 8881 TCP socket. Oldest bytes drop once full.
     console_buf: Arc<Mutex<VecDeque<u8>>>,
+    /// Each channel's receiver, paced on the machine clock.
+    rx: [Arc<Rx>; 2],
     running: Arc<AtomicBool>,
-    threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    /// The host-IO thread's passes over each channel, while running.
+    pumps: Arc<Mutex<Vec<HostPump>>>,
 }
 
 /// One channel's transmit path: the shift register's timer and where the
@@ -407,7 +517,7 @@ impl Tx {
         }
         let start = if follows { ch.tx_clock } else { ch.tx_clock.max(self.timer.now()) };
         ch.tx_clock = start + ch.tx_delay * 1000;
-        self.timer.arm_at(ch.tx_clock);
+        self.timer.set_due(Some(ch.tx_clock));
     }
 
     /// The character's time is up: send it, tell the driver, start the next.
@@ -423,6 +533,81 @@ impl Tx {
         let mut ch = self.channel.lock();
         ch.notify_tx_empty();
         self.kick(&mut ch, true);
+    }
+}
+
+/// One channel's receive path: what the host typed waits here, and reaches the FIFO a character
+/// time apart on the machine clock.
+struct Rx {
+    channel: Arc<Mutex<Channel>>,
+    backend: Arc<Mutex<Arc<dyn SerialBackend>>>,
+    state: Mutex<RxState>,
+    timer: Timer,
+}
+
+struct RxState {
+    /// Taken from the host end, not yet in the FIFO; a full FIFO holds bytes here, not drops them.
+    held: VecDeque<u8>,
+    /// When the next character may arrive, in machine ns.
+    clock: u64,
+}
+
+/// A long paste stays in the host end until the held bytes drain.
+const RX_HOLD: usize = 1024;
+/// How long the receiver waits for room in a full FIFO before looking again, in machine ns.
+const RX_FULL_RETRY_NS: u64 = 1_000_000;
+
+impl Rx {
+    /// The host end's turn: write out its output, follow its modem lines, take what it typed.
+    fn pump(&self) -> bool {
+        let backend = self.backend.lock().clone();
+        backend.flush();
+        self.channel.lock().apply_modem_in(backend.modem_in());
+        let mut st = self.state.lock();
+        let before = st.held.len();
+        while st.held.len() < RX_HOLD {
+            let Ok(b) = backend.recv_byte() else { break };
+            st.held.push_back(b);
+        }
+        self.deliver(&mut st) | (st.held.len() > before)
+    }
+
+    /// Move held bytes into the FIFO a character time apart, and arm the timer for the next one.
+    fn deliver(&self, st: &mut RxState) -> bool {
+        // A device's bytes go to the guest as they are; only a console gets the ^E conversion.
+        let raw = self.backend.lock().raw();
+        let now = self.timer.now();
+        let (mut due, mut moved) = (None, false);
+        while let Some(&byte) = st.held.front() {
+            if st.clock > now {
+                due = Some(st.clock);
+                break;
+            }
+            let mut ch = self.channel.lock();
+            let rx_on = ch.regs[scc_regs::WR3 as usize] & wr3::RX_ENABLE != 0;
+            if rx_on && ch.rx_queue.len() >= 8 {
+                due = Some(now + RX_FULL_RETRY_NS);
+                break;
+            }
+            st.held.pop_front();
+            // With RX off the byte is dropped, as on the chip.
+            if !rx_on {
+                continue;
+            }
+            let byte = if byte == 0x05 && !raw { 0x04 } else { byte };
+            crate::dlog_dev!(LogModule::Scc, "SCC: RX({}) '{}' ({:02x})", ch.name, if byte.is_ascii_graphic() { byte as char } else { '.' }, byte);
+            ch.rx_queue.push_back(byte);
+            ch.status |= rr0::RX_CHAR_AVAILABLE;
+            ch.update_ip();
+            // A burst stays on its baud grid; a line idle for 100 ms starts afresh.
+            if now.saturating_sub(st.clock) > 100_000_000 {
+                st.clock = now;
+            }
+            st.clock += ch.tx_delay * 1000;
+            moved = true;
+        }
+        self.timer.set_due(due);
+        moved
     }
 }
 
@@ -444,9 +629,14 @@ impl Z85c30 {
         let (backend_a, backend_b): (Arc<dyn SerialBackend>, Arc<dyn SerialBackend>) =
             (Arc::new(NullBackend), Arc::new(NullBackend));
 
-        let channel_a = Arc::new(Mutex::new(Channel::new("A", ip_a.clone(), ip_b.clone(), irq.clone())));
+        // Each channel drives its own input of a wired-OR, which delivers under its lock.
+        let (irq_a, irq_b) = match irq.map(IrqLine::wired_or::<2>) {
+            Some([a, b]) => (Some(a), Some(b)),
+            None => (None, None),
+        };
+        let channel_a = Arc::new(Mutex::new(Channel::new("A", ip_a.clone(), ip_b.clone(), irq_a)));
         // Note: Channel B gets ip_b as its 'num' and ip_a as 'other'
-        let channel_b = Arc::new(Mutex::new(Channel::new("B", ip_b, ip_a, irq)));
+        let channel_b = Arc::new(Mutex::new(Channel::new("B", ip_b, ip_a, irq_b)));
         let backend_a = Arc::new(Mutex::new(backend_a));
         let backend_b = Arc::new(Mutex::new(backend_b));
         let console_buf = Arc::new(Mutex::new(VecDeque::new()));
@@ -459,30 +649,38 @@ impl Z85c30 {
                 timer: Timer::new(tm, me, |t: &Tx, _| t.finish()),
             })
         };
+        let rx = |channel: &Arc<Mutex<Channel>>, backend: &Arc<Mutex<Arc<dyn SerialBackend>>>| {
+            Arc::new_cyclic(|me| Rx {
+                channel: channel.clone(),
+                backend: backend.clone(),
+                state: Mutex::new(RxState { held: VecDeque::new(), clock: 0 }),
+                timer: Timer::new(tm, me, |r: &Rx, _| _ = r.deliver(&mut r.state.lock())),
+            })
+        };
         Self {
+            rx: [rx(&channel_a, &backend_a), rx(&channel_b, &backend_b)],
             tx: [tx("A", &channel_a, &backend_a, None), tx("B", &channel_b, &backend_b, Some(console_buf.clone()))],
             channel_a,
             channel_b,
             backend_a,
             backend_b,
-            inject_b: Arc::new(Mutex::new(VecDeque::new())),
             console_buf,
             running: Arc::new(AtomicBool::new(false)),
-            threads: Arc::new(Mutex::new(Vec::new())),
+            pumps: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     /// Swap in an alternate backend for channel A (tty2 on Indy).
-    /// Must be called before `start()` — the running RX thread caches the
-    /// backend Arc at spawn time and will not observe the new one until
-    /// it is stopped and restarted.
+    /// Must be called before `start()`.
     pub fn set_backend_a(&self, backend: Arc<dyn SerialBackend>) {
+        self.rx[0].timer.manager().inspect(|tm| backend.bind_timers(tm));
         *self.backend_a.lock() = backend;
     }
 
     /// Swap in an alternate backend for channel B (tty1, the PROM/IRIX
     /// serial console on Indy). Same constraint as `set_backend_a`.
     pub fn set_backend_b(&self, backend: Arc<dyn SerialBackend>) {
+        self.rx[1].timer.manager().inspect(|tm| backend.bind_timers(tm));
         *self.backend_b.lock() = backend;
     }
 
@@ -500,7 +698,8 @@ impl Z85c30 {
     /// Used by the GUI's "Send IRIX halt" for a clean shutdown that doesn't
     /// depend on the serial server socket.
     pub fn inject_b(&self, data: &[u8]) {
-        self.inject_b.lock().extend(data.iter().copied());
+        self.rx[1].state.lock().held.extend(data);
+        host_io().wake.notify();
     }
 
     /// Drain and return the channel-B (IRIX serial console) output captured
@@ -532,13 +731,19 @@ impl Z85c30 {
         a.read_control() 
     }
     pub fn write_a_control(&self, val: u8) { 
-        let mut a = self.channel_a.lock();
-        let mut b = self.channel_b.lock();
-        
-        let update = a.write_control(val);
-        self.tx[0].kick(&mut a, false);
-        if let Some(wr2) = update {
-            b.regs[2] = wr2;
+        let change = {
+            let mut a = self.channel_a.lock();
+            let mut b = self.channel_b.lock();
+
+            let update = a.write_control(val);
+            self.tx[0].kick(&mut a, false);
+            if let Some(wr2) = update {
+                b.regs[2] = wr2;
+            }
+            a.line_change()
+        };
+        if let Some(line) = change {
+            Self::send_line(&self.backend_a, "A", line);
         }
     }
     pub fn read_a_data(&self) -> u8 { self.channel_a.lock().read_data() }
@@ -565,13 +770,42 @@ impl Z85c30 {
         b.read_control() 
     }
     pub fn write_b_control(&self, val: u8) { 
-        let mut a = self.channel_a.lock();
-        let mut b = self.channel_b.lock();
-        
-        let update = b.write_control(val);
-        self.tx[1].kick(&mut b, false);
-        if let Some(wr2) = update {
-            a.regs[2] = wr2;
+        let change = {
+            let mut a = self.channel_a.lock();
+            let mut b = self.channel_b.lock();
+
+            let update = b.write_control(val);
+            self.tx[1].kick(&mut b, false);
+            if let Some(wr2) = update {
+                a.regs[2] = wr2;
+            }
+            b.line_change()
+        };
+        if let Some(line) = change {
+            Self::send_line(&self.backend_b, "B", line);
+        }
+    }
+
+    /// Tell a channel's backend its line state, with no channel lock held:
+    /// a host serial port reprograms itself, which is a system call.
+    fn send_line(backend: &Mutex<Arc<dyn SerialBackend>>, name: &str, (line, out): (LineConfig, ModemOut)) {
+        crate::dlog_dev!(LogModule::Scc, "SCC({}): line {} DTR={} RTS={} BRK={}", name, line, out.dtr, out.rts, out.brk);
+        let b = backend.lock().clone();
+        b.set_line(line);
+        b.set_modem(out);
+    }
+
+    /// Tell both backends the current line state whatever they were told
+    /// before: at start, and after a snapshot is loaded.
+    fn resend_lines(&self) {
+        for (ch, backend, name) in [(&self.channel_a, &self.backend_a, "A"), (&self.channel_b, &self.backend_b, "B")] {
+            let line = {
+                let mut c = ch.lock();
+                let now = c.line_state();
+                c.line_sent = Some(now);
+                now
+            };
+            Self::send_line(backend, name, line);
         }
     }
     pub fn read_b_data(&self) -> u8 { self.channel_b.lock().read_data() }
@@ -619,7 +853,7 @@ impl Z85c30 {
         use crate::locks::{register_mutex, register_mutex_fn};
         register_mutex_fn("scc::channel_a", &self.channel_a, |c| c.is_locked());
         register_mutex_fn("scc::channel_b", &self.channel_b, |c| c.is_locked());
-        register_mutex("scc::threads", &self.threads);
+        register_mutex("scc::pumps", &self.pumps);
     }
 }
 
@@ -631,124 +865,30 @@ impl Device for Z85c30 {
         for t in &self.tx {
             t.timer.stop();
         }
-        let mut threads = self.threads.lock();
-        for t in threads.drain(..) {
-            let _ = t.join();
+        for r in &self.rx {
+            r.timer.stop();
         }
+        self.pumps.lock().clear();
     }
 
     fn start(&self) {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
-
         for t in &self.tx {
             t.timer.start();
         }
-        let pairs = [
-            (self.channel_a.clone(), self.backend_a.lock().clone()),
-            (self.channel_b.clone(), self.backend_b.lock().clone()),
-        ];
-
-        let mut threads = self.threads.lock();
-
-        for (i, (channel_arc, backend)) in pairs.iter().enumerate() {
-            let ch_name = if i == 0 { "A" } else { "B" };
-            // RX Thread
-            let rx_channel = channel_arc.clone();
-            let rx_backend = backend.clone();
-            let running = self.running.clone();
-            // Only channel B (the IRIX serial console) accepts in-process
-            // injection; channel A has no queue.
-            let rx_inject = if i == 1 { Some(self.inject_b.clone()) } else { None };
-
-            threads.push(thread::Builder::new().name(format!("SCC-RX-{}", ch_name)).spawn(move || {
-                let mut last_rx_time = Instant::now();
-                // When the SCC's 8-byte rx_queue is full, hold the just-read
-                // byte here and retry on the next iteration instead of
-                // dropping it. This prevents loss when the host pushes a
-                // long line into CiSerialBackend faster than IRIX's tty
-                // driver clocks bytes off rx_queue. Without this hold, a
-                // ~30-char `dd if=/dev/rdsk/dks0d2s0 bs=512` arrives at
-                // the shell as `dd if=/d=512` (chars 9..24 dropped).
-                let mut pending: Option<u8> = None;
-
-                while running.load(Ordering::Relaxed) {
-                    // This loop is the line's poll: it writes out queued output too.
-                    rx_backend.flush();
-                    let mut byte = match pending.take() {
-                        Some(b) => b,
-                        // In-process injection (channel B) takes priority over
-                        // socket input, so a queued "halt\n" is delivered even
-                        // when no TCP client is attached.
-                        None => match rx_inject.as_ref().and_then(|q| q.lock().pop_front()) {
-                            Some(b) => b,
-                            None => match rx_backend.recv_byte() {
-                                Ok(b) => b,
-                                Err(_) => {
-                                    thread::sleep(Duration::from_millis(10));
-                                    continue;
-                                }
-                            },
-                        },
-                    };
-                    if byte == 0x05 {
-                        crate::dlog_dev!(LogModule::Scc, "SCC: Converting ^E to ^D (BREAK)");
-                        byte = 0x04;
-                    }
-
-                    let lock = &*rx_channel;
-                    let mut channel = lock.lock();
-
-                    let wr3 = channel.regs[scc_regs::WR3 as usize];
-                    let rx_enabled = (wr3 & wr3::RX_ENABLE) != 0;
-                    let delay_micros = channel.tx_delay;
-                    let char_duration = Duration::from_micros(delay_micros);
-
-                    if !rx_enabled {
-                        // RX disabled — drop the byte (matches real hw with
-                        // RX off). Don't hold it in `pending` or we'd block
-                        // forever waiting for re-enable.
-                        drop(channel);
-                        continue;
-                    }
-
-                    if channel.rx_queue.len() >= 8 {
-                        // SCC FIFO full. Hold the byte and back off briefly
-                        // so the guest's tty driver gets a chance to drain
-                        // rx_queue. Don't drop — that's the bug this
-                        // section fixes.
-                        drop(channel);
-                        pending = Some(byte);
-                        thread::sleep(Duration::from_millis(1));
-                        continue;
-                    }
-
-                    crate::dlog_dev!(LogModule::Scc, "SCC: RX({}) '{}' ({:02x})", channel.name, if byte.is_ascii_graphic() { byte as char } else { '.' }, byte);
-                    channel.rx_queue.push_back(byte);
-                    channel.status |= rr0::RX_CHAR_AVAILABLE;
-                    channel.update_ip();
-                    drop(channel);
-
-                    // Pacing — simulate baud-rate inter-character spacing.
-                    let now = Instant::now();
-                    if last_rx_time < now {
-                        if now.duration_since(last_rx_time) > Duration::from_millis(100) {
-                            last_rx_time = now;
-                        }
-                    }
-                    last_rx_time += char_duration;
-                    let wait = last_rx_time.saturating_duration_since(now);
-                    if !wait.is_zero() {
-                        thread::sleep(wait);
-                    }
-                }
-            }).unwrap());
+        for r in &self.rx {
+            r.timer.start();
         }
+        self.resend_lines();
+        *self.pumps.lock() = self.rx.iter().map(|r| {
+            let r = r.clone();
+            host_io().add(move || r.pump())
+        }).collect();
     }
 
     fn is_running(&self) -> bool { self.running.load(Ordering::SeqCst) }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![("serial".to_string(), "serial status  — dump SCC channel A/B registers and FIFO state".to_string())]
@@ -796,11 +936,11 @@ impl Device for Z85c30 {
 impl Resettable for Z85c30 {
     /// Reset both SCC channels to power-on state.
     /// The backend TcpStream is NOT touched — the host console connection survives.
-    /// Threads keep running (they idle when tx_enabled / rx_enabled are off).
+    /// The receive pumps keep running (they drop input while rx is off).
     fn power_on(&self) {
         for (ch, t) in [(&self.channel_a, &self.tx[0]), (&self.channel_b, &self.tx[1])] {
             ch.lock().reset();
-            t.timer.cancel();
+            t.timer.set_due(None);
         }
     }
 }
@@ -825,6 +965,9 @@ fn channel_from_toml(v: &toml::Value, ch: &mut Channel) {
     // returns 0 without touching it, so a guest polling RR0 spins forever.
     ch.status &= !rr0::RX_CHAR_AVAILABLE;
     ch.status |= rr0::TX_BUFFER_EMPTY;
+    // DCD and CTS are the host end's pins now, not what the snapshot saw.
+    ch.status = (ch.status & !(rr0::DCD_STATE | rr0::CTS_STATE)) | Channel::modem_bits(ch.modem_in);
+    ch.ext_pending = false;
     // notify_tx_empty is the only setter and its character went out with tx_queue.
     // Gated on WR5 as well because the TX thread only ever latches while
     // TX_ENABLE is set, so a latch without it is a state the model cannot reach.
@@ -848,12 +991,14 @@ impl Saveable for Z85c30 {
     fn load_state(&self, v: &toml::Value) -> Result<(), String> {
         if let Some(ca) = get_field(v, "ch_a") {
             channel_from_toml(ca, &mut self.channel_a.lock());
-            self.tx[0].timer.cancel();
+            self.tx[0].timer.set_due(None);
         }
         if let Some(cb) = get_field(v, "ch_b") {
             channel_from_toml(cb, &mut self.channel_b.lock());
-            self.tx[1].timer.cancel();
+            self.tx[1].timer.set_due(None);
         }
+        // The host end keeps its own state through a load: tell it the restored line.
+        self.resend_lines();
         Ok(())
     }
 }
@@ -862,6 +1007,8 @@ impl Saveable for Z85c30 {
 pub(crate) mod tests {
     use super::*;
     use crate::dev::serial_host::{CiSerialBackend, TcpSocketBackend};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     /// Two clients on one TCP serial console: both see every byte the guest
     /// sends, and what either types arrives, with telnet's own commands
@@ -924,8 +1071,9 @@ pub(crate) mod tests {
     /// TCP ports.
     ///
     /// The `status` fixtures below are already normalized against empty FIFOs
-    /// (`TX_BUFFER_EMPTY` set, `RX_CHAR_AVAILABLE` clear) because restore is
-    /// deliberately not an identity on that field; do not "fix" them back.
+    /// (`TX_BUFFER_EMPTY` set, `RX_CHAR_AVAILABLE` clear) and carry DCD and
+    /// CTS as the idle host end shows them, because restore is deliberately
+    /// not an identity on that field; do not "fix" them back.
     #[test]
     fn save_load_round_trip() {
         let src = Z85c30::new(None, &Arc::new(TimerManager::new()));
@@ -936,7 +1084,7 @@ pub(crate) mod tests {
             ch.regs[3]  = 0xc1;
             ch.regs[5]  = 0xea;
             ch.reg_ptr  = 7;
-            ch.status   = 0x44;
+            ch.status   = 0x6c;
         }
         {
             let mut ch = src.channel_b.lock();
@@ -944,7 +1092,7 @@ pub(crate) mod tests {
             ch.regs[2]  = 0x10;
             ch.regs[15] = 0x05;
             ch.reg_ptr  = 3;
-            ch.status   = 0x84;
+            ch.status   = 0xac;
         }
         let v1 = src.save_state();
 
@@ -967,13 +1115,13 @@ pub(crate) mod tests {
     #[test]
     fn long_input_round_trips_without_loss() {
         use std::sync::Arc;
-        use std::time::{Duration, Instant};
 
-        let scc = Z85c30::new(None, &Arc::new(TimerManager::new()));
+        let tm = Arc::new(TimerManager::new());
+        let scc = Z85c30::new(None, &tm);
         let backend = Arc::new(CiSerialBackend::new());
         scc.set_backend_a(backend.clone());
 
-        // Enable RX on channel A so the rx thread queues bytes. tx_delay is
+        // Enable RX on channel A so the receiver queues bytes. tx_delay is
         // tx-direction baud-rate emulation; set a small value so the test
         // doesn't pay 19.2 kbaud-per-char latency.
         {
@@ -987,7 +1135,7 @@ pub(crate) mod tests {
         let line = b"dd if=/dev/rdsk/dks0d2s0 of=/tmp/r.bin bs=512 count=1\r";
         backend.push_host(line);
 
-        // Drain rx_queue at ~20 kHz so the rx thread always has space to
+        // Drain rx_queue at ~20 kHz so the receiver always has space to
         // push pending bytes. Mirrors how IRIX's tty driver consumes
         // RR0::RX_CHAR_AVAILABLE.
         let mut received = Vec::with_capacity(line.len());
@@ -1108,6 +1256,29 @@ pub(crate) mod tests {
             "B's Tx IP occupies bits 2..0 of A's RR3");
     }
 
+    /// A's read-to-clear must not overwrite a character B just raised.
+    #[test]
+    fn the_channels_share_one_line_without_a_stale_level() {
+        let (stall, line) = crate::irq::StallingProbe::line();
+        let scc = Z85c30::new(Some(line), &Arc::new(TimerManager::new()));
+        for ch in [&scc.channel_a, &scc.channel_b] {
+            let mut ch = ch.lock();
+            ch.regs[scc_regs::WR1 as usize] = wr1::RX_INT_ALL_PARA;
+            ch.regs[scc_regs::WR3 as usize] = wr3::RX_ENABLE;
+        }
+        {
+            let mut a = scc.channel_a.lock();
+            a.rx_queue.push_back(b'a');
+            a.update_ip();
+        }
+        stall.race(|| _ = scc.read_a_data(), || {
+            let mut st = scc.rx[1].state.lock();
+            st.held.push_back(b'b');
+            scc.rx[1].deliver(&mut st);
+        });
+        assert_eq!(stall.probe.writes(), [true, false, true]);
+    }
+
     #[test]
     fn restore_redrives_irq_line() {
         let src = Z85c30::new(None, &Arc::new(TimerManager::new()));
@@ -1130,6 +1301,180 @@ pub(crate) mod tests {
     /// A character leaves the shift register when the machine clock reaches
     /// the end of its time on the line, paced back to back with the next; a
     /// stop keeps the deadline, and a load drops the character in flight.
+    /// A host end that records the line state it is told and shows the
+    /// modem inputs a test sets: a stand-in for a host serial port.
+    struct LineProbe {
+        lines: Mutex<Vec<LineConfig>>,
+        outs: Mutex<Vec<ModemOut>>,
+        input: Mutex<ModemIn>,
+        rx: Mutex<VecDeque<u8>>,
+    }
+
+    impl LineProbe {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { lines: Mutex::new(vec![]), outs: Mutex::new(vec![]), input: Mutex::new(ModemIn::IDLE), rx: Mutex::new(VecDeque::new()) })
+        }
+    }
+
+    impl SerialBackend for LineProbe {
+        fn send_byte(&self, _: u8) {}
+        fn recv_byte(&self) -> io::Result<u8> {
+            self.rx.lock().pop_front().ok_or_else(|| io::ErrorKind::WouldBlock.into())
+        }
+        fn set_line(&self, l: LineConfig) {
+            self.lines.lock().push(l);
+        }
+        fn set_modem(&self, o: ModemOut) {
+            self.outs.lock().push(o);
+        }
+        fn modem_in(&self) -> ModemIn {
+            *self.input.lock()
+        }
+        fn raw(&self) -> bool {
+            true
+        }
+    }
+
+    fn wr_a(scc: &Z85c30, reg: u8, val: u8) {
+        if reg >= 8 {
+            scc.write_a_control(0x08 | (reg - 8));
+        } else {
+            scc.write_a_control(reg);
+        }
+        scc.write_a_control(val);
+    }
+
+    /// IRIX's 9600 8N1 setup: the baud-rate generator fed from the 3.672 MHz
+    /// RTxC clock, x16, time constant 10. The rate it gives is 9562, which
+    /// a host port rounds to 9600.
+    #[test]
+    fn line_state_follows_the_clock_irix_programs() {
+        let clock = crate::test_board::Stepped::new();
+        let scc = Z85c30::new(None, &clock.tm);
+        for (reg, val) in [(4, 0x44), (3, 0xc1), (5, 0xea), (11, 0x50), (12, 10), (13, 0), (14, 0x01)] {
+            wr_a(&scc, reg, val);
+        }
+        assert_eq!(Z85c30::new(None, &clock.tm).channel_a.lock().line_state().0.baud, None, "after reset: sync mode, no rate");
+        let (line, out) = scc.channel_a.lock().line_state();
+        assert_eq!(line, LineConfig { baud: Some(9562), data_bits: 8, parity: Parity::None, stop_bits: 1 });
+        assert_eq!(out, ModemOut { dtr: true, rts: true, brk: false });
+        // The generator off: no rate the emulator can name.
+        wr_a(&scc, 14, 0x00);
+        assert_eq!(scc.channel_a.lock().line_state().0.baud, None);
+        // A Macintosh MIDI interface: the TRxC pin, x32, an external clock.
+        wr_a(&scc, 11, 0x28);
+        wr_a(&scc, 4, 0x84);
+        assert_eq!(scc.channel_a.lock().line_state().0.baud, None);
+        // The generator from PCLK: 10 MHz / (2 * 34 * 16) = 9191.
+        for (reg, val) in [(11, 0x50), (4, 0x44), (12, 32), (14, 0x03)] {
+            wr_a(&scc, reg, val);
+        }
+        assert_eq!(scc.channel_a.lock().line_state().0.baud, Some(9191));
+        // Odd parity, two stop bits, 7 bits.
+        wr_a(&scc, 4, 0x4d);
+        wr_a(&scc, 3, 0x41);
+        let line = scc.channel_a.lock().line_state().0;
+        assert_eq!((line.data_bits, line.parity, line.stop_bits), (7, Parity::Odd, 2));
+    }
+
+    /// Register writes reach the backend, each change once, and start()
+    /// tells it the state it begins in.
+    #[test]
+    fn the_backend_hears_the_guests_line_and_modem_lines() {
+        let clock = crate::test_board::Stepped::new();
+        let scc = Z85c30::new(None, &clock.tm);
+        let probe = LineProbe::new();
+        scc.set_backend_a(probe.clone());
+        scc.start();
+        assert_eq!(probe.outs.lock().last().copied(), Some(ModemOut::default()), "start: DTR and RTS low, as after reset");
+        let told = probe.outs.lock().len();
+        wr_a(&scc, 5, 0x82);
+        assert_eq!(probe.outs.lock().last().copied(), Some(ModemOut { dtr: true, rts: true, brk: false }));
+        assert_eq!(probe.outs.lock().len(), told + 1);
+        wr_a(&scc, 5, 0x82);
+        assert_eq!(probe.outs.lock().len(), told + 1, "an unchanged write tells nothing");
+        wr_a(&scc, 5, 0x92);
+        assert!(probe.outs.lock().last().unwrap().brk, "break");
+        for (reg, val) in [(4, 0x44), (11, 0x50), (12, 10), (14, 0x01)] {
+            wr_a(&scc, reg, val);
+        }
+        assert_eq!(probe.lines.lock().last().unwrap().baud, Some(9562));
+        scc.stop();
+    }
+
+    /// CTS and DCD come from the backend: RR0 shows them, and a change WR15
+    /// watches raises the external/status interrupt until the guest resets it.
+    #[test]
+    fn modem_inputs_show_in_rr0_and_interrupt() {
+        let clock = crate::test_board::Stepped::new();
+        let scc = Z85c30::new(None, &clock.tm);
+        wr_a(&scc, 15, wr15::CTS_IE);
+        wr_a(&scc, 1, wr1::EXT_INT_EN);
+        let mut a = scc.channel_a.lock();
+        assert_ne!(a.status & rr0::CTS_STATE, 0);
+        a.apply_modem_in(ModemIn { cts: false, ..ModemIn::IDLE });
+        assert_eq!(a.status & rr0::CTS_STATE, 0, "CTS dropped");
+        assert_eq!(a.get_ip() & 1, 1, "external/status interrupt");
+        a.write_control(0x10); // Reset Ext/Status Interrupts
+        assert_eq!(a.get_ip() & 1, 0);
+        a.apply_modem_in(ModemIn { cts: false, dcd: false, ..ModemIn::IDLE });
+        assert_eq!(a.status & rr0::DCD_STATE, 0, "DCD shows");
+        assert_eq!(a.get_ip() & 1, 0, "WR15 does not watch DCD");
+        a.write_control(0x18); // Channel Reset
+        assert_eq!(a.status & (rr0::CTS_STATE | rr0::DCD_STATE), 0, "a reset keeps showing the pins");
+    }
+
+    /// A device's bytes reach the guest unchanged: 0x05 is a console's ^E
+    /// only on a line a person types at.
+    #[test]
+    fn a_raw_line_passes_0x05_through() {
+        let clock = crate::test_board::Stepped::new();
+        let scc = Z85c30::new(None, &clock.tm);
+        let probe = LineProbe::new();
+        probe.rx.lock().extend([0x05u8, 0x41]);
+        scc.set_backend_a(probe.clone());
+        wr_a(&scc, 3, 0xc1);
+        scc.channel_a.lock().tx_delay = 50;
+        scc.start();
+        assert!(crate::test_board::until(|| scc.rx[0].timer.due().is_some()), "the first byte arrived");
+        clock.step(50_000);
+        scc.stop();
+        assert_eq!(scc.channel_a.lock().rx_queue.iter().copied().collect::<Vec<_>>(), [0x05, 0x41]);
+    }
+
+    /// Host input reaches the FIFO a character time apart on the machine clock, not on host time.
+    #[test]
+    fn receive_is_paced_by_a_timer_on_the_machine_clock() {
+        let clock = crate::test_board::Stepped::new();
+        let scc = Z85c30::new(None, &clock.tm);
+        let probe = LineProbe::new();
+        probe.rx.lock().extend([1u8, 2]);
+        scc.set_backend_a(probe.clone());
+        wr_a(&scc, 3, 0xc1);
+        scc.channel_a.lock().tx_delay = 50;
+        scc.start();
+        assert!(crate::test_board::until(|| scc.rx[0].timer.due().is_some()));
+        assert_eq!(scc.channel_a.lock().rx_queue.len(), 1);
+        clock.step(49_999);
+        assert_eq!(scc.channel_a.lock().rx_queue.len(), 1, "not before its time is up");
+        clock.step(1);
+        assert_eq!(scc.channel_a.lock().rx_queue.len(), 2);
+        scc.stop();
+    }
+
+    /// Bytes injected in-process reach channel B's FIFO with no host end attached.
+    #[test]
+    fn injected_bytes_reach_channel_b() {
+        let tm = Arc::new(TimerManager::new());
+        let scc = Z85c30::new(None, &tm);
+        scc.write_b_control(scc_regs::WR3);
+        scc.write_b_control(0xc1);
+        scc.start();
+        scc.inject_b(b"h");
+        assert!(crate::test_board::until(|| scc.channel_b.lock().rx_queue.len() == 1));
+        scc.stop();
+    }
+
     #[test]
     fn transmit_is_paced_by_a_timer_on_the_machine_clock() {
         let clock = crate::test_board::Stepped::new();
@@ -1184,6 +1529,7 @@ pub(crate) mod tests {
             self.0.read_b_control() & rr0::TX_BUFFER_EMPTY != 0
         }
         fn poll(&mut self) {
+            self.0.rx[1].pump();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }

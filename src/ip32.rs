@@ -122,13 +122,15 @@ pub use crate::dev::mace_uart::*;
 pub use crate::dev::ns16550::*;
 pub use crate::dev::mace_id::*;
 
-use crate::pci::{DevFn, IntxRouting};
+use crate::pci::{DevFn, IntxRouting, PCI_INTA};
+use crate::topology::MachineSlotKind;
 
 /// MACE's PCI bus 0; the outputs are CRIME inputs. Source: the MACE
 /// specification (Tables 85 and 87, pp. 164 and 166; Table 90, p. 179), which
 /// gives the routing the software uses. No published document shows how the
-/// board connects INTB-D of the option slot.
-pub static PCI0: IntxRouting = IntxRouting {
+/// board connects INTB-D of the option slot. The Adaptec buses are wide, but
+/// stay at ids 1-7 until they are widened on purpose.
+pub static PCI0_ROUTING: IntxRouting = IntxRouting {
     devices: 32,
     irqs: 16,
     intx: &[
@@ -143,6 +145,12 @@ pub static PCI0: IntxRouting = IntxRouting {
     board_irqs: &[],
 };
 
+/// The O2 system board's PCI devices.
+pub(crate) const PCI0_SLOTS: &[(u8, MachineSlotKind, Option<&str>)] = &[
+    (IP32_SCSI_SLOT, MachineSlotKind::ScsiBus { part: "aic7880", ids: 7 }, None),
+    (IP32_SCSI_SLOT_B, MachineSlotKind::ScsiBus { part: "aic7880", ids: 7 }, None),
+    (IP32_OPTION_SLOT, MachineSlotKind::PCI_SLOT, Some("pci_slot")),
+];
 
 pub const RAM_WINDOW_SIZE: u32 = 8 * 128 * 1024 * 1024;
 /// CRIME's no-ECC alias of the memory window: the same memory as
@@ -211,17 +219,8 @@ pub struct Ip32Options {
     pub rtc_offset: crate::config::RtcOffset,
 }
 
-/// Whether the per-register access counters (MACE's, GBE's, the rendering
-/// engine's) run: `IRIS_IP32_HOT`. They are for finding a driver polling a
-/// bit nothing sets, and each access took a lock and a map update, every
-/// status poll of a GL scene included.
-pub fn hot_counters() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("IRIS_IP32_HOT").is_some())
-}
-
-/// A register file that remembers what it is told, and counts accesses per
-/// offset. Stands in for MACE until there is a reason to build it properly.
+/// A register file that remembers what it is told. Stands in for MACE until
+/// there is a reason to build it properly.
 ///
 /// Storing matters more than it looks: the PROM does read-modify-write on
 /// several of these (the LED register among them), and a register that always
@@ -231,9 +230,6 @@ pub struct Stub {
     pub name: &'static str,
     reads: std::sync::atomic::AtomicU64,
     writes: std::sync::atomic::AtomicU64,
-    /// Per-offset access counts. A stub that is being polled hard is the guest
-    /// waiting on a bit we are not setting, and the offset says which.
-    hot: Mutex<std::collections::BTreeMap<u32, (u64, u64)>>,
     /// Per-offset stored value.
     cells: Mutex<std::collections::BTreeMap<u32, u64>>,
 }
@@ -244,19 +240,11 @@ impl Stub {
             name,
             reads: std::sync::atomic::AtomicU64::new(0),
             writes: std::sync::atomic::AtomicU64::new(0),
-            hot: Mutex::new(std::collections::BTreeMap::new()),
             cells: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
     pub fn counts(&self) -> (u64, u64) {
         (self.reads.load(Ordering::Relaxed), self.writes.load(Ordering::Relaxed))
-    }
-    /// Offsets by access count, busiest first: `(offset, reads, writes)`.
-    pub fn hottest(&self) -> Vec<(u32, u64, u64)> {
-        let mut v: Vec<(u32, u64, u64)> =
-            self.hot.lock().unwrap().iter().map(|(&o, &(r, w))| (o, r, w)).collect();
-        v.sort_by_key(|&(_, r, w)| std::cmp::Reverse(r + w));
-        v
     }
     // The totals are for the bring-up report; a `lightning` build keeps
     // none.
@@ -282,19 +270,9 @@ impl Stub {
     fn set_cell(&self, addr: u32, val: u64) {
         self.cells.lock().unwrap().insert(addr & 0x007f_ffff & !7, val);
     }
-    pub(crate) fn hit(&self, addr: u32, write: bool) {
-        if !hot_counters() {
-            return;
-        }
-        let off = addr & 0x007f_ffff & !3;
-        let mut h = self.hot.lock().unwrap();
-        let e = h.entry(off).or_insert((0, 0));
-        if write { e.1 += 1 } else { e.0 += 1 }
-    }
 }
 
-/// The values written, by offset; the access counts are for finding a
-/// driver waiting on a missing bit, not state.
+/// The values written, by offset; the access totals are not state.
 impl crate::traits::Saveable for Stub {
     fn save_state(&self) -> toml::Value {
         let mut t = toml::map::Map::new();
@@ -321,14 +299,14 @@ impl crate::traits::Saveable for Stub {
 }
 
 impl BusDevice for Stub {
-    fn read8(&self, a: u64) -> BusRead8 { self.r(); self.hit(a as u32, false); BusRead8::ok(self.cell(a as u32) as u8) }
-    fn read16(&self, a: u64) -> BusRead16 { self.r(); self.hit(a as u32, false); BusRead16::ok(self.cell(a as u32) as u16) }
-    fn read32(&self, a: u64) -> BusRead32 { self.r(); self.hit(a as u32, false); BusRead32::ok(self.cell(a as u32) as u32) }
-    fn read64(&self, a: u64) -> BusRead64 { self.r(); self.hit(a as u32, false); BusRead64::ok(self.cell(a as u32)) }
-    fn write8(&self, a: u64, v: u8) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v as u64); BUS_OK }
-    fn write16(&self, a: u64, v: u16) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v as u64); BUS_OK }
-    fn write32(&self, a: u64, v: u32) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v as u64); BUS_OK }
-    fn write64(&self, a: u64, v: u64) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v); BUS_OK }
+    fn read8(&self, a: u64) -> BusRead8 { self.r(); BusRead8::ok(self.cell(a as u32) as u8) }
+    fn read16(&self, a: u64) -> BusRead16 { self.r(); BusRead16::ok(self.cell(a as u32) as u16) }
+    fn read32(&self, a: u64) -> BusRead32 { self.r(); BusRead32::ok(self.cell(a as u32) as u32) }
+    fn read64(&self, a: u64) -> BusRead64 { self.r(); BusRead64::ok(self.cell(a as u32)) }
+    fn write8(&self, a: u64, v: u8) -> u32 { self.w(); self.set_cell(a as u32, v as u64); BUS_OK }
+    fn write16(&self, a: u64, v: u16) -> u32 { self.w(); self.set_cell(a as u32, v as u64); BUS_OK }
+    fn write32(&self, a: u64, v: u32) -> u32 { self.w(); self.set_cell(a as u32, v as u64); BUS_OK }
+    fn write64(&self, a: u64, v: u64) -> u32 { self.w(); self.set_cell(a as u32, v); BUS_OK }
 }
 
 /// The flash at [`PROM_BASE`]: the PROM and, behind it, the environment the
@@ -468,9 +446,8 @@ pub struct Ip32Bus {
     /// The SCSI controller, when one is attached, so the trace can report
     /// what the driver asked it for.
     pub scsi: Mutex<Vec<Arc<crate::dev::aic7880::Aic7880>>>,
-    /// The NVMe card in the "PCI option" slot (`[nvme]`), set once when
-    /// the machine attaches it.
-    pub nvme: std::sync::OnceLock<Arc<crate::dev::nvme::Nvme>>,
+    /// The NVMe, virtio and audio cards the entries placed, set once when the machine attaches them.
+    pub cards: std::sync::OnceLock<crate::devices::AttachedCards>,
 }
 
 impl Ip32Bus {
@@ -479,7 +456,7 @@ impl Ip32Bus {
         use crate::scsi_monitor::ScsiTargets;
         let controllers = self.scsi.lock().unwrap().clone();
         controllers.iter().try_for_each(|c| c.bus().flush())?;
-        self.nvme.get().map_or(Ok(()), |n| n.scsi_bus().flush())
+        self.cards.get().into_iter().flat_map(|c| &c.nvme).try_for_each(|c| c.nvme.scsi_bus().flush())
     }
 
     /// `ram_bytes` of memory in the usual fitting for that size, or, for a
@@ -498,7 +475,7 @@ impl Ip32Bus {
     pub fn with_options(mem: O2Memory, prom: Vec<u8>, opts: Ip32Options, timers: &Arc<crate::hptimer::TimerManager>) -> Arc<Self> {
         let ram = Arc::new(mem);
         let phys = ram.phys().clone();
-        let ust = Arc::new(MaceUst::new());
+        let ust = Arc::new(MaceUst::new(timers.clock().clone()));
         let crime = Arc::new(Crime::new(ust.clone()));
         let mut bus = Self {
             phys: phys.clone(),
@@ -516,12 +493,11 @@ impl Ip32Bus {
                 gbe.tr = crime.tr.clone();
                 gbe
             },
-            mace: Mace::new(ram.clone(), crime, ust, &PCI0, timers),
+            mace: Mace::new(ram.clone(), crime, ust, &PCI0_ROUTING, timers),
             misses: Arc::new(Misses::default()),
             scsi: Mutex::new(Vec::new()),
-            nvme: std::sync::OnceLock::new(),
+            cards: std::sync::OnceLock::new(),
         };
-        bus.gbe.tr.start_from_env();
         if let Some(mac) = opts.mac {
             bus.mace.id = crate::dev::mace_id::MaceId::new(mac);
         }
@@ -686,7 +662,7 @@ impl Ip32Bus {
     pub fn save_flash(&self) {
         let Some(path) = &self.flash_file else { return };
         let p = self.flash.bytes.lock().unwrap();
-        match std::fs::write(path, &p[..]) {
+        match crate::nv_storage::save(&path.to_string_lossy(), &p[..]) {
             Ok(()) => eprintln!("ip32: flash saved to {}", path.display()),
             Err(e) => eprintln!("ip32: flash {}: {e}", path.display()),
         }
@@ -809,6 +785,9 @@ impl Ip32Bus {
         for d in devices {
             d.power_on();
         }
+        if let Some(cards) = self.cards.get() {
+            cards.power_on();
+        }
     }
 
     /// RAM and the flash, as `ram.bin` and `flash.bin` in `dir`.
@@ -835,7 +814,6 @@ impl crate::traits::Device for Ip32Bus {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         self.devices().iter().flat_map(|d| d.register_commands()).collect()

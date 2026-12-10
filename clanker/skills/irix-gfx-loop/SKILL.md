@@ -27,11 +27,11 @@ shutdown), `debug.md` (every monitor command) and the board's notes in
 
 | Board | Config | Monitor prefix | Model |
 |---|---|---|---|
-| Newport (REX3) | `[graphics] board = "newport"` (Indy, Indigo2 IP22) | `rex`, plus `vc2`, `xmap`, `cmap`, `bt445`, `disp` | register-level REX3 (`src/dev/ng1/`), optional `rex-jit` |
-| GR2 XZ / Extreme | `board = "xz"` or `"extreme"` (Extreme on IP22 only) | `gr2`, `re3` | HQ2 command HLE + RE3 raster (`src/dev/gr2/`), optional `gr2-jit` |
-| IMPACT (MGRAS) | `board = "solidimpact"`, `"highimpact"`, `"maximpact"` (IP28) | `mgras`, `rss` | HQ3/GE HLE + RSS raster (`src/dev/mgras/`), optional `gr4-jit` |
-| O2 (CRIME RE, GBE) | `[machine] profile = "o2_ip32"` (the board is built in) | `re`, `gbe`, `crime`, `o2` | register-level engine on its own thread, memory through the tile TLBs (`src/dev/o2gfx.rs`) |
-| VPro V6/V8/V10/V12 (Odyssey) | `board = "v12"` and so on (Octane, IRIX 6.5.10+ with the VPro driver) | `vpro` | command-FIFO interpreter + software rasteriser on a front-end and a raster thread (`src/dev/odyssey/`); `vpro pix`, `raw`, `fbdump`, `hash` for pixels, `vpro state|tex|win|mem` for state |
+| Newport (REX3) | `newport` entry (Indy, Indigo2 IP22) | `rex`, plus `vc2`, `xmap`, `cmap`, `bt445`, `disp` | register-level REX3 (`src/dev/ng1/`), optional `rex-jit` |
+| GR2 XZ / Extreme | `express` entry, `model = "xz"` or `"extreme"` (Extreme on IP22 only) | `gr2`, `re3` | HQ2 command HLE + RE3 raster (`src/dev/gr2/`), optional `gr2-jit` |
+| IMPACT (MGRAS) | `impact` entry, `model = "solid"`, `"high"` or `"max"` (IP28) | `mgras`, `rss` | HQ3/GE HLE + RSS raster (`src/dev/mgras/`), optional `gr4-jit` |
+| O2 (CRIME RE, GBE) | `[machine] profile = "o2_ip32"` (the board is built in) | `re`, `gbe`, `crime`, `o2` | register-level engine on its own thread, memory through the tile TLBs (`src/dev/crime/`) |
+| VPro V6/V8/V10/V12 (Odyssey) | `vpro` entry, `model = "v12"` and so on (Octane, IRIX 6.5.10+ with the VPro driver) | `vpro` | command-FIFO interpreter + software rasteriser on a front-end and a raster thread (`src/dev/odyssey/`); `vpro pix`, `raw`, `fbdump`, `hash` for pixels, `vpro state|tex|win|mem` for state |
 
 On IMPACT, `[machine] profile = "indigo2_ip28"` and `cpu = "r10000"` (see
 `docs/indigo2-ip28.md`). GR2 and IMPACT need one head and
@@ -61,7 +61,13 @@ run, `--help` lists every option), `gltest` (scenes and `--bench`),
 `--fill`/`--dump` and `dettexsweep.sh` to measure a board), `rdist` (the
 raster distance query), plus helpers `xgetpix` (read root-window pixels
 through XGetImage), `xclick`, `xresize`, `gepeek` (IMPACT GE words and user
-registers) and `bdinfo` (the board-info record gfxinfo reads). `irix.sh`
+registers), `bdinfo` (the board-info record gfxinfo reads), `lodtest` (which
+mip level or blend a board picks per texel-to-pixel ratio), `aatest` (the
+coverage a board gives antialiased lines, by slope and sub-pixel offset;
+`aasweep.sh`) and `xcover` (a grid of small windows over a GL window, for
+many-rectangle clipping; `cidtest.sh`). `imgsweep.sh` saves one GL readback per glprim case for
+comparing two machines (`imgsweep-compare.sh`; the O2 against the real one:
+`clanker/testing/o2-image-sweep-against-the-real-o2.md`). `irix.sh`
 builds them with MIPSpro. A real IMPACT to compare with:
 `clanker/mgras/real-high-impact.md`.
 
@@ -179,7 +185,7 @@ emulator behaviour and gotchas go in `clanker/<board>/`.
 | GR2 | `gr2 trace` of the case, cut to the HQ2 FIFO writes from the window setup (`0x1e5`) to the `CMD_READBACK_KICK` after the draw | `GR2_REPLAY=FILE cargo test --release --lib gr2_replay_file -- --ignored` (`GR2_REPLAY_OUT`); pinned cases use `replay_trace()` in `src/dev/gr2/hq2_tests.rs` |
 | O2 | `re rec FILE` ... `re rec off` (registers and engine writes; textures and pixmaps come from `o2 peek` and `RE_REPLAY_PRELOAD`) | `RE_REPLAY=FILE RE_REPLAY_PNG=out.png cargo test --release --lib replay_a_recorded_trace -- --ignored --nocapture` (`RE_REPLAY_HALF=lo\|hi` for a double-pix window; the replay has 256 MB, so tiles above that in a larger guest draw nothing) |
 | IMPACT | `mgras rec FILE` ... `mgras rec off` | `MGRAS_REPLAY=FILE cargo test --release --lib --features gr4-jit mgras_replay_file -- --nocapture` (`MGRAS_REPLAY_BOARD=high\|max`, `MGRAS_REPLAY_NOCHECK=1`) |
-| VPro | `vpro rec FILE` ... `vpro rec off` (`vpro rec mark` adds a checkpoint; `IRIS_ODSY_REC=FILE` from power-on for one that reproduces the screen) | `VPRO_REPLAY=FILE cargo test --release --lib odyssey::golden::replay -- --nocapture` (`VPRO_REPLAY_OUT=out.png`; a mid-session recording replays deterministically but its marks are informational, see `src/dev/odyssey/testdata/README.md`) |
+| VPro | `vpro rec FILE` ... `vpro rec off` (`vpro rec mark` adds a checkpoint; `--startup "vpro rec FILE"` from power-on for one that reproduces the screen) | `VPRO_REPLAY=FILE cargo test --release --lib odyssey::golden::replay -- --nocapture` (`VPRO_REPLAY_OUT=out.png`; a mid-session recording replays deterministically but its marks are informational, see `src/dev/odyssey/testdata/README.md`) |
 
 `tools/rex3-rec.py` and `tools/mgras-rec.py` inspect and slice recordings.
 Small captures that pin a fix go in the board's `testdata/` as regression

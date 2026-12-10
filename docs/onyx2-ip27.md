@@ -3,11 +3,11 @@
 The Onyx2 deskside is one or two IP27 node boards on the 4P1G5 midplane. Both
 Hubs are hosts of the one Crossbow, which carries the BaseIO-G at widget 15 and
 the graphics slot at widget 8. Two nodes are joined by the direct cable. The
-machine runs on the IOC3's first serial port. With `[graphics] board = "none"`
-(the default) the graphics slot holds a test widget that answers its
-identification word and nothing else; with `"ir2"`, `"ir2:2rm"`, `"ir2e"` or `"ir2e:2rm"` it holds an
-InfiniteReality2 or 2E pipe with one or two raster managers (`src/dev/kona`), whose
-window is the machine's display. `[graphics] flash` names a file that keeps the
+machine runs on the IOC3's first serial port. With no graphics entry
+the graphics slot holds a test widget that answers its
+identification word and nothing else; a `kona` entry with `model = "ir2"`, `"ir2e"` or `"ir3"` puts an
+InfiniteReality2, 2E or 3 pipe there (the 3 is inferred), with `raster_managers` one or two (`src/dev/kona`), whose
+window is the machine's display. Its `flash` names a file that keeps the
 pipe's flash EEPROM between runs.
 
 ## Configuration
@@ -45,7 +45,7 @@ A disk installed on an Onyx2 boots; the machine cannot install without a pipe.
   10.
 - The BaseIO-G carries the MediaIO daughtercard: a second IOC3 at PCI device 6
   and the RAD1 audio chip at device 7, with the daughtercard's own board
-  record. The MediaIO's serial ports have no host backend, and the host's keys
+  record. The MediaIO's serial ports are `serial3` and `serial4` (the case prints `tty_3` and `tty_4`), with no listener unless a `serial` device names them, and the host's keys
   and pointer go to the board IOC3's controller only.
 - The module controller, the cable and the node windows are the
   [Origin 2000 deskside's](origin2000-ip27.md), with its limits.

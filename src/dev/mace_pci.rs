@@ -370,7 +370,6 @@ impl crate::traits::Device for MacePci {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 }
 
 #[cfg(test)]
@@ -398,7 +397,7 @@ mod tests {
     }
 
     fn bridge_with(crime: &Arc<Crime>) -> Arc<MacePci> {
-        MacePci::new(&PCI0, crime.clone(), test_ram())
+        MacePci::new(&PCI0_ROUTING, crime.clone(), test_ram())
     }
 
     fn at(device: u8) -> DevFn {
@@ -657,16 +656,15 @@ mod tests {
     fn nvme_in_the_option_slot(bridge: bool) {
         let crime = Arc::new(Crime(Mutex::new(Vec::new())));
         let ram = test_ram();
-        let pci = MacePci::new(&PCI0, crime.clone(), ram.clone());
+        let pci = MacePci::new(&PCI0_ROUTING, crime.clone(), ram.clone());
         let img = crate::dev::nvme::tests::temp_image(if bridge { "mace-ppb" } else { "mace" });
         let card = crate::dev::nvme::Card::open(&crate::config::NvmeConfig {
             path: img.to_string_lossy().into_owned(),
             overlay: false,
-            bridge,
             ..Default::default()
         })
         .unwrap();
-        card.attach(pci.bus(), IP32_OPTION_SLOT);
+        crate::dev::nvme::tests::attach(&card, pci.bus(), IP32_OPTION_SLOT, bridge);
         let cycle = |bus: u32, dev: u32, reg: u32, val: u32| {
             pci.write32(bridge_reg(macepci_reg::CONFIG_ADDR), cfg(bus << 16 | dev << 11, reg));
             pci.write32(bridge_reg(macepci_reg::CONFIG_DATA), val);

@@ -37,7 +37,7 @@
 
 #![warn(dead_code)]
 
-use crate::config::MachineConfig;
+use crate::config::{MachineConfig, MachineProfile};
 use crate::cpu::parts::CpuModule;
 use crate::cpu::mips_cache_v2::MipsCache;
 use crate::cpu::mips_exec::{CpuDevice, MipsCpu};
@@ -51,6 +51,7 @@ use crate::dev::isp1040::Isp1040;
 use crate::dev::node_flash::{self, FlashValues, NodeFlash};
 use crate::dev::prom_image;
 use crate::dev::serial_host::CiSerialBackend;
+use crate::dev::battery_clock::YearBase;
 use crate::dev::timekeeper::Timekeeper;
 use crate::dev::w1;
 use crate::dev::w1::sgi::{board_record_part, BoardRecord};
@@ -87,21 +88,29 @@ pub fn memory_map(banks_mb: [u32; BANKS]) -> crate::memory_map::MemoryMap {
 pub fn hub_special(memory: Arc<dyn BusDevice>, flash: &Arc<NodeFlash>, ecc: Arc<dyn BusDevice>, directory: Arc<dyn BusDevice>) -> Arc<dyn BusDevice> {
     const WINDOW: u64 = 256 << 20;
     const BACK_DOOR: u64 = 1 << 30;
+    // Window bases: memory and boot flash at two each, then the ECC and directory back doors.
+    const MEMORY_BASES: [u64; 2] = [0, 0x2000_0000];
+    const FLASH_BASES: [u64; 2] = [0x1000_0000, 0x3000_0000];
+    const ECC_BASE: u64 = 0x8000_0000;
+    const DIRECTORY_BASE: u64 = 0xc000_0000;
     let mut map = SparseWindowMap::default();
-    for base in [0, 0x2000_0000] {
+    for base in MEMORY_BASES {
         map.map(base, WINDOW, memory.clone());
     }
-    for base in [0x1000_0000, 0x3000_0000] {
+    for base in FLASH_BASES {
         map.map(base, WINDOW, flash.window());
     }
-    map.map(0x8000_0000, BACK_DOOR, ecc);
-    map.map(0xc000_0000, BACK_DOOR, directory);
+    map.map(ECC_BASE, BACK_DOOR, ecc);
+    map.map(DIRECTORY_BASE, BACK_DOOR, directory);
     Arc::new(map)
 }
 
 /// The PROM image tried when `prom` is left at the shared default, for all
 /// three IP27 products.
 pub const IP27_PROM_FILE: &str = "ip27prom.img";
+
+/// A node board record's synthetic ROM serial, before the node index is ORed in.
+const NODE_SERIAL_BASE: u64 = 0x5145_4d55_4e00;
 
 /// The facts about a product the machine reads.
 pub struct NodeSpec {
@@ -170,7 +179,7 @@ impl NodeBoard<Hub, NodeFlash> {
         // identity: the other node's PROM reads it as the remote NIC.
         let mut onewire = w1::Bus::new();
         let barcode = format!("EMUN{index:02}");
-        let serial = 0x5145_4d55_4e00 | index as u64;
+        let serial = NODE_SERIAL_BASE | index as u64;
         match &spec.node_record {
             Some(r) => onewire.add(Box::new(board_record_part(&BoardRecord { barcode: &barcode, ..*r }, serial))),
             None => onewire.add(Box::new(w1::Ds2505::new(0x0b, serial, &[]))),
@@ -303,7 +312,8 @@ fn build_cpu(
     // `[clock] fixed_mhz` overrides the module's Count rate.
     let count_hz = cfg.clock.count_hz(module.part).max(1);
     let cpu = crate::with_cpu!(module.part, true, false, C => {
-        let exec = crate::cpu::build::build_cpu::<C>(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp);
+        let mut exec = crate::cpu::build::build_cpu::<C>(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp);
+        exec.set_ids(cfg.machine.prid, cfg.machine.fpu_prid);
         Arc::new(MipsCpu::new(*exec)) as Arc<dyn CpuDevice>
     });
     physical.connect_cpu(&*cpu, true)?;
@@ -332,6 +342,54 @@ pub(crate) fn load_io_prom(bridge: &Bridge, cfg: &MachineConfig) -> Result<(), S
     Ok(())
 }
 
+/// The two ISP1040s behind the I/O board's Bridge.
+const SCSI_DEVICES: [u8; 2] = [0, 1];
+
+/// The Origin 2000's XIO slots IO1 to IO12: ports of the first node's Crossbow (IO1 is the BaseIO),
+/// then the second node's (Origin 2000 quick-reference HMQ-380-C, p. 250).
+const ORIGIN2000_SLOTS: [&str; 12] = [
+    "xio8", "xio12", "xio15", "xio11", "xio14", "xio13",
+    "node1/xio14", "node1/xio11", "node1/xio15", "node1/xio12", "node1/xio8", "node1/xio13",
+];
+
+/// The Onyx2 deskside's slots IO1 to IO6 on its one Crossbow: the BaseIO-G, three option slots and
+/// the graphics slot.
+const ONYX2_SLOTS: [&str; 6] = ["xio15", "xio11", "xio14", "xio8", "xio13", "xio12"];
+
+/// The slots of the Origin 200, Origin 2000 and Onyx2.
+pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>, profile: MachineProfile) {
+    use crate::topology::DeviceFamily;
+    let slots: &[&str] = match profile {
+        MachineProfile::Origin2000Ip27 => &ORIGIN2000_SLOTS,
+        MachineProfile::Onyx2Ip27 => &ONYX2_SLOTS,
+        _ => &[],
+    };
+    for (n, at) in slots.iter().enumerate() {
+        let alias = format!("io{}", n + 1);
+        match n {
+            0 if profile == MachineProfile::Origin2000Ip27 => crate::topology::fixed_slot(s, at, "BaseIO", &[&alias]),
+            0 => crate::topology::fixed_slot(s, at, "BaseIO-G", &[&alias]),
+            // The Onyx2's graphics slot, the only one of its board classes modelled.
+            _ if *at == "xio8" && profile == MachineProfile::Onyx2Ip27 => {
+                crate::topology::open_slot(s, at, &[DeviceFamily::Gfx], &[&alias, "graphics"]);
+                crate::topology::boards(s, at, &[crate::config::GraphicsBoard::Ir2, crate::config::GraphicsBoard::Ir2e, crate::config::GraphicsBoard::Ir3], None);
+                crate::topology::sole_board(s, at, "an Onyx2 deskside has one set of graphics slots, and its XIO 4 is the only graphics connection (007-3454-005 p. 8)");
+            }
+            _ => crate::topology::open_slot(s, at, &[], &[&alias]),
+        }
+    }
+    // The BaseIO Bridge's widget: 8 on the Origin 200 and 2000, 15 on the Onyx2's BaseIO-G.
+    let widget = if profile == MachineProfile::Onyx2Ip27 { 15 } else { 8 };
+    for d in SCSI_DEVICES {
+        crate::topology::scsi_bus_slots(s, &format!("xio{widget}/pci0/{d}"), "isp1040", 15);
+    }
+    crate::topology::open_slot(s, &format!("xio{widget}/pci0/2/ethernet"), &[DeviceFamily::Net], &["ethernet"]);
+    // The Onyx2's MediaIO RAD1.
+    if profile == MachineProfile::Onyx2Ip27 {
+        crate::topology::open_slot(s, &format!("xio{widget}/pci0/7/audio"), &[DeviceFamily::Audio], &["audio"]);
+    }
+}
+
 /// The PCI devices both IP27 I/O boards carry behind their Bridge: two ISP1040s and an IOC3.
 /// `ioc3_board` gives its identification, ports and SuperIO interrupt input; the devices set the
 /// status bar's activity bits in `heartbeat`.
@@ -345,21 +403,18 @@ pub(crate) fn pci_devices(
 ) -> Result<BoardIo, String> {
     let (scsi_name, name) = (cfg.machine.profile.table_name().unwrap_or_default(), cfg.machine.profile.product_name().unwrap_or_default());
     let (bus_a, bus_b) = (Isp1040::new_bus(), Isp1040::new_bus());
-    let scratch = crate::scsi::attach_without_daynaport(cfg, scsi_name, name, &|c| match c {
-        0 => Ok(&bus_a),
-        1 => Ok(&bus_b),
-        _ => Err(format!("controller {c} ({name} has controllers 0 and 1)")),
-    })?;
+    let resolved = crate::topology::DevicePlacement::new(cfg)?;
+    let scratch = crate::scsi::attach_without_daynaport(cfg, scsi_name, name, &resolved, &[&bus_a, &bus_b])?;
     let scsi = vec![Arc::new(Isp1040::new_at(0, bus_a, timers)), Arc::new(Isp1040::new_at(1, bus_b, timers))];
     for s in &scsi {
         s.set_heartbeat(heartbeat.clone());
     }
     let pci = bridge.bus();
     let slot = |device| crate::pci::DevFn { device, function: 0 };
-    pci.attach(slot(0), scsi[0].clone());
-    pci.attach(slot(1), scsi[1].clone());
-    // The Fuel's M48T35 Timekeeper is the same part.
-    let timekeeper = Arc::new(Timekeeper::with_nvram_file(Path::new(&cfg.nvram), timers.clock().clone())?);
+    pci.attach(slot(SCSI_DEVICES[0]), scsi[0].clone());
+    pci.attach(slot(SCSI_DEVICES[1]), scsi[1].clone());
+    // The Fuel's M48T35 Timekeeper is the same part; IRIX on the IP27 adds 1970 to its year cell.
+    let timekeeper = Arc::new(Timekeeper::with_nvram_file(Path::new(&cfg.nvram), YearBase::From(1970), timers.clock().clone())?);
     let ioc3 = Arc::new(Ioc3::new(timers, ioc3_board, cfg.network().mac, ByteBus::M48t35(timekeeper.clone())));
     ioc3.set_heartbeat(heartbeat);
     let eth = ioc3.eth().expect("an IP27 I/O board's IOC3 has Ethernet").clone();
@@ -367,11 +422,9 @@ pub(crate) fn pci_devices(
     ioc3.connect_superio(pci);
 
     let console = cfg.ci.then(|| Arc::new(CiSerialBackend::new()));
-    let (port_a, port_b) = crate::dev::serial_host::console_backends(cfg, name, console.as_ref());
-    ioc3.set_serial_backend(0, port_a);
-    if let Some(b) = port_b {
-        ioc3.set_serial_backend(1, b);
-    }
+    let serial = |board, n| crate::dev::serial_dev::connect(cfg, name, board, n, console.as_ref(), None);
+    ioc3.set_serial_backend(0, serial("IOC3 A", 1)?);
+    ioc3.set_serial_backend(1, serial("IOC3 B", 2)?);
 
     bridge.register_locks();
     ioc3.register_locks();
@@ -410,7 +463,7 @@ pub(crate) fn pci_devices(
         disc_changer,
         scratch,
         reset,
-        display: None,
+        displays: Vec::new(),
         status: None,
         at_batch: None,
         fasttick: None,

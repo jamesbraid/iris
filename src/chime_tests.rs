@@ -2,7 +2,7 @@
 //! A chime is reduced to one `level:note` entry per 100 ms of sound and
 //! compared with a table recorded from our own run of each machine.
 
-use crate::config::{AudioHost, GraphicsBoard, MachineConfig, MachineProfile};
+use crate::config::{AudioConfig, AudioHost, GraphicsBoard, MachineConfig, MachineProfile};
 use crate::dev::audio_dump::tests::{dump, TAP};
 use std::time::{Duration, Instant};
 
@@ -21,11 +21,11 @@ fn boot(profile: MachineProfile, cpu: &str, quiet: usize, edit: fn(&mut MachineC
             cfg.machine.profile = profile;
             cfg.machine.cpu = Some(cpu);
             cfg.no_audio = false;
-            cfg.audio.host = AudioHost::Null;
+            cfg.set_audio(AudioConfig { host: AudioHost::Null, ..Default::default() });
             crate::test_temp::nvram_in(&mut cfg, &dir);
-            let held: Vec<_> = (0..3).map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap()).collect();
-            let port = |i: usize| Some(held[i].local_addr().unwrap().port());
-            (cfg.monitor_port, cfg.serial_port_a, cfg.serial_port_b) = (port(0), port(1), port(2));
+            let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            cfg.monitor_port = Some(held.local_addr().unwrap().port());
+            crate::dev::serial_host::tests::free_ports(&mut cfg);
             edit(&mut cfg);
             let mut m = crate::workstation::build(cfg).expect("machine builds");
             m.start();
@@ -102,14 +102,18 @@ fn indy_hal2_chime() {
 
 #[test]
 fn o2_mace_chime() {
-    let (rate, frames) = boot(MachineProfile::O2Ip32, "r5000", 34000, |_| {});
+    let (rate, frames) = boot(MachineProfile::O2Ip32, "r5000", 34000, |c| {
+        c.headless = true;
+        // The O2's display is built in; its graphics slot takes no `none`.
+        c.devices.retain(|d| !matches!(d.device, crate::devices::DeviceModel::Empty));
+    });
     check(rate, 34000, &frames, "9:100 9:104 9:101 9:60 10:104 10:62 9:62 9:62 8:62 8:62 7:62 7:62 6:62 6:62 6:62 6:62 5:62 5:63");
 }
 
 // With the graphics board off the PROM stops at a keypress prompt.
 #[test]
 fn octane_rad1_chime() {
-    let (rate, frames) = boot(MachineProfile::OctaneIp30, "r10000", 4000, |c| c.graphics.board = Some(GraphicsBoard::None));
+    let (rate, frames) = boot(MachineProfile::OctaneIp30, "r10000", 4000, |c| c.set_graphics(None));
     check(rate, 32000, &frames, "12:37 12:52 12:52 12:52 12:76 13:76 12:52 12:52 12:52 12:60 12:60 12:55 12:55 12:55 12:55 11:60 10:60 8:60 6:60");
 }
 

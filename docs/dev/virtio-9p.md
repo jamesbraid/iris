@@ -37,7 +37,7 @@ It uses the same transports as [virtio-serial](virtio-serial.md):
 | Machine | Transport | Where |
 |---|---|---|
 | Indy (IP24), Indigo2 (IP22), Indigo2 IMPACT (IP28) | virtio-mmio v2 | GIO expansion slot `exp0` (`0x1F400000`) or `exp1` (`0x1F600000`, the default) |
-| Octane (IP30) | virtio-pci | Bridge slot 5, or `bridge_slot` (4 to 7): vendor `0x1af4`, device `0x1049` |
+| Octane (IP30) | virtio-pci | the Bridge's extra slots: vendor `0x1af4`, device `0x1049` |
 | Tezro (IP53) | virtio-pci | bus 1 of the IO9's PIC, device 2: vendor `0x1af4`, device `0x1049` |
 | O2 (IP32), Fuel, Origin 200, 2000 and 3200, Onyx2, Onyx 3000 | | Not wired; the section is refused |
 
@@ -113,8 +113,8 @@ the guest should be able to act as.
 
 ## Limits
 
-- **No snapshot support yet**, as with virtio-serial: restoring a snapshot leaves
-  the device idle, and a guest must remount.
+- **Not saved**: a snapshot of a machine with a virtio-9p device is refused, since the
+  share holds the guest's open files.
 - Host calls happen on the device's service thread. A share on a very slow
   filesystem holds up the guest's next access to the device's registers.
 - Inode numbers come from the host, mixed with the device number so that a share

@@ -81,6 +81,10 @@ pub struct Codegen {
     /// one `u32` written once per compile off the hot path, so gating it
     /// bought nothing to begin with.
     last_code_size: u32,
+    /// Scratch for `remove_dead_gpr_reloads`: one flag per IR value, reused
+    /// across compiles so the pass allocates only when a function is larger
+    /// than any before it.
+    value_used: Vec<bool>,
     /// Machine code and alignment of the most recent successful compile, for
     /// the persistent cache (`pcache`). Captured only while the cache is on,
     /// and only when the code is relocation-free, so it can be loaded
@@ -162,6 +166,20 @@ pub struct Codegen {
     /// nothing here should ever reference a `FuncId` from a previous
     /// `reset()`'s arena, so `reset()` clears this too.
     func_ranges: std::collections::HashMap<cranelift_module::FuncId, (usize, usize)>,
+}
+
+/// Which arrivals one emitted copy of a word serves (see pass 2 of
+/// `compile_region_uncommitted`). An entry word with a body block is
+/// emitted twice, once for in-region edges and once for the dispatch Switch;
+/// every other word once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EntryCopy {
+    /// Every arrival at a word that is emitted once.
+    Only,
+    /// In-region edges into an entry word: compile-time pc and BD.
+    Internal,
+    /// The dispatch Switch into an entry word: live pc and BD.
+    External,
 }
 
 /// Per-instruction emission context: the three values that are the same for
@@ -528,6 +546,60 @@ fn emit_reload_gpr_cache(builder: &mut FunctionBuilder, core_ptr: Value, vars: &
     }
 }
 
+/// Delete GPR-slot loads whose value nothing uses, and return how many.
+///
+/// `emit_reload_gpr_cache` loads every cached register (at each entry stub
+/// and after an interpreter fallback), and `emit_load` reloads `rt` after the
+/// shared load helper. SSA construction drops the *uses* of a reload that no
+/// path reads before overwriting, but not the load: Cranelift keeps every
+/// load whose result is unused (the egraph only removes loads marked
+/// `readonly`, and lowering emits any load whatever its uses). Most stub
+/// loads were dead this way. Ours cannot be marked `readonly`, since the same
+/// function stores to those slots, so they are removed here instead.
+///
+/// Only plain `notrap` loads straight off `core_ptr` within `MipsCore::gpr`
+/// are touched: reading `MipsCore` has no side effect, so dropping an unread
+/// one is exact. A value counts as used if any instruction in the layout
+/// names it (or an alias of it) as an argument or a branch argument.
+fn remove_dead_gpr_reloads(func: &mut ir::Function, core_ptr: Value, used: &mut Vec<bool>) -> u32 {
+    use cranelift_codegen::entity::EntityRef;
+    used.clear();
+    used.resize(func.dfg.num_values(), false);
+    let mut block = func.layout.entry_block();
+    while let Some(b) = block {
+        let mut inst = func.layout.first_inst(b);
+        while let Some(i) = inst {
+            for v in func.dfg.inst_values(i) {
+                used[func.dfg.resolve_aliases(v).index()] = true;
+            }
+            inst = func.layout.next_inst(i);
+        }
+        block = func.layout.next_block(b);
+    }
+    let core_ptr = func.dfg.resolve_aliases(core_ptr);
+    let gpr_slots = core_offset_of_gpr(0)..core_offset_of_gpr(32);
+    let mut removed = 0;
+    let mut block = func.layout.entry_block();
+    while let Some(b) = block {
+        let mut inst = func.layout.first_inst(b);
+        while let Some(i) = inst {
+            inst = func.layout.next_inst(i);
+            let ir::InstructionData::Load { opcode: ir::Opcode::Load, arg, flags, offset } = func.dfg.insts[i] else { continue };
+            if func.dfg.resolve_aliases(arg) != core_ptr
+                || !gpr_slots.contains(&i32::from(offset))
+                || !func.dfg.mem_flags[flags].notrap()
+                || used[func.dfg.first_result(i).index()]
+            {
+                continue;
+            }
+            func.layout.remove_inst(i);
+            removed += 1;
+        }
+        block = func.layout.next_block(b);
+    }
+    removed
+}
+
 /// Hard ceiling on `CODEGEN_INTERRUPT_RUN`. 32 guest instructions is
 /// already well past the point of diminishing returns (runs of 32+ are 0.2%
 /// of the corpus; the mean run is 4.33), and it keeps worst-case interrupt
@@ -692,8 +764,7 @@ impl Codegen {
             flag_builder.set("regalloc_algorithm", algo).unwrap();
         }
         flag_builder.set("enable_verifier", if verify_ir { "true" } else { "false" }).unwrap();
-        let isa_builder = cranelift_native::builder().expect("host ISA not supported");
-        let isa = isa_builder.finish(settings::Flags::new(flag_builder)).unwrap();
+        let isa = crate::host_simd::jit_isa(flag_builder);
         let mut jit_builder = cranelift_jit::JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         let (shared, paged_state) = match shared {
             Some(shared) => (shared, state.expect("new_module: shared arena given without its PagedArenaState")),
@@ -777,6 +848,7 @@ impl Codegen {
             // constructing here would always no-op).
             mem_helpers: [None; MEM_HELPER_COUNT],
             last_code_size: 0,
+            value_used: Vec::new(),
             last_blob: None,
             last_compile_ran_out_of_memory: false,
             #[cfg(feature = "developer")]
@@ -1677,15 +1749,10 @@ impl Codegen {
         // When skipping an entry word's own preamble (production path — see
         // compile_region's doc comment on skip_entry_preamble), EVERY entry
         // word needs two distinct blocks, one pair per entry (§13.4): its
-        // ordinary block (preamble + semantics, the target for every
-        // *internal* edge — a backward branch landing on an entry word never
-        // went through the interpreter's dispatch, so it must still pay the
-        // checks) and a dedicated body block, reached directly from the
-        // function's dispatch head, bypassing the preamble. The ordinary
-        // block's own body becomes just "run the preamble, then jump to the
-        // body block" in this mode instead of containing the semantics
-        // itself. One map, keyed by entry word, rather than a single
-        // `Option<Block>` — the old single-entry shape.
+        // ordinary block, the target for every *internal* edge, and a
+        // dedicated body block, reached directly from the function's
+        // dispatch head. Each holds its own copy of the word (`EntryCopy`
+        // Internal and External), and the two join at the word's successors.
         let mut entry_body_blocks: std::collections::HashMap<WordOffset, Block> = std::collections::HashMap::new();
         // `j2 entrypre on` (or IRIS_ENTRY_PREAMBLE=1) forces the entry word's
         // own preamble back on by NOT building the bypass blocks: with the map
@@ -1705,14 +1772,17 @@ impl Codegen {
         // which is what emptying this map does — is WRONG, and panics IRIX at
         // "tlbmiss: invalid kptbl entry" within seconds of kernel start.
         //
-        // Why: that ordinary block opens by unconditionally storing
-        // `in_delay_slot = false` (see the long comment at its emission site),
-        // which is sound *only* for internal edges, "an internal edge into an
-        // entry word is never a delay-slot landing". An EXTERNAL dispatch can
-        // land on a delay-slot word — that is precisely what the foreign-slot
-        // protocol exists for — so sending external arrivals through it
-        // destroys an armed delay-slot transfer, the guest branches somewhere
-        // it should not, and the kernel faults on a garbage KSEG2 address.
+        // Why (as first found): that ordinary block then opened by storing
+        // `in_delay_slot = false`, sound *only* for internal edges ("an
+        // internal edge into an entry word is never a delay-slot landing").
+        // An EXTERNAL dispatch can land on a delay-slot word — that is
+        // precisely what the foreign-slot protocol exists for — so sending
+        // external arrivals through it destroyed an armed delay-slot
+        // transfer, the guest branched somewhere it should not, and the
+        // kernel faulted on a garbage KSEG2 address. The ordinary block now
+        // holds the entry word's Internal copy (compile-time pc/BD, no
+        // foreign-slot check: see `EntryCopy`), which is just as wrong for
+        // an external arrival.
         //
         // So the entry check must leave `pc` and `in_delay_slot` alone: the
         // bail in `entry_block`, before the dispatch Switch, does
@@ -1828,9 +1898,10 @@ impl Codegen {
         // re-dispatches at the untouched PC with its real preamble.
         //
         // Do NOT implement this by routing the dispatch head into the entry
-        // word's *ordinary* block: that block opens by unconditionally storing
-        // `in_delay_slot = false`, which is sound only for internal edges, and
-        // an external dispatch CAN land on a delay-slot word. Tried; IRIX
+        // word's *ordinary* block: that block holds the word's Internal copy,
+        // which assumes compile-time pc and BD = 0 (it once stored
+        // `in_delay_slot = false` outright), sound only for internal edges,
+        // and an external dispatch CAN land on a delay-slot word. Tried; IRIX
         // panicked at "tlbmiss: invalid kptbl entry" within seconds of kernel
         // start, because the armed foreign-slot transfer was destroyed.
         if crate::cpu::jitv2::entry_preamble_forced() {
@@ -1841,9 +1912,14 @@ impl Codegen {
 
         // Dispatch: a `Switch` over every entry this compile covers, jumping
         // to that entry's own body block (bypassing its preamble, when
-        // skip_entry_preamble) or its ordinary block otherwise — Cranelift
-        // lowers this to a `br_table` when the case count/density justify
-        // it, or a compare chain otherwise (no separate policy needed here).
+        // skip_entry_preamble) or its ordinary block otherwise. Cranelift's
+        // `Switch` has no density heuristic: it splits the keys into runs of
+        // consecutive offsets, gives each run of two or more a `br_table`,
+        // tests single keys with `icmp eq`, and binary-searches over the runs.
+        // Entries are rarely adjacent words, so in practice this is a compare
+        // tree (median page: 28 entries, about 5 compares to reach one).
+        // The key is switched as an I32: with an I64 key every `br_table`
+        // first checks the key against u32::MAX, a constant-pool load on x64.
         // Any offset none of `entry_words` recognizes (including "some
         // other compile's coverage was clobbered when this compile's
         // publish overwrote the page's shared `func` slot" — a page-level
@@ -1933,7 +2009,9 @@ impl Codegen {
             let target = real_target;
             switch.set_entry(w as u128, target);
         }
-        switch.emit(&mut builder, live_entry_offset, dispatch_miss_block);
+        // Masked to 10 bits above, so the narrowing loses nothing.
+        let switch_key = builder.ins().ireduce(ir::types::I32, live_entry_offset);
+        switch.emit(&mut builder, switch_key, dispatch_miss_block);
         builder.seal_block(entry_block); // entry_block's only predecessor is the caller — always sealable immediately
 
         // Now that `entry_block` is terminated and sealed, fill the per-entry
@@ -2076,76 +2154,76 @@ impl Codegen {
         // survive across iterations (only a `cycles_flush` word resets it)
         // even though a fresh `ctx` is constructed every iteration.
         let mut cycles_pending: u32 = 0;
+        // Words some in-region edge lands on. An entry word outside this set
+        // is reached only through the dispatch Switch, so its internal copy
+        // (below) would be dead code: it gets a bare jump instead.
+        let mut internal_arrivals: std::collections::HashSet<WordOffset> = std::collections::HashSet::new();
+        for &(w, _) in &instr_blocks {
+            let ins = &instrs[w as usize];
+            internal_arrivals.extend(ins.continues_to_fallthrough);
+            internal_arrivals.extend(ins.continues_to_taken);
+        }
         for &(word, block) in &instr_blocks {
-            builder.switch_to_block(block);
-
             let raw = instrs[word as usize].raw;
-            // A branch-fallback successor (BC1 slot) arrives with correct live
-            // pc/in_delay_slot from the fallback's interpreter run, same as the
-            // entry word — both must trust those on an exception (see the field
-            // doc). Set at ctx construction so every emit_exception_exit within
-            // this word's emission (including a faulting slot instruction) picks
-            // the right source for the fault PC/BD arguments.
             let is_entry_point = instrs[word as usize].is_entry_point;
-            let trust_live_pc_bd_on_exc = is_entry_point || instrs[word as usize].is_branch_fallback_successor;
+            let is_branch_fallback_successor = instrs[word as usize].is_branch_fallback_successor;
+            // An entry word with a body block is emitted twice, and the two
+            // copies join at its successors (`entry-word-internal-and-external-copies.md`):
+            //
+            //  - `EntryCopy::Internal`, in the ordinary block: every in-region
+            //    edge lands here (a back-edge, a fallthrough, a branch
+            //    target). Such an arrival is never a delay-slot landing (a
+            //    slot is always inlined into its own branch), so pc and BD
+            //    are the compile-time ones, exactly as for any other word:
+            //    no live pc/BD on an exception, no foreign-slot check.
+            //  - `EntryCopy::External`, in the body block the dispatch Switch
+            //    jumps to: no preamble (the dispatch head's bail checked),
+            //    live pc/BD on an exception, and the foreign-slot check,
+            //    because the interpreter may hand this word over as another
+            //    branch's delay slot.
+            //
+            // Every other word, and an entry word without a body block, is
+            // one `EntryCopy::Only` that serves all its arrivals: live pc/BD
+            // and the foreign-slot check if it is an entry point.
+            let body_block = if is_entry_point { entry_body_blocks.get(&word).copied() } else { None };
+            let copies: &[EntryCopy] = if body_block.is_some() {
+                &[EntryCopy::Internal, EntryCopy::External]
+            } else {
+                &[EntryCopy::Only]
+            };
+            let pending_at_word = cycles_pending;
+            let mut pending_after_word: Option<u32> = None;
+            for &copy in copies {
+            cycles_pending = pending_at_word;
+            if copy == EntryCopy::Internal && !internal_arrivals.contains(&word) {
+                // No in-region edge reaches this copy; keep the block valid
+                // (it was allocated in pass 1) without emitting the word.
+                builder.switch_to_block(block);
+                builder.ins().jump(body_block.expect("Internal copy implies a body block"), &[]);
+                continue;
+            }
+            let copy_block = if copy == EntryCopy::External { body_block.expect("External copy implies a body block") } else { block };
+            builder.switch_to_block(copy_block);
+            // Arrives with pc/in_delay_slot set by whoever handed control
+            // over, possibly armed as a foreign delay slot.
+            let live_arrival = match copy {
+                EntryCopy::Internal => false,
+                EntryCopy::External => true,
+                EntryCopy::Only => is_entry_point,
+            };
+            // A branch-fallback successor (BC1 slot) arrives with correct live
+            // pc/in_delay_slot from the fallback's interpreter run, on every
+            // arrival: the fallback runs in the interpreter, so even an
+            // internal edge can arm the slot. Set at ctx construction so every
+            // emit_exception_exit within this word's emission (including a
+            // faulting slot instruction) picks the right source for the fault
+            // PC/BD arguments.
+            let trust_live_pc_bd_on_exc = live_arrival || is_branch_fallback_successor;
             let mut ctx = EmitCtx { builder: &mut builder, module: &mut self.module, jit_consts, mem_helpers, core_ptr, gpr_cache: gpr_cache.as_ref(), raw, word, dc_geometry, bd: false, slot_target: None, trust_live_pc_bd_on_exc, exit_block, exception_call_block, abs_exit_block, cycles_pending: &mut cycles_pending };
 
-            if is_entry_point && entry_body_blocks.contains_key(&word) {
-                // This entry word's ordinary block is reached only by
-                // internal in-region edges (emit_target_edge's None arm —
-                // always a plain fallthrough/taken-branch edge, never a
-                // delay-slot transfer) once skip_entry_preamble is set — the
-                // real external-dispatch entry bypasses straight to this
-                // entry's own body block instead (the dispatch head's
-                // Switch above), never running any of this. So
-                // core.pc/in_delay_slot are stale here for this specific
-                // word and must be materialized before the preambles below
-                // (which is why this is emitted first, still in this
-                // entry's ordinary block, rather than after them —
-                // deliberately NOT switching to the body block yet, so the
-                // preambles still run exactly once, same as always;
-                // switching early would make them run a second time inside
-                // the body block too, wrongly subjecting the external-entry
-                // bypass path to checks it must never pay): unconditionally
-                // false for in_delay_slot (an internal edge into an entry
-                // word is never a delay-slot landing) and vbase|word*4 for
-                // pc. The live-state exception path can then read the correct
-                // PC/BD arguments without testing how this entry was reached.
-                //
-                // Placed before the IP7/pending-interrupt preambles below,
-                // not after, purely defensively — both preambles bail via
-                // emit_bail, which recomputes core.pc itself from the
-                // compile-time `word` constant regardless of order, and
-                // never touches core.in_delay_slot at all. In principle a
-                // stale in_delay_slot=true could leak through such a bail if
-                // this internal-edge visit somehow followed an earlier,
-                // same-call external foreign-slot visit to this same word —
-                // but that specific sequence can't actually happen: the
-                // pre-existing foreign-slot check on this entry word's own
-                // fallthrough exit (below, `is_foreign_slot`) always exits
-                // the function immediately on that path, so a genuine
-                // foreign-slot arrival never continues on to any internal
-                // edge within the same call. Kept first anyway since it
-                // costs nothing extra either way and removes the ordering as
-                // a thing to ever reason about again.
-                let mem = MemFlagsData::trusted();
-                let pc_off = ir::immediates::Offset32::new(core_offset_of_pc());
-                let flag_off = ir::immediates::Offset32::new(core_offset_of_in_delay_slot());
-                let pc = ctx.builder.ins().load(ir::types::I64, mem, ctx.core_ptr, pc_off);
-                let vbase = ctx.builder.ins().band_imm_s(pc, !(PAGE_SIZE as i64 - 1));
-                let fault_pc = ctx.builder.ins().iadd_imm_s(vbase, (word as i64) * 4);
-                ctx.builder.ins().store(mem, fault_pc, ctx.core_ptr, pc_off);
-                let false_flag = ctx.builder.ins().iconst(ir::types::I8, 0);
-                ctx.builder.ins().store(mem, false_flag, ctx.core_ptr, flag_off);
-            }
-
-            // An entry word's ordinary-block preamble is unconditional
-            // (every internal edge into it — a backward branch, say — still
-            // needs it, skip_entry_preamble or not); the only thing that
-            // changes is where the *semantics* get emitted: in that
-            // ordinary block itself normally, or in its dedicated body
-            // block when skip_entry_preamble is set, with the ordinary
-            // block reduced to just "run the preamble, then jump there".
+            // The preamble, trace hook and fetch check run in every copy but
+            // the External one: the dispatch head's bail already sampled
+            // interrupts for an external arrival, and step() already traced it.
             //
             // A single preamble suffices now: the CP0 Compare timer fires on
             // the hptimer thread and raises IP7 through `hot.interrupts`
@@ -2156,7 +2234,7 @@ impl Codegen {
             // word (see `skip_interrupt_preamble` above). Under
             // `jitv2_lockstep` `interrupt_run()` returns 1, so the set is
             // empty and this is unconditional, exactly as before.
-            if !skip_interrupt_preamble.contains(&word) {
+            if copy != EntryCopy::External && !skip_interrupt_preamble.contains(&word) {
                 emit_pending_interrupt_preamble(&mut ctx, exit_block, word);
             }
             // Developer per-instruction hook (dt traceback + PC breakpoints),
@@ -2183,7 +2261,7 @@ impl Codegen {
             // tag before the interpreter ever runs it, once correctly after)
             // and traceback lookups keyed on pc find the wrong, earlier one.
             #[cfg(feature = "developer")]
-            if !instrs[word as usize].is_fallback {
+            if copy != EntryCopy::External && !instrs[word as usize].is_fallback {
                 let origin = if is_entry_point {
                     dev_trace_origin::JIT_ENTRY_BACK_EDGE
                 } else if instrs[word as usize].is_branch_fallback_successor {
@@ -2199,7 +2277,9 @@ impl Codegen {
             // if the preamble bailed, this instruction is not executing and
             // there is nothing to verify.
             #[cfg(feature = "fetchverify")]
-            emit_fetch_verify(&mut ctx);
+            if copy != EntryCopy::External {
+                emit_fetch_verify(&mut ctx);
+            }
             // Past the preamble: this instruction is actually going to
             // execute (the preamble didn't bail to the interpreter for this
             // word), matching step()'s per-instruction cycle count exactly —
@@ -2208,18 +2288,8 @@ impl Codegen {
             // the interpreter's step() re-entering at this same PC within
             // the *same* step() call, which already incremented once at its
             // own entry; incrementing here too would double-count).
-            //
-            // An entry word with a body block is accounted inside it: an
-            // external dispatch jumps straight there, past this block, so a
-            // flush emitted here (a fallback head, a word whose edge lands on
-            // a loop head) ran only for internal arrivals and the external
-            // one lost the word.
-            if is_entry_point {
-                if let Some(&body_block) = entry_body_blocks.get(&word) {
-                    ctx.builder.ins().jump(body_block, &[]);
-                    ctx.builder.switch_to_block(body_block);
-                }
-            }
+            // Each copy accounts for the word itself, from the same pending
+            // count (`pending_at_word`).
             emit_account_for_cycles(&mut ctx, instrs, word);
 
             if instrs[word as usize].is_fallback {
@@ -2307,7 +2377,7 @@ impl Codegen {
                 #[cfg(feature = "jitv2_lockstep")]
                 let region_ending = instrs[word as usize].fallthrough_exit.is_some();
                 #[cfg(feature = "jitv2_lockstep")]
-                let ls_live = is_entry_point || instrs[word as usize].is_branch_fallback_successor;
+                let ls_live = live_arrival || is_branch_fallback_successor;
                 #[cfg(feature = "jitv2_lockstep")]
                 let ls_bracket = !ls_live;
                 #[cfg(feature = "jitv2_lockstep")]
@@ -2408,10 +2478,11 @@ impl Codegen {
                 // this fix). The check is a runtime superset that's correct for
                 // an ordinary (no-pending-slot) arrival too — `in_delay_slot`
                 // false falls through normally — so one block serves both the
-                // pending-transfer and plain arrival paths (the entry word never
-                // needed two static versions here either).
-                let needs_foreign_slot_check =
-                    is_entry_point || instrs[word as usize].is_branch_fallback_successor;
+                // pending-transfer and plain arrival paths. An entry word with a
+                // body block runs this only in its External copy: its Internal
+                // copy serves in-region edges, which are never delay-slot
+                // landings.
+                let needs_foreign_slot_check = live_arrival || is_branch_fallback_successor;
                 if needs_foreign_slot_check {
                     let mem = MemFlagsData::trusted();
                     let flag_off = ir::immediates::Offset32::new(core_offset_of_in_delay_slot());
@@ -2475,16 +2546,25 @@ impl Codegen {
                     plain_fallthrough(&mut ctx);
                 }
             }
+            // Both copies of a word leave the same count pending: what follows
+            // is emitted once, for either.
+            match pending_after_word {
+                None => pending_after_word = Some(cycles_pending),
+                Some(p) => debug_assert_eq!(p, cycles_pending, "entry-word copies of word {word:#x} disagree on pending cycles"),
+            }
+            }
+            if let Some(p) = pending_after_word {
+                cycles_pending = p;
+            }
         }
 
         // Pass 3: every block's predecessor set is now fully known.
         for &(_, block) in &instr_blocks {
             builder.seal_block(block);
         }
-        // Each entry's body block has a single predecessor (that entry's own
-        // ordinary-block preamble-then-jump), known from the moment it was
-        // emitted above — sealable here alongside every other block, same
-        // as the rest of pass 3.
+        // Each entry's body block is reached only from the dispatch Switch
+        // (and from its ordinary block's bare jump when no in-region edge
+        // lands on the word), all emitted by now.
         for &body_block in entry_body_blocks.values() {
             builder.seal_block(body_block);
         }
@@ -2492,6 +2572,9 @@ impl Codegen {
         builder.seal_block(exception_call_block);
         builder.seal_block(abs_exit_block);
         builder.finalize(self.module.target_config());
+        if gpr_cache.is_some() {
+            remove_dead_gpr_reloads(&mut self.ctx.func, core_ptr, &mut self.value_used);
+        }
 
         // Anonymous, not named: this module never looks a compiled region
         // up by name again (get_finalized_function(func_id) is always
@@ -7196,6 +7279,21 @@ fn emit_branch_or_jump(
         ctx.word = word;
         terminated
     };
+
+    // `b`/`bal` and the like: the condition always holds, and the walker
+    // followed no not-taken edge (`analyzer::branch_always_taken`), so there
+    // is no `word + 2` block to fall to. The slot always runs, Likely or
+    // not, then the taken edge. At 0xFFC (`foreign_page_slot`) the walker
+    // gave both edges `ForeignPageSlot` exits instead, which the ordinary
+    // arms below handle.
+    if !foreign_page_slot && crate::cpu::jitv2::analyzer::branch_always_taken(raw) {
+        let taken_addr = emit_branch_target_addr(ctx, word, raw);
+        if emit_slot(ctx, taken_addr) {
+            return;
+        }
+        emit_branch_taken_edge(ctx, exit_block, block_for_word, instrs[word as usize].taken_exit, word, raw);
+        return;
+    }
 
     match branch.cond {
         BranchCond::Always => {

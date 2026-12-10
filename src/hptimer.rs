@@ -17,34 +17,10 @@ pub enum TimerReturn {
     /// Keep the timer as is. If it's recurring, it schedules the next expiration by adding its period.
     /// If it's a one-shot timer, it gets deleted.
     Continue,
-    /// Keep the timer in the manager, but mark as disabled.
-    Disable,
     /// Remove the timer from the manager completely.
     Delete,
     /// Reschedule the timer to trigger exactly once at the given relative Duration from now.
     RescheduleOneShot(Duration),
-    /// Convert (or keep) the timer as recurring with a new period. The next expiration will be the old expiration + the new period.
-    RescheduleRecurring(Duration),
-}
-
-/// A type-erased closure and context pair.
-pub trait TimerCallback: Send {
-    fn call(&mut self) -> TimerReturn;
-}
-
-struct CallbackWithContext<C, F> {
-    context: C,
-    cb: F,
-}
-
-impl<C, F> TimerCallback for CallbackWithContext<C, F>
-where
-    C: Send,
-    F: FnMut(&mut C) -> TimerReturn + Send,
-{
-    fn call(&mut self) -> TimerReturn {
-        (self.cb)(&mut self.context)
-    }
 }
 
 /// How far short of a deadline the worker stops sleeping and starts spinning.
@@ -58,9 +34,8 @@ const SPIN_THRESHOLD: Duration = Duration::from_micros(80);
 struct TimerEntry {
     next_expiration: Instant,
     period: Option<Duration>,
-    enabled: bool,
     in_fifo: bool,
-    callback: Option<Box<dyn TimerCallback>>,
+    callback: Option<Box<dyn FnMut() -> TimerReturn + Send>>,
 }
 
 /// Represents a slot in our arena.
@@ -137,7 +112,7 @@ impl TimerManager {
         &self.clock
     }
 
-    /// The manager owns the machine clock that every guest-visible clock reads; timers run on host time.
+    /// The manager owns the machine clock that every guest-visible clock reads; its worker waits on host time.
     pub fn with_clock(clock: Clock) -> Self {
         let inner = Arc::new(Mutex::new(TimerManagerInner {
             slots: Vec::new(),
@@ -210,38 +185,34 @@ impl TimerManager {
         }
     }
 
-    /// Add a new one-shot timer to the manager counting from now, with its own context.
-    pub fn add_one_shot<C, F>(&self, expire_in: Duration, context: C, cb: F) -> TimerId
+    /// Add a new one-shot timer to the manager counting from now.
+    pub fn add_one_shot<F>(&self, expire_in: Duration, cb: F) -> TimerId
     where
-        C: Send + 'static,
-        F: FnMut(&mut C) -> TimerReturn + Send + 'static,
+        F: FnMut() -> TimerReturn + Send + 'static,
     {
         let mut inner = self.inner.lock();
         let id = inner.allocate(TimerEntry {
             next_expiration: Instant::now() + expire_in,
             period: None,
-            enabled: true,
             in_fifo: false,
-            callback: Some(Box::new(CallbackWithContext { context, cb })),
+            callback: Some(Box::new(cb)),
         });
         drop(inner);
         self.wake_up();
         id
     }
 
-    /// Add a recurring timer to the manager, with its own context.
-    pub fn add_recurring<C, F>(&self, expire_at: Instant, period: Duration, context: C, cb: F) -> TimerId
+    /// Add a recurring timer to the manager.
+    pub fn add_recurring<F>(&self, expire_at: Instant, period: Duration, cb: F) -> TimerId
     where
-        C: Send + 'static,
-        F: FnMut(&mut C) -> TimerReturn + Send + 'static,
+        F: FnMut() -> TimerReturn + Send + 'static,
     {
         let mut inner = self.inner.lock();
         let id = inner.allocate(TimerEntry {
             next_expiration: expire_at,
             period: Some(period),
-            enabled: true,
             in_fifo: false,
-            callback: Some(Box::new(CallbackWithContext { context, cb })),
+            callback: Some(Box::new(cb)),
         });
         drop(inner);
         self.wake_up();
@@ -252,38 +223,6 @@ impl TimerManager {
     pub fn remove(&self, id: TimerId) -> bool {
         let mut inner = self.inner.lock();
         inner.deallocate(id)
-    }
-
-    /// Turn on a timer that was previously disabled.
-    pub fn enable(&self, id: TimerId) -> bool {
-        let mut inner = self.inner.lock();
-        let (generation, idx) = ((id >> 32) as u32, (id & 0xFFFFFFFF) as usize);
-        if let Some(slot) = inner.slots.get_mut(idx) {
-            if slot.generation == generation {
-                if let Some(t) = &mut slot.timer {
-                    t.enabled = true;
-                    drop(inner);
-                    self.wake_up();
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Temporarily disable a timer.
-    pub fn disable(&self, id: TimerId) -> bool {
-        let mut inner = self.inner.lock();
-        let (generation, idx) = ((id >> 32) as u32, (id & 0xFFFFFFFF) as usize);
-        if let Some(slot) = inner.slots.get_mut(idx) {
-            if slot.generation == generation {
-                if let Some(t) = &mut slot.timer {
-                    t.enabled = false;
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     fn wake_up(&self) {
@@ -356,17 +295,8 @@ impl Timer {
         Self(inner)
     }
 
-    /// Arm, or re-arm, for absolute machine time `when`.
-    pub fn arm_at(&self, when: u64) {
-        self.set_due(Some(when));
-    }
-
-    /// Forget the deadline. A callback already running is not waited for.
-    pub fn cancel(&self) {
-        self.set_due(None);
-    }
-
-    /// `arm_at` for `Some`, `cancel` for `None`.
+    /// Arm, or re-arm, for absolute machine time `Some(when)`; `None` forgets the
+    /// deadline, and a callback already running is not waited for.
     pub fn set_due(&self, due: Option<u64>) {
         if self.0.due_word.load(Ordering::Relaxed) == crate::clock::encode(due) {
             return;
@@ -393,12 +323,17 @@ impl Timer {
         self.due().is_some()
     }
 
+    /// The manager this timer runs on, while it lives.
+    pub fn manager(&self) -> Option<Arc<TimerManager>> {
+        self.0.tm.upgrade()
+    }
+
     /// The machine clock, in nanoseconds.
     pub fn now(&self) -> u64 {
         self.0.clock.now()
     }
 
-    /// From `Device::start`: arm the deadline `stop` kept or `arm_at` set.
+    /// From `Device::start`: arm the deadline `stop` kept or `set_due` set.
     pub fn start(&self) {
         let mut st = self.0.state.lock();
         st.running = true;
@@ -423,10 +358,12 @@ impl TimerInner {
         self.unarm(st);
         let (Some(due), Some(tm)) = (st.due, self.tm.upgrade()) else { return };
         let delay = Duration::from_nanos(due.saturating_sub(self.clock.now()));
-        st.id = Some(tm.add_one_shot(delay, Arc::downgrade(self), move |w: &mut Weak<Self>| {
+        let w = Arc::downgrade(self);
+        st.id = Some(tm.add_one_shot(delay, move || {
             w.upgrade().map_or(TimerReturn::Delete, |t| {
                 #[cfg(test)]
                 if t.tm.upgrade().is_some_and(|tm| tm.manual.load(Ordering::Relaxed)) {
+                    t.state.lock().id = None;
                     return TimerReturn::Delete;
                 }
                 t.expire()
@@ -495,7 +432,7 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
             for index in 0..guard.slots.len() {
                 let slot = &mut guard.slots[index];
                 if let Some(t) = &mut slot.timer {
-                    if t.enabled && !t.in_fifo && t.next_expiration <= now {
+                    if !t.in_fifo && t.next_expiration <= now {
                         t.in_fifo = true;
                         let generation = slot.generation;
                         guard.fifo.push_back((index, generation));
@@ -508,10 +445,8 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
                 if let Some(slot) = guard.slots.get_mut(idx) {
                     if slot.generation == generation {
                         if let Some(t) = &mut slot.timer {
-                            if t.enabled {
-                                let cb = t.callback.take();
-                                to_call = Some((idx, generation, cb, t.period, t.next_expiration));
-                            }
+                            let cb = t.callback.take();
+                            to_call = Some((idx, generation, cb, t.period, t.next_expiration));
                             // Processed, take it out of the fifo queue logic
                             t.in_fifo = false;
                         }
@@ -523,7 +458,7 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
             if to_call.is_none() {
                 for slot in guard.slots.iter() {
                     if let Some(t) = &slot.timer {
-                        if t.enabled && !t.in_fifo {
+                        if !t.in_fifo {
                             if let Some(w) = next_wakeup {
                                 if t.next_expiration < w {
                                     next_wakeup = Some(t.next_expiration);
@@ -541,7 +476,7 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
         const MAX_CATCHUP: u32 = 8;
         if let Some((idx, generation, cb_opt, _og_period, _og_expiration)) = to_call {
             if let Some(mut cb) = cb_opt {
-                let mut result = cb.call();
+                let mut result = cb();
                 let mut catch_up = 0u32;
 
                 loop {
@@ -558,28 +493,23 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
                         t.callback = Some(cb);
 
                         let period = t.period;
-                        let enabled = t.enabled;
                         match result {
                             TimerReturn::Continue => {
                                 if let Some(period) = period {
                                     t.next_expiration += period;
                                     let now = Instant::now();
                                     if catch_up + 1 < MAX_CATCHUP
-                                        && enabled
                                         && t.next_expiration <= now
                                     {
                                         catch_up += 1;
                                         cb = t.callback.take().unwrap();
                                         drop(guard);
-                                        result = cb.call();
+                                        result = cb();
                                         continue;
                                     }
                                 } else {
                                     guard.deallocate(((generation as u64) << 32) | (idx as u64));
                                 }
-                            }
-                            TimerReturn::Disable => {
-                                t.enabled = false;
                             }
                             TimerReturn::Delete => {
                                 guard.deallocate(((generation as u64) << 32) | (idx as u64));
@@ -587,10 +517,6 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
                             TimerReturn::RescheduleOneShot(new_delay) => {
                                 t.next_expiration = Instant::now() + new_delay;
                                 t.period = None;
-                            }
-                            TimerReturn::RescheduleRecurring(new_period) => {
-                                t.period = Some(new_period);
-                                t.next_expiration += new_period;
                             }
                         }
                     }
@@ -623,11 +549,16 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
                     waiter.wait(request);
                 } else {
                     // Audio-scale waits (~23 µs at 44.1 kHz): spin to avoid 50 µs sleep floor.
+                    // Each turn offers the core to a thread that is ready for
+                    // it, which returns at once when none is. With few host
+                    // cores (a VM with two) the spin otherwise kept one from
+                    // the guest's CPU and graphics threads: 37-62% of a core
+                    // while the PROM drew, pinned to two cores.
                     let deadline = Instant::now() + delay;
                     while Instant::now() < deadline
                         && !new_timer_added.load(Ordering::Acquire)
                     {
-                        std::hint::spin_loop();
+                        std::thread::yield_now();
                     }
                 }
             }
@@ -902,7 +833,7 @@ mod timer_tests {
                 d.fired.lock().push(due);
                 if d.rearm.load(Ordering::SeqCst) > 0 {
                     d.rearm.fetch_sub(1, Ordering::SeqCst);
-                    d.timer.arm_at(due + 10);
+                    d.timer.set_due(Some(due + 10));
                 }
             }),
             fired: Mutex::new(Vec::new()),
@@ -919,23 +850,32 @@ mod timer_tests {
     fn a_timer_fires_once_when_the_machine_clock_reaches_it() {
         let (d, clock) = dev();
         d.timer.start();
-        d.timer.arm_at(1_000);
+        d.timer.set_due(Some(1_000));
         assert!(fired(&d).is_empty(), "the host timer ran ahead of the stepped clock");
         clock.step(1_000);
         assert_eq!(fired(&d), [1_000]);
         assert!(!d.timer.is_armed());
     }
 
+    /// A manual host timer is deleted without running, so the timer must stop pointing at it.
+    #[test]
+    fn a_manual_host_timer_is_forgotten_when_it_goes() {
+        let (d, _clock) = dev();
+        d.timer.start();
+        d.timer.set_due(Some(1_000));
+        assert!(crate::test_board::until(|| d.timer.0.state.lock().id.is_none()));
+    }
+
     #[test]
     fn a_replaced_or_cancelled_deadline_does_not_fire() {
         let (d, clock) = dev();
         d.timer.start();
-        d.timer.arm_at(1_000_000);
-        d.timer.arm_at(50);
+        d.timer.set_due(Some(1_000_000));
+        d.timer.set_due(Some(50));
         clock.step(50);
         assert_eq!(fired(&d), [50]);
-        d.timer.arm_at(60);
-        d.timer.cancel();
+        d.timer.set_due(Some(60));
+        d.timer.set_due(None);
         clock.step(1_000);
         assert_eq!(fired(&d), [50]);
     }
@@ -943,13 +883,13 @@ mod timer_tests {
     #[test]
     fn stop_keeps_the_deadline_and_start_arms_it() {
         let (d, clock) = dev();
-        d.timer.arm_at(10);
+        d.timer.set_due(Some(10));
         clock.step(10);
         assert!(fired(&d).is_empty(), "a timer never started stays quiet");
         d.timer.start();
         clock.tm.run_due();
         assert_eq!(fired(&d), [10]);
-        d.timer.arm_at(30);
+        d.timer.set_due(Some(30));
         d.timer.stop();
         clock.step(100);
         assert_eq!(d.timer.due(), Some(30));
@@ -964,7 +904,7 @@ mod timer_tests {
         let (d, clock) = dev();
         d.rearm.store(2, Ordering::SeqCst);
         d.timer.start();
-        d.timer.arm_at(5);
+        d.timer.set_due(Some(5));
         clock.step(100);
         assert_eq!(fired(&d), [5, 15, 25]);
         assert!(!d.timer.is_armed());
@@ -972,35 +912,38 @@ mod timer_tests {
 
     #[test]
     fn a_deadline_that_did_not_move_or_moved_later_keeps_its_host_timer() {
+        // An hour out: the manual host timer's real delay is the stepped distance, so a near
+        // deadline would let it run and drop its id mid-test.
+        const T: u64 = 3_600_000_000_000;
         let (d, clock) = dev();
         d.timer.start();
-        d.timer.arm_at(1_000);
+        d.timer.set_due(Some(T + 1_000));
         let id = d.timer.0.state.lock().id;
         assert!(id.is_some());
-        d.timer.arm_at(1_000);
+        d.timer.set_due(Some(T + 1_000));
         assert_eq!(d.timer.0.state.lock().id, id);
-        d.timer.arm_at(5_000);
+        d.timer.set_due(Some(T + 5_000));
         assert_eq!(d.timer.0.state.lock().id, id);
-        clock.step(1_000);
+        clock.step(T + 1_000);
         assert!(fired(&d).is_empty(), "fired at the deadline it moved away from");
         clock.step(4_000);
-        assert_eq!(fired(&d), [5_000]);
-        d.timer.arm_at(9_000);
+        assert_eq!(fired(&d), [T + 5_000]);
+        d.timer.set_due(Some(T + 9_000));
         let id = d.timer.0.state.lock().id;
-        d.timer.arm_at(6_000);
+        d.timer.set_due(Some(T + 6_000));
         assert_ne!(d.timer.0.state.lock().id, id);
     }
 
     #[test]
     fn a_repeated_deadline_does_not_take_the_lock() {
         let (d, _clock) = dev();
-        d.timer.arm_at(1_000);
+        d.timer.set_due(Some(1_000));
         let held = d.timer.0.state.lock();
         let done = Arc::new(AtomicBool::new(false));
         let t = {
             let (d, done) = (d.clone(), done.clone());
             thread::spawn(move || {
-                d.timer.arm_at(1_000);
+                d.timer.set_due(Some(1_000));
                 done.store(true, Ordering::SeqCst);
             })
         };

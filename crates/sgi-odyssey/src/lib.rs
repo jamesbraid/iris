@@ -17,6 +17,7 @@ pub use perfetto_macros::{PfBits, PfLevel, PfValue};
 
 pub mod devlog;
 pub mod display;
+pub mod host_simd;
 pub mod ffi;
 pub mod gfifo;
 pub mod gfx_display;
@@ -28,6 +29,10 @@ pub mod retrace;
 pub mod snapshot;
 pub mod traits;
 
+#[path = "../../../src/trace_writer.rs"]
+pub mod trace_writer;
+#[path = "../../../src/trace_sink.rs"]
+pub mod trace_sink;
 pub use sgi_engine::tile_pool;
 
 pub mod dev;

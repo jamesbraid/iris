@@ -20,8 +20,8 @@
 //! - The midplane one-wire part is not attached; the Hub's line reaches only the node's own net.
 //! - Origin 2000: node 2 has no I/O (its Crossbow carries six XIO slots, none attached); the Bridge
 //!   reaches only node 1's Hub.
-//! - Onyx2: the graphics slot holds an InfiniteReality2 or 2E pipe (`[graphics] board` `ir2`,
-//!   `ir2:2rm`, `ir2e`, `ir2e:2rm`) or, with `none`, a widget that answers only its identification.
+//! - Onyx2: the graphics slot holds an InfiniteReality2, 2E or 3 pipe (a `kona` entry, `model`
+//!   `ir2`, `ir2e` or `ir3`, `raster_managers` 1 or 2) or, with `none`, a widget that answers only its identification.
 //!   Its DMA and interrupts reach the Hub at the widget the guest programs, as the Bridge's do; either
 //!   Hub's processor reaches the BaseIO-G, and the stock PROM's global master receives them.
 //! - Cached accesses to node numbers 1 and up route through the Hub, and a number no Hub holds
@@ -207,17 +207,21 @@ impl ModuleController for ModuleManagement {
 /// The MediaIO daughtercard on the BaseIO-G's Bridge: an IOC3 with both serial ports, PS/2 and
 /// parallel but no Ethernet, clock or one-wire part. The RAD1 raises no interrupt (its driver
 /// registers none).
-fn attach_mediaio(timers: &Arc<TimerManager>, cfg: &MachineConfig, bridge: &Bridge, io: &mut BoardIo) {
+fn attach_mediaio(timers: &Arc<TimerManager>, cfg: &MachineConfig, bridge: &Bridge, io: &mut BoardIo) -> Result<(), String> {
     let pci = bridge.bus();
     let mio = Arc::new(Ioc3::new(timers, &crate::dev::ioc3::MIO, [0; 6], ByteBus::None));
     pci.attach(DevFn { device: MEDIAIO_IOC3_DEVICE, function: 0 }, mio.clone());
     mio.connect_superio(pci);
+    let name = cfg.machine.profile.product_name().unwrap_or_default();
+    let serial = |board, n| crate::dev::serial_dev::connect(cfg, name, board, n, None, None);
+    mio.set_serial_backend(0, serial("MediaIO IOC3 A", 3)?);
+    mio.set_serial_backend(1, serial("MediaIO IOC3 B", 4)?);
     mio.register_locks();
     io.devices.push(mio.clone());
     io.monitor.push(mio.ps2());
     let rad = Arc::new(Rad1::mediaio(timers));
     if !cfg.no_audio {
-        rad.enable_output(cfg.audio.clone());
+        rad.enable_output(cfg.audio());
     }
     pci.attach(DevFn { device: MEDIAIO_RAD1_DEVICE, function: 0 }, rad.clone());
     rad.register_locks();
@@ -229,6 +233,7 @@ fn attach_mediaio(timers: &Arc<TimerManager>, cfg: &MachineConfig, bridge: &Brid
         mio.power_on();
         rad.reset();
     });
+    Ok(())
 }
 
 /// The module controller: one for the module, in front of every node's
@@ -346,17 +351,17 @@ fn origin2000(
     controller: Arc<ModuleManagement>,
     heartbeat: Arc<AtomicU64>,
 ) -> Result<BoardIo, String> {
-    const BASEIO_WIDGET: u8 = 8;
+    const ORIGIN2000_BASEIO_WIDGET: u8 = 8;
     let mut bridge = None;
     for (node, hub_widget) in nodes.iter().zip([9, 10]) {
         let first = bridge.is_none();
-        let xbow = build_crossbow(&[(node, hub_widget)], if first { 1 << BASEIO_WIDGET } else { 0 });
+        let xbow = build_crossbow(&[(node, hub_widget)], if first { 1 << ORIGIN2000_BASEIO_WIDGET } else { 0 });
         node.chip.io.connect_widget(0, xbow.clone());
         node.chip.io.connect_widget(hub_widget, xbow.attach_widget(hub_widget, node.chip.widget_port()));
         if first {
             let b = build_baseio(cfg, xbow.upstream(vec![node.chip.host_port(hub_widget)]), &[(BASEIO_RECORD, BASEIO_SERIAL)])?;
-            xbow.serve_bridge(BASEIO_WIDGET, &b);
-            node.chip.io.connect_widget(BASEIO_WIDGET, xbow.attach_widget(BASEIO_WIDGET, b.clone()));
+            xbow.serve_bridge(ORIGIN2000_BASEIO_WIDGET, &b);
+            node.chip.io.connect_widget(ORIGIN2000_BASEIO_WIDGET, xbow.attach_widget(ORIGIN2000_BASEIO_WIDGET, b.clone()));
             bridge = Some(b);
         }
     }
@@ -375,26 +380,26 @@ fn onyx2(
     heartbeat: Arc<AtomicU64>,
     gpu: &crate::sn::MachineGpu,
 ) -> Result<BoardIo, String> {
-    const BASEIO_WIDGET: u8 = 15;
+    const ONYX2_BASEIO_WIDGET: u8 = 15;
     const GRAPHICS_WIDGET: u8 = 8;
     let hubs: Vec<_> = nodes.iter().zip([10, 9]).collect();
     // Either Hub's processor reaches the BaseIO, and the Bridge's DMA and interrupts go to the Hub
     // at the guest's widget.
-    let xbow = build_crossbow(&hubs.iter().map(|&(n, w)| (n, w)).collect::<Vec<_>>(), 1 << BASEIO_WIDGET | 1 << GRAPHICS_WIDGET);
+    let xbow = build_crossbow(&hubs.iter().map(|&(n, w)| (n, w)).collect::<Vec<_>>(), 1 << ONYX2_BASEIO_WIDGET | 1 << GRAPHICS_WIDGET);
     let owner_widget = hubs[hubs.len() - 1].1;
     let upstream = || xbow.upstream(hubs.iter().map(|(n, w)| n.chip.host_port(*w)).collect());
     let bridge = build_baseio(cfg, upstream(), &[(BASEIO_G_RECORD, BASEIO_G_SERIAL), (MIO_RECORD, MIO_SERIAL)])?;
-    xbow.serve_bridge(BASEIO_WIDGET, &bridge);
+    xbow.serve_bridge(ONYX2_BASEIO_WIDGET, &bridge);
 
     let status = crate::status::MachineStatus::without_ticks(heartbeat.clone());
-    let pipe = match cfg.graphics_board().kona() {
-        Some((product, rm_count)) => {
+    let pipe = match cfg.graphics_entry().and_then(|b| Some((b.model.kona()?, b))) {
+        Some((product, board)) => {
             let pipe_hosts = Arc::new(PipeHosts { widget: OnceLock::new(), up: upstream() });
-            let kona_cfg = KonaConfig::new(product, rm_count)?
+            let kona_cfg = KonaConfig::new(product, board.raster_managers.into())?
                 .with_host_widget(owner_widget)?
                 .with_widget(GRAPHICS_WIDGET)?
-                .with_pool(cfg.graphics.threads, cfg.graphics.tile);
-            let flash = cfg.graphics.flash.as_deref().map(|p| crate::dev::kona::flash_file(Path::new(p))).transpose()?;
+                .with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
+            let flash = board.flash.as_deref().map(|p| crate::dev::kona::flash_file(Path::new(p))).transpose()?;
             let pipe = Kona::with_gpu(kona_cfg, pipe_hosts.clone(), pipe_hosts.clone(), status.clone(), flash, gpu.share(cfg)?)?;
             let _ = pipe_hosts.widget.set(pipe.dma_widget_handle());
             // The driver's adaptor reset link-resets the pipe's widget before it pulses the board's
@@ -421,7 +426,7 @@ fn onyx2(
             None => Arc::new(Unmodelled::identified("graphics slot (a test widget)", TEST_WIDGET_ID)),
         };
         hub.io.connect_widget(GRAPHICS_WIDGET, xbow.attach_widget(GRAPHICS_WIDGET, slot));
-        hub.io.connect_widget(BASEIO_WIDGET, xbow.attach_widget(BASEIO_WIDGET, bridge.clone()));
+        hub.io.connect_widget(ONYX2_BASEIO_WIDGET, xbow.attach_widget(ONYX2_BASEIO_WIDGET, bridge.clone()));
         for &(n, w) in &hubs {
             hub.io.connect_widget(w, xbow.attach_widget(w, n.chip.widget_port()));
         }
@@ -429,11 +434,11 @@ fn onyx2(
     }
     let pci_bridge = bridge.clone();
     let mut io = pci_devices(timers, cfg, bridge, &crate::dev::ioc3::BASEIO6G, controller, heartbeat)?;
-    attach_mediaio(timers, cfg, &pci_bridge, &mut io);
+    attach_mediaio(timers, cfg, &pci_bridge, &mut io)?;
     status.set_scsi_wide(true);
     io.status = Some(status);
     if let Some(p) = pipe {
-        io.display = Some(p.display());
+        io.displays.push(p.display());
         io.devices.push(p.clone());
         io.monitor.push(p.clone());
         let reset = std::mem::replace(&mut io.reset, Box::new(|| {}));

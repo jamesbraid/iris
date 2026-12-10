@@ -152,6 +152,23 @@ is not in the repository; use any `NetBSD-*-sgimips.iso`.
 tools/netbsd-cd-boot.py NetBSD-11.1-sgimips.iso --cpu r5000   # and --cpu r4400
 ```
 
+## The guest clock's date arithmetic
+
+The real-time clocks' calendar arithmetic is its own crate, `iris-time`:
+`RtcOffset` (how far the guest's clock starts from the host's, the
+configuration's `[rtc_offset]`), `format_unix_utc`, `parse_unix_utc` and the
+proleptic-Gregorian day helpers every RTC device model uses. It depends on
+nothing but serde, so its tests run on their own:
+
+```sh
+cargo test -p iris-time
+```
+
+That is a second, where anything testing it through `iris::config` builds
+the whole emulator as a test binary. `src/config.rs` re-exports the crate
+and keeps one test of its own, for the `[rtc_offset]` section inside a
+complete configuration.
+
 ## Real PROM images
 
 `real_prom_files_load_to_their_payload` (in `src/dev/prom_image.rs`) loads the
@@ -195,7 +212,7 @@ waits for the engine.
 ## Ultra64 dev board without gopher64
 
 `tools/tests/ultra64-irq-or.py` runs a headless Indy at its built-in PROM with
-`[ultra64] enabled` and no disks, and plays the N64 side itself with the
+an `ultra64` device and no disks, and plays the N64 side itself with the
 `ultra64-peer` example, which queues messages on the board's shared-memory
 bridge as gopher64 does. The monitor makes the driver's bus accesses and
 `ioc status` shows the GIO slot 0 interrupt. It checks that acknowledging
@@ -233,14 +250,14 @@ A sound card can break anywhere between guest memory and the host's
 speakers, and a CI runner has no speakers. Two backends hear what a card
 sends to the host:
 
-- **`[audio] file`**: the card's host stream played into a WAV file in real
+- **A `file:` audio backend**: the card's host stream played into a WAV file in real
   time, silent where the card was late. It needs no sound card. It goes
   through the stream's prebuffer and rate conversion (no clock following,
   so 48 kHz is copied exactly), but cannot see the host's audio system, its
   sound server or its mixer.
 - **The real device** (Linux): the card plays into the host's default output
   and the test records it back from a loopback. `IRIS_AUDIO_LOOPBACK` names
-  it as `<output host>:<capture source>`: the `[audio] host` the card plays
+  it as `<output host>:<capture source>`: the audio backend the card plays
   through (`default` or `pulse`) and the PulseAudio source that hears the
   default output, recorded with `parec`. With the variable unset these tests
   print `SKIPPED: IRIS_AUDIO_LOOPBACK not set` and pass. With it set, a
@@ -337,6 +354,45 @@ What this proves: the AppImage reaches the portal without any `libdbus` on
 the host, and says so when no chooser exists. What it does not prove:
 the KDE or GNOME backends, Wayland, or x86-64 builds. CI does not run it.
 
+## Will an older version's configuration still load?
+
+`MachineConfig` is both the live schema and the migration target for every
+file any version ever wrote, and it is `deny_unknown_fields`. A key that
+leaves the struct without a replacement therefore turns every older file
+carrying it into a hard parse error, which in the front ends means an empty
+machine library and no way to add one. That has shipped twice: a retired
+`[impact]` section, and a disk's `size_mb: null`, which TOML's value model
+cannot hold at all.
+
+Two things guard it.
+
+**The corpus.** `iris-gui/core/tests/legacy/` holds `gui.json` files as
+shipped versions actually wrote them, and `model::settings`'s tests migrate
+each one. Fixtures are **literal text, never built by serializing today's
+structs** — that is exactly how the `size_mb` lockout got past the suite,
+because the retired `[scsi.N]` tables are a `skip_serializing` field and so
+could never appear in a generated fixture. Add a fixture whenever a release
+changes how a machine is stored; see that directory's `README.md`.
+
+**The guard.** `tools/config-compat.py` reads the config structs at a past
+revision and names every key that version could write and the working tree
+would refuse:
+
+```bash
+tools/config-compat.py 49d77d4d
+```
+
+It separates three outcomes: `BROKEN` (the file will not load and nothing
+says why — fix it, by folding the key in `MachineConfig::fold_deprecated` or
+by adding a `refuse()` entry naming the replacement), refused on purpose (a
+`refuse()` entry already names what to write), and ignored (the file loads
+but the setting is silently lost — fold it to keep it). It exits 1 on
+`BROKEN`, so it can gate a release. Run it against the last release and the
+last nightly after retiring or renaming any key. It reads the structs as
+text, so it understands `rename`, `alias`, `skip`, `skip_serializing` and
+`deny_unknown_fields`, but not a hand-written `Deserialize` impl: a clean run
+is good evidence, not proof.
+
 ## Strict synthetic REX3 replay corpus
 
 The redistributable [REX3 corpus](src/dev/ng1/testdata/README.md) contains
@@ -371,18 +427,6 @@ anchor is held, after guard release, and after anchor removal:
 
 ```sh
 REX3_CORPUS_IO_DIR=target cargo test -p iris --lib --features gputrace,rex-jit,rexdiag rex3_corpus_filesystem_security -- --ignored --nocapture
-```
-
-The hardware GPU gate is explicitly ignored unless selected. It requires an
-integrated/discrete adapter, checks nonzero handled work and declared
-fallbacks, and reports unavailable hardware rather than passing it. The batch
-case compares framebuffer state and completed readback at the instant the
-display fence is published, before any subsequent idle flush. The second
-selected GPU test injects an early signal and requires this check to reject
-stale pixels even when the later final state matches:
-
-```sh
-REX3_GPU_BACKEND=vulkan cargo test -p iris --lib --features rex-gpu,rex-jit,rexdiag rex3_corpus_gpu_ -- --ignored --nocapture --test-threads=1
 ```
 
 The **resident Newport raster** has CPU-only limit, status and GFIFO gate
@@ -757,10 +801,9 @@ compiles the `iris` crate fewer times than the others: it skips
 `cargo build --workspace` and the SIMD lane step because nextest builds and
 runs the same code, and runs the REX3 replay corpus tests in the same build
 (the one ignored filesystem test runs in a second invocation over that build).
-`rex-gpu` is not in either set: it turns on the whole `wgpu` feature, whose GPU
-suites need a named adapter. The other platforms only compile it, with a
-`cargo check` of the `rex3-gpu-probe` example. Pull requests restore `main`'s
-build cache but never save one, so they cannot push `main`'s entries out of the
+Neither set includes `wgpu`: its GPU suites need a named adapter, so Windows and
+macOS only run `cargo check -p iris --lib --features wgpu`. Pull requests
+restore `main`'s build cache but never save one, so they cannot push `main`'s entries out of the
 repository's cache quota. The Linux, AppImage and Windows package builds in
 `build.yml` cache only the cargo registry and git checkouts, not their target
 trees.

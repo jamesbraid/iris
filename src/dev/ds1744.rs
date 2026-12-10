@@ -37,7 +37,7 @@ use crate::clock::Clock;
 use parking_lot::Mutex;
 
 use crate::config::{civil_from_days, days_from_civil};
-use crate::dev::battery_clock;
+use crate::dev::battery_clock::{self, YearBase};
 use crate::traits::{BusDevice, BusRead8, BUS_ERR, BUS_OK};
 
 pub const SIZE: usize = 0x8000;
@@ -54,16 +54,6 @@ const BATTERY_FLAG: u8 = 0x80;
 const CLOCK_TAG: &[u8; 8] = b"DS1742R1";
 /// Test mode flips the seconds' low bit every 976562 ns.
 const TEST_BIT_NS: i64 = 976_562;
-
-/// How the guest's year digits relate to the host's calendar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum YearBase {
-    /// The host's own year.
-    Gregorian,
-    /// The year digits count from this year: the host date is shifted into
-    /// 2000 to 2099. Only 1968 is accepted.
-    From(u32),
-}
 
 fn bcd(v: i64) -> u8 {
     ((v / 10) * 16 + v % 10) as u8
@@ -220,7 +210,10 @@ impl Ds1744 {
             + from_bcd(s[3]) * 3600
             + from_bcd(s[2]) * 60
             + from_bcd(s[1] & 0x7f);
-        st.reference_ns = self.now_ns();
+        // A running oscillator keeps its phase through a time write; one that was stopped starts fresh.
+        let now = self.now_ns();
+        let running = !st.stopped && s[1] & OSCILLATOR_STOP == 0;
+        st.reference_ns = if running { now - (now - st.reference_ns).rem_euclid(1_000_000_000) } else { now };
         st.weekday = s[4] & (TEST_MODE | 7);
         st.stopped = s[1] & OSCILLATOR_STOP != 0;
         true
@@ -279,7 +272,7 @@ impl Ds1744 {
         let mut image = st.ram.clone();
         image.extend_from_slice(&self.image(st));
         let reference = battery_clock::encode(CLOCK_TAG, battery_clock::unix_now(), None);
-        let result = std::fs::write(&path, &image)
+        let result = crate::nv_storage::save(&path.to_string_lossy(), &image)
             .and_then(|()| battery_clock::write(&battery_clock::companion(&path), &reference));
         st.storage_failed = result.is_err();
         result.map_err(|e| {

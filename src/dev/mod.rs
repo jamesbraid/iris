@@ -1,5 +1,6 @@
 //! Emulated hardware. Each graphics board has a directory (GR2 `gr2`,
-//! Newport `ng1`, IMPACT `mgras`, VPro `odyssey`, InfiniteReality `kona`).
+//! Newport `ng1`, IMPACT `mgras`, VPro `odyssey`, InfiniteReality `kona`,
+//! the O2's CRIME and GBE `crime`).
 //! A device too large for one file has one too, its module beside it or
 //! inside (`ioc3`, `virtio`, `nvme`, `bcm5701`, `bedrock`, `xbridge`, the
 //! QLogic adapters and others); the rest sit here as single files.
@@ -7,11 +8,11 @@
 pub mod aic7880;
 pub mod audio_dump;
 pub mod bayer;
-pub mod crime_mem;
-pub mod o2gfx;
+// The O2's CRIME (CPU interface, memory, rendering engine) and GBE live in
+// `crime/`; their old module paths stay valid.
+pub use crime::{gfx as o2gfx, mem as crime_mem, trace as o2gfx_trace};
 #[cfg(feature = "wgpu")]
 pub mod o2gfx_wgpu;
-pub mod o2gfx_trace;
 pub mod gl;
 pub mod gr2;
 pub mod mec;
@@ -48,8 +49,10 @@ pub mod mgras;
 pub mod odyssey;
 pub mod kona;
 pub mod ng1;
+pub mod serial_dev;
 pub mod serial_host;
 pub mod serial_log;
+pub mod serial_map;
 pub mod sflash;
 pub mod xbow;
 pub mod bridge;
@@ -81,7 +84,6 @@ pub mod saa7191;
 pub mod seeq8003;
 pub mod sgi_nvram;
 pub mod testdev;
-pub mod timer;
 pub mod ultra64;
 pub mod vino;
 pub mod virtio;

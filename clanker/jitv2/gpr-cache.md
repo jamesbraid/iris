@@ -18,7 +18,19 @@ two downstream implementations it started from:
   `Switch` reaches first, not once in the entry block. A definition there
   would be live into every entry, and every call would load every register
   any path of the page reads. In a stub, SSA construction keeps only the
-  loads some path from that entry reads before writing.
+  *uses* of loads some path from that entry reads before writing. It does
+  not delete the dead loads themselves, and neither does Cranelift (the
+  egraph removes only `readonly` loads, and lowering emits every load
+  whatever its uses), so until 2026-12-07 every stub loaded every cached
+  register: about 65% of stub loads were dead. `remove_dead_gpr_reloads`
+  now deletes unread GPR-slot loads from the finished function, which
+  covers the stubs, the reload-all after an interpreter fallback and the
+  reload after the shared load helper. On a 204-page sample, stub loads
+  went from 23,233 to 3,295.
+- **A surviving load is only as exact as the region's edges.** Until
+  2026-12-07 `b` (`beq zero, zero`) had a not-taken edge, and a register read
+  on that impossible edge kept its stub load alive. It no longer has one:
+  see [[always-taken-branches-have-no-not-taken-edge]].
 - **A callout that writes a GPR itself must redefine the variable.** There
   are two: `emit_interp_fallback_head` (the interpreter ran an arbitrary
   instruction: reload all, `emit_reload_gpr_cache`), and the shared load

@@ -1,9 +1,9 @@
 use std::sync::{Arc, OnceLock};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::fs::File;
 use std::io::Write as IoWrite;
-use crate::devlog::{LogModule, devlog_mask};
+use crate::devlog::{devlog_on, LogModule};
 use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, BusDevice, Device, DmaClient, DmaStatus, Resettable, RxRoom, Saveable};
 use crate::snapshot::{get_field, u32_slice_to_toml, load_u32_slice, toml_u32, toml_bool, hex_u32};
 use crate::config::{AudioConfig, NetworkConfig, RtcOffset};
@@ -18,6 +18,11 @@ use crate::dev::ioc::IocInterrupt;
 use crate::dev::hal2::Hal2;
 use crate::hptimer::TimerManager;
 use crate::exp::eval_const_expr;
+
+/// The `pdma.*` trace points, one per channel in channel order: `hal0`..`hal7`, `scsi0`, `scsi1`, `enet0`, `enet1`.
+pub const PDMA_EVENTS: &[&str] = &[
+    "hal0", "hal1", "hal2", "hal3", "hal4", "hal5", "hal6", "hal7", "scsi0", "scsi1", "enet0", "enet1",
+];
 
 pub const HPC3_BASE: u32 = 0x1FB80000;
 pub const HPC3_SIZE: u32 = 0x00080000; // 512KB
@@ -339,6 +344,8 @@ impl InterruptController for Hpc3Interrupts {
 struct ArmSignal {
     gen: Mutex<u64>,
     cv: parking_lot::Condvar,
+    /// Told of every change of ACTIVE, under the channel lock (`DmaClient::on_active_change`).
+    listener: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl ArmSignal {
@@ -347,6 +354,12 @@ impl ArmSignal {
     fn notify(&self) {
         *self.gen.lock() += 1;
         self.cv.notify_all();
+    }
+
+    /// Wake waiters on a rise, and tell the listener of either change.
+    fn changed(&self, active: bool) {
+        if active { self.notify(); }
+        if let Some(f) = self.listener.get() { f(active); }
     }
 
     /// Sleep until the generation is no longer `seen` or `deadline` passes.
@@ -372,10 +385,6 @@ struct PdmaChannel {
     /// CPU reads of the CBP register: how often a driver polls the DMA
     /// position (a ring with no end-of-descriptor interrupts is refilled so).
     cbp_polls: u64,
-    /// The last CBP reads: (microseconds since the first, value, bytes the
-    /// device had read by then), for `pdma polls N`.
-    cbp_log: std::collections::VecDeque<(u64, u32, u64)>,
-    cbp_log_t0: Option<std::time::Instant>,
     /// Device reads when the guest last read CBP, and when.
     reads_at_poll: u64,
     last_poll: Option<std::time::Instant>,
@@ -444,8 +453,6 @@ impl PdmaChannel {
             dev_reads: 0,
             dev_writes: 0,
             cbp_polls: 0,
-            cbp_log: std::collections::VecDeque::new(),
-            cbp_log_t0: None,
             reads_at_poll: 0,
             last_poll: None,
             width_16: false,
@@ -457,9 +464,9 @@ impl PdmaChannel {
         (self.ctrl & self.active_mask) != 0
     }
 
-    /// True if this channel's bit is set in the pdma log mask.
+    /// True if this channel's `pdma` trace point is on.
     fn log_active(&self) -> bool {
-        (devlog_mask(LogModule::Pdma) >> self.id) & 1 != 0
+        devlog_on(LogModule::Pdma, 1 << self.id)
     }
 
 fn start_transaction(&mut self) {
@@ -476,7 +483,7 @@ fn start_transaction(&mut self) {
             let rising = !self.is_active();
             self.ctrl |= self.active_mask;
             // A device thread may be waiting for this (see `ArmSignal`).
-            if rising { self.armed.notify(); }
+            if rising { self.armed.changed(true); }
         } else {
             if self.is_active() {
                 if self.log_active() {
@@ -484,8 +491,9 @@ fn start_transaction(&mut self) {
                         self.id, self.bytes_transferred, self.ctrl);
                 }
                 crate::pf_end!(crate::perfetto::events::PDMA_ACTIVE[self.id]);
+                self.ctrl &= !self.active_mask;
+                self.armed.changed(false);
             }
-            self.ctrl &= !self.active_mask;
         }
     }
 
@@ -894,6 +902,8 @@ impl DmaClient for PdmaClientImpl {
         self.armed.wait_past(seen, deadline);
         self.channel.lock().is_active()
     }
+    fn is_active(&self) -> bool { self.channel.lock().is_active() }
+    fn on_active_change(&self, f: Box<dyn Fn(bool) + Send + Sync>) { let _ = self.armed.listener.set(f); }
     fn rx_room(&self) -> RxRoom {
         let mut c = self.channel.lock();
         if c.id == HPC3_PDMA_CHAN_ENET_RX as usize { c.rx_room() } else { RxRoom::Room }
@@ -911,7 +921,7 @@ impl DmaClient for PdmaClientImpl {
 
 trait PdmaChannelOps: Send + Sync {
     fn read(&self, chan: &mut PdmaChannel, reg: u32) -> u32;
-    fn write(&self, chan: &mut PdmaChannel, reg: u32, val: u32);
+    fn write(&self, chan: &mut MutexGuard<PdmaChannel>, reg: u32, val: u32);
 
     fn read_dmacfg(&self, chan: &mut PdmaChannel) -> u32 { chan.dmacfg }
     fn write_dmacfg(&self, chan: &mut PdmaChannel, val: u32) { 
@@ -930,10 +940,7 @@ impl PdmaChannelOps for PbusDmaOps {
                 chan.cbp_polls += 1;
                 chan.reads_at_poll = chan.dev_reads;
                 chan.last_poll = Some(std::time::Instant::now());
-                let t0 = *chan.cbp_log_t0.get_or_insert_with(std::time::Instant::now);
-                if chan.cbp_log.len() == 64 { chan.cbp_log.pop_front(); }
-                let entry = (t0.elapsed().as_micros() as u64, chan.cbp, chan.dev_reads * 4);
-                chan.cbp_log.push_back(entry);
+                if chan.log_active() { dlog_dev!(LogModule::Pdma, "PDMA[{}]: CBP read {:08x}, device has read {} bytes", chan.id, chan.cbp, chan.dev_reads * 4); }
                 chan.cbp
             }
             HPC3_PDMA_NBDP => chan.nbdp,
@@ -950,7 +957,7 @@ impl PdmaChannelOps for PbusDmaOps {
             _ => 0
         }
     }
-    fn write(&self, chan: &mut PdmaChannel, reg: u32, val: u32) {
+    fn write(&self, chan: &mut MutexGuard<PdmaChannel>, reg: u32, val: u32) {
         match reg {
             HPC3_PDMA_CBP => chan.cbp = val,
             HPC3_PDMA_NBDP => chan.nbdp = val,
@@ -1004,7 +1011,7 @@ impl PdmaChannelOps for ScsiDmaOps {
             _ => 0
         }
     }
-    fn write(&self, chan: &mut PdmaChannel, reg: u32, val: u32) {
+    fn write(&self, chan: &mut MutexGuard<PdmaChannel>, reg: u32, val: u32) {
         match reg {
             HPC3_PDMA_CBP => chan.cbp = val,
             HPC3_PDMA_NBDP => chan.nbdp = val,
@@ -1027,12 +1034,6 @@ impl PdmaChannelOps for ScsiDmaOps {
 
                 if reset { should_be_active = false; }
 
-                // Falling edge of RESET: pulse the WD33C93A chip reset.
-                // After reset the chip sets ASR.INT; OpenBSD wdsc_match() polls for this.
-                if prev_reset && !reset {
-                    if let Some(wd) = self.wd.get() { wd.power_on(); }
-                }
-
                 chan.set_active(should_be_active);
 
                 if !was_active && should_be_active {
@@ -1049,6 +1050,15 @@ impl PdmaChannelOps for ScsiDmaOps {
                     // Firing again on FLUSH leaves the bit stuck → IRQ storm.
                     chan.set_active(false);
                     chan.ctrl &= !(SCSI_CTRL_ACTIVE | SCSI_CTRL_FLUSH);
+                }
+
+                // Falling edge of RESET: pulse the WD33C93A chip reset.
+                // After reset the chip sets ASR.INT; OpenBSD wdsc_match() polls for this.
+                // The WD worker takes its state, then this channel: reset it unlocked.
+                if prev_reset && !reset {
+                    if let Some(wd) = self.wd.get() {
+                        MutexGuard::unlocked(chan, || wd.power_on());
+                    }
                 }
             }
             SCSI_GIO => chan.gio = val,
@@ -1118,7 +1128,7 @@ impl PdmaChannelOps for EnetRxDmaOps {
             _ => 0
         }
     }
-    fn write(&self, chan: &mut PdmaChannel, reg: u32, val: u32) {
+    fn write(&self, chan: &mut MutexGuard<PdmaChannel>, reg: u32, val: u32) {
         match reg {
             ENET_RX_CBP => chan.cbp = val,
             ENET_RX_NBDP => chan.nbdp = val,
@@ -1183,7 +1193,7 @@ impl PdmaChannelOps for EnetTxDmaOps {
             _ => 0
         }
     }
-    fn write(&self, chan: &mut PdmaChannel, reg: u32, val: u32) {
+    fn write(&self, chan: &mut MutexGuard<PdmaChannel>, reg: u32, val: u32) {
         match reg {
             ENET_TX_CBP => chan.cbp = val,
             ENET_TX_NBDP => chan.nbdp = val,
@@ -1249,18 +1259,29 @@ pub struct Hpc3 {
 
 impl Hpc3 {
     /// The empty SCSI buses of a board: one controller on an Indy (guinness),
-    /// two on an Indigo2. A machine fills them from `[scsi.N]` and gives them
-    /// to [`Self::with_net`].
+    /// two on an Indigo2. A machine fills them and gives them to
+    /// [`Self::with_net`].
     pub fn new_scsi_buses(guinness: bool) -> Vec<crate::scsi::ScsiBus> {
-        (0..if guinness { 1 } else { 2 }).map(|_| Wd33c93a::new_bus()).collect()
+        (0..Self::scsi_channels(guinness)).map(|_| Wd33c93a::new_bus()).collect()
     }
 
-    /// The bus `controller` names among a board's `buses`, or why there is none.
-    pub fn route_scsi(buses: &[crate::scsi::ScsiBus], controller: u8) -> Result<&crate::scsi::ScsiBus, String> {
-        match controller {
-            c if (c as usize) < buses.len() => Ok(&buses[c as usize]),
-            1 => Err("controller 1 (this machine has only controller 0)".to_string()),
-            c => Err(format!("controller {c} (valid: 0, 1)")),
+    /// The SCSI channels the board has: one on an Indy, two on an Indigo2.
+    fn scsi_channels(guinness: bool) -> usize {
+        2 - usize::from(guinness)
+    }
+
+    /// Where channel `c` is in the slot list.
+    pub fn scsi_at(c: usize) -> crate::slot_path::MachineSlotPath {
+        format!("hpc3/c{c}").parse().expect("a slot path")
+    }
+
+    /// The board's slots: the HPC3 and its SCSI channels, narrow buses.
+    pub fn slots(s: &mut Vec<crate::topology::MachineSlot>, guinness: bool) {
+        crate::topology::fixed_slot(s, "hpc3", "hpc3", &[]);
+        crate::topology::open_slot(s, "hpc3/ethernet", &[crate::topology::DeviceFamily::Net], &["ethernet"]);
+        crate::topology::open_slot(s, "hpc3/audio", &[crate::topology::DeviceFamily::Audio], &["audio"]);
+        for c in 0..Self::scsi_channels(guinness) {
+            crate::topology::scsi_bus_slots(s, &Self::scsi_at(c).to_string(), "wd33c93a", 7);
         }
     }
 
@@ -1371,6 +1392,7 @@ impl Hpc3 {
         };
 
         let hal2 = if no_audio { None } else { Some(Arc::new(Hal2::with_audio(tm, dma_clients[0..8].to_vec(), audio))) };
+        if let Some(h) = &hal2 { h.watch_dma(); }
 
         Self {
             state,
@@ -1510,7 +1532,6 @@ impl Device for Hpc3 {
         self.seeq.start();
     }
     fn is_running(&self) -> bool { self.ioc.is_running() }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn audio_report(&self) -> Option<String> {
         self.hal2.as_ref().and_then(|hal2| hal2.audio_report())
@@ -1521,7 +1542,7 @@ impl Device for Hpc3 {
         cmds.push(("pdma".to_string(), "PDMA commands: pdma status | pdma chain <addr> | pdma dump <on|off|hal|scsi|enet|MASK> [DEV]".to_string()));
         cmds.extend(self.ioc.register_commands());
         cmds.extend(self.rtc.register_commands());
-        cmds.push(("nveeprom".to_string(), "NVRAM EEPROM commands (93CS56 @ 0x1fbb0008, stores env vars + MAC @ words 0x7D-0x7F — NOT the CPU/MC chip, see `eeprom`): nveeprom <on|off> | nveeprom dump | nveeprom r <word> | nveeprom w <word> <val> | nveeprom save [file]".to_string()));
+        cmds.push(("nveeprom".to_string(), "NVRAM EEPROM commands (93CS56 @ 0x1fbb0008, stores env vars + MAC @ words 0x7D-0x7F — NOT the CPU/MC chip, see `eeprom`): nveeprom dump | nveeprom r <word> | nveeprom w <word> <val> | nveeprom save [file]".to_string()));
         cmds.extend(self.seeq.register_commands());
         cmds.extend(self.scsi_dev.register_commands());
         // "scsi"/"cow" above already cover controller 0; scsi0 is an
@@ -1594,15 +1615,6 @@ impl Device for Hpc3 {
                     }
                     return Ok(());
                 }
-                "polls" => {
-                    let ch: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let c = self.pdma_channels.get(ch).ok_or("pdma polls: no such channel")?.lock();
-                    writeln!(writer, "last CBP reads on channel {} (us, CBP, bytes read by the device):", ch).unwrap();
-                    for (t, v, b) in c.cbp_log.iter() {
-                        writeln!(writer, "  {:>12} {:08x} {}", t, v, b).unwrap();
-                    }
-                    return Ok(());
-                }
                 "chain" => {
                     let addr_str = args.get(1).ok_or_else(|| "Usage: pdma chain <addr>".to_string())?;
                     let mut addr = eval_const_expr(addr_str).map(|v| v as u32)
@@ -1660,15 +1672,9 @@ impl Device for Hpc3 {
         }
         if cmd == "nveeprom" {
             if args.is_empty() {
-                return Err("Usage: nveeprom <on|off|dump|r|w|save> ...".to_string());
+                return Err("Usage: nveeprom <dump|r|w|save> ...".to_string());
             }
             match args[0] {
-                "on" | "1" | "off" | "0" => {
-                    let debug = matches!(args[0], "on" | "1");
-                    self.eeprom.lock().set_debug(debug);
-                    writeln!(writer, "NVRAM EEPROM debug {}", if debug { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
                 "dump" => {
                     let eeprom = self.eeprom.lock();
                     for (i, chunk) in eeprom.get_data().chunks(8).enumerate() {
@@ -1721,7 +1727,7 @@ impl Device for Hpc3 {
                         Err(e) => return Err(format!("Failed to save NVRAM EEPROM: {}", e)),
                     }
                 }
-                _ => return Err("Usage: nveeprom <on|off|dump|r|w|save> ...".to_string()),
+                _ => return Err("Usage: nveeprom <dump|r|w|save> ...".to_string()),
             }
         }
         Err("Command not found".to_string())
@@ -1980,9 +1986,6 @@ impl BusDevice for Hpc3 {
             let reg = offset % 0x2000;
             let val = self.pdma_ops[idx].read(&mut self.pdma_channels[idx].lock(), reg);
             dlog_dev!(LogModule::Hpc3, "HPC3: Read PDMA addr {:08x} = {:08x}", addr, val);
-//            if idx == 0 {
-                //eprintln!("HPC3: PDMA[0] read reg={:04x} val={:08x}", reg, val);
-            //}
             return BusRead32::ok(val);
         }
 
@@ -2710,7 +2713,9 @@ mod tests {
 mod enet_rx_chain_tests {
     use super::*;
 
-    fn hpc3_for_test() -> Hpc3 {
+    fn hpc3_for_test() -> Hpc3 { hpc3_with_audio(false) }
+
+    fn hpc3_with_audio(audio: bool) -> Hpc3 {
         let tm = Arc::new(TimerManager::new());
         Hpc3::with_net(
             Arc::new(Mutex::new(Eeprom93c56::new())),
@@ -2718,7 +2723,7 @@ mod enet_rx_chain_tests {
             true,
             Arc::new(AtomicU64::new(0)),
             NetworkConfig::default(),
-            true,
+            !audio,
             AudioConfig::default(),
             String::new(),
             RtcOffset::default(),
@@ -3033,6 +3038,58 @@ mod enet_rx_chain_tests {
         assert!(waited < std::time::Duration::from_secs(10), "woke only after {waited:?}: the arming did not wake it");
     }
 
+    /// Falling edge of SCSI_CTRL RESET resets the chip, and so its targets.
+    /// The WD worker holds the chip's state and then takes the channel, so the
+    /// reset must run with the channel lock released.
+    #[test]
+    fn a_scsi_reset_edge_resets_the_chip_without_the_channel_lock() {
+        struct Probe(Arc<Mutex<PdmaChannel>>, Arc<std::sync::atomic::AtomicI32>);
+        impl crate::scsi::ScsiTarget for Probe {
+            fn request(&mut self, _: &crate::scsi::ScsiRequest) -> std::io::Result<crate::scsi::ScsiResponse> {
+                unreachable!()
+            }
+            fn power_on(&mut self) {
+                let free = self.0.try_lock().is_some();
+                self.1.store(free as i32, Ordering::SeqCst);
+            }
+        }
+        let (hpc3, _ram) = one_descriptor(0);
+        let free = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+        hpc3.scsi_dev.bus().attach(1, Box::new(Probe(hpc3.pdma_channels[8].clone(), free.clone()))).unwrap();
+
+        hpc3.write32(reg(SCSI0_BASE + SCSI_CTRL), SCSI_CTRL_RESET);
+        assert_eq!(free.load(Ordering::SeqCst), -1, "reset reached the chip before its edge fell");
+        hpc3.write32(reg(SCSI0_BASE + SCSI_CTRL), 0);
+        assert_eq!(free.load(Ordering::SeqCst), 1, "the chip was reset under the channel lock, or not at all");
+        hpc3.release();
+    }
+
+    /// The board wires HAL2 to its codec channels.
+    #[test]
+    fn a_board_with_audio_listens_to_its_codec_channels() {
+        let hpc3 = hpc3_with_audio(true);
+        assert!(hpc3.pdma_channels[..8].iter().all(|c| c.lock().armed.listener.get().is_some()));
+    }
+
+    /// A listener hears each start and stop of a channel once, and nothing when
+    /// the guest arms a channel that is already running.
+    #[test]
+    fn a_listener_hears_a_scsi_channel_start_and_stop() {
+        let (hpc3, _ram) = one_descriptor(0);
+        let dma = PdmaClientImpl::new(hpc3.pdma_channels[8].clone());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let h = heard.clone();
+        dma.on_active_change(Box::new(move |active| h.lock().push(active)));
+        assert!(!dma.is_active());
+        hpc3.write32(reg(SCSI0_BASE + SCSI_NBDP), 0x100);
+        hpc3.write32(reg(SCSI0_BASE + SCSI_CTRL), SCSI_CTRL_ACTIVE);
+        hpc3.write32(reg(SCSI0_BASE + SCSI_CTRL), SCSI_CTRL_ACTIVE);
+        assert!(dma.is_active());
+        hpc3.write32(reg(SCSI0_BASE + SCSI_CTRL), 0);
+        assert!(!dma.is_active());
+        assert_eq!(*heard.lock(), [true, false]);
+    }
+
     /// An already active channel does not wait; one nobody arms waits out
     /// its timeout and says so.
     #[test]
@@ -3050,16 +3107,12 @@ mod enet_rx_chain_tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(10));
     }
 
-    /// A target for controller 1 on an Indy, which has one, is an error that
-    /// names the machine; an Indigo2 has the second bus.
+    /// The buses a board builds are the ones its slot list declares.
     #[test]
-    fn the_second_scsi_controller_exists_on_an_indigo2_only() {
-        let indy = Hpc3::new_scsi_buses(true);
-        assert!(Hpc3::route_scsi(&indy, 0).is_ok());
-        let e = Hpc3::route_scsi(&indy, 1).err().unwrap();
-        assert!(e.contains("only controller 0"), "{e}");
-        let indigo2 = Hpc3::new_scsi_buses(false);
-        assert!(Hpc3::route_scsi(&indigo2, 1).is_ok());
-        assert!(Hpc3::route_scsi(&indigo2, 2).err().unwrap().contains("valid: 0, 1"));
+    fn the_buses_built_fill_the_slot_list() {
+        use crate::config::MachineProfile as P;
+        for (p, guinness) in [(P::IndyIp24, true), (P::Indigo2Ip22, false), (P::Indigo2Ip28, false)] {
+            assert_eq!(Hpc3::new_scsi_buses(guinness).len(), crate::topology::scsi_buses(&p.slots()).len(), "{p:?}");
+        }
     }
 }

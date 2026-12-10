@@ -16,8 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::chunk_store::{get_chunks_as_words, put_words_as_chunks, ChunkStore};
-use crate::config::{MachineConfig, MachineProfile};
+use crate::config::{GraphicsBoard, MachineConfig, MachineProfile};
 use crate::cpu::parts::{self, Part};
 use crate::cpu::mips_cache_v2::MipsCache;
 use crate::cpu::smp::World;
@@ -40,13 +39,13 @@ use crate::dev::xbow::Xbow;
 use crate::dev::xio_pci::XioPciBoard;
 use crate::hptimer::TimerManager;
 use crate::ip30::{
-    widget_small_base, CachedFlashLines, Ip30Bus, LAST_PC, WIDGET_BRIDGE, WIDGET_HEART, WIDGET_SMALL_SIZE,
-    WIDGET_XBOW,
+    widget_small_base, CachedFlashLines, Ip30Bus, LAST_PC, SWITCHED_WIDGETS, WIDGET_BRIDGE,
+    WIDGET_HEART, WIDGET_SMALL_SIZE, WIDGET_XBOW,
 };
-use crate::pci::{BoardIrq, DevFn};
-use crate::snapshot::{
-    field, ChunksManifest, Manifest, MgrasChunk, OdysseyChunk, Snapshot, StateTable, SCHEMA_VERSION,
-};
+use crate::pci::{BoardIrq, DevFn, PCI_INTA, PCI_INTB};
+use crate::slot_path::MachineSlotPath;
+use crate::topology::MachineSlotKind;
+use crate::snapshot::{field, StateTable};
 use crate::traits::{BusDevice, Device, MachineEvent, Resettable, Saveable};
 use crate::workstation::{MachineRef, MachineSlot, Workstation};
 use crate::xtalk::{HostPort, Upstream};
@@ -56,6 +55,49 @@ use crate::xtalk::{HostPort, Upstream};
 pub const OCTANE_PROM_FILE: &str = "IP30prom.bin";
 /// The processors an Octane shipped with, the default first.
 pub const CPUS: &[&Part] = &[&parts::R10000_195, &parts::R12000_360, &parts::R14000_600];
+
+/// The two ISP1040s on the onboard Bridge, internal bus then external.
+const SCSI_DEVICES: [u8; 2] = [0, 1];
+
+/// The system board's Bridge bus: two ISP1040s, the IOC3, the RAD1 and spare slots 5 to 7 for virtio (7 first, on INTB).
+/// Device 4 is none: its INTA is the IOC3's SuperIO pin.
+pub(crate) const SYSTEM_SLOTS: &[(u8, MachineSlotKind, Option<&str>)] = &[
+        (SCSI_DEVICES[0], MachineSlotKind::ScsiBus { part: "isp1040", ids: 15 }, None),
+        (SCSI_DEVICES[1], MachineSlotKind::ScsiBus { part: "isp1040", ids: 15 }, None),
+        (2, MachineSlotKind::Fixed("ioc3"), None),
+        (3, MachineSlotKind::Fixed("rad1"), None),
+        (7, MachineSlotKind::Extra { pin: PCI_INTB }, None),
+        (5, MachineSlotKind::Extra { pin: PCI_INTA }, None),
+        (6, MachineSlotKind::Extra { pin: PCI_INTA }, None),
+    ];
+
+/// The XIO slots as Crossbow ports, by letter A to D (007-3582-001 p. 33), in the order a board with no slot takes them;
+/// real Octanes have a shoehorn in 10. The dual-head module takes two slots a head, A/B and C/D (007-4493-001, chapter 1).
+const XIO_SLOTS: [(u8, &[&str]); 4] = [(10, &["slot_d", "slot_cd"]), (12, &["slot_a", "graphics"]), (9, &["slot_c"]), (11, &["slot_b", "slot_ab"])];
+
+/// The Octane's slots.
+pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>) {
+    use crate::topology::DeviceFamily;
+    use GraphicsBoard as B;
+    const OCTANE_BOARDS: &[GraphicsBoard] = &[B::SolidImpact, B::HighImpact, B::MaxImpact, B::V6, B::V8, B::V10, B::V12];
+    crate::topology::pci_bus_slots(s, &format!("xio{}/pci0", crate::ip30::WIDGET_BRIDGE), "Octane system board", SYSTEM_SLOTS);
+    crate::topology::open_slot(s, &format!("xio{}/pci0/2/ethernet", crate::ip30::WIDGET_BRIDGE), &[DeviceFamily::Net], &["ethernet"]);
+    crate::topology::open_slot(s, &format!("xio{}/pci0/3/audio", crate::ip30::WIDGET_BRIDGE), &[DeviceFamily::Audio], &["audio"]);
+    for (w, aliases) in XIO_SLOTS {
+        crate::topology::open_slot(s, &format!("xio{w}"), &[DeviceFamily::Xio, DeviceFamily::Gfx], aliases);
+    }
+    // Any graphics board goes in any XIO slot. With no slot named an IMPACT is the machine's own board in A
+    // (007-3531-002) and a VPro in B, where a measured Octane2 has it.
+    crate::topology::boards(s, &format!("xio{WIDGET_GFX}"), &OCTANE_BOARDS[..3], Some(GraphicsBoard::SolidImpact));
+    crate::topology::boards(s, &format!("xio{WIDGET_VPRO}"), &OCTANE_BOARDS[3..], None);
+    crate::topology::named_boards(s, &format!("xio{WIDGET_GFX}"), &OCTANE_BOARDS[3..]);
+    crate::topology::named_boards(s, &format!("xio{WIDGET_VPRO}"), &OCTANE_BOARDS[..3]);
+    // Port 10 for slots C/D is inferred by analogy with A/B at 11; 007-4493-001 names no port numbers.
+    for w in [10, 9] {
+        crate::topology::named_boards(s, &format!("xio{w}"), OCTANE_BOARDS);
+    }
+    crate::topology::open_slot(s, &format!("xio{}", crate::dev::xio_pci::CAGE_WIDGET), &[DeviceFamily::Cage], &["pci_module", "shoebox"]);
+}
 
 /// The Crossbow on the Octane reports revision code 4.
 const XBOW_REVISION: u32 = 4;
@@ -73,9 +115,9 @@ const BRIDGE_REVISION_OCTANE2: u32 = 4;
 
 /// The PROM revision a VPro board needs (007-4210-003): 4.0 for the V6 and
 /// V8, 4.5 for the V10 and V12.
-fn vpro_prom_needed(board: crate::config::GraphicsBoard) -> (u32, u32) {
+fn vpro_prom_needed(board: GraphicsBoard) -> (u32, u32) {
     match board {
-        crate::config::GraphicsBoard::V10 | crate::config::GraphicsBoard::V12 => (4, 5),
+        GraphicsBoard::V10 | GraphicsBoard::V12 => (4, 5),
         _ => (4, 0),
     }
 }
@@ -90,9 +132,10 @@ fn prom_revision(prom: &[u8]) -> Option<(u32, u32)> {
     let (major, minor) = rest[..end].split_once('.')?;
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
-/// The graphics port the one IMPACT board sits in. A choice: it is where a
-/// measured Octane2 has its graphics board, not a measured SI placement.
-pub const WIDGET_GFX: u8 = 11;
+/// The port of the IMPACT board in slot A, where an Octane's own graphics board sits (007-3531-002).
+pub const WIDGET_GFX: u8 = 12;
+/// The port of a VPro in slots A/B, where a measured Octane2 has its graphics board; an IMPACT secondary also takes it.
+const WIDGET_VPRO: u8 = 11;
 /// The blank part on the Bridge's second flash select: reads all ones and
 /// keeps no writes, an approximation from one word read on a real Octane2.
 /// The PROM looks for a part there too.
@@ -130,6 +173,12 @@ impl Record {
     }
 }
 
+/// Synthetic one-wire ROM serials, one per board kind.
+const PROCESSOR_SERIAL: u64 = 0x5145_4d55_5500;
+const SYSTEM_BOARD_SERIAL: u64 = 0x5145_4d55_4e00;
+const FRONT_PLANE_SERIAL: u64 = 0x5145_4d55_4600;
+const POWER_SUPPLY_SERIAL: u64 = 0x5145_4d55_5300;
+
 /// The four identity records a product carries: the processor module on
 /// HEART's one-wire master, the system board on the onboard Bridge's, and
 /// the front plane and power supply on the IOC3's beside its
@@ -160,7 +209,7 @@ impl Identity {
             parts::Family::R14000 => ("030-1778-001", "C", format!("{count}{}MHZ", part.mhz).into()),
             _ => ("030-1590-002", "B", format!("{count}{}MHZ", part.mhz).into()),
         };
-        Record { barcode: "EMUU00", part: part_no, revision, name, serial: 0x5145_4d55_5500 }
+        Record { barcode: "EMUU00", part: part_no, revision, name, serial: PROCESSOR_SERIAL }
     }
 
     /// The Octane's chassis records, from its inventory, around `processor`.
@@ -172,21 +221,21 @@ impl Identity {
                 part: "030-0887-003",
                 revision: "F",
                 name: "IP30".into(),
-                serial: 0x5145_4d55_4e00,
+                serial: SYSTEM_BOARD_SERIAL,
             },
             front_plane: Record {
                 barcode: "EMUF00",
                 part: "030-0891-003",
                 revision: "A",
                 name: "FP1".into(),
-                serial: 0x5145_4d55_4600,
+                serial: FRONT_PLANE_SERIAL,
             },
             power_supply: Record {
                 barcode: "EMUS00",
                 part: "060-0028-003",
                 revision: "A",
                 name: "PWR.SPPLY.SR".into(),
-                serial: 0x5145_4d55_5300,
+                serial: POWER_SUPPLY_SERIAL,
             },
         }
     }
@@ -201,21 +250,21 @@ impl Identity {
                 part: "030-1467-001",
                 revision: "B",
                 name: "IP30".into(),
-                serial: 0x5145_4d55_4e00,
+                serial: SYSTEM_BOARD_SERIAL,
             },
             front_plane: Record {
                 barcode: "EMUF00",
                 part: "030-0891-003",
                 revision: "H",
                 name: "FP1".into(),
-                serial: 0x5145_4d55_4600,
+                serial: FRONT_PLANE_SERIAL,
             },
             power_supply: Record {
                 barcode: "EMUS00",
                 part: "060-0035-002",
                 revision: "A",
                 name: "PWR.SPPLY.ER".into(),
-                serial: 0x5145_4d55_5300,
+                serial: POWER_SUPPLY_SERIAL,
             },
         }
     }
@@ -257,20 +306,13 @@ pub struct OctaneMachine {
     pub scsi: [Arc<Isp1040>; 2],
     eth: Arc<Ioc3Eth>,
     rad: Arc<Rad1>,
-    /// virtio-serial (`[virtio_serial]`), Bridge slot 7 on INTB by default.
-    virtio: Option<Arc<crate::dev::virtio::pci::VirtioPci>>,
-    /// The NVMe card (`[nvme]`), in a slot of an option board.
-    nvme: Option<Arc<crate::dev::nvme::Nvme>>,
-    /// The Fibre Channel adapter (`[fibre_channel]`), in a slot of an option
-    /// board, with its loop of disks.
-    fibre: Option<Arc<crate::dev::isp2200::Isp2200>>,
-    /// virtio-9p (`[virtio_9p]`), Bridge slot 5 by default.
-    virtio_9p: Option<Arc<crate::dev::virtio::pci::VirtioPci>>,
+    /// The virtio and audio functions the entries placed on the buses.
+    cards: crate::devices::AttachedCards,
     flash: Arc<CfiFlash>,
-    /// The IMPACT board, when `[graphics] board` names one.
-    pub gfx: Option<Arc<ImpactXio>>,
-    /// The VPro board, with `[graphics] board = "v6"`, `"v8"`, `"v10"` or `"v12"`.
-    pub vpro: Option<Arc<Odyssey>>,
+    /// The IMPACT boards, the machine's own and an `impact` entry's, with the slot each is in; the board at the highest port is first.
+    pub gfx: Vec<(MachineSlotPath, Arc<ImpactXio>)>,
+    /// The VPro boards, one per `vpro` entry, with the slot each is in; the board at the highest port is first.
+    pub vpro: Vec<(MachineSlotPath, Arc<Odyssey>)>,
     nat: Option<(Arc<crate::net::NatControl>, (std::net::Ipv4Addr, std::net::Ipv4Addr, std::net::Ipv4Addr))>,
     /// Guest frames the network backend has processed.
     frames: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -286,8 +328,8 @@ pub struct OctaneMachine {
     lifecycle: crate::machine_state::GuestState,
     /// The disks as a snapshot records them, to refuse one taken on others.
     disks: Vec<crate::snapshot::DiskRef>,
-    /// The snapshot the CI socket last restored, for `rollback`.
-    last_restore: Option<String>,
+    /// The last snapshot loaded, for `parent` and `rollback`.
+    restored: crate::snapshot::Restored,
 }
 
 impl OctaneMachine {
@@ -301,15 +343,13 @@ impl OctaneMachine {
         let cpu_count = cfg.machine.cpus();
         MachineProfile::OctaneIp30.accepts_cpus(cpu_count)?;
         let banks = heart_banks(cfg);
-        let kind = cfg.graphics_board();
-        let board = match kind {
-            crate::config::GraphicsBoard::None => None,
-            b if b.is_vpro() => None,
-            b if b.is_impact() => Some(b),
-            b => return Err(format!("graphics.board \"{}\" is not modelled on the Octane (valid: solidimpact, highimpact, maximpact, v6, v8, v10, v12, none)", b.as_str())),
-        };
-        let has_vpro = kind.is_vpro();
-        if has_vpro {
+        let mut resolved = crate::topology::DevicePlacement::new(cfg)?;
+        // Each placed board with its port, the one at the highest port first.
+        let mut boards: Vec<_> = resolved.boards(false).map(|(b, at)| (b.model, at.clone(), at.last_number().expect("an XIO slot"))).collect();
+        boards.sort_by_key(|&(_, _, w)| std::cmp::Reverse(w));
+        let impacts: Vec<_> = boards.iter().filter(|(b, ..)| b.is_impact()).collect();
+        let vpros: Vec<_> = boards.iter().filter(|(b, ..)| b.is_vpro()).collect();
+        for &&(kind, ..) in &vpros {
             let needed = vpro_prom_needed(kind);
             if let Some(found) = prom_revision(&prom) {
                 if found < needed {
@@ -328,7 +368,7 @@ impl OctaneMachine {
         // (007-4210-003) requires Crossbow 1.4 for them. Choosing one gives
         // the machine the Octane2's Crossbow (revision 5) and Bridge
         // (revision 4); there is no separate option for the machine.
-        let octane2 = matches!(kind, crate::config::GraphicsBoard::V10 | crate::config::GraphicsBoard::V12);
+        let octane2 = vpros.iter().any(|(b, ..)| matches!(b, GraphicsBoard::V10 | GraphicsBoard::V12));
         let xbow_revision = if octane2 { XBOW_REVISION_OCTANE2 } else { XBOW_REVISION };
         let (event_tx, event_rx) = crate::traits::MachineEvents::channel(4);
         let events = event_tx.clone();
@@ -346,9 +386,15 @@ impl OctaneMachine {
         let identity = if octane2 { Identity::octane2(processor) } else { Identity::octane(processor) };
         heart.set_microlan(identity.processor.bus());
 
-        let gfx_link = if board.is_some() || has_vpro { 1 << WIDGET_GFX } else { 0 };
-        let xio_widgets = cfg.xio_widgets()?;
-        let xio_links = xio_widgets.iter().fold(0u16, |m, w| m | 1 << w);
+        let gfx_link = boards.iter().fold(0u16, |m, &(.., w)| m | 1 << w);
+        // The option boards, in config order, each on the port it was placed at.
+        let xio_widgets: Vec<(crate::dev::xio_pci::Kind, u8)> = resolved.placed()
+            .filter_map(|(d, at)| match d.device {
+                crate::devices::DeviceModel::XioBoard(kind) => Some((kind, at.last_number()?)),
+                _ => None,
+            })
+            .collect();
+        let xio_links = xio_widgets.iter().fold(0u16, |m, (_, w)| m | 1 << w);
         let xbow = Arc::new(Xbow::new(xbow_revision, (1 << WIDGET_HEART) | (1 << WIDGET_BRIDGE) | gfx_link | xio_links));
         xbow.connect_host(crate::ip30::HEART_HOST, heart.clone());
 
@@ -372,58 +418,37 @@ impl OctaneMachine {
         // Option boards: each a Bridge on its own port, reaching memory and
         // HEART as the onboard one does, over the links the Crossbow has up.
         let bridge_revision = if octane2 { BRIDGE_REVISION_OCTANE2 } else { BRIDGE_REVISION };
-        let xio_boards: Vec<XioPciBoard> = cfg.xio_board.iter().zip(&xio_widgets).map(|(b, &w)| {
+        let xio_boards: Vec<XioPciBoard> = xio_widgets.iter().map(|&(kind, w)| {
             let up = xbow.upstream(vec![HostPort::new(crate::ip30::HEART_HOST, mem.clone(), heart.clone())]);
-            let board = XioPciBoard::new(b.kind, w, up, bridge_revision);
+            let board = XioPciBoard::new(kind, w, up, bridge_revision);
             xbow.serve_bridge(w, board.bridge());
-            eprintln!("iris: {} in XIO slot {w}", b.kind.label());
+            eprintln!("iris: {} in XIO slot {w}", kind.label());
             board
         }).collect();
+        resolved.bind_pci(&format!("xio{WIDGET_BRIDGE}/pci0"), bridge.bus().clone())?;
+        for b in &xio_boards {
+            resolved.bind_pci(&format!("xio{}/pci0", b.widget()), b.bus().clone())?;
+        }
 
         // The status bar's activity bits, shared with the graphics board.
         let heartbeat = Arc::new(AtomicU64::new(0));
         let mac = cfg.network().mac;
-        // The buses are filled from `[scsi.N]` before the controllers exist.
+        // The buses are filled before the controllers exist.
         let [bus_a, bus_b] = [Isp1040::new_bus(), Isp1040::new_bus()];
-        let (scratch_path, mut disks) = Self::attach_scsi(cfg, [&bus_a, &bus_b])?;
+        let cards = resolved.build_cards(cfg, &timer_manager)?;
+        for f in &cards.fibre {
+            f.fc.set_heartbeat(heartbeat.clone());
+        }
+        let (scratch_path, mut disks) = Self::attach_scsi(cfg, &resolved, [&bus_a, &bus_b])?;
         let scsi = [Arc::new(Isp1040::new_at(0, bus_a, &timer_manager)), Arc::new(Isp1040::new_at(1, bus_b, &timer_manager))];
         for s in &scsi {
             s.set_heartbeat(heartbeat.clone());
         }
         let pci = bridge.bus();
         let slot = |device| DevFn { device, function: 0 };
-        pci.attach(slot(0), scsi[0].clone());
-        pci.attach(slot(1), scsi[1].clone());
-        let nvme = (!cfg.nvme.path.is_empty())
-            .then(|| -> Result<_, String> {
-                // `validate` found the board; the slot may still be taken.
-                let board = &xio_boards[cfg.nvme.board.unwrap_or(0)];
-                let slot = cfg.nvme.slot.or_else(|| board.free_slot()).ok_or("[nvme]: the board has no free slot")?;
-                board.check_slot(slot).map_err(|e| format!("[nvme]: {e}"))?;
-                let card = crate::dev::nvme::Card::open(&cfg.nvme)?;
-                card.attach(board.bus(), slot);
-                eprintln!("iris: NVMe in the {} on XIO slot {}, slot {slot}", board.kind().label(), board.widget());
-                Ok(card.nvme)
-            })
-            .transpose()?;
-        disks.extend(nvme.as_ref().map(|n| crate::dev::nvme::disk_ref(&cfg.nvme, n)));
-        let fibre = cfg.fibre_channel.as_ref()
-            .map(|fc| -> Result<_, String> {
-                // `validate` found the board; the slot may still be taken.
-                let board = &xio_boards[fc.board.unwrap_or(0)];
-                let slot = fc.slot.or_else(|| board.free_slot()).ok_or("[fibre_channel]: the board has no free slot")?;
-                board.check_slot(slot).map_err(|e| format!("[fibre_channel]: {e}"))?;
-                let card = crate::dev::isp2200::card::Card::open(fc, cfg.ci, &timer_manager)?;
-                card.fc.set_heartbeat(heartbeat.clone());
-                card.attach(board.bus(), slot);
-                eprintln!(
-                    "iris: Fibre Channel in the {} on XIO slot {}, slot {slot}, {} loop disk(s)",
-                    board.kind().label(), board.widget(), fc.disks.len()
-                );
-                Ok(card.fc)
-            })
-            .transpose()?;
-        disks.extend(cfg.fibre_channel.iter().flat_map(crate::dev::isp2200::card::disk_refs));
+        pci.attach(slot(SCSI_DEVICES[0]), scsi[0].clone());
+        pci.attach(slot(SCSI_DEVICES[1]), scsi[1].clone());
+        disks.extend(cards.disk_refs());
         // The DS1685 on IOC3's byte bus: the guest switching the machine off
         // through it, and its NVRAM in a file.
         let rtc = Ds1685::new(Some(event_tx.clone()), timer_manager.clock().clone());
@@ -443,46 +468,29 @@ impl OctaneMachine {
         }));
         let rad = Arc::new(Rad1::new(&timer_manager));
         if !cfg.no_audio {
-            rad.enable_output(cfg.audio.clone());
+            rad.enable_output(cfg.audio());
         }
         pci.attach(slot(3), rad.clone());
-        // Slots 0 and 1 are SCSI, 2 the IOC3, 3 the RAD; the virtio devices
-        // take 7 and 5 unless `bridge_slot` moves them; slot 4 stays empty.
-        let (virtio_slot, virtio_9p_slot) = cfg.octane_virtio_slots()?;
-        let virtio = cfg.virtio_serial.enabled.then(|| {
-            // Slot 7's INTB reaches Bridge pin 3, which nothing else drives.
-            // INTA elsewhere: a slot's INTA is the pin of its own number.
-            let pin = if virtio_slot == 7 { crate::pci::PCI_INTB } else { crate::pci::PCI_INTA };
-            let dev = Arc::new(crate::dev::virtio::pci::VirtioPci::with_pin(
-                crate::dev::virtio::console::from_config(&cfg.virtio_serial), pin,
-            ));
-            pci.attach(slot(virtio_slot), dev.clone());
-            eprintln!("iris: virtio-serial on Bridge slot {virtio_slot}");
-            dev
-        });
-        let virtio_9p = cfg.virtio_9p.enabled.then(|| {
-            let dev = Arc::new(crate::dev::virtio::pci::VirtioPci::new(
-                crate::dev::virtio::p9::from_config(&cfg.virtio_9p),
-            ));
-            pci.attach(slot(virtio_9p_slot), dev.clone());
-            eprintln!("iris: virtio-9p on Bridge slot {virtio_9p_slot}");
-            dev
-        });
-
         // The status bar's activity bits and the CPU's Compare matches,
         // shared with the graphics board before the CPU exists.
         let fasttick = Arc::new(AtomicU64::new(0));
         let status = crate::status::MachineStatus::new(heartbeat.clone(), fasttick.clone());
         status.set_scsi_wide(true);
-        let gpu = if board.is_some() || has_vpro { crate::workstation::open_gpu(cfg, &fatal_tx)? } else { None };
-        let gfx = board
-            .map(|b| ImpactXio::with_raster(WIDGET_GFX, b, heart.clone(), mem.clone(), status.clone(), crate::workstation::share_gpu(&gpu)))
-            .transpose()?;
-        let vpro = if has_vpro {
-            Some(Odyssey::new(WIDGET_GFX, kind.as_str(), heart.clone(), mem.clone(), status.clone(), (cfg.graphics.threads, cfg.graphics.tile), crate::workstation::share_gpu(&gpu))?)
-        } else {
-            None
-        };
+        let gpu = if !impacts.is_empty() || !vpros.is_empty() { crate::workstation::open_gpu(cfg, &fatal_tx)? } else { None };
+        let gfx = impacts
+            .iter()
+            .map(|&&(kind, ref at, widget)| {
+                let board = ImpactXio::with_raster(widget, kind, heart.clone(), mem.clone(), status.clone(), crate::workstation::share_gpu(&gpu))?;
+                Ok((at.clone(), board))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let vpro = vpros
+            .iter()
+            .map(|&&(kind, ref at, widget)| {
+                let board = Odyssey::new(widget, kind.as_str(), heart.clone(), mem.clone(), status.clone(), (cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile), crate::workstation::share_gpu(&gpu))?;
+                Ok((at.clone(), board))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
 
         // The bus over them, then the table.
         let phys = Ip30Bus::new(ram.clone());
@@ -499,11 +507,11 @@ impl OctaneMachine {
             phys.attach_long_window(b.widget(), b.bridge().long_window());
             phys.attach_huge_window(b.widget(), b.bridge().huge_window());
         }
-        if let Some(g) = &gfx {
-            phys.attach_widget(WIDGET_GFX, g.clone(), false);
+        for (&&(.., w), (_, g)) in impacts.iter().zip(&gfx) {
+            phys.attach_widget(w, g.clone(), false);
         }
-        if let Some(v) = &vpro {
-            phys.attach_widget(WIDGET_GFX, v.clone(), true);
+        for (&&(.., w), (_, v)) in vpros.iter().zip(&vpro) {
+            phys.attach_widget(w, v.clone(), true);
         }
         let phys = Arc::new(phys);
         phys.init();
@@ -558,7 +566,7 @@ impl OctaneMachine {
             "iris: Octane with {} MB ({}), {}",
             banks.iter().sum::<u64>() >> 20,
             banks.iter().filter(|&&b| b != 0).map(|b| format!("{}", b >> 20)).collect::<Vec<_>>().join("+"),
-            if has_vpro { kind.label() } else { board.map_or("no graphics", |b| b.label()) }
+            if boards.is_empty() { "no graphics".to_string() } else { boards.iter().map(|(b, ..)| b.label()).collect::<Vec<_>>().join(" and ") }
         );
 
         let count_hz = cfg.clock.count_hz(part);
@@ -575,7 +583,7 @@ impl OctaneMachine {
         let cpus: Vec<Arc<dyn CpuDevice>> = (0..cpu_count)
             .map(|id| {
                 let (sysad, cached, tm, fasttick) = (phys.phys.clone(), flash_lines[id as usize].clone(), &timer_manager, ticks[id as usize].clone());
-                crate::with_cpu!(part, true, false, C => Self::build_cpu::<C>(id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, part.prid()))
+                crate::with_cpu!(part, true, false, C => Self::build_cpu::<C>(id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, (cfg.machine.prid, cfg.machine.fpu_prid), part.prid()))
             })
             .collect();
         let cpu = cpus[0].clone();
@@ -605,8 +613,8 @@ impl OctaneMachine {
             let n = status.add_cpu_stats(c.cycles_ptr(), tick.clone());
             c.publish_tick_rate(status.cpu(n).tick_rate());
         }
-        if let Some(g) = &gfx {
-            // Host GL frames composite straight into the IMPACT framebuffer.
+        if let Some((_, g)) = gfx.first() {
+            // Host GL frames composite straight into the first IMPACT framebuffer.
             #[cfg(feature = "hostgl")]
             iris_hostcall::set_display(Arc::new(crate::dev::mgras::ImpactScreen(g.mgras().clone())));
         }
@@ -654,7 +662,7 @@ impl OctaneMachine {
         }
 
         let monitor = crate::monitor::Monitor::new();
-        monitor.register_device(crate::devlog::init_devlog());
+        monitor.register_device(Arc::new(crate::devlog::LogDevice));
         monitor.register_device(status.clone());
         monitor.register_device(Arc::new(crate::cpu::cpu_monitor::CpuMonitor::new(cpus.clone())));
         monitor.register_device(heart.clone());
@@ -662,14 +670,9 @@ impl OctaneMachine {
         for b in &xio_boards {
             monitor.register_device(crate::pci::pci_host_commands(b.kind().label(), &[b.bus()], None));
         }
-        // `nvme`: the card's registers, queues and copy-on-write disk.
-        if let Some(n) = &nvme {
-            monitor.register_device(n.clone());
-        }
-        // `scsi2` and `cow2`: the Fibre Channel loop's disks.
-        if let Some(f) = &fibre {
-            monitor.register_device(f.clone());
-            f.register_locks();
+        // `nvme`, and `scsi2` and `cow2` for the Fibre Channel loop's disks.
+        for c in cards.devices() {
+            monitor.register_device(c);
         }
         monitor.register_device(phys.phys.clone());
         monitor.register_device(Arc::new(Ip30Monitor {
@@ -677,7 +680,7 @@ impl OctaneMachine {
             ram: ram.clone(),
             xbow: xbow.clone(),
             bridge: bridge.clone(),
-            gfx: gfx.clone(),
+            gfx: impacts.iter().zip(&gfx).map(|(&&(.., w), (_, g))| (w, g.clone())).collect(),
         }));
         for c in &scsi {
             monitor.register_device(c.clone());
@@ -700,16 +703,18 @@ impl OctaneMachine {
         flash.register_locks();
         ioc3.register_locks();
         rad.register_locks();
-        if let Some(g) = &gfx {
-            monitor.register_device(g.mgras().clone());
+        for (_, g) in &gfx {
             g.register_locks();
         }
-        if let Some(v) = &vpro {
-            monitor.register_device(v.clone());
+        for d in crate::monitor::commands_by_slot(&resolved.slots, gfx.iter().map(|(at, g)| (at.clone(), g.mgras().clone() as Arc<dyn Device>)).collect())
+            .into_iter()
+            .chain(crate::monitor::commands_by_slot(&resolved.slots, vpro.iter().map(|(at, v)| (at.clone(), v.clone() as Arc<dyn Device>)).collect()))
+        {
+            monitor.register_device(d);
         }
         let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
         let ci_serial = cfg.ci.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
-        Self::connect_serial(cfg, &ioc3, ci_serial.as_ref());
+        Self::connect_serial(cfg, &ioc3, ci_serial.as_ref())?;
 
         // The Ethernet on the NAT gateway `[network]` describes.
         let (mut nat, mut frames) = (None, None);
@@ -743,10 +748,7 @@ impl OctaneMachine {
             scsi,
             eth,
             rad,
-            virtio,
-            nvme,
-            fibre,
-            virtio_9p,
+            cards,
             flash,
             gfx,
             vpro,
@@ -761,38 +763,30 @@ impl OctaneMachine {
             controller_slot: None,
             lifecycle: crate::machine_state::GuestState::Idle,
             disks,
-            last_restore: None,
+            restored: Default::default(),
         })
     }
 
     /// Point every switched port's windows at its widget or at the bus
     /// error, as the Crossbow's links stand.
     fn sync_links(phys: &Ip30Bus, xbow: &Xbow) {
-        for w in 9..16 {
+        for w in SWITCHED_WIDGETS {
             phys.set_widget_link(w, xbow.carries(w));
         }
     }
 
-    /// The `[scsi.N]` devices: `controller` 0 is the internal bus, 1 the
-    /// external one. Returns the `scratch = true` volume, if any, and the
-    /// disks as a snapshot records them.
-    fn attach_scsi(cfg: &MachineConfig, buses: [&crate::scsi::ScsiBus; 2]) -> Result<(Option<std::path::PathBuf>, Vec<crate::snapshot::DiskRef>), String> {
-        let attached = crate::scsi::attach_from_config(cfg, Some("ip30"), &|c| {
-            buses.get(c as usize)
-                .copied()
-                .ok_or_else(|| format!("controller {c} (an Octane has controllers 0 and 1)"))
-        })?;
+    /// The SCSI devices: scsi0 is the internal bus, scsi1 the external one.
+    /// Returns the `scratch = true` volume, if any, and the disks as a
+    /// snapshot records them.
+    fn attach_scsi(cfg: &MachineConfig, resolved: &crate::topology::DevicePlacement, buses: [&crate::scsi::ScsiBus; 2]) -> Result<(Option<std::path::PathBuf>, Vec<crate::snapshot::DiskRef>), String> {
+        let attached = crate::scsi::attach_from_config(cfg, Some("ip30"), resolved, &buses)?;
         if let Some(d) = attached.daynaports.first() {
             return Err(format!("{}: kind = \"daynaport\" is not available on the Octane", crate::config::scsi_label(d.controller, d.id)));
         }
         for w in Self::unprobed_internal_ids(&attached.tables) {
             eprintln!("ip30: warning: {w}");
         }
-        let disks = attached.tables.iter()
-            .filter(|t| !t.is_cdrom)
-            .map(|t| crate::snapshot::DiskRef { id: t.slot, path: t.path.clone(), size_bytes: t.size_bytes })
-            .collect();
-        Ok((attached.scratch, disks))
+        Ok((attached.scratch, crate::snapshot::DiskRef::from_tables(&attached.tables, false)))
     }
 
     /// The PROM and IRIX look for devices on the internal bus (controller
@@ -813,15 +807,12 @@ impl OctaneMachine {
             .collect()
     }
 
-    /// IOC3's first port is the console: the CI socket's backend in CI
-    /// mode, otherwise TCP on `serial_port_a`, either teed to `serial_log`.
-    /// The second port serves TCP on `serial_port_b`.
-    fn connect_serial(cfg: &MachineConfig, ioc3: &Ioc3, ci: Option<&Arc<crate::dev::serial_host::CiSerialBackend>>) {
-        let (console, second) = crate::dev::serial_host::console_backends(cfg, "Octane", ci);
-        ioc3.set_serial_backend(0, console);
-        if let Some(b) = second {
-            ioc3.set_serial_backend(1, b);
-        }
+    /// IOC3's first port is the console unless `machine.console` names the second.
+    fn connect_serial(cfg: &MachineConfig, ioc3: &Ioc3, ci: Option<&Arc<crate::dev::serial_host::CiSerialBackend>>) -> Result<(), String> {
+        let serial = |board, n| crate::dev::serial_dev::connect(cfg, "Octane", board, n, ci, None);
+        ioc3.set_serial_backend(0, serial("IOC3 A", 1)?);
+        ioc3.set_serial_backend(1, serial("IOC3 B", 2)?);
+        Ok(())
     }
 
     /// An Octane's processor `id` of `cpu_count` over cache type `C`.
@@ -835,6 +826,7 @@ impl OctaneMachine {
         tm: &Arc<TimerManager>,
         count_hz: u64,
         fasttick: Arc<AtomicU64>,
+        ids: (Option<u32>, Option<u32>),
         prid: u32,
     ) -> Arc<dyn CpuDevice>
     where
@@ -844,6 +836,7 @@ impl OctaneMachine {
         let cfg = MipsCpuConfig::for_model::<C>(memory).with_prid(prid);
         let tlb = MipsTlb::new(cfg.tlb_entries);
         let mut exec: MipsExecutor<MipsTlb, C> = MipsExecutor::new(sysad, tlb, &cfg);
+        exec.set_ids(ids.0, ids.1);
         // Cached accesses see the PROM's dirty flash lines; see `CachedFlashLines`.
         exec.cache = C::from(cached as Arc<dyn BusDevice>);
         exec.core.set_timer_manager(tm.clone());
@@ -874,35 +867,20 @@ impl OctaneMachine {
             self.scsi[1].clone(),
             self.rad.clone(),
         ];
-        if let Some(v) = &self.virtio {
-            d.push(v.clone());
-        }
-        if let Some(n) = &self.nvme {
-            d.push(n.clone());
-        }
-        if let Some(f) = &self.fibre {
-            d.push(f.clone());
-        }
-        if let Some(v) = &self.virtio_9p {
-            d.push(v.clone());
-        }
-        if let Some(g) = &self.gfx {
-            d.push(g.clone());
-        }
-        if let Some(v) = &self.vpro {
-            d.push(v.clone());
-        }
+        d.extend(self.cards.devices());
+        d.extend(self.vpro.iter().map(|(_, v)| v.clone() as Arc<dyn Device>));
+        d.extend(self.gfx.iter().map(|(_, g)| g.clone() as Arc<dyn Device>));
         d
     }
 
     /// Reverse of start order, but graphics last: its stop joins a display
     /// thread, which can fail to end, and the disks must be stopped by then.
     fn stop_devices(&self) {
-        // `devices` ends with the graphics board, if there is one.
-        for d in self.devices().iter().rev().skip(self.gfx.iter().count()) {
+        // `devices` ends with the IMPACT boards.
+        for d in self.devices().iter().rev().skip(self.gfx.len()) {
             d.stop();
         }
-        if let Some(g) = &self.gfx {
+        for (_, g) in &self.gfx {
             g.stop();
         }
     }
@@ -966,17 +944,12 @@ impl OctaneMachine {
             c.reset();
         }
         self.rad.reset();
-        if let Some(v) = &self.virtio {
-            Resettable::power_on(&**v);
-        }
-        if let Some(v) = &self.virtio_9p {
-            Resettable::power_on(&**v);
-        }
+        self.cards.power_on();
         self.flash.reset();
-        if let Some(g) = &self.gfx {
+        for (_, g) in &self.gfx {
             g.power_on();
         }
-        if let Some(v) = &self.vpro {
+        for (_, v) in &self.vpro {
             v.power_on();
         }
         Self::sync_links(&self.phys, &self.xbow);
@@ -1030,11 +1003,7 @@ impl OctaneMachine {
 // so code compiled from the memory before the load is not run.
 
 /// Why an Octane with this configuration cannot be saved, when it cannot.
-fn snapshot_refusal_for(_impact: bool, _vpro: bool, virtio: bool, cpus: usize) -> Option<String> {
-    if virtio {
-        return Some("snapshots of an Octane with virtio-serial are not supported yet: \
-            the device's queues have no saved state".into());
-    }
+fn snapshot_refusal_for(_impact: bool, _vpro: bool, cpus: usize) -> Option<String> {
     if cpus > 1 {
         return Some("snapshots of a two-processor Octane are not supported yet: \
             the stop does not bring both processors to one recorded instruction boundary".into());
@@ -1042,44 +1011,26 @@ fn snapshot_refusal_for(_impact: bool, _vpro: bool, virtio: bool, cpus: usize) -
     None
 }
 
+/// The state a snapshot keeps a board's metadata in. A lone board in slot B keeps `kind`, the name it always had; any
+/// other is told apart by its slot, so a snapshot cannot be loaded with its board at another port.
+fn board_state(kind: &str, at: &MachineSlotPath, count: usize) -> String {
+    if count == 1 && at.last_number() == Some(WIDGET_VPRO) { kind.into() } else { format!("{kind}_{at}") }
+}
+
 /// The `machine` an Octane snapshot's manifest names.
 pub(crate) const SNAPSHOT_MACHINE: &str = "octane_ip30";
 
-/// One SCSI controller's copy-on-write sets: each target's dirty sectors.
-type OverlaySets = Vec<(usize, Vec<u64>)>;
-
-/// A snapshot read and checked, ready to put into the machine.
-struct OctaneSnapshot {
-    cpu: toml::Value,
-    board: toml::Value,
-    flash: Vec<u8>,
-    memory: Vec<u32>,
-    overlays: [Option<OverlaySets>; 2],
-    /// The NVMe disk's, when the snapshot has them.
-    nvme_overlays: Option<OverlaySets>,
-    /// The Fibre Channel loop's, when the snapshot has them.
-    fibre_overlays: Option<OverlaySets>,
-    impact: Option<(String, Vec<(String, Vec<u32>)>)>,
-    vpro: Option<(String, Vec<(String, Vec<u32>)>)>,
-    dir: std::path::PathBuf,
-}
-
 impl OctaneMachine {
-    /// The SCSI buses that hold disks: both controllers', then the NVMe
-    /// card's namespace and the Fibre Channel loop.
+    /// The SCSI buses that hold disks: both controllers', the NVMe cards'
+    /// namespaces and the Fibre Channel loop.
     fn disk_buses(&self) -> Vec<&crate::scsi::ScsiBus> {
         use crate::scsi_monitor::ScsiTargets;
         self.scsi
             .iter()
             .map(|c| c.bus())
-            .chain(self.nvme.iter().map(|n| n.scsi_bus()))
-            .chain(self.fibre.iter().map(|f| f.scsi_bus()))
+            .chain(self.cards.nvme.iter().map(|c| c.nvme.scsi_bus()))
+            .chain(self.cards.fibre.iter().map(|f| f.fc.scsi_bus()))
             .collect()
-    }
-
-    /// Why this machine cannot be saved, when it cannot.
-    fn snapshot_refusal(&self) -> Option<String> {
-        snapshot_refusal_for(self.gfx.is_some(), self.vpro.is_some(), self.virtio.is_some(), self.cpus.len())
     }
 
     /// Every device's state but the CPU's. Called with the machine stopped.
@@ -1088,13 +1039,8 @@ impl OctaneMachine {
         let mut t = StateTable::new();
         // Only with boards, so a machine without them saves what it always did.
         if !self.xio_boards.is_empty() {
-            t.value("xio_boards", toml::Value::Array(self.xio_boards.iter().map(|b| b.bridge().save_state()).collect()));
-        }
-        if let Some(n) = &self.nvme {
-            t.value("nvme", n.save_state());
-        }
-        if let Some(f) = &self.fibre {
-            t.value("fibre_channel", f.save_state());
+            let boards = self.xio_boards.iter().map(|b| (format!("xio{}", b.widget()), b.bridge().save_state()));
+            t.value("xio_boards", toml::Value::Table(boards.collect()));
         }
         t
             .value("ioc3", self.ioc3.save_state())
@@ -1115,7 +1061,7 @@ impl OctaneMachine {
     /// reset: leaf devices first and HEART last, so the pins it drives into
     /// the CPU, already loaded, come from its loaded registers, and memory
     /// is placed from its loaded descriptors.
-    fn load_board(&self, v: &toml::Value) -> Result<(), String> {
+    fn load_board(&self, v: &toml::Value, cards: &toml::Value) -> Result<(), String> {
         let load = |key: &str, dev: &dyn Saveable| dev.load_state(field(v, key)?).map_err(|e| format!("{key}: {e}"));
         // The machine is stopped, so the clock holds at the saved reading while the devices re-arm.
         self.timer_manager.clock().restore(crate::snapshot::field_u64(v, "clock_ns")?);
@@ -1124,12 +1070,7 @@ impl OctaneMachine {
         load("scsi0", &*self.scsi[0])?;
         load("scsi1", &*self.scsi[1])?;
         load("rad", &*self.rad)?;
-        if let Some(n) = &self.nvme {
-            load("nvme", &**n)?;
-        }
-        if let Some(f) = &self.fibre {
-            load("fibre_channel", &**f)?;
-        }
+        self.cards.load_state(cards)?;
         load("flash", &*self.flash)?;
         let lines = field(v, "flash_lines")?.as_array().filter(|l| l.len() == self.flash_lines.len())
             .ok_or("flash_lines: not one entry per processor")?;
@@ -1138,284 +1079,16 @@ impl OctaneMachine {
         }
         load("bridge", &*self.bridge)?;
         if !self.xio_boards.is_empty() {
-            let boards = field(v, "xio_boards")?.as_array().filter(|l| l.len() == self.xio_boards.len())
-                .ok_or("xio_boards: not one entry per option board")?;
-            for (b, saved) in self.xio_boards.iter().zip(boards) {
-                b.bridge().load_state(saved).map_err(|e| format!("xio_boards: {e}"))?;
+            let boards = field(v, "xio_boards")?;
+            for b in &self.xio_boards {
+                let at = format!("xio{}", b.widget());
+                b.bridge().load_state(field(boards, &at).map_err(|_| format!("snapshot has no state for the board at {at}"))?)
+                    .map_err(|e| format!("xio_boards: {e}"))?;
             }
         }
         load("xbow", &*self.xbow)?;
         Self::sync_links(&self.phys, &self.xbow);
         load("heart", &*self.heart)?;
-        Ok(())
-    }
-
-    /// Snapshots go to `saves` under the current directory, as on the Indy
-    /// and the O2.
-    pub fn save_snapshot(&mut self, name: &str) -> Result<(), String> {
-        self.save_snapshot_in(Path::new("saves"), name)
-    }
-
-    /// As [`OctaneMachine::save_snapshot`], into `saves`: the tests share one
-    /// process and so one current directory, and each uses its own.
-    fn save_snapshot_in(&mut self, saves: &Path, name: &str) -> Result<(), String> {
-        if let Some(why) = self.snapshot_refusal() {
-            return Err(why);
-        }
-        let lifecycle = self.lifecycle;
-        let was_running = self.cpus[0].clone().as_device().is_running();
-        self.stop();
-        let saved = self.write_snapshot(saves, name);
-        if lifecycle != crate::machine_state::GuestState::Idle {
-            self.restart_peripherals();
-        }
-        if was_running {
-            self.start_cpus();
-        }
-        self.lifecycle = lifecycle;
-        saved?;
-        println!("Snapshot saved to {}/{name}", saves.display());
-        Ok(())
-    }
-
-    fn write_snapshot(&self, saves: &Path, name: &str) -> Result<(), String> {
-        let cpu = &self.cpus[0];
-        let snap = Snapshot::new(saves.join(name));
-        snap.ensure_dir().map_err(|e| e.to_string())?;
-        let mut manifest = Manifest::for_current_save();
-        manifest.machine = Some(SNAPSHOT_MACHINE.into());
-        manifest.parent = self.last_restore.clone();
-        manifest.disks = self.disks.clone();
-        manifest.nvram = Some(self.nvram_path.clone());
-        manifest.cpu_model = Some(cpu.model_name().to_string());
-        manifest.cpu_cache = Some(cpu.cache_kind().to_string());
-        snap.write_manifest(&manifest).map_err(|e| e.to_string())?;
-        let sv = manifest.schema_version;
-        let io = |e: std::io::Error| e.to_string();
-        snap.write_state("cpu", &cpu.save_state(), sv).map_err(io)?;
-        snap.write_state("octane", &self.save_board(), sv).map_err(io)?;
-        let impact = self.gfx.as_ref().map(|gfx| gfx.snapshot_parts()).transpose()?;
-        if let Some((metadata, _)) = &impact {
-            snap.write_state("impact", &toml::Value::String(metadata.clone()), sv).map_err(io)?;
-        }
-        let vpro = self
-            .vpro
-            .as_ref()
-            .map(|vpro| vpro.snapshot_parts())
-            .transpose()?;
-        if let Some((metadata, _)) = &vpro {
-            snap.write_state("vpro", &toml::Value::String(metadata.clone()), sv)
-                .map_err(io)?;
-        }
-        snap.write_bin("flash.bin", &self.flash.contents())
-            .map_err(io)?;
-        let store = ChunkStore::new(saves);
-        let mut chunks = ChunksManifest::default();
-        for words in self.ram.bank_words() {
-            chunks.bank_chunks[0].extend(put_words_as_chunks(&store, words).map_err(|e| format!("CAS memory put: {e}"))?);
-        }
-        if let Some((_, parts)) = impact {
-            for (name, words) in parts {
-                let hashes = put_words_as_chunks(&store, &words)
-                    .map_err(|e| format!("CAS IMPACT {name} put: {e}"))?;
-                chunks.mgras_chunks.push(MgrasChunk { name, words: words.len(), hashes });
-            }
-        }
-        if let Some((_, parts)) = vpro {
-            for (name, words) in parts {
-                let hashes = put_words_as_chunks(&store, &words)
-                    .map_err(|e| format!("CAS VPro {name} put: {e}"))?;
-                chunks.odyssey_chunks.push(OdysseyChunk {
-                    name,
-                    words: words.len(),
-                    hashes,
-                });
-            }
-        }
-        snap.write_chunks_manifest(&chunks).map_err(io)?;
-        for (i, ctl) in self.scsi.iter().enumerate() {
-            let dir = snap.dir.join(format!("ctrl{i}"));
-            std::fs::create_dir_all(&dir).map_err(io)?;
-            let overlays = ctl.bus().export_overlays(&dir)
-                .map_err(|e| format!("COW overlay export (controller {i}): {e}"))?;
-            snap.write_toml(&format!("cow{i}.toml"), &crate::machine::build_cow_table(overlays)).map_err(io)?;
-        }
-        if let Some(n) = &self.nvme {
-            let dir = snap.dir.join("nvme");
-            std::fs::create_dir_all(&dir).map_err(io)?;
-            let overlays = n.export_overlays(&dir).map_err(|e| format!("COW overlay export (NVMe): {e}"))?;
-            snap.write_toml("cow_nvme.toml", &crate::machine::build_cow_table(overlays)).map_err(io)?;
-        }
-        if let Some(f) = &self.fibre {
-            let dir = snap.dir.join("fibre_channel");
-            std::fs::create_dir_all(&dir).map_err(io)?;
-            let overlays = f.bus().export_overlays(&dir).map_err(|e| format!("COW overlay export (Fibre Channel): {e}"))?;
-            snap.write_toml("cow_fibre_channel.toml", &crate::machine::build_cow_table(overlays)).map_err(io)?;
-        }
-        Ok(())
-    }
-
-    /// Restore from `saves/<name>/` and run. The snapshot is read and its
-    /// machine, build, CPU, disks and memory size checked before the machine
-    /// is touched. A mismatch found while the devices load (another function
-    /// in a Bridge slot, other crossbow links, another MicroLAN part) comes
-    /// too late for that: the CPU, flash and memory are already the saved
-    /// ones. The machine is left stopped, with its devices reset or part
-    /// loaded, and wants a reset or a load that succeeds.
-    pub fn load_snapshot(&mut self, name: &str) -> Result<(), String> {
-        self.load_snapshot_in(Path::new("saves"), name)
-    }
-
-    fn load_snapshot_in(&mut self, saves: &Path, name: &str) -> Result<(), String> {
-        if let Some(why) = self.snapshot_refusal() {
-            return Err(why);
-        }
-        let snap = self.read_snapshot(saves, name)?;
-        self.stop();
-        let applied = self.apply_snapshot(snap);
-        self.restart_peripherals();
-        applied?;
-        self.start_cpus();
-        println!("Snapshot loaded from {}/{name}", saves.display());
-        Ok(())
-    }
-
-    fn read_snapshot(&self, saves: &Path, name: &str) -> Result<OctaneSnapshot, String> {
-        let cpu = &self.cpus[0];
-        let snap = Snapshot::new(saves.join(name));
-        let m = snap.read_manifest()?.ok_or_else(|| format!("{}/{name}: no snapshot.toml", saves.display()))?;
-        if m.machine.as_deref() != Some(SNAPSHOT_MACHINE) {
-            return Err(format!("snapshot {name} is not of an Octane"));
-        }
-        if m.host_arch != std::env::consts::ARCH {
-            return Err(format!("snapshot host_arch '{}' does not match current host '{}'", m.host_arch, std::env::consts::ARCH));
-        }
-        crate::snapshot::check_schema(name, m.schema_version)?;
-        // As the Indy and the O2: build, CPU and disks must match.
-        crate::snapshot::check_provenance(&m, cpu.model_name(), cpu.cache_kind(), &self.disks)?;
-        let sv = m.schema_version;
-        let state = |base: &str| snap.read_state(base, sv).map_err(|e| format!("{base}: {e}"));
-        let chunks = snap.read_chunks_manifest().map_err(|e| format!("chunks.bin: {e}"))?;
-        let memory = get_chunks_as_words(&ChunkStore::new(saves), &chunks.bank_chunks[0])
-            .map_err(|e| format!("CAS memory get: {e}"))?;
-        let installed: usize = self.ram.bank_words().iter().map(|b| b.len()).sum();
-        if memory.len() != installed {
-            return Err(format!("snapshot memory is {} MiB, this Octane has {} MiB", memory.len() >> 18, installed >> 18));
-        }
-        let overlays = std::array::from_fn(|i| {
-            snap.read_toml(&format!("cow{i}.toml")).ok().map(|t| crate::machine::parse_cow_table(&t))
-        });
-        // Checked here, before the machine is touched, rather than when the
-        // part is loaded.
-        let flash = snap.read_bin("flash.bin").map_err(|e| format!("flash.bin: {e}"))?;
-        if flash.len() != self.flash.size() {
-            return Err(format!("saved flash is {} bytes, this Octane's holds {}", flash.len(), self.flash.size()));
-        }
-        let nvme_overlays = snap.read_toml("cow_nvme.toml").ok().map(|t| crate::machine::parse_cow_table(&t));
-        let fibre_overlays = snap.read_toml("cow_fibre_channel.toml").ok().map(|t| crate::machine::parse_cow_table(&t));
-        let impact = match (&self.gfx, chunks.mgras_chunks.is_empty()) {
-            (Some(_), false) if sv >= 8 => {
-                let metadata = state("impact")?
-                    .as_str()
-                    .ok_or("impact snapshot metadata is not a string")?
-                    .to_string();
-                let store = ChunkStore::new(saves);
-                let mut parts = Vec::with_capacity(chunks.mgras_chunks.len());
-                for part in &chunks.mgras_chunks {
-                    let words = get_chunks_as_words(&store, &part.hashes)
-                        .map_err(|e| format!("CAS IMPACT {} get: {e}", part.name))?;
-                    if words.len() != part.words {
-                        return Err(format!(
-                            "CAS IMPACT {} has {} words, expected {}",
-                            part.name,
-                            words.len(),
-                            part.words
-                        ));
-                    }
-                    parts.push((part.name.clone(), words));
-                }
-                Some((metadata, parts))
-            }
-            (Some(_), true) if sv >= 8 => return Err("snapshot has no state for the configured IMPACT board".into()),
-            (Some(_), _) => return Err("snapshot schema predates Octane IMPACT state".into()),
-            (None, false) => return Err("snapshot contains IMPACT state but this Octane has no IMPACT board".into()),
-            (None, true) => None,
-        };
-        let vpro = match (&self.vpro, chunks.odyssey_chunks.is_empty()) {
-            (Some(_), false) if sv >= 9 => {
-                let metadata = state("vpro")?
-                    .as_str()
-                    .ok_or("VPro snapshot metadata is not a string")?
-                    .to_string();
-                let store = ChunkStore::new(saves);
-                let mut parts = Vec::with_capacity(chunks.odyssey_chunks.len());
-                for part in &chunks.odyssey_chunks {
-                    let words = get_chunks_as_words(&store, &part.hashes)
-                        .map_err(|e| format!("CAS VPro {} get: {e}", part.name))?;
-                    if words.len() != part.words {
-                        return Err(format!(
-                            "CAS VPro {} has {} words, expected {}",
-                            part.name,
-                            words.len(),
-                            part.words
-                        ));
-                    }
-                    parts.push((part.name.clone(), words));
-                }
-                Some((metadata, parts))
-            }
-            (Some(_), true) if sv >= 9 => {
-                return Err("snapshot has no state for the configured VPro board".into())
-            }
-            (Some(_), _) => return Err("snapshot schema predates Octane VPro state".into()),
-            (None, false) => {
-                return Err("snapshot contains VPro state but this Octane has no VPro board".into())
-            }
-            (None, true) => None,
-        };
-        Ok(OctaneSnapshot {
-            cpu: state("cpu")?,
-            board: state("octane")?,
-            flash,
-            memory,
-            overlays,
-            nvme_overlays,
-            fibre_overlays,
-            impact,
-            vpro,
-            dir: snap.dir,
-        })
-    }
-
-    /// Put a read snapshot into the stopped machine: the hardware as at
-    /// power-on first, so nothing the snapshot does not hold is left over.
-    fn apply_snapshot(&mut self, s: OctaneSnapshot) -> Result<(), String> {
-        self.power_on_all();
-        self.cpus[0].load_state(&s.cpu).map_err(|e| format!("cpu: {e}"))?;
-        self.flash.restore_contents(&s.flash)?;
-        self.ram.restore_bank_words(&s.memory)?;
-        // The overlays first: an import can take minutes, so the devices load last, just before
-        // the machine starts.
-        for (i, ctl) in self.scsi.iter().enumerate() {
-            if let Some(sets) = &s.overlays[i] {
-                ctl.bus().import_overlays(&s.dir.join(format!("ctrl{i}")), sets)
-                    .map_err(|e| format!("COW overlay import (controller {i}): {e}"))?;
-            }
-        }
-        if let (Some(n), Some(sets)) = (&self.nvme, &s.nvme_overlays) {
-            n.import_overlays(&s.dir.join("nvme"), sets).map_err(|e| format!("COW overlay import (NVMe): {e}"))?;
-        }
-        if let (Some(f), Some(sets)) = (&self.fibre, &s.fibre_overlays) {
-            f.bus().import_overlays(&s.dir.join("fibre_channel"), sets)
-                .map_err(|e| format!("COW overlay import (Fibre Channel): {e}"))?;
-        }
-        self.load_board(&s.board)?;
-        if let (Some(gfx), Some((metadata, parts))) = (&self.gfx, s.impact) {
-            gfx.restore_snapshot_parts(&metadata, &parts)?;
-        }
-        if let (Some(vpro), Some((metadata, parts))) = (&self.vpro, s.vpro) {
-            vpro.restore_snapshot_parts(&metadata, &parts)?;
-        }
         Ok(())
     }
 }
@@ -1484,11 +1157,8 @@ impl Workstation for OctaneMachine {
     fn set_lifecycle(&mut self, state: crate::machine_state::GuestState) {
         self.lifecycle = state;
     }
-    fn get_display(&self) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> {
-        match &self.vpro {
-            Some(v) => Some(v.display()),
-            None => self.gfx.as_ref().map(|g| g.display()),
-        }
+    fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> {
+        self.gfx.iter().map(|(_, g)| g.display()).chain(self.vpro.iter().map(|(_, v)| v.display())).nth(n)
     }
     fn register_monitor_device(&self, device: Arc<dyn crate::traits::Device>) { self.monitor.register_device(device); }
     fn get_ps2(&self) -> Arc<crate::dev::ps2::Ps2Controller> {
@@ -1517,29 +1187,68 @@ impl Workstation for OctaneMachine {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
-    fn save_snapshot(&mut self, name: &str) -> Result<(), String> {
-        OctaneMachine::save_snapshot(self, name)
+    fn snapshot_refusal(&self) -> Option<String> {
+        snapshot_refusal_for(!self.gfx.is_empty(), !self.vpro.is_empty(), self.cpus.len()).or_else(|| self.cards.snapshot_blocker())
     }
-    fn load_snapshot(&mut self, name: &str) -> Result<(), String> {
-        OctaneMachine::load_snapshot(self, name)
-    }
-    fn ci_restore(&mut self, name: &str) -> Result<(), String> {
-        // Clear what the guest printed before, so the next command does
-        // not see stale output; the Indy does the same.
-        if let Some(ci) = &self.ci_serial {
-            ci.reset();
+    fn snapshot_layout(&self) -> crate::snapshot::Layout {
+        use crate::snapshot::BoardList;
+        let cpu = &self.cpus[0];
+        let mut states = vec!["cpu".to_string(), "octane".into()];
+        states.extend((!self.cards.is_empty()).then(|| "cards".to_string()));
+        let impact = self.gfx.iter().map(|(at, _)| (board_state("impact", at, self.gfx.len()), BoardList::Impact));
+        let vpro = self.vpro.iter().map(|(at, _)| (board_state("vpro", at, self.vpro.len()), BoardList::Vpro));
+        crate::snapshot::Layout {
+            machine: Some(SNAPSHOT_MACHINE),
+            disks: self.disks.clone(),
+            slots: self.cards.manifest(),
+            nvram: Some(self.nvram_path.clone()),
+            cpu: (cpu.model_name().into(), cpu.cache_kind().into()),
+            states,
+            files: vec![("flash.bin".into(), self.flash.size())],
+            memory: vec![self.ram.bank_words().iter().map(|b| b.len()).sum()],
+            boards: impact.chain(vpro).collect(),
+            ..Default::default()
         }
-        OctaneMachine::load_snapshot(self, name)?;
-        self.last_restore = Some(name.to_string());
+    }
+    fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> {
+        use crate::snapshot::{Board, BoardList};
+        let mut states = vec![("cpu".to_string(), self.cpus[0].save_state()), ("octane".into(), self.save_board())];
+        if !self.cards.is_empty() {
+            states.push(("cards".into(), self.cards.save_state()));
+        }
+        let impact = self.gfx.iter().map(|(at, g)| g.snapshot_parts().map(|p| Board::new(board_state("impact", at, self.gfx.len()), BoardList::Impact, p)));
+        let vpro = self.vpro.iter().map(|(at, v)| v.snapshot_parts().map(|p| Board::new(board_state("vpro", at, self.vpro.len()), BoardList::Vpro, p)));
+        Ok(crate::snapshot::Image {
+            states,
+            files: vec![("flash.bin".into(), self.flash.contents())],
+            memory: self.ram.bank_words().into_iter().map(|w| (0, w.into())).collect(),
+            boards: impact.chain(vpro).collect::<Result<_, String>>()?,
+            ..Default::default()
+        })
+    }
+    fn apply_image(&mut self, image: &crate::snapshot::Image) -> Result<(), String> {
+        self.power_on_all();
+        self.cpus[0].load_state(image.state("cpu")?).map_err(|e| format!("cpu: {e}"))?;
+        self.flash.restore_contents(image.file("flash.bin")?)?;
+        self.ram.restore_bank_words(&image.memory[0].1)?;
+        let none = toml::Value::Table(Default::default());
+        self.load_board(image.state("octane")?, image.state("cards").unwrap_or(&none))?;
+        for (at, gfx) in &self.gfx {
+            let b = image.board(&board_state("impact", at, self.gfx.len())).ok_or_else(|| format!("snapshot has no state for the IMPACT board at {at}"))?;
+            gfx.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
+        for (at, vpro) in &self.vpro {
+            let b = image.board(&board_state("vpro", at, self.vpro.len())).ok_or_else(|| format!("snapshot has no state for the VPro board at {at}"))?;
+            vpro.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
         Ok(())
     }
-    /// Back to the last restored snapshot, read again from disk.
-    fn ci_rollback(&mut self) -> Result<(), String> {
-        let name = self.last_restore.clone().ok_or("rollback: nothing has been restored")?;
-        if let Some(ci) = &self.ci_serial {
-            ci.reset();
-        }
-        OctaneMachine::load_snapshot(self, &name)
+    fn with_disk_buses(&self, f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
+        let places = crate::topology::scsi_buses(&MachineProfile::OctaneIp30.slots()).into_iter().map(|b| b.1);
+        f(&crate::snapshot::disk_buses(places, self.scsi.iter().map(|c| c.bus()), Some(&self.cards)))
+    }
+    fn snapshots(&mut self) -> Option<&mut crate::snapshot::Restored> {
+        Some(&mut self.restored)
     }
     /// The DS1685's RAM, which holds the PROM's environment, written out
     /// now. The flash writes itself through to its file.
@@ -1561,6 +1270,13 @@ impl Workstation for OctaneMachine {
     }
     fn disk_activity(&self) -> Vec<Vec<crate::scsi::DiskCounts>> {
         self.disk_buses().iter().map(|b| b.activity()).collect()
+    }
+    fn read_disk(&self, bus: usize, id: u8, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.disk_buses().get(bus).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such disk bus"))?
+            .read_media(id, offset, buf)
+    }
+    fn disk_size(&self, bus: usize, id: u8) -> Option<u64> {
+        self.disk_buses().get(bus).and_then(|b| b.media_size(id))
     }
     fn flush_disks(&self) -> std::io::Result<()> {
         self.disk_buses().iter().try_for_each(|b| b.flush())
@@ -1590,7 +1306,8 @@ struct Ip30Monitor {
     ram: Arc<HeartRam>,
     xbow: Arc<Xbow>,
     bridge: Arc<Bridge>,
-    gfx: Option<Arc<ImpactXio>>,
+    /// Each IMPACT board with its widget.
+    gfx: Vec<(u8, Arc<ImpactXio>)>,
 }
 
 const IP30_SUBCOMMANDS: &str = "ip30 unmapped | memcfg | bridge | gfx | xbow";
@@ -1638,14 +1355,18 @@ impl Ip30Monitor {
                 }
                 s
             }
-            "gfx" => match &self.gfx {
-                Some(g) => format!(
-                    "IMPACT on widget {WIDGET_GFX}: link {}, identification {:#010x}\n",
-                    if self.xbow.carries(WIDGET_GFX) { "up" } else { "down" },
-                    g.read32(widget_small_base(WIDGET_GFX) + 4).data
-                ),
-                None => "no graphics board\n".into(),
-            },
+            "gfx" if self.gfx.is_empty() => "no graphics board\n".into(),
+            "gfx" => self
+                .gfx
+                .iter()
+                .map(|(w, g)| {
+                    format!(
+                        "IMPACT on widget {w}: link {}, identification {:#010x}\n",
+                        if self.xbow.carries(*w) { "up" } else { "down" },
+                        g.read32(widget_small_base(*w) + 4).data
+                    )
+                })
+                .collect(),
             "xbow" => self
                 .xbow
                 .unsupported()
@@ -1663,9 +1384,6 @@ impl Device for Ip30Monitor {
     fn start(&self) {}
     fn is_running(&self) -> bool {
         true
-    }
-    fn get_clock(&self) -> u64 {
-        0
     }
 
     fn register_commands(&self) -> Vec<(String, String)> {
@@ -1688,7 +1406,7 @@ mod tests {
     /// Only internal-bus ids outside the three drive bays draw a warning.
     #[test]
     fn internal_bus_tables_past_id_3_are_warned_about() {
-        let table = |slot, is_cdrom| crate::scsi::TableRef { slot, is_cdrom, path: String::new(), size_bytes: 0 };
+        let table = |slot, is_cdrom| crate::scsi::TableRef { slot, at: crate::slot_path::MachineSlotPath::root(), is_cdrom, path: String::new(), size_bytes: 0 };
         let tables = [table(1, false), table(3, false), table(4, true), table(0, false), table(20, true), table(17, false)];
         let w = OctaneMachine::unprobed_internal_ids(&tables);
         assert_eq!(w.len(), 2, "{w:?}");
@@ -1762,7 +1480,7 @@ mod tests {
         use crate::config::{GraphicsBoard, MachineProfile};
         use crate::display_stop_tests::{big_stack, config, scratch};
         let dir = scratch("octane-drop");
-        for board in [GraphicsBoard::None, GraphicsBoard::SolidImpact] {
+        for board in [None, Some(GraphicsBoard::SolidImpact)] {
             let cfg = config(&dir, MachineProfile::OctaneIp30, board);
             let machine = big_stack(move || OctaneMachine::new(&cfg).expect("Octane"));
             let phys = Arc::downgrade(&machine.phys.phys);
@@ -1780,7 +1498,7 @@ mod tests {
         use crate::config::{GraphicsBoard, MachineProfile};
         use crate::display_stop_tests::{big_stack, config, scratch};
         let dir = scratch("octane-prom-size");
-        let cfg = config(&dir, MachineProfile::OctaneIp30, GraphicsBoard::None);
+        let cfg = config(&dir, MachineProfile::OctaneIp30, None);
         std::fs::write(&cfg.prom, vec![0u8; FLASH_SIZE + 1]).unwrap();
         let big = cfg.clone();
         let e = big_stack(move || OctaneMachine::new(&big).err()).expect("an oversized PROM is refused");
@@ -1794,6 +1512,8 @@ mod tests {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+    use crate::snapshot::Snapshot;
+    use crate::workstation::Workstation;
     use crate::cpu::mips_exec::CpuStateDigest;
 
     /// The stock PROM: the file `IRIS_IP30_PROM` names (to try another release), else the
@@ -1825,6 +1545,11 @@ mod snapshot_tests {
         Scratch(dir)
     }
 
+    /// A `pci_shoehorn` or `pci_cage` entry, at `at` or anywhere.
+    fn xio_board(kind: crate::dev::xio_pci::Kind, at: Option<&str>) -> crate::devices::ConfiguredDevice {
+        crate::devices::ConfiguredDevice { at: at.map(Into::into), ..crate::devices::ConfiguredDevice::new("", crate::devices::DeviceModel::XioBoard(kind)) }
+    }
+
     /// A one-processor Octane with 256 MiB, no graphics, no network and a
     /// small overlay disk.
     fn machine(prom: &str, dir: &std::path::Path) -> OctaneMachine {
@@ -1839,21 +1564,19 @@ mod snapshot_tests {
         cfg.prom = prom.into();
         cfg.nvram = dir.join("nvram.bin").to_string_lossy().into_owned();
         cfg.headless = true;
-        cfg.graphics.board = Some(crate::config::GraphicsBoard::None);
         // Not CI mode: its overlays share one path per process, and the
         // tests run in parallel; this way each sits beside its own disk.
-        cfg.network.mode = crate::config::NetMode::Off;
-        let held: Vec<_> = (0..3).map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap()).collect();
-        let port = |i: usize| Some(held[i].local_addr().unwrap().port());
-        cfg.monitor_port = port(0);
-        cfg.serial_port_a = port(1);
-        cfg.serial_port_b = port(2);
+        cfg.set_net(crate::config::NetMode::Off, None);
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        cfg.monitor_port = Some(held.local_addr().unwrap().port());
         let disk = dir.join("disk.raw");
         if !disk.exists() {
             std::fs::write(&disk, vec![0u8; 4 << 20]).unwrap();
         }
-        cfg.scsi.clear();
-        cfg.scsi.insert(1, toml::from_str(&format!("path = {:?}\noverlay = true", disk.to_string_lossy())).unwrap());
+        cfg.devices.clear();
+        crate::dev::serial_host::tests::free_ports(&mut cfg);
+        cfg.set_graphics(None);
+        cfg.set_disk(1, toml::from_str(&format!("path = {:?}\noverlay = true", disk.to_string_lossy())).unwrap());
         edit(&mut cfg);
         OctaneMachine::new(&cfg).expect("an Octane")
     }
@@ -1879,7 +1602,7 @@ mod snapshot_tests {
     /// has no slot at.
     #[test]
     fn option_boards_are_attached_on_their_ports() {
-        use crate::config::{MachineProfile, XioBoardConfig};
+        use crate::config::MachineProfile;
         use crate::dev::bridge::{reg, CFG0_BASE, DIRECT_ADD_512MB};
         use crate::dev::xio_pci::Kind;
         use crate::pci::testing::TestCard;
@@ -1889,11 +1612,11 @@ mod snapshot_tests {
             let prom = empty_prom(&dir);
             let m = machine_with(&prom, &dir, |cfg| {
                 assert_eq!(cfg.machine.profile, MachineProfile::OctaneIp30);
-                cfg.xio_board = vec![
-                    XioBoardConfig { kind: Kind::Shoehorn, widget: None },
-                    XioBoardConfig { kind: Kind::Cage, widget: None },
-                    XioBoardConfig { kind: Kind::Shoehorn, widget: Some(9) },
-                ];
+                cfg.devices.extend([
+                    xio_board(Kind::Shoehorn, None),
+                    xio_board(Kind::Cage, None),
+                    xio_board(Kind::Shoehorn, Some("xio9")),
+                ]);
             });
             let ports: Vec<u8> = m.xio_boards.iter().map(|b| b.widget()).collect();
             assert_eq!(ports, [10, 13, 9], "a shoehorn takes 10, the module is in 13, one shoehorn asked for 9");
@@ -1927,7 +1650,7 @@ mod snapshot_tests {
                         continue;
                     }
                     let card = TestCard::new([Bar::Unused; 6], PCI_INTA);
-                    b.attach(device, card.clone()).unwrap();
+                    b.bus().attach(DevFn { device, function: 0 }, card.clone());
                     assert_eq!(word(w, CFG0_BASE + u32::from(device) * 0x1000), Some(0x5678_1234), "port {w}: slot {device} answers");
 
                     // Its INTA is Bridge pin `device`, sent to HEART as a
@@ -1968,11 +1691,11 @@ mod snapshot_tests {
             let dir = scratch("continue");
             let mut a = machine(&prom, &dir);
             a.cpus[0].step_n_inline(2_000_000).unwrap();
-            a.save_snapshot_in(&dir.join("saves"), "at-n").unwrap();
+            crate::snapshot::save_in(&mut a, &dir.join("saves"), "at-n").unwrap();
             let saved = digest(&a);
             let mut b = machine(&prom, &dir);
-            let snap = b.read_snapshot(&dir.join("saves"), "at-n").unwrap();
-            b.apply_snapshot(snap).unwrap();
+            let snap = crate::snapshot::read(&b, &dir.join("saves"), "at-n").unwrap();
+            b.apply_image(&snap.image).unwrap();
             assert_eq!(digest(&b), saved, "the restore puts back the CPU and memory");
             assert_eq!(a.cpus[0].save_state(), b.cpus[0].save_state());
             a.cpus[0].step_n_inline(1_000_000).unwrap();
@@ -1988,7 +1711,8 @@ mod snapshot_tests {
     /// controller's state with it; a reset of the machine resets the
     /// controller to its power-on state.
     fn nvme_in_a_slot(kind: crate::dev::xio_pci::Kind, slot: Option<u8>, bridge: bool) {
-        use crate::config::{NvmeConfig, XioBoardConfig};
+        use crate::config::NvmeConfig;
+        use crate::devices::{DeviceModel, ConfiguredDevice};
         use crate::scsi::{scsi_cmd, ScsiDataLength, ScsiRequest};
         use crate::scsi_monitor::ScsiTargets;
         std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
@@ -1998,8 +1722,13 @@ mod snapshot_tests {
             std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
             let path = disk.to_string_lossy().into_owned();
             let mut m = machine_with(&prom, &dir, |cfg| {
-                cfg.xio_board = vec![XioBoardConfig { kind, widget: None }];
-                cfg.nvme = NvmeConfig { path, overlay: true, bridge, board: None, slot, ..Default::default() };
+                let mut at = format!("board/pci0{}", slot.map_or(String::new(), |s| format!("/{s}")));
+                cfg.devices.push(ConfiguredDevice { name: Some("board".into()), ..xio_board(kind, None) });
+                if bridge {
+                    cfg.devices.push(ConfiguredDevice { name: Some("br".into()), ..ConfiguredDevice::new(&at, DeviceModel::PciBridge) });
+                    at = "br/pci0/0".into();
+                }
+                cfg.devices.push(ConfiguredDevice::new(&at, DeviceModel::Nvme(NvmeConfig { path, overlay: true, ..Default::default() })));
             });
             let board = &m.xio_boards[0];
             let slot = slot.unwrap_or(1);
@@ -2025,20 +1754,21 @@ mod snapshot_tests {
             // The onboard Bridge keeps its own devices.
             let onboard: Vec<u8> = (0..8).filter(|&d| m.bridge.bus().occupied(d)).collect();
             assert_eq!(onboard, [0, 1, 2, 3], "SCSI, IOC3 and the RAD, and nothing else");
-            assert!(m.disks.iter().any(|d| d.id == crate::dev::nvme::SNAPSHOT_SLOT && d.size_bytes == 1 << 20));
+            let card_at = m.cards.nvme[0].at.clone();
+            assert!(m.disks.iter().any(|d| d.at == card_at && d.size_bytes == 1 << 20), "the disk is recorded at the card");
 
-            let nvme = m.nvme.clone().unwrap();
+            let nvme = m.cards.nvme[0].nvme.clone();
             let io = |cdb: Vec<u8>, data: Option<Vec<u8>>| {
                 let req = ScsiRequest { cdb, data_len: ScsiDataLength::Unlimited, data_in: data };
                 nvme.scsi_bus().request(0, &req).unwrap().unwrap().data
             };
             let rw = |op: u8| vec![op, 0, 0, 0, 0, 3, 0, 0, 1, 0];
             io(rw(scsi_cmd::WRITE_10), Some(vec![0x11; 512]));
-            m.save_snapshot_in(&dir.join("saves"), "s").unwrap();
-            assert!(dir.join("saves/s/nvme/scsi0.overlay").exists(), "the overlay goes with the snapshot");
+            crate::snapshot::save_in(&mut m, &dir.join("saves"), "s").unwrap();
+            assert!(dir.join("saves/s").join(card_at.to_string()).join("scsi0.overlay").exists(), "the overlay goes with the snapshot");
             io(rw(scsi_cmd::WRITE_10), Some(vec![0x22; 512]));
             assert_eq!(io(rw(scsi_cmd::READ_10), None), vec![0x22; 512]);
-            m.load_snapshot_in(&dir.join("saves"), "s").unwrap();
+            crate::snapshot::load_in(&mut m, &dir.join("saves"), "s").unwrap();
             assert_eq!(io(rw(scsi_cmd::READ_10), None), vec![0x11; 512], "the disk is as saved");
 
             // The machine's reset (HEART's software reset, the monitor's
@@ -2065,41 +1795,84 @@ mod snapshot_tests {
         nvme_in_a_slot(crate::dev::xio_pci::Kind::Shoehorn, None, false);
     }
 
-    /// `[fibre_channel]` puts the adapter in a slot of an option board with
-    /// its disks on the loop. The machine starts and stops it with the other
-    /// parts, records the disks, and a snapshot takes back what each disk's
-    /// overlay held when it was saved.
+    /// Two NVMe cards, a virtio-serial and an audio card in one Octane: a snapshot keeps
+    /// each where it was placed, with its disk, and takes them all back.
+    #[test]
+    fn several_cards_round_trip_a_machine_snapshot() {
+        use crate::scsi::{scsi_cmd, ScsiDataLength, ScsiRequest};
+        use crate::scsi_monitor::ScsiTargets;
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("cards");
+            let prom = empty_prom(&dir);
+            let nvme = |n: u8| {
+                let disk = dir.join(format!("nvme{n}.raw"));
+                std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+                crate::devices::ConfiguredDevice::new(&format!("cage/pci0/{n}"), crate::devices::DeviceModel::Nvme(crate::config::NvmeConfig { path: disk.to_string_lossy().into_owned(), overlay: true, ..Default::default() }))
+            };
+            let mut m = machine_with(&prom, &dir, |cfg| {
+                cfg.no_audio = true;
+                cfg.devices.push(crate::devices::ConfiguredDevice { name: Some("cage".into()), ..xio_board(crate::dev::xio_pci::Kind::Cage, None) });
+                cfg.devices.extend([nvme(1), nvme(2), crate::devices::ConfiguredDevice::new("cage/pci0/3", crate::devices::DeviceModel::Ice1724)]);
+                cfg.devices.push(crate::devices::ConfiguredDevice::from_table(toml::from_str("type = \"virtio_serial\"").unwrap()).unwrap());
+            });
+            let at = |s: &str| s.parse::<crate::slot_path::MachineSlotPath>().unwrap();
+            let want = [("nvme", "xio13/pci0/1"), ("nvme", "xio13/pci0/2"), ("virtio_serial", "xio15/pci0/7"), ("ice1724", "xio13/pci0/3")];
+            assert_eq!(m.cards.manifest(), want.map(|(t, a)| (t.to_string(), at(a))));
+            let cards: Vec<_> = m.cards.nvme.iter().map(|c| c.nvme.clone()).collect();
+            let io = |n: usize, cdb: Vec<u8>, data: Option<Vec<u8>>| {
+                let req = ScsiRequest { cdb, data_len: ScsiDataLength::Unlimited, data_in: data };
+                cards[n].scsi_bus().request(0, &req).unwrap().unwrap().data
+            };
+            let rw = |op: u8| vec![op, 0, 0, 0, 0, 3, 0, 0, 1, 0];
+            io(0, rw(scsi_cmd::WRITE_10), Some(vec![0x11; 512]));
+            io(1, rw(scsi_cmd::WRITE_10), Some(vec![0x12; 512]));
+            crate::snapshot::save_in(&mut m, &dir.join("saves"), "s").unwrap();
+            let saved = Snapshot::new(dir.join("saves/s")).read_manifest().unwrap().unwrap();
+            assert_eq!(saved.devices, m.cards.manifest());
+            assert_eq!(saved.disks.iter().filter(|d| d.at.to_string().starts_with("xio13/pci0/")).count(), 2, "both cards' disks");
+            for n in [1, 2] {
+                assert!(dir.join(format!("saves/s/xio13/pci0/{n}/scsi0.overlay")).exists());
+            }
+            io(0, rw(scsi_cmd::WRITE_10), Some(vec![0x21; 512]));
+            io(1, rw(scsi_cmd::WRITE_10), Some(vec![0x22; 512]));
+            crate::snapshot::load_in(&mut m, &dir.join("saves"), "s").unwrap();
+            assert_eq!(io(0, rw(scsi_cmd::READ_10), None), vec![0x11; 512], "the first card's disk is as saved");
+            assert_eq!(io(1, rw(scsi_cmd::READ_10), None), vec![0x12; 512], "and the second's");
+            m.stop();
+        }).unwrap().join().unwrap();
+    }
+
+    /// A `qla2200` in an option board's slot, with its disks on the loop, started, stopped and recorded with the other parts.
     fn fibre_in_a_slot(kind: crate::dev::xio_pci::Kind, slot: Option<u8>) {
-        use crate::config::XioBoardConfig;
         use crate::scsi::{scsi_cmd, ScsiDataLength, ScsiRequest};
         use crate::scsi_monitor::ScsiTargets;
         std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
             let dir = scratch(&format!("fc-{}-{}", kind.name(), slot.unwrap_or(0)));
             let prom = empty_prom(&dir);
-            let mut disks = String::new();
+            let slot = slot.unwrap_or(1);
+            let mut loop_disks = Vec::new();
             for id in [3u8, 9] {
                 let disk = dir.join(format!("loop{id}.raw"));
                 std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
-                disks.push_str(&format!("[fibre_channel.disk.{id}]\npath = '{}'\noverlay = true\n", disk.display()));
+                let table = format!("type = \"hdd\"\nat = \"cage/pci0/{slot}/loop{id}\"\npath = '{}'\noverlay = true", disk.display());
+                loop_disks.push(crate::devices::ConfiguredDevice::from_table(toml::from_str(&table).unwrap()).unwrap());
             }
-            let slot_key = slot.map_or(String::new(), |s| format!("slot = {s}\n"));
-            let fc: crate::config::MachineConfig = toml::from_str(&format!("[fibre_channel]\n{slot_key}{disks}")).unwrap();
             let mut m = machine_with(&prom, &dir, |cfg| {
-                cfg.xio_board = vec![XioBoardConfig { kind, widget: None }];
-                cfg.fibre_channel = fc.fibre_channel;
+                cfg.devices.push(crate::devices::ConfiguredDevice { name: Some("cage".into()), ..xio_board(kind, None) });
+                cfg.devices.push(crate::devices::ConfiguredDevice::new(&format!("cage/pci0/{slot}"), crate::devices::DeviceModel::Qla2200));
+                cfg.devices.extend(loop_disks);
             });
-            let slot = slot.unwrap_or(1);
             let at = DevFn { device: slot, function: 0 };
             let class = m.xio_boards[0].bus().config_read(at, 8, 4).map(|d| d >> 8);
             assert_eq!(class, Some(0x0c_0400), "the Fibre Channel card in the slot");
             let onboard: Vec<u8> = (0..8).filter(|&d| m.bridge.bus().occupied(d)).collect();
             assert_eq!(onboard, [0, 1, 2, 3], "the onboard Bridge keeps its own devices");
             for id in [3u8, 9] {
-                let want = crate::dev::isp2200::card::SNAPSHOT_BASE + id;
-                assert!(m.disks.iter().any(|d| d.id == want && d.size_bytes == 1 << 20), "disk {id} in the manifest");
+                let want = m.cards.fibre[0].at.loop_id(id);
+                assert!(m.disks.iter().any(|d| d.at == want && d.size_bytes == 1 << 20), "disk {id} in the manifest");
             }
 
-            let fc = m.fibre.clone().unwrap();
+            let fc = m.cards.fibre[0].fc.clone();
             let io = |id: u8, cdb: Vec<u8>, data: Option<Vec<u8>>| {
                 let req = ScsiRequest { cdb, data_len: ScsiDataLength::Unlimited, data_in: data };
                 fc.scsi_bus().request(id, &req).unwrap().unwrap().data
@@ -2107,11 +1880,11 @@ mod snapshot_tests {
             let rw = |op: u8| vec![op, 0, 0, 0, 0, 3, 0, 0, 1, 0];
             io(3, rw(scsi_cmd::WRITE_10), Some(vec![0x11; 512]));
             io(9, rw(scsi_cmd::WRITE_10), Some(vec![0x99; 512]));
-            m.save_snapshot_in(&dir.join("saves"), "s").unwrap();
-            assert!(dir.join("saves/s/fibre_channel").is_dir(), "the overlays go with the snapshot");
+            crate::snapshot::save_in(&mut m, &dir.join("saves"), "s").unwrap();
+            assert!(dir.join("saves/s").join(&m.cards.fibre[0].at.to_string()).is_dir(), "the overlays go with the snapshot");
             io(3, rw(scsi_cmd::WRITE_10), Some(vec![0x22; 512]));
             assert_eq!(io(3, rw(scsi_cmd::READ_10), None), vec![0x22; 512]);
-            m.load_snapshot_in(&dir.join("saves"), "s").unwrap();
+            crate::snapshot::load_in(&mut m, &dir.join("saves"), "s").unwrap();
             assert_eq!(io(3, rw(scsi_cmd::READ_10), None), vec![0x11; 512], "disk 3 is as saved");
             assert_eq!(io(9, rw(scsi_cmd::READ_10), None), vec![0x99; 512], "and so is disk 9");
             m.stop();
@@ -2131,7 +1904,7 @@ mod snapshot_tests {
             let dir = scratch("restore-reset");
             let prom = empty_prom(&dir);
             let mut m = machine(&prom, &dir);
-            m.save_snapshot_in(&dir.join("saves"), "s").unwrap();
+            crate::snapshot::save_in(&mut m, &dir.join("saves"), "s").unwrap();
             let queue = m.event_rx.take().unwrap();
             queue.listen();
             assert!(m.heart.piu_write(0, 8, 0));
@@ -2139,7 +1912,7 @@ mod snapshot_tests {
             let (sent, event) = queue.recv().unwrap();
             assert!(matches!(event, MachineEvent::HardReset) && queue.is_current(sent));
             assert_ne!(m.cpus[0].park_slot().holds() & crate::cpu::smp::HOLD_RESET, 0, "the CPU stops at the request");
-            m.load_snapshot_in(&dir.join("saves"), "s").unwrap();
+            crate::snapshot::load_in(&mut m, &dir.join("saves"), "s").unwrap();
             assert!(!queue.is_current(sent), "the restore replaced the machine that asked");
             assert_eq!(m.cpus[0].park_slot().holds() & crate::cpu::smp::HOLD_RESET, 0, "and lets the CPU go");
             m.stop();
@@ -2175,16 +1948,16 @@ mod snapshot_tests {
             // a pattern in RAM, so a load that missed either shows.
             a.cpus[0].step_n_inline(1000).unwrap();
             pattern(&a, 0x5a5a_0000);
-            a.save_snapshot_in(&dir.join("saves"), "bare").unwrap();
+            crate::snapshot::save_in(&mut a, &dir.join("saves"), "bare").unwrap();
             let (at_save, cpu_at_save) = (digest(&a), a.cpus[0].save_state());
-            let saved = a.read_snapshot(&dir.join("saves"), "bare").unwrap();
-            let board = saved.board.clone();
+            let saved = crate::snapshot::read(&a, &dir.join("saves"), "bare").unwrap();
+            let board = saved.image.state("octane").unwrap().clone();
             // Move on, then load what was saved.
             a.cpus[0].step_n_inline(1000).unwrap();
             pattern(&a, 0xa5a5_0000);
             assert_ne!(digest(&a), at_save);
             a.stop();
-            a.apply_snapshot(saved).unwrap();
+            a.apply_image(&saved.image).unwrap();
             assert_eq!(digest(&a), at_save);
             assert_eq!(a.cpus[0].save_state(), cpu_at_save);
             assert_eq!(a.timer_manager.clock().now(), crate::snapshot::field_u64(&board, "clock_ns").unwrap());
@@ -2196,10 +1969,112 @@ mod snapshot_tests {
             }
             assert_eq!(got, board);
             // A snapshot from before the machine clock was saved is refused.
-            let mut old = a.read_snapshot(&dir.join("saves"), "bare").unwrap();
-            old.board.as_table_mut().unwrap().remove("clock_ns");
+            let mut old = crate::snapshot::read(&a, &dir.join("saves"), "bare").unwrap();
+            old.image.states.iter_mut().find(|s| s.0 == "octane").unwrap().1.as_table_mut().unwrap().remove("clock_ns");
             a.stop();
-            assert!(a.apply_snapshot(old).unwrap_err().contains("clock_ns"));
+            assert!(a.apply_image(&old.image).unwrap_err().contains("clock_ns"));
+        }).unwrap().join().unwrap();
+    }
+
+    /// The Octane, except that it cannot capture its state.
+    struct NoCapture(OctaneMachine);
+
+    impl Workstation for NoCapture {
+        fn start(&mut self) { self.0.start() }
+        fn stop(&mut self) { self.0.stop() }
+        fn reset(&mut self) { self.0.reset() }
+        fn restart_peripherals(&mut self) { self.0.restart_peripherals() }
+        fn cpu_start(&self) { self.0.cpu_start() }
+        fn cpu_is_running(&self) -> bool { self.0.cpu_is_running() }
+        fn machine_slot(&mut self) -> crate::workstation::MachineSlot { self.0.machine_slot() }
+        fn register_system_controller(&mut self) { self.0.register_system_controller() }
+        fn monitor(&self) -> &Arc<crate::monitor::Monitor> { self.0.monitor() }
+        fn lifecycle(&self) -> crate::machine_state::GuestState { self.0.lifecycle() }
+        fn set_lifecycle(&mut self, state: crate::machine_state::GuestState) { self.0.set_lifecycle(state) }
+        fn get_display(&self) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { self.0.get_display() }
+        fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { self.0.display(n) }
+        fn get_ps2(&self) -> Arc<crate::dev::ps2::Ps2Controller> { self.0.get_ps2() }
+        fn register_monitor_device(&self, device: Arc<dyn crate::traits::Device>) { self.0.register_monitor_device(device) }
+        fn get_timer_manager(&self) -> Arc<TimerManager> { self.0.get_timer_manager() }
+        fn get_cpu_debug(&self) -> Arc<dyn crate::gdb_stub::CpuDebug> { self.0.get_cpu_debug() }
+        fn fasttick_count(&self) -> Arc<std::sync::atomic::AtomicU64> { self.0.fasttick_count() }
+        fn get_ci_serial(&self) -> Option<Arc<crate::dev::serial_host::CiSerialBackend>> { self.0.get_ci_serial() }
+        fn inject_serial_console(&self, bytes: &[u8]) { self.0.inject_serial_console(bytes) }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+        fn flush_disks(&self) -> std::io::Result<()> { self.0.flush_disks() }
+        fn snapshot_refusal(&self) -> Option<String> { None }
+        fn snapshot_layout(&self) -> crate::snapshot::Layout { self.0.snapshot_layout() }
+        fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> { Err("no capture".into()) }
+    }
+
+    /// A load that fails while applying leaves the machine stopped.
+    #[test]
+    fn a_failed_load_leaves_the_machine_stopped() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("failed-load");
+            let (prom, saves) = (empty_prom(&dir), dir.join("saves"));
+            let mut m = machine(&prom, &dir);
+            crate::snapshot::save_in(&mut m, &saves, "s").unwrap();
+            let good = crate::snapshot::read(&m, &saves, "s").unwrap();
+            crate::snapshot::restore(&mut m, &good, true).unwrap();
+            assert!(m.cpu_is_running());
+            let mut bad = crate::snapshot::read(&m, &saves, "s").unwrap();
+            bad.image.states.iter_mut().find(|s| s.0 == "octane").unwrap().1.as_table_mut().unwrap().remove("clock_ns");
+            assert!(crate::snapshot::restore(&mut m, &bad, true).is_err());
+            assert!(!m.cpu_is_running());
+            let clock = m.timer_manager.clock();
+            let at = clock.now();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(clock.now(), at, "the peripherals were not restarted");
+        }).unwrap().join().unwrap();
+    }
+
+    /// A save whose capture fails leaves the earlier snapshot of that name loadable.
+    #[test]
+    fn a_failed_capture_leaves_the_earlier_snapshot_loadable() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("failed-capture");
+            let (prom, saves) = (empty_prom(&dir), dir.join("saves"));
+            let mut m = machine(&prom, &dir);
+            crate::snapshot::save_in(&mut m, &saves, "s").unwrap();
+            let mut m = NoCapture(m);
+            assert_eq!(crate::snapshot::save_in(&mut m, &saves, "s").unwrap_err(), "no capture");
+            crate::snapshot::load_in(&mut m.0, &saves, "s").unwrap();
+        }).unwrap().join().unwrap();
+    }
+
+    /// A rollback returns to the last restore's state, and a save after it names that restore its parent.
+    #[test]
+    fn a_rollback_returns_to_the_last_restore() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("rollback");
+            let (prom, saves) = (empty_prom(&dir), dir.join("saves"));
+            let mut m = machine(&prom, &dir);
+            assert!(crate::snapshot::ci_rollback(&mut m, &saves).is_err(), "nothing restored yet");
+            crate::snapshot::save_in(&mut m, &saves, "s").unwrap();
+            let memory_at_save = digest(&m).1;
+            crate::snapshot::ci_restore(&mut m, &saves, "s").unwrap();
+            m.stop();
+            let mut words: Vec<u32> = m.ram.bank_words().concat();
+            words[4099] = 0x5a5a_5a5a;
+            m.ram.restore_bank_words(&words).unwrap();
+            assert_ne!(digest(&m).1, memory_at_save);
+            crate::snapshot::ci_rollback(&mut m, &saves).unwrap();
+            m.stop();
+            assert_eq!(digest(&m).1, memory_at_save);
+            crate::snapshot::save_in(&mut m, &saves, "child").unwrap();
+            let child = Snapshot::new(saves.join("child")).read_manifest().unwrap().unwrap();
+            assert_eq!(child.parent.as_deref(), Some("s"));
+            // A plain load makes its snapshot the next save's parent and the rollback target.
+            crate::snapshot::load_in(&mut m, &saves, "child").unwrap();
+            m.stop();
+            m.ram.restore_bank_words(&words).unwrap();
+            crate::snapshot::ci_rollback(&mut m, &saves).unwrap();
+            m.stop();
+            assert_eq!(digest(&m).1, memory_at_save);
+            crate::snapshot::save_in(&mut m, &saves, "grandchild").unwrap();
+            let grandchild = Snapshot::new(saves.join("grandchild")).read_manifest().unwrap().unwrap();
+            assert_eq!(grandchild.parent.as_deref(), Some("child"));
         }).unwrap().join().unwrap();
     }
 
@@ -2208,13 +2083,10 @@ mod snapshot_tests {
     /// the process's 64 device-map tables until the process ends.)
     #[test]
     fn each_refused_case_gives_its_reason() {
-        assert_eq!(snapshot_refusal_for(false, false, false, 1), None);
-        assert_eq!(snapshot_refusal_for(true, false, false, 1), None);
-        assert_eq!(snapshot_refusal_for(false, true, false, 1), None);
-        assert!(snapshot_refusal_for(false, false, true, 1)
-            .unwrap()
-            .contains("virtio-serial"));
-        assert!(snapshot_refusal_for(false, false, false, 2)
+        assert_eq!(snapshot_refusal_for(false, false, 1), None);
+        assert_eq!(snapshot_refusal_for(true, false, 1), None);
+        assert_eq!(snapshot_refusal_for(false, true, 1), None);
+        assert!(snapshot_refusal_for(false, false, 2)
             .unwrap()
             .contains("two-processor"));
     }
@@ -2225,8 +2097,10 @@ mod snapshot_tests {
         std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             let dir = scratch("impact");
             let prom = empty_prom(&dir);
-            let mut m = machine_with(&prom, &dir, |cfg| cfg.graphics.board = Some(crate::config::GraphicsBoard::SolidImpact));
-            let gfx = m.gfx.as_ref().unwrap().clone();
+            let mut m = machine_with(&prom, &dir, |cfg| cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact))));
+            assert_eq!(m.gfx[0].0.to_string(), "xio12");
+            assert!(m.xbow.carries(12) && !m.xbow.carries(11), "slot A's link is up, slot B's is not");
+            let gfx = m.gfx[0].1.clone();
             let board = gfx.mgras().clone();
             board.start_engines();
             let rss = |reg: u32, value: u32, exec: bool| {
@@ -2255,7 +2129,7 @@ mod snapshot_tests {
             assert_eq!(board.fb_pixel(25, 35), 0x12);
             let base = crate::ip30::widget_small_base(crate::ip30_machine::WIDGET_GFX);
             assert_eq!(gfx.write32(base + 0x24, 0xC1D2_8354), crate::traits::BUS_OK);
-            m.save_snapshot_in(&dir.join("saves"), "x").unwrap();
+            crate::snapshot::save_in(&mut m, &dir.join("saves"), "x").unwrap();
 
             board.start_engines();
             rss(0x176, 0x56, false);
@@ -2264,9 +2138,14 @@ mod snapshot_tests {
             rss(0x047, 25 << 16 | 35, true);
             assert_eq!(board.fb_pixel(25, 35), 0x56);
             assert_eq!(gfx.write32(base + 0x24, 0), crate::traits::BUS_OK);
-            m.load_snapshot_in(&dir.join("saves"), "x").unwrap();
+            crate::snapshot::load_in(&mut m, &dir.join("saves"), "x").unwrap();
             assert_eq!(board.fb_pixel(25, 35), 0x12);
             assert_eq!(gfx.read32(base + 0x24).data, 0xC1D2_8354);
+            // A snapshot from when the board was at widget 11 keeps its state under the bare name.
+            let saved = dir.join("saves/x");
+            std::fs::rename(saved.join("impact_xio12.bin"), saved.join("impact.bin")).unwrap();
+            let e = crate::snapshot::read(&m, &dir.join("saves"), "x").err().unwrap();
+            assert!(e.contains("impact_xio12"), "{e}");
             m.stop();
         }).unwrap().join().unwrap();
     }
@@ -2281,14 +2160,14 @@ mod snapshot_tests {
                 let dir = scratch("vpro");
                 let prom = empty_prom(&dir);
                 let mut m = machine_with(&prom, &dir, |cfg| {
-                    cfg.graphics.board = Some(crate::config::GraphicsBoard::V6)
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::V6)))
                 });
-                let vpro = m.vpro.as_ref().unwrap().clone();
-                let sw_token = widget_small_base(WIDGET_GFX) + 0x107c;
+                let vpro = m.vpro[0].1.clone();
+                let sw_token = widget_small_base(WIDGET_VPRO) + 0x107c;
                 vpro.start();
                 assert_eq!(vpro.write32(sw_token, 0x51c2_93a4), crate::traits::BUS_OK);
                 assert_eq!(vpro.read32(sw_token).data, 0x51c2_93a4);
-                m.save_snapshot_in(&dir.join("saves"), "x").unwrap();
+                crate::snapshot::save_in(&mut m, &dir.join("saves"), "x").unwrap();
 
                 let snap = Snapshot::new(dir.join("saves/x"));
                 let chunks = snap.read_chunks_manifest().unwrap();
@@ -2299,6 +2178,7 @@ mod snapshot_tests {
                     .collect();
                 names.sort_unstable();
                 assert_eq!(names, ["state", "vram"]);
+                assert!(snap.read_state("vpro").unwrap().is_str(), "a lone board keeps the older shape");
                 assert!(chunks
                     .odyssey_chunks
                     .iter()
@@ -2307,13 +2187,176 @@ mod snapshot_tests {
                 vpro.start();
                 assert_eq!(vpro.write32(sw_token, 0xa51c_2738), crate::traits::BUS_OK);
                 assert_eq!(vpro.read32(sw_token).data, 0xa51c_2738);
-                m.load_snapshot_in(&dir.join("saves"), "x").unwrap();
+                crate::snapshot::load_in(&mut m, &dir.join("saves"), "x").unwrap();
                 assert_eq!(vpro.read32(sw_token).data, 0x51c2_93a4);
                 m.stop();
             })
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// Only a lone board in slot B has the name every snapshot gave it; elsewhere a snapshot names the slot.
+    #[test]
+    fn a_boards_snapshot_state_names_its_slot_unless_it_is_the_lone_board_in_slot_b() {
+        let at = |s: &str| s.parse::<MachineSlotPath>().unwrap();
+        assert_eq!(board_state("vpro", &at("xio11"), 1), "vpro");
+        assert_eq!(board_state("vpro", &at("xio10"), 1), "vpro_xio10");
+        assert_eq!(board_state("vpro", &at("xio11"), 2), "vpro_xio11");
+    }
+
+    fn octane_with_boards(boards: &str) -> Result<(), String> {
+        let mut cfg = MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"octane_ip30\"\n{boards}")).unwrap();
+        cfg.resolve_slots().and_then(|_| cfg.validate())
+    }
+
+    /// A graphics board goes in any XIO slot, beside any other board or an option board.
+    #[test]
+    fn a_second_board_is_admitted_in_any_xio_slot() {
+        let main = "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n";
+        let extra = |ty: &str, model: &str, at: &str| format!("[[devices]]\ntype = \"{ty}\"\nmodel = \"{model}\"\nat = \"{at}\"\n");
+        for at in ["slot_cd", "slot_d", "xio10", "slot_a", "slot_c"] {
+            octane_with_boards(&format!("{main}{}", extra("vpro", "v12", at))).unwrap();
+        }
+        octane_with_boards(&extra("vpro", "v12", "slot_cd")).unwrap();
+        octane_with_boards(&format!("{main}{}", extra("impact", "max", "slot_cd"))).unwrap();
+        octane_with_boards(&format!("{main}{}[[devices]]\ntype = \"pci_shoehorn\"\n", extra("vpro", "v12", "slot_cd"))).unwrap();
+        let e = octane_with_boards(&format!("{main}{}", extra("vpro", "v12", "slot_ab"))).unwrap_err();
+        assert!(e.contains("no free slot"), "{e}");
+    }
+
+    /// `none` at a slot that takes a board keeps the default out and leaves the slot free for one.
+    #[test]
+    fn a_none_at_a_second_board_slot_leaves_it_free() {
+        let none = "[[devices]]\ntype = \"none\"\nat = \"slot_c\"\n[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\nat = \"slot_c\"\n";
+        octane_with_boards(none).unwrap();
+    }
+
+    /// An IMPACT is a second board in any slot but the one a board holds, beside any first board.
+    #[test]
+    fn a_second_impact_goes_in_any_other_slot() {
+        let entry = |ty: &str, model: &str, at: &str| format!("[[devices]]\ntype = \"{ty}\"\nmodel = \"{model}\"\nat = \"{at}\"\n");
+        for at in ["slot_b", "xio11", "slot_c", "xio9", "slot_d"] {
+            octane_with_boards(&entry("impact", "solid", at)).unwrap_or_else(|e| panic!("{at}: {e}"));
+        }
+        octane_with_boards(&entry("impact", "high", "slot_b")).unwrap();
+        octane_with_boards(&format!("{}{}", entry("impact", "high", "slot_a"), entry("impact", "max", "slot_b"))).unwrap();
+        octane_with_boards(&format!("{}{}", entry("vpro", "v12", "slot_ab"), entry("impact", "solid", "slot_c"))).unwrap();
+        assert!(octane_with_boards(&format!("{}{}", entry("impact", "solid", "slot_b"), entry("impact", "solid", "xio11"))).is_err());
+    }
+
+    /// A trace command that names a slot starts that board's trace and no other's.
+    #[cfg(feature = "gputrace")]
+    #[test]
+    fn a_board_trace_starts_on_the_slot_it_names() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("slot-trace");
+            let prom = empty_prom(&dir);
+            let m = machine_with(&prom, &dir, |cfg| {
+                let solid = || crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact);
+                cfg.set_graphics(Some(solid()));
+                cfg.devices.push(crate::devices::ConfiguredDevice::new("slot_b", crate::devices::DeviceModel::Board(solid())));
+            });
+            let run = |line: &str| m.monitor.run_line(line).unwrap();
+            run(&format!("mgras slot_b trace {}", dir.join("trace.txt").display()));
+            assert!(run("mgras xio12 trace").contains("not active"), "the first board");
+            assert!(run("mgras slot_b trace off").contains("closed"), "the second board");
+        }).unwrap().join().unwrap();
+    }
+
+    /// Two IMPACT boards sit at ports 12 and 11, answer there, and save and restore by slot.
+    #[test]
+    fn two_impact_boards_sit_at_ports_12_and_11_and_round_trip_by_slot() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("two-impact");
+            let prom = empty_prom(&dir);
+            let mut m = machine_with(&prom, &dir, |cfg| {
+                let solid = || crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact);
+                cfg.set_graphics(Some(solid()));
+                cfg.devices.push(crate::devices::ConfiguredDevice::new("slot_b", crate::devices::DeviceModel::Board(solid())));
+            });
+            let slots: Vec<_> = m.gfx.iter().map(|(at, _)| at.to_string()).collect();
+            assert_eq!(slots, ["xio12", "xio11"]);
+            for w in [12, 11] {
+                assert!(m.xbow.carries(w), "link to port {w}");
+                assert_eq!(m.phys.phys.read32(widget_small_base(w) + 4).status, crate::traits::BUS_OK, "port {w} answers");
+            }
+            let heads: Vec<_> = (0..3).map(|n| crate::workstation::Workstation::display(&m, n)).collect();
+            assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none());
+            assert!(!Arc::ptr_eq(heads[0].as_ref().unwrap(), heads[1].as_ref().unwrap()));
+
+            let reg = |w: u8| widget_small_base(w) + 0x24;
+            let set = |m: &OctaneMachine, values: [u32; 2]| {
+                for (w, v) in [12, 11].into_iter().zip(values) {
+                    let board = &m.gfx.iter().find(|(at, _)| at.last_number() == Some(w)).unwrap().1;
+                    assert_eq!(board.write32(reg(w), v), crate::traits::BUS_OK);
+                }
+            };
+            set(&m, [0x1111_2222, 0x3333_4444]);
+            let saves = dir.join("saves");
+            crate::snapshot::save_in(&mut m, &saves, "x").unwrap();
+            let names: Vec<_> = Snapshot::new(saves.join("x")).read_chunks_manifest().unwrap().mgras_chunks.into_iter().map(|c| c.name).collect();
+            assert!(names.iter().any(|n| n.starts_with("impact_xio12/")) && names.iter().any(|n| n.starts_with("impact_xio11/")), "{names:?}");
+            set(&m, [0xaaaa_aaaa, 0xbbbb_bbbb]);
+            crate::snapshot::load_in(&mut m, &saves, "x").unwrap();
+            for (w, v) in [(12, 0x1111_2222), (11, 0x3333_4444)] {
+                let board = &m.gfx.iter().find(|(at, _)| at.last_number() == Some(w)).unwrap().1;
+                assert_eq!(board.read32(reg(w)).data, v, "port {w}");
+            }
+            m.stop();
+        }).unwrap().join().unwrap();
+    }
+
+    /// Both boards of a dual-head Octane2 are built at their own ports and save and restore by slot.
+    #[test]
+    fn two_vpro_boards_sit_at_ports_11_and_10_and_round_trip_by_slot() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("two-vpro");
+            let prom = empty_prom(&dir);
+            let mut m = machine_with(&prom, &dir, |cfg| {
+                let v12 = || crate::devices::DeviceModel::Board(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::V12));
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::V12)));
+                cfg.devices.push(crate::devices::ConfiguredDevice::new("slot_cd", v12()));
+            });
+            let slots: Vec<_> = m.vpro.iter().map(|(at, _)| at.to_string()).collect();
+            assert_eq!(slots, ["xio11", "xio10"]);
+            for w in [11, 10] {
+                assert!(m.xbow.carries(w), "link to port {w}");
+                assert_eq!(m.phys.phys.read32(widget_small_base(w) + 4).status, crate::traits::BUS_OK, "port {w} answers");
+            }
+            assert!(!m.xbow.carries(12));
+            let heads: Vec<_> = (0..3).map(|n| crate::workstation::Workstation::display(&m, n)).collect();
+            assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none());
+            assert!(!Arc::ptr_eq(heads[0].as_ref().unwrap(), heads[1].as_ref().unwrap()));
+
+            let token = |w: u8| widget_small_base(w) + 0x107c;
+            m.restart_peripherals();
+            for (w, v) in [(11, 0x1111_2222), (10, 0x3333_4444)] {
+                let board = &m.vpro.iter().find(|(at, _)| at.last_number() == Some(w)).unwrap().1;
+                assert_eq!(board.write32(token(w), v), crate::traits::BUS_OK);
+            }
+            m.stop();
+            let saves = dir.join("saves");
+            crate::snapshot::save_in(&mut m, &saves, "x").unwrap();
+            let snap = Snapshot::new(saves.join("x"));
+            let mut names: Vec<_> = snap.read_chunks_manifest().unwrap().odyssey_chunks.into_iter().map(|c| c.name).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["vpro_xio10/state", "vpro_xio10/vram", "vpro_xio11/state", "vpro_xio11/vram"]);
+
+            m.restart_peripherals();
+            for (w, v) in [(11, 0xaaaa_aaaa), (10, 0xbbbb_bbbb)] {
+                let board = &m.vpro.iter().find(|(at, _)| at.last_number() == Some(w)).unwrap().1;
+                assert_eq!(board.write32(token(w), v), crate::traits::BUS_OK);
+            }
+            m.stop();
+            crate::snapshot::load_in(&mut m, &saves, "x").unwrap();
+            m.restart_peripherals();
+            for (w, v) in [(11, 0x1111_2222), (10, 0x3333_4444)] {
+                let board = &m.vpro.iter().find(|(at, _)| at.last_number() == Some(w)).unwrap().1;
+                assert_eq!(board.read32(token(w)).data, v, "port {w}");
+            }
+            m.stop();
+        }).unwrap().join().unwrap();
     }
 
     /// A snapshot of another machine, or with a boot flash of another size,
@@ -2326,16 +2369,16 @@ mod snapshot_tests {
             let dir = scratch("refuse");
             let prom = empty_prom(&dir);
             let mut a = machine(&prom, &dir);
-            a.save_snapshot_in(&dir.join("saves"), "other").unwrap();
-            a.save_snapshot_in(&dir.join("saves"), "flash").unwrap();
+            crate::snapshot::save_in(&mut a, &dir.join("saves"), "other").unwrap();
+            crate::snapshot::save_in(&mut a, &dir.join("saves"), "flash").unwrap();
             let path = dir.join("saves/other/snapshot.toml");
             let manifest = std::fs::read_to_string(&path).unwrap().replace("octane_ip30", "o2_ip32");
             std::fs::write(&path, manifest).unwrap();
             std::fs::write(dir.join("saves/flash/flash.bin"), vec![0u8; 4096]).unwrap();
             a.cpus[0].step_n_inline(100).unwrap();
             let before = digest(&a);
-            assert!(a.load_snapshot_in(&dir.join("saves"), "other").unwrap_err().contains("not of an Octane"));
-            let e = a.load_snapshot_in(&dir.join("saves"), "flash").unwrap_err();
+            assert!(crate::snapshot::load_in(&mut a, &dir.join("saves"), "other").unwrap_err().contains("another machine"));
+            let e = crate::snapshot::load_in(&mut a, &dir.join("saves"), "flash").unwrap_err();
             assert!(e.contains("flash"), "{e}");
             assert_eq!(digest(&a), before, "the machine is as it was");
         }).unwrap().join().unwrap();
@@ -2351,13 +2394,35 @@ mod snapshot_tests {
             let dir = scratch("restore-state");
             let prom = empty_prom(&dir);
             let mut m = machine(&prom, &dir);
-            m.save_snapshot_in(&dir.join("saves"), "s").unwrap();
-            m.load_snapshot_in(&dir.join("saves"), "s").unwrap();
+            crate::snapshot::save_in(&mut m, &dir.join("saves"), "s").unwrap();
+            crate::snapshot::load_in(&mut m, &dir.join("saves"), "s").unwrap();
             assert_eq!(m.status().state, GuestState::Running);
             m.stop_cpus();
             assert_ne!(m.status().state, GuestState::Running);
             m.start_guest().unwrap();
             assert!(m.cpu_is_running());
+            m.stop();
+        }).unwrap().join().unwrap();
+    }
+
+    /// A CD-ROM on the second ISP1040 takes disc changes by its slot.
+    #[test]
+    fn second_controller_cdrom_takes_disc_changes() {
+        use crate::config::{MachineProfile, ScsiDeviceConfig};
+        use crate::workstation::Workstation;
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("octane-disc");
+            let prom = empty_prom(&dir);
+            let mut m = machine_with(&prom, &dir, |cfg| cfg.set_disk(20, ScsiDeviceConfig { cdrom: true, ..Default::default() }));
+            let iso = dir.join("a.iso");
+            std::fs::write(&iso, vec![0u8; 2048]).unwrap();
+            let path = iso.to_string_lossy().into_owned();
+            let changer = m.disc_changer().expect("a disc changer");
+            let id = crate::topology::drive_id(MachineProfile::OctaneIp30, "scsi1/t4").unwrap();
+            assert_eq!(changer.disc_status().iter().map(|d| d.0).collect::<Vec<_>>(), [id]);
+            assert_eq!(changer.load_disc(id, path.clone()), Ok(path));
+            assert_eq!(changer.eject_to_empty(id), Ok(()));
+            assert!(changer.load_disc(4, "x.iso".into()).is_err(), "controller 0 has no drive at 4");
             m.stop();
         }).unwrap().join().unwrap();
     }

@@ -353,7 +353,7 @@ power-on test uses it (§5.1).
 ### 5.1 PROM 4.17
 
 Traced in IRIS during the bring-up, when the Ethernet registers were a
-register file and the bus logged every IOC3 access (`IRIS_IP30_TRACE=2`,
+register file and the bus logged every IOC3 access (an env trace,
 gone with the model that replaced the register file), then with two
 throwaway stubs (EMCR bit 21 after reset, and a DP83840 at PHY address 31
 with the link up) to see further.
@@ -599,7 +599,7 @@ order (`Ioc3Dma`), decodes the direct window and the 64-bit forms of §8
 (`bridge.rs`); the 1-wire part supplies the station address; frames go
 over iris's shared network link, on the NAT gateway with its BOOTP, TFTP,
 NFS and port forwards, or on a host interface (`pcap`) or a private
-segment (`stream`); `[network] mode = "off"` unplugs the cable. Against
+segment (`stream`); a `none` device at `ethernet` unplugs the cable. Against
 the points above:
 
 - Reset (§4.1): after the reset write EMCR reads the reset bit and bit 21

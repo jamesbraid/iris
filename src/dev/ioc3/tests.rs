@@ -192,7 +192,7 @@ fn each_board_reads_back_as_its_row_says() {
             ByteBusPart::None => ByteBus::None,
             ByteBusPart::Ds1685 => ByteBus::Ds1685(Ds1685::new(None, crate::clock::Clock::stepped())),
             ByteBusPart::M48t35 => {
-                ByteBus::M48t35(Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), 2026, 1, 1, 0, 0, 0).unwrap()))
+                ByteBus::M48t35(Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), crate::dev::battery_clock::YearBase::From(1968), 2026, 1, 1, 0, 0, 0).unwrap()))
             }
         };
         let r = Rig::with(|tm| Ioc3::new(tm, board, MAC, bus));
@@ -348,7 +348,11 @@ fn the_scratch_register_programs_the_predivider_under_dlab() {
     r.w8(reg::SERIAL_A + 7, 6);
     assert_eq!(r.r8(reg::SERIAL_A + 7), 6, "reads back what was written");
     assert_eq!(r.c.predivider(0), 6);
-    assert_eq!(r.c.baudbase(0), 22_118_400 / 3 / 16, "the divisor's clock follows it");
+    assert_eq!(r.c.baudbase(0), 22_000_000 / 3 / 16, "the divisor's clock follows it");
+    // An odd value is a half step: 11 divides by 5.5.
+    r.w8(reg::SERIAL_A + 7, 11);
+    assert_eq!(r.c.baudbase(0), 250_000);
+    r.w8(reg::SERIAL_A + 7, 6);
     // Written 0 or 1 means nothing.
     r.w8(reg::SERIAL_A + 7, 1);
     assert_eq!(r.c.predivider(0), 6);
@@ -610,7 +614,7 @@ fn each_row_wires_its_pins_as_listed() {
             ByteBusPart::None => ByteBus::None,
             ByteBusPart::Ds1685 => ByteBus::Ds1685(Ds1685::new(None, crate::clock::Clock::stepped())),
             ByteBusPart::M48t35 => {
-                ByteBus::M48t35(Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), 2026, 1, 1, 0, 0, 0).unwrap()))
+                ByteBus::M48t35(Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), crate::dev::battery_clock::YearBase::From(1968), 2026, 1, 1, 0, 0, 0).unwrap()))
             }
         };
         let r = Rig::with(|tm| Ioc3::new(tm, board, MAC, bus));
@@ -692,6 +696,21 @@ fn the_ps2_keyboard_round_trips() {
     assert_ne!(v & VALID[2], 0);
     assert_eq!((v >> 16) & 0xff, 0xfa);
     assert_eq!(v & (1 << 27), 0, "from the keyboard");
+}
+
+#[test]
+fn an_unplugged_ps2_keyboard_reads_with_no_valid_bits_and_answers_nothing() {
+    let r = Rig::new();
+    r.c.ps2().unplug_keyboard();
+    r.w32(CTRL, 0x00c0_0000);
+    for cmd in [0xf2, 0xff, 0xf4] {
+        r.w32(K_TX, cmd);
+        assert_eq!(r.r32(CTRL) & 3, 0, "the transmit is not left pending");
+        assert_eq!(r.r32(K_RX) & (VALID[0] | VALID[1] | VALID[2]), 0, "{cmd:#x}");
+    }
+    assert_eq!(r.r32(reg::INT_STATUS) & int::KEYBOARD, 0);
+    r.w32(M_TX, 0xf2);
+    assert_ne!(r.r32(M_RX) & VALID[2], 0, "the mouse still answers");
 }
 
 #[test]
@@ -1823,6 +1842,7 @@ fn the_receive_timer_fires_with_no_guest_access() {
     r.w32(reg::INT_ENABLE_SET, int::serial(0, int::RX_TIMER));
     r.c.start();
     r.wire[0].inp.lock().unwrap().extend(b"hi");
+    crate::net::wake::host_io().wake.notify();
     assert!(until(|| r.superio.level()), "the expiry raised the line");
     // `int_status` is a plain read of the latch: it catches nothing up.
     assert_ne!(r.c.int_status() & int::serial(0, int::RX_TIMER), 0);
@@ -1840,7 +1860,8 @@ fn a_uart_receive_timeout_comes_from_a_timer() {
     r.w8(reg::SERIAL_A + 1, 1);
     r.c.start();
     r.wire[0].inp.lock().unwrap().push_back(b'x');
-    assert!(until(|| r.c.sh.deadlines()[K_UART].is_some()), "the receive thread took the character");
+    crate::net::wake::host_io().wake.notify(); // a test wire cannot wake the thread itself
+    assert!(until(|| r.c.sh.deadlines()[K_UART].is_some()), "the receive pump took the character");
     let due = r.c.sh.deadlines()[K_UART].unwrap();
     assert_eq!(due, r.c.sh.sio.as_ref().unwrap().lock().uart[0].core.char_time().as_nanos() as u64 * 4);
     r.step(due - 1);
@@ -1918,16 +1939,16 @@ fn nvram_reaches_the_file_after_the_debounce_with_no_flush() {
     r.c.stop();
 }
 
-/// `stop` leaves no thread, no timer and no host input taken; `start` brings
+/// `stop` leaves no pump, no timer and no host input taken; `start` brings
 /// them back, and both can be repeated.
 #[test]
-fn stop_joins_the_threads_and_removes_the_timers() {
+fn stop_removes_the_pumps_and_the_timers() {
     let r = running_rig();
     assert!(!r.c.is_running());
     r.c.start();
     r.c.start();
     assert!(r.c.is_running());
-    assert_eq!(r.c.threads.lock().len(), 2, "two receive threads");
+    assert_eq!(r.c.pumps.lock().len(), 2, "two receive pumps");
     assert!(r.c.rtc().is_running(), "and the clock's NVRAM writer");
     r.w32(reg::INT_ENABLE_SET, int::RT_OUTPUT_PULSE);
     r.w32(reg::INT_OUTPUT, IO_PERIODIC | 1000);
@@ -1935,11 +1956,11 @@ fn stop_joins_the_threads_and_removes_the_timers() {
     r.c.stop();
     r.c.stop();
     assert!(!r.c.is_running());
-    assert!(r.c.threads.lock().is_empty());
+    assert!(r.c.pumps.lock().is_empty());
     assert!(!r.c.rtc().is_running());
     // Typed input waits in the backend while stopped.
     r.wire[0].inp.lock().unwrap().extend(b"x");
-    // The threads are joined, so nothing can take the character: it is
+    // The pumps are gone, so nothing can take the character: it is
     // still in the backend, not in the UART.
     assert_eq!(r.wire[0].inp.lock().unwrap().len(), 1);
     assert!(r.c.rx_pending(0) == 0);
@@ -2164,7 +2185,7 @@ fn an_octane_chip_reset_keeps_the_pci_header() {
 /// Dallas clock ports empty, and has no PHY reset on GPIO 5.
 #[test]
 fn the_fuel_population_keeps_its_clock_and_header_policy_across_reset() {
-    let clock = Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), 2026, 1, 1, 0, 0, 0).unwrap());
+    let clock = Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), crate::dev::battery_clock::YearBase::From(1968), 2026, 1, 1, 0, 0, 0).unwrap());
     let r = Rig::with(|tm| Ioc3::new(tm, &IP34, MAC, ByteBus::M48t35(clock.clone())));
     let cfg = r.c.state().config();
     cfg.write(1, 0xffff_0146);
@@ -2200,7 +2221,7 @@ fn the_fuel_population_keeps_its_clock_and_header_policy_across_reset() {
 /// survive a chip reset.
 #[test]
 fn the_fuel_ioc3_delivers_keyboard_and_mouse_traffic_across_reset() {
-    let clock = Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), 2026, 1, 1, 0, 0, 0).unwrap());
+    let clock = Arc::new(crate::dev::timekeeper::Timekeeper::at_on(crate::clock::Clock::stepped(), crate::dev::battery_clock::YearBase::From(1968), 2026, 1, 1, 0, 0, 0).unwrap());
     let r = Rig::with(|tm| Ioc3::new(tm, &IP34, MAC, ByteBus::M48t35(clock)));
     for _ in 0..2 {
         r.c.reset();
@@ -2230,13 +2251,12 @@ fn a_reset_racing_the_receive_thread_leaves_no_stale_interrupt() {
     let r = running_rig();
     r.w32(reg::INT_ENABLE_SET, int::SERIAL_A);
     r.c.start();
-    let rx: Vec<_> = r.c.threads.lock().iter().map(|t| t.thread().clone()).collect();
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 r.wire[0].inp.lock().unwrap().push_back(b'x');
-                rx.iter().for_each(|t| t.unpark());
+                crate::net::wake::host_io().wake.notify();
                 std::thread::yield_now();
             }
         });

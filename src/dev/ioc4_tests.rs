@@ -12,7 +12,8 @@
 //! of the main loop.
 
 use super::*;
-use crate::dev::ds1744::{self, Ds1744, YearBase};
+use crate::dev::battery_clock::YearBase;
+use crate::dev::ds1744::{self, Ds1744};
 use crate::irq::LevelProbe;
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use crate::pci::PciDmaStatus;
@@ -1189,9 +1190,10 @@ fn a_uart_receive_timeout_comes_from_a_timer() {
     r.uw(0, 1, 1);
     r.c.start();
     r.wire[0].inp.lock().unwrap().push_back(b'x');
+    crate::net::wake::host_io().wake.notify();
     let until = |f: &dyn Fn() -> bool| crate::test_board::until(f);
     let due = || r.c.sh.st.lock().uart[0].timeout_due();
-    assert!(until(&|| due().is_some()), "the receive thread took the character");
+    assert!(until(&|| due().is_some()), "the receive pump took the character");
     assert_eq!(due(), Some(r.c.sh.st.lock().uart[0].char_time().as_nanos() as u64 * 4));
     r.clock.step(due().unwrap() - 1);
     assert!(r.c.sh.timers[K_UART].is_armed() && !r.c.sh.st.lock().uart[0].irq());
@@ -1633,9 +1635,9 @@ fn device_log() -> String {
     static LOG: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
     let log = LOG.get_or_init(|| {
         let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let dl = crate::devlog::DEVLOG.get().cloned().unwrap_or_else(crate::devlog::init_devlog);
+        let dl = &crate::devlog::DEVLOG;
         dl.add_sink(Arc::new(parking_lot::Mutex::new(Sink(buf.clone()))));
-        dl.enable(crate::devlog::LogModule::Ioc);
+        dl.select("ioc", true).unwrap();
         buf
     });
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()

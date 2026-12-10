@@ -1,5 +1,5 @@
 [workspace]
-members = ["iris-gui", "iris-hostcall", "iris-checks", "iris-prom", "crates/sgi-gpu-core", "crates/sgi-gl-math", "crates/sgi-engine", "crates/sgi-mgras", "crates/sgi-odyssey", "crates/sgi-kona", "crates/sgi-gr2", "crates/sgi-crime", "crates/idle-detect", "crates/sgi-gfx-bench"]
+members = ["iris-gui", "iris-time", "iris-hostcall", "iris-checks", "iris-prom", "iris-gui/frontends/appkit", "iris-gui/frontends/gtk4", "iris-gui/frontends/win32", "crates/sgi-gpu-core", "crates/sgi-gl-math", "crates/sgi-engine", "crates/sgi-mgras", "crates/sgi-odyssey", "crates/sgi-kona", "crates/sgi-gr2", "crates/sgi-crime", "crates/idle-detect", "crates/sgi-gfx-bench"]
 # iris-hostgl is built only through `--features hostgl`, never by a plain or
 # `--workspace` build: it links the host's OpenGL (OpenGL.framework, libGL), which hosts
 # such as RISC-V boards do not have.
@@ -12,20 +12,16 @@ edition = "2021"
 default-run = "iris"
 
 [features]
-# Uncomment to enable cache debug tracking (tracks specific cache line across all operations)
-debug_cache = []
 developer = ["gputrace"]
 # Graphics bus taps: REX3 annotated trace (`rex trace`) and replayable
 # recording (`rex rec`, src/dev/ng1/rex3_rec.rs), and the GR2 and IMPACT
-# annotated traces (`gr2 trace`, `mgras trace`, IRIS_MGRAS_TRACE). Without it
+# annotated traces (`gr2 trace`, `mgras trace`). Without it
 # every bus access and FIFO entry goes straight to the device, with not even
 # the relaxed load that checks whether a trace runs. On with `developer`; opt
 # in for plain and `lightning` builds with `--features gputrace`.
 gputrace = []
 # A shell's test holds the VPro board's next slice open (src/dev/odyssey/fifo.rs, crates/sgi-odyssey).
 test-hold = []
-developer_ip7 = []  # CP0 Compare/timer calibration stats and debug prints
-developerx = []     # Extended developer logging: breaks on IBE/DBE/ADEL/ADES/TLB errors
 # Per-LL-address LL/SC reservation histogram, queryable with `ll stats`.
 # Deliberately NOT part of `developer`: `developer` is mutually exclusive with
 # `lightning`, and the thing this exists to diagnose (a kernel LL/SC loop that
@@ -95,14 +91,16 @@ opcodefusion = []
 # Incompatible with interactive debugging. For end-user / benchmarking builds only.
 lightning = ["opcodefusion"]
 # O(1) TLB fast path: 512KB inline vmap indexed by VA[31:13] replaces linear scan
-# for 32-bit and sign-extended 64-bit VAs. Always on; kept as a feature flag so
-# downstream tooling that passes --features tlbvmap still compiles cleanly.
+# for 32-bit and sign-extended 64-bit VAs. On by default; without it every
+# lookup falls through to the MRU scan.
 tlbvmap = []
 # Line editing for the terminal console (src/console_edit.rs): history with the
 # up and down arrows, Ctrl-R search, cursor keys, kept for the session. Without it,
 # or when stdin is not a terminal, the console reads plain lines. On by default;
 # `--no-default-features` drops the dependency.
 lineedit = ["dep:rustyline"]
+# `iris --tui`: the configuration builder in the terminal.
+tui = ["dep:ratatui"]
 # CD-ROM media served over HTTP(S) with Range requests (src/http_disk.rs): a
 # CD-ROM path or changer disc may be an http:// or https:// URL. On by default;
 # without it such a URL is refused when the disc is opened, and the build
@@ -186,7 +184,7 @@ cache-ecc = []
 # Always built now; this flag does nothing and is kept so command lines that
 # still pass `--features decode-cache` keep working.
 decode-cache = []
-default = ["tlbvmap", "rexdiag", "lineedit", "embedded-proms", "http-media"]
+default = ["tlbvmap", "rexdiag", "lineedit", "tui", "embedded-proms", "http-media"]
 # The SGI PROMs iris carries (data/proms), each a deflate file inflated when its machine
 # starts. Off, nothing is built in and every machine needs a `prom` file.
 embedded-proms = []
@@ -198,11 +196,6 @@ rex-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelif
 # Host-GPU rasterisation on wgpu: board memory on the GPU, primitives binned
 # into 8x8 tiles and rasterised by compute kernels (src/wgpu, and
 # src/dev/<board>/wgpu for each board). See clanker/plans/wgpu-raster.md.
-# Host-GPU prototype for REX3 replay and opt-in live experiments. This is
-# deliberately separate from `gpujit`: it builds on the opt-in damage tracker
-# and the common wgpu device/presentation layer. The live CPU renderer remains
-# the default.
-rex-gpu = ["gputrace", "rex-dirty-upload", "wgpu"]
 wgpu = ["dep:bytemuck", "dep:pollster", "dep:wgpu", "dep:ash", "present", "scanout"]
 # The window-facing half of src/wgpu (src/wgpu/present.rs, the display handle).
 # crates/sgi-gpu-core builds the same files without it.
@@ -218,8 +211,11 @@ gr4-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelif
 # Cranelift-based JIT for GR2 (XZ / Extreme) RE3 spans: SHADED / FLAT
 # span pipelines monomorphised on a packed key (src/dev/gr2/re3_jit).
 gr2-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
-# Every graphics JIT: `--features gpujit` for `rex-jit,gr4-jit,gr2-jit`.
-gpujit = ["rex-jit", "gr4-jit", "gr2-jit"]
+# Cranelift-based JIT for the O2's (CRIME) fragment kernels: one 8x8-block
+# kernel per pipeline key (src/dev/crime/re/jit).
+crm-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
+# Every graphics JIT: `--features gpujit` for `rex-jit,gr4-jit,gr2-jit,crm-jit`.
+gpujit = ["rex-jit", "gr4-jit", "gr2-jit", "crm-jit"]
 # JIT v2: physical-page PIC region compiler (see clanker/jitv2/jit-v2-design.md).
 # Unconditionally-correct-at-publish redesign, replacing the speculative v1
 # tiered JIT (removed). Whole-page compilation implies transparent caching.
@@ -285,7 +281,7 @@ jitv2_smc_check = ["jitv2"]
 #                 as Npcap. IRIS links dynamically and never bundles the driver,
 #                 so the runtime driver's license does not attach to IRIS.
 # Off by default — enable with `cargo build --features pcap`. Select at runtime
-# with `[network] mode = "pcap"` in iris.toml.
+# with a `net` device with `backend = "pcap"` in iris.toml.
 pcap = ["dep:pcap"]
 # Host services for IRIX programs, reached through the private system calls
 # 3000-3009 (iris-hostcall/): the trap in `exec_syscall` and the self-test
@@ -307,6 +303,10 @@ hostgl = ["hostcall", "dep:iris-hostgl"]
 [dependencies]
 quanta = { version = "0.13", default-features = false }
 clap = { version = "4", features = ["derive"] }
+termtree = "1.0"
+anstream = "1"
+anstyle = "1"
+supports-unicode = "3"
 log = "0.4"
 env_logger = "0.11"
 winit = "0.30"
@@ -315,6 +315,8 @@ glutin-winit = "0.5"
 glow = "0.17"
 raw-window-handle = "0.6"
 rtrb = "0.4"
+# A SoundFont MIDI synthesizer in pure Rust: the `[midi]` synth (src/dev/serial_dev/midi.rs).
+rustysynth = "1.3.8"
 socket2 = { version = "0.6", features = ["all"] }
 # The NAT engine's wait for guest frames and host sockets together
 # (src/net/wake.rs): epoll, kqueue or IOCP.
@@ -324,6 +326,7 @@ crossbeam-queue = "0.3"
 bitfield = "0.19"
 # Host sound: our own crate, in this tree with a workspace of its own.
 iris-audio = { path = "iris-audio" }
+iris-time = { path = "iris-time" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.0.3"
@@ -375,6 +378,8 @@ iris-hostgl = { path = "iris-hostgl", optional = true }
 junit-report = "0.9"
 # `lineedit`'s editor: no file history, hints or derive macros.
 rustyline = { version = "19", optional = true, default-features = false }
+# `tui`'s terminal UI; crossterm comes with it (ratatui::crossterm).
+ratatui = { version = "0.30", optional = true, features = ["unstable-rendered-line-info"] }
 # `http-media`'s client: ring-backed rustls with the bundled Mozilla roots, no gzip.
 ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls"] }
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -528,11 +533,6 @@ required-features = ["jitv2", "j2wp"]
 name = "ultra64-peer"
 path = "examples/ultra64_peer.rs"
 
-[[example]]
-name = "rex3-gpu-probe"
-path = "examples/rex3_gpu_probe.rs"
-required-features = ["rex-gpu"]
-
 # Mac App Store fix (guideline 2.5.1): eframe's winit (0.30) calls the private
 # SkyLight API `CGSSetWindowBackgroundBlurRadius`, whose symbol Apple's binary
 # scan rejects. Our vendored copy stubs WindowDelegate::set_blur to a no-op and
@@ -548,3 +548,9 @@ winit = { path = "third_party/winit-0.30.13" }
 # nokhwa -> cocoa/metal. The vendored copy makes `Class` opaque-but-inhabited, as
 # its maintained successor block2 does. Drop when nokhwa stops pulling `block`.
 block = { path = "third_party/block-0.1.6" }
+# shared_memory_extended 0.13.0 (the Ultra64 bridge) is the final release and
+# reaches Windows through win-sys 0.3 and windows 0.34, whose import library binds
+# WaitOnAddress and WakeByAddress* to vertdll.dll, the VBS enclave runtime. When
+# that library comes first on the link line, every std lock faults. The vendored
+# copy's Windows backend uses windows-sys 0.61 instead; nothing else changed.
+shared_memory_extended = { path = "third_party/shared_memory_extended-0.13.0" }

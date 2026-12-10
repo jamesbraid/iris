@@ -145,6 +145,10 @@ pub struct Gr2Regs {
     pub pll_count: u32,
     pub pll_last: [u8; 8],
     pub pll_programs: u32,
+    /// The HQ2 microcode as it is downloaded, and both fingerprints latched
+    /// when the microcode is started (0 = never started); see `microcode`.
+    pub ucode_hash: super::microcode::Running,
+    pub ucode_fp: super::microcode::Fingerprints,
 }
 
 pub struct Gr2 {
@@ -398,7 +402,7 @@ impl Gr2 {
             addr_of_mut!((*p).head).write(status.refresh().head(status.clone()));
             addr_of_mut!((*p).retrace_cb).write(Mutex::new(None));
             addr_of_mut!((*p).status).write(status);
-            addr_of_mut!((*p).trace).write(Mutex::new(debug::Gr2Trace::new()));
+            addr_of_mut!((*p).trace).write(Mutex::new(debug::Gr2Trace::new(["hq", "re3", "cpu"], 2)));
             addr_of_mut!((*p).trace_mask).write(AtomicU32::new(0));
             #[cfg(feature = "gr2-jit")]
             addr_of_mut!((*(*p).re3.get()).jit.mode).write(re3_jit::default_mode());
@@ -1068,7 +1072,11 @@ impl Gr2 {
                 self.cmd_fifo_push(1);
                 self.wake_hq();
             }
-            HQUCODE..HQUCODE_END => r.hq.ucode[((off - HQUCODE) >> 2) as usize] = val,
+            HQUCODE..HQUCODE_END => {
+                let i = ((off - HQUCODE) >> 2) as usize;
+                r.hq.ucode[i] = val;
+                r.ucode_hash.word(i, val);
+            }
             GEWIN..GEWIN_END => r.ge.write(((off - GEWIN) >> 10) as usize, ((off >> 2) & 0xff) as usize, val),
             // HQ2_GEDMA: the DMA data port. Words join the command stream, so
             // a command waiting for DMA data (context restore, pixel writes)
@@ -1087,6 +1095,12 @@ impl Gr2 {
             0x6a078 => {
                 if !self.hq_fifo.try_push(hq2::HQ_TOKEN_UNSTALL, 0) {
                     return BUS_BUSY;
+                }
+                // Both programs are in place by now: name what is starting.
+                let fp = super::microcode::Fingerprints { hq: r.ucode_hash.get(), ge: r.ge.hash.get() };
+                if fp != r.ucode_fp {
+                    eprintln!("gr2: microcode {fp}");
+                    r.ucode_fp = fp;
                 }
                 r.hq.write(off - HQREGS, val, &mut r.ge);
                 self.wake_hq();
@@ -1589,7 +1603,7 @@ pub(super) const FIN2_STALL_LIMIT: std::time::Duration = std::time::Duration::fr
 
 /// FIFO tokens that raise FIN3 when executed (GL Finish, 2D sync).
 pub(super) fn is_fin3_token(idx: u32) -> bool {
-    idx == hq2::CMD_READBACK_KICK || idx == hq2::HQ_GL_FIN3
+    idx == hq2::CMD_READBACK_KICK || idx == hq2::IRISGL_405_FINISH || idx == hq2::HQ_GL_FIN3
 }
 
 #[cfg(test)]

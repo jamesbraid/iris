@@ -69,7 +69,10 @@ shared logic every machine wants the same way (`status`, and the idempotent
 `start_guest`/`stop_guest` behind `machine-start`/`machine-stop`, see
 `src/machine_state.rs`) or optional facilities (snapshots, CHD folding, the
 scratch volume, disc changes, the NAT controls, the `disk_activity` and
-`audio_frames` counters behind a front-end's activity lights) that default to "not
+`audio_frames` counters behind a front-end's activity lights, the read-only
+`read_disk`/`disk_size` hook a front-end browses a running machine's disk with,
+which holds the bus lock 64 KiB at a time and starts a read again when the
+guest changed the medium between two pieces) that default to "not
 supported on this machine". `Machine` implements all of it. A machine built
 around a different chipset implements the same trait and gets the window,
 iris-ci, iris-gui and the monitor's `reset`/`save`/`load`/`machine-status`
@@ -101,11 +104,11 @@ section of [STORAGE.md](STORAGE.md) and the `block_node.rs` module docs: read
 them before writing a backend or changing a flush. `src/scsi_monitor.rs` implements the monitor's `scsi` and `cow`
 subcommands and the run-time disc changes once, over the bus a controller hands
 out through `ScsiTargets::scsi_bus`; chip-specific subcommands (`regs`; the
-WD's `wdt`, `defer`, `debug`) stay with the chip, and `DiscChanger` is
+WD's `defer`) stay with the chip, and `DiscChanger` is
 implemented once for every `ScsiTargets`. Configuration is shared the same
-way: `scsi::attach_from_config` walks the `[scsi.N]` tables for every machine,
-where the key is a slot (controller × 16 + id, see `config::scsi_slot`), and
-the machine supplies only a route from controller number to bus.
+way: `scsi::attach_from_config` walks the SCSI `[[devices]]` entries for every machine,
+each at a slot in the slot list (`scsi0/t1`), and
+the machine supplies only the bus bound at each controller's slot.
 
 Flash command engines share `FlashBacking` file storage while retaining
 their own command state.
@@ -152,7 +155,7 @@ pub trait BusDevice: Send + Sync {
 
 pub trait Device: Send + Sync {
     fn start(&self); fn stop(&self); fn is_running(&self) -> bool;
-    fn step(&self, cycles: u64); fn get_clock(&self) -> u64;
+    fn step(&self, cycles: u64);
     fn signal(&self, signal: Signal) {}
     fn register_commands(&self) -> Vec<(String, String)> { vec![] } // monitor commands
     fn execute_command(&self, cmd: &str, args: &[&str], w: Box<dyn Write + Send>) -> Result<(), String> { .. }
@@ -187,6 +190,10 @@ pub trait Resettable { fn power_on(&self); }
   `OLDEST_SCHEMA` names the floor.
 - **Resettable** is power-on state.
 
+`src/dev/mace_uart.rs` is the small live device to copy: register decode as a
+`BusDevice`, the lifecycle as a `Device`, and a deadline on the machine clock
+through `hptimer::Timer`, started and stopped with the device.
+
 A device that answers every width the same way writes one inherent
 `access(&self, a, size, value) -> BusRead64` and expands the eight sized
 methods with `access_widths!()` (`src/dev/widths.rs`); `widths::access` splits
@@ -203,8 +210,8 @@ Devices connect to each other through device-specific `connect()` /
 interfaces exist for specific links: `DmaClient` (a peripheral on an HPC3 DMA
 channel; `wait_active` lets a device thread block until the guest arms the
 channel, which HPC3 signals from the arming register write instead of being
-polled), `FifoDevice` (serial byte streams), `InterruptController`/`IrqLine`
-(below), `GfxDisplay` (a graphics board's screen, for the window and
+polled; `on_active_change` listeners run under the channel's lock, so a listener
+must not take that channel's lock), `InterruptController`/`IrqLine` (below), `GfxDisplay` (a graphics board's screen, for the window and
 screenshots), `CpuDevice` (what `Machine` holds for the CPU).
 
 Serial lines have two halves. A UART model owns the registers: the Indy's
@@ -236,7 +243,7 @@ where its hardware decodes it. For the Indy and Indigo2 that is
 `src/ip22_bus.rs` (`Ip22Bus`): the address map, the MC's error reporting, and
 the MEMCFG remap that places the banks in the table and the window. For the
 O2 it is `src/ip32.rs` (`Ip32Bus`) with CRIME's bank logic in
-`src/dev/crime_mem.rs` (`O2Memory`), whose remap points the table at bank
+`src/dev/crime/mem.rs` (`O2Memory`), whose remap points the table at bank
 views (a bank counted from where CRIME placed it) and maps the window to
 match. The Octane is built the same way: `src/ip30.rs` (`Ip30Bus`) maps
 HEART, the Crossbow and the widget windows (switched as links come and go),
@@ -370,17 +377,16 @@ Every device that has real work to do runs on its own thread:
 | `VNC-Grab`, `VNC-Pointer`, `VNC-Client`/`VNC-Read` | with `--vnc`: frame diffing, pointer steering, one pair per viewer |
 | `machine-events`, `machine-fatal` | power-off and reset requests from devices; a device's fatal error |
 | `iris-audio <backend>` | host audio output (`pulse`, `wasapi`, `coreaudio`, `file`, `null`), in the `iris-audio` crate; the sound cards write frames to it through `src/host_audio.rs` |
-| `CRIME-RE`, `O2-Service` | O2: the rendering engine; the service loop (device polls, saving the PROM's flash after a `setenv`) |
+| `CRIME-RE`, `CRIME-RE-N`, `crm-jit`, `O2-Service` | O2: the rendering engine's raster thread takes the interface buffer's register writes in order, sets each primitive up from the live registers and walks it into 8x8 blocks with the clipping folded into their masks; the blocks go into a ring of block records made at start-up, grouped by bin (`[graphics] tile`, 32 to 128 pixels), and the primitive into the next of 1024 slots (`src/dev/crime/re/bins.rs`). `CRIME-RE-N` workers (`[graphics] threads` - 1) each take a ready bin and own it until its queue is empty, so every pixel sees its primitives in order; slots retire in order. Workers read the render state through the primitive's version in a copy-on-write ring (`state.rs`): a register write that changes a render-state word makes the next primitive start a new version, and a version is reused only once the last primitive that took it has retired, so a run of primitives that change only their geometry shares one page. The tile TLBs are decoded into one table, rebuilt only with nothing queued; the MTE, copies and transfers drain the slots first and run on the raster thread. Fragment kernels are built into every binary for the common keys (`jit/shapes.rs`); `crm-jit` builds compile the others on the `crm-jit` thread; a compiled primitive's context sits in its slot and its render state's in its version. Nothing is allocated per primitive. `O2-Service` is the service loop (device polls, saving the PROM's flash after a `setenv`) |
 | `NVMe` | the NVMe card's queues and disk I/O (O2 and Octane, when fitted) |
-| `virtio`, `virtio-console` | the virtio devices' queues (virtio-9p, virtio-serial) and a console port's host pump |
+| `virtio` | the virtio devices' queues (virtio-9p, virtio-serial) |
 | `ISP1040-0`, `ISP1040-1` | Octane SCSI request rings and disk transfers |
 | `ISP12160-0` | Fuel SCSI request ring for both ISP12160 channels |
-| `IOC3-RX-A`, `IOC3-RX-B`, `IOC3-NVRAM` | Octane and Fuel serial input per port; the DS1685 NVRAM file writer (IOC3's other deadlines are `hptimer` one-shots) |
-| `l1-serial` | Fuel and Tezro L1 console UART worker |
-| `IOC4-RX-0` to `IOC4-RX-3` | Tezro IOC4 serial input |
+| `host-io` | host console input: waits until a console socket is readable, then runs the pumps of the IOC3, IOC4 and L1 serial ports and of virtio-serial ports. A UART queuing output for a console client wakes it too, to write the output out. One thread for all of them |
+| `IOC3-NVRAM` | the DS1685 NVRAM file writer (IOC3's other deadlines are `hptimer` one-shots) |
 | `bcm5701-rx`, `bcm5701-net` | Tezro BCM5701 receive pump and network backend |
 | `ioc3-eth-rx`, `ioc3-eth-net` | IOC3 ethernet receive pump (every machine with an IOC3); the network backend |
-| `odyssey-work`, `odyssey-raster`, `odyssey-pool-N` | VPro: the front end decodes the queued command-FIFO stores (the processor's stores only queue); the raster unit sets each draw up and walks its primitives into 2x2 quads; a pool of workers (`[graphics] threads`, default 2) walks, shades and stores filled triangles and stores every other fragment, one screen tile at a time; and the display composes each whole frame from board memory (64-bit words, as main memory is: a field is a bit range of its word, read by shift and mask with no byte order, `vram.rs`) as the scan-out registers describe it, counts the retrace and presents the window at 60 Hz. No board-wide lock: the front end owns its state, an access that needs the drawing is answered busy until it is done, the display FIFO (PB&J's register file) has its own lock and never waits for the drawing (`display_fifo.rs`), and the display reads board memory while it is drawn, as the board's own scan-out does; nobody tracks which rows changed. The raster thread sets primitives up and writes each as one command in a ring of 64-byte slots (`pipe/ring.rs`): a triangle's record and bounding box, a quad it shaded itself (lines, points), or a clear's rectangle; the slot's index goes on the queue of every screen tile (`[graphics] tile`, default 32 pixels) it touches. A worker takes a ready tile and owns it until its queue is empty, walking each triangle within the tile and shading and storing quad by quad, so every pixel sees its fragments in command order with no other ordering, and the depth pre-test reads depth its own tile stored. A slot is retired once all its tiles have run it. The raster thread drains the ring before any other work on board memory (a texture upload waits for the shader alone). A completion (a fence's token, a query's words) does not drain: it rides the ring and runs once the ring retires past the quads queued before it. A quad's four pixels are lanes: the walk's depth, the texture unit's positions and the colour weights run on the host's SIMD unit (`fearless_simd`, `pipe/lanes.rs`, the level detected at start-up), bit for bit the scalar arithmetic. When its queue runs dry the raster thread does not drain: it keeps one count of the raster unit's pending jobs for the quads still in flight, and a front-end wait or a refused processor read asks it to store them. `IRIS_ODSY_SHADER=inline` makes the raster thread shade every quad itself, and `IRIS_ODSY_BACKEND=inline` stores on the raster thread with no pool. The texture registers a draw reads live in an array of draw state slots (`pipe/slot.rs`): the front end writes the current slot, a draw latches it and holds it until its job is given back, and a write while a queued draw holds the current slot first copies it to a free one, so the stages read their draw's registers with no lock |
+| `odyssey-work`, `odyssey-raster`, `odyssey-pool-N` | VPro: the front end decodes the queued command-FIFO stores (the processor's stores only queue); the raster unit sets each draw up and walks its primitives into 2x2 quads; a pool of workers (`[graphics] threads`, default 2) walks, shades and stores filled triangles and stores every other fragment, one screen tile at a time; and the display composes each whole frame from board memory (64-bit words, as main memory is: a field is a bit range of its word, read by shift and mask with no byte order, `vram.rs`) as the scan-out registers describe it, counts the retrace and presents the window at 60 Hz. No board-wide lock: the front end owns its state, an access that needs the drawing is answered busy until it is done, the display FIFO (PB&J's register file) has its own lock and never waits for the drawing (`display_fifo.rs`), and the display reads board memory while it is drawn, as the board's own scan-out does; nobody tracks which rows changed. The raster thread sets primitives up and writes each as one command in a ring of 64-byte slots (`pipe/ring.rs`): a triangle's record and bounding box, a quad it shaded itself (lines, points), or a clear's rectangle; the slot's index goes on the queue of every screen tile (`[graphics] tile`, default 32 pixels) it touches. A worker takes a ready tile and owns it until its queue is empty, walking each triangle within the tile and shading and storing quad by quad, so every pixel sees its fragments in command order with no other ordering, and the depth pre-test reads depth its own tile stored. A slot is retired once all its tiles have run it. The raster thread drains the ring before any other work on board memory (a texture upload waits for the shader alone). A completion (a fence's token, a query's words) does not drain: it rides the ring and runs once the ring retires past the quads queued before it. A quad's four pixels are lanes: the walk's depth, the texture unit's positions and the colour weights run on the host's SIMD unit (`fearless_simd`, `pipe/lanes.rs`, at the level `host_simd.rs` detects once, which the JITs' targets also follow), bit for bit the scalar arithmetic. When its queue runs dry the raster thread does not drain: it keeps one count of the raster unit's pending jobs for the quads still in flight, and a front-end wait or a refused processor read asks it to store them. `IRIS_ODSY_SHADER=inline` makes the raster thread shade every quad itself, and `IRIS_ODSY_BACKEND=inline` stores on the raster thread with no pool. The texture registers a draw reads live in an array of draw state slots (`pipe/slot.rs`): the front end writes the current slot, a draw latches it and holds it until its job is given back, and a write while a queued draw holds the current slot first copies it to a free one, so the stages read their draw's registers with no lock |
 | `kona-hip`, `kona-tile-N` | InfiniteReality (KONA): the processor's stores to the pipe only queue in a ring (`src/dev/kona/mod.rs`); `kona-hip` takes them in order under the pipe lock, frames the commands and runs the back end inline, so the front end's state needs no lock of its own. A draw is set up on `kona-hip` and its job goes on the index queue of every screen tile it touches (`[graphics] tile`); `kona-tile-N` workers (`[graphics] threads`; none means `kona-hip` runs the tiles itself) each take a ready tile and own it until its queue is empty, so every pixel sees its work in command order. `kona-hip` drains the tiles before any other use of the pixel store. The display refresh thread (`Display-Refresh`, section 7) runs the board at 60 Hz and, at each retrace, completes the retrace requests made since the last one (through the display handle, not the pipe lock); it composes the whole frame from the store and the display tables when drawing finished since the last frame, a screenshot or frame is wanted, or six frames have passed |
 
 With VPro's wgpu raster selected, GPU memory is authoritative. CPU geometry,
@@ -670,35 +676,6 @@ synchronization boundaries, candidate framebuffer/Z traffic, host reads and
 JIT activity. The display path separately counts frames and the host pixels it
 scans. These counters reset rather than round-trip in a snapshot.
 
-The optional `rex-gpu` feature builds on `rex-dirty-upload` and adds the older
-wgpu path for Newport flat fills on the `REX3-Processor` thread. It is used by
-recording replay and, only when `IRIS_REX3_GPU` is set, by the experimental
-CPU-canonical live renderer. It is deliberately separate from production
-`[graphics] raster = "wgpu"` and the two selectors are mutually exclusive.
-
-The CPU framebuffer stays canonical at every observation point. Supported
-fills are batched; the engine synchronizes (reads the GPU work back into the
-CPU plane) before an unsupported draw falls back to the CPU, before the GFIFO
-becomes idle or exits, at a display fence, in `wait_idle`, and before any
-other CPU write to the plane, and only then releases `GFXBUSY` or publishes
-the fence. Completed work publishes through the existing damage tracker.
-
-The GPU copy of the RGB plane covers only the 1,344 x 1,024 screen and is
-stored tile-major in 32 x 32 tiles (5.25 MiB). The CPU bins each accepted
-fill into the tiles it covers; the shader runs one workgroup per tile, each
-invocation owning four pixels and applying that tile's fills in submission
-order, so no GPU barrier is needed. A synchronization copies back only the
-rows of tiles touched since the previous one: every other tile still equals
-the CPU plane, because only accepted fills change the GPU plane and any CPU
-mutation first makes the next draw re-upload it.
-
-Every accepted fill is also journaled until the next synchronization (at most
-65,536 draws or 4,194,304 pixels). On any GPU error, device loss or readback
-timeout the journal is replayed onto the CPU plane, which still holds the
-last synchronization, and the engine is disabled; the guest-visible context
-already advanced when each draw was accepted. The failed wgpu objects are
-leaked, since destroying a lost device can block or abort inside wgpu.
-
 Scanout is decoupled from drawing: the refresh thread reads the framebuffer
 without locks and composes it through the board's colour maps and DAC.
 Everything that touches the host GL context (including teardown) runs on the
@@ -766,7 +743,7 @@ Rules for a board:
   double-buffered program costs one compose per swap, not one per retrace.
   A draw path that cannot name its planes or box must say "anything"
   (`Marks::mark_all`, or the board's plain written flag): a missing mark is
-  a stale picture. `IRIS_DISPLAY_VERIFY=1` checks the verdicts: frames a
+  a stale picture. `display verify on` checks the verdicts: frames a
   board would have left are composed anyway and compared.
 - The board does not present, write screenshots or count idle frames. The
   thread shows an unchanged frame again ten times a second for the status
@@ -806,8 +783,8 @@ thread too, at their lines.
 ### Newport resident GPU backend
 
 The resident raster in `src/dev/ng1/wgpu/resident.rs` is the experimental
-GPU-authoritative production path selected by `[graphics] raster = "wgpu"`;
-it is not the `rex-gpu` prototype. Machine construction creates one validated
+GPU-authoritative production path selected by `[graphics] raster = "wgpu"`.
+Machine construction creates one validated
 Vulkan or D3D12 `Arc<Gpu>`, shares it across both Newport heads, and activates
 each board while it is still exclusively owned. Activation seeds complete
 linear 2048 x 1024 RGB and auxiliary planes before the board is published.
@@ -848,8 +825,7 @@ normalizer accepts blocks whose endpoint ordering matches increasing or
 decreasing X/Y octants, while spans remain left-to-right. Active fast clears
 reuse the canonical REX3 mode decoder, take their replicated source from
 `COLORVRAM`, bypass dead blend/dither/logic/stipple/shade state, and retain
-WRMASK plus RGB or auxiliary destination selection. The legacy CPU-canonical
-`rex-gpu` matcher keeps its previous narrower acceptance rules.
+WRMASK plus RGB or auxiliary destination selection.
 
 Integer, fractional and antialiased lines consume the context after the
 canonical setup boundary, so fractional setup and architectural advancement

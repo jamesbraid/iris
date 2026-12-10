@@ -7,7 +7,7 @@ unknown field `impact` ...`; every machine is gone and every save fails
 ("settings not saved" / "settings locked").
 
 **Cause.** `MachineConfig` is `deny_unknown_fields`. Commit 862d0fe1 deleted
-the `[impact]` section (replaced by `[graphics] board = "solidimpact"` etc).
+the `[impact]` section (replaced by an `impact` `[[devices]]` entry).
 Old `gui.json` files still embed legacy machine configs carrying
 `"impact": {...}`, so the whole file failed to parse. `Settings::load_in`
 then falls back to defaults with `migration_pending = true`, which blocks
@@ -19,3 +19,6 @@ every save — one stale key locks the user out of the GUI.
 The loaders (`MachineConfig::from_toml_str`, which the CLI and the GUI's
 `machines::read` use, and the `gui.json` parse in `Settings::load_in`) all
 call `fold_deprecated`, so a fold there covers the CLI and the GUI.
+
+Keeping the key is not enough on its own when its type is `toml::Table` or
+`toml::Value`: see [[json-null-cannot-reach-a-toml-table]].

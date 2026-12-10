@@ -34,17 +34,38 @@ use crate::monitor::Monitor;
 use crate::net::NatControl;
 use crate::traits::{Device, MachineEvent, MachineEventQueue, MachineFatal};
 
-/// Build the machine `cfg` describes, or say why it cannot be built.
+/// Build the machine `cfg` describes, or say why it cannot be built. The
+/// `[debug] startup` commands have run by the time it returns.
 ///
 /// Construction can put more than a megabyte on the stack, so call this from
 /// a thread with a large one, as `main.rs` and iris-gui do.
 pub fn build(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
+    let startup = cfg.debug.startup.clone();
+    let keyboard = crate::topology::DevicePlacement::lenient(&cfg, &cfg.devices).keyboard().is_some();
+    let machine = build_machine(cfg)?;
+    if !keyboard {
+        machine.get_ps2().unplug_keyboard();
+    }
+    for line in &startup {
+        eprint!("{}", machine.monitor().run_line(line).map_err(|e| format!("startup {line}: {e}"))?);
+    }
+    Ok(machine)
+}
+
+/// The next `MachineConfig::machine_id`; 0 is no machine.
+static NEXT_MACHINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn build_machine(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
+    let mut cfg = cfg.resolved()?;
+    cfg.machine_id = NEXT_MACHINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cfg.validate_newport_raster_gate()?;
+    crate::devlog::set_slots(&cfg);
     crate::machine::set_emulator_profile(cfg.machine.profile);
     if let Some(line) = host_id_line(&cfg) {
         eprintln!("iris: {line}");
     }
-    match cfg.machine.profile {
+    let shown = Arc::new(cfg.clone());
+    let machine: Result<Box<dyn Workstation>, String> = match cfg.machine.profile {
         crate::config::MachineProfile::FuelIp34 => {
             Ok(Box::new(crate::ip35::machine(&cfg, crate::ip34_machine::node_specs, crate::ip34_machine::build_io)?))
         }
@@ -65,7 +86,10 @@ pub fn build(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
             Ok(Box::new(crate::ip27::machine(&cfg, crate::ip27_machine::node_specs, crate::ip27_machine::build_io)?))
         }
         _ => Ok(Box::new(Machine::try_new(cfg)?)),
-    }
+    };
+    let machine = machine?;
+    machine.monitor().set_config(shown);
+    Ok(machine)
 }
 
 #[cfg(test)]
@@ -241,16 +265,16 @@ pub trait Workstation: Send {
 
     // ---- host interfaces ----
 
-    /// The display of the first graphics head, or None when headless.
-    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>>;
-    /// The second head's display, on machines that can have one.
-    fn get_display_head1(&self) -> Option<Arc<dyn GfxDisplay>> {
-        None
+    /// The display of graphics head `n`, or None when the machine has no such head.
+    fn display(&self, n: usize) -> Option<Arc<dyn GfxDisplay>>;
+    /// The display of the first graphics head, or None when no board is fitted.
+    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>> {
+        self.display(0)
     }
     /// Every display with a screen for the host, in topology order (slot or
     /// brick, then channel): the order `screen N` indexes. Empty when headless.
     fn displays(&self) -> Vec<Arc<dyn GfxDisplay>> {
-        self.get_display().into_iter().chain(self.get_display_head1()).collect()
+        (0..).map_while(|n| self.display(n)).collect()
     }
     /// The keyboard and mouse the host window types into.
     fn get_ps2(&self) -> Arc<Ps2Controller>;
@@ -285,20 +309,46 @@ pub trait Workstation: Send {
     fn load_elf(&self, _path: &str) -> Result<String, String> {
         Err(NOT_HERE.into())
     }
-    fn save_snapshot(&mut self, _name: &str) -> Result<(), String> {
-        Err(NOT_HERE.into())
+    /// Saves go to `saves/` under the current directory. The six hooks below
+    /// are all a machine gives for snapshots; [`crate::snapshot`] does the rest.
+    fn save_snapshot(&mut self, name: &str) -> Result<(), String> {
+        crate::snapshot::save_in(self, std::path::Path::new("saves"), name)
     }
-    fn load_snapshot(&mut self, _name: &str) -> Result<(), String> {
-        Err(NOT_HERE.into())
+    fn load_snapshot(&mut self, name: &str) -> Result<(), String> {
+        crate::snapshot::load_in(self, std::path::Path::new("saves"), name)
     }
     /// The CI socket's `restore`: load a snapshot and keep what a later
     /// `rollback` needs to return to it quickly.
     fn ci_restore(&mut self, name: &str) -> Result<(), String> {
-        self.load_snapshot(name)
+        crate::snapshot::ci_restore(self, std::path::Path::new("saves"), name)
     }
     /// The CI socket's `rollback` to the last `ci_restore`.
     fn ci_rollback(&mut self) -> Result<(), String> {
+        crate::snapshot::ci_rollback(self, std::path::Path::new("saves"))
+    }
+    /// Why this machine cannot be saved or loaded now, if it cannot.
+    fn snapshot_refusal(&self) -> Option<String> {
+        Some(NOT_HERE.into())
+    }
+    /// What a snapshot of this machine is and must hold.
+    fn snapshot_layout(&self) -> crate::snapshot::Layout {
+        Default::default()
+    }
+    /// The machine's state, stopped.
+    fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> {
         Err(NOT_HERE.into())
+    }
+    /// Put an image into the stopped machine, as at power-on first so nothing it does not hold is left over.
+    fn apply_image(&mut self, _image: &crate::snapshot::Image) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// Run `f` on the SCSI buses that hold disks, by slot, for a snapshot's overlays.
+    fn with_disk_buses(&self, _f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
+        Ok(())
+    }
+    /// The last load, for `parent` and `rollback`.
+    fn snapshots(&mut self) -> Option<&mut crate::snapshot::Restored> {
+        None
     }
 
     /// Write the PROM's non-volatile settings to `path`, or to the configured
@@ -314,7 +364,7 @@ pub trait Workstation: Send {
     fn disc_changer(&self) -> Option<Arc<dyn DiscChanger>> {
         None
     }
-    /// Ask the guest to remount `/CDROM` after a disc change on `scsi_id`.
+    /// Ask the guest to remount `/CDROM` after a disc change on drive `scsi_id`, `16 * controller + id`.
     fn remount_cdrom_guest(&self, _scsi_id: u8) {}
 
     /// Attached CHD disks with changes waiting to be folded into their bases.
@@ -328,6 +378,20 @@ pub trait Workstation: Send {
     /// samples. Takes no bus lock.
     fn disk_activity(&self) -> Vec<Vec<crate::scsi::DiskCounts>> {
         Vec::new()
+    }
+    /// Read `buf.len()` bytes at byte `offset` of the disk or disc at SCSI
+    /// `id` on disk bus `bus` (the order of [`Workstation::disk_activity`]),
+    /// as the guest sees it, for a front-end browsing a running machine's
+    /// disk. Any byte range, aligned or not. Read-only: there is no write
+    /// counterpart. Holds the bus lock in short pieces, so the guest's own
+    /// commands wait at most one piece, and the result is still one picture
+    /// of the disk (see [`crate::scsi::ScsiBus::read_media`]).
+    fn read_disk(&self, _bus: usize, _id: u8, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "this machine has no disk read hook"))
+    }
+    /// The size of that disk or disc in bytes; `None` when there is none.
+    fn disk_size(&self, _bus: usize, _id: u8) -> Option<u64> {
+        None
     }
     /// Frames the machine's sound cards have moved, for a front-end's audio
     /// light; `None` with no sound card. Compare two samples.
@@ -364,7 +428,7 @@ pub trait Workstation: Send {
 }
 
 /// The error an optional facility returns on a machine that lacks it.
-const NOT_HERE: &str = "not supported on this machine";
+pub(crate) const NOT_HERE: &str = "not supported on this machine";
 
 impl dyn Workstation + '_ {
     /// Briefly stop the machine, run `work`, then restart the peripherals, and
@@ -522,6 +586,7 @@ pub type MachineSlot = Arc<Mutex<MachineRef>>;
 /// fatal, since the process is going away either way.
 pub fn stop_and_flush(machine: &mut dyn Workstation, at: &str) -> Flushed {
     stop_flushing(machine, |m| m.stop(), |m| m.flush_disks(), at);
+    crate::devlog::DEVLOG.sync();
     Flushed(())
 }
 
@@ -779,8 +844,8 @@ unsafe fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 
-/// How many exits `IRIS_NO_EXIT_ON_POWEROFF` has turned into returns, for the
-/// tests that wait for one.
+/// How many exits `IRIS_NO_EXIT_ON_POWEROFF` has turned into returns (and
+/// developer-build power-offs, which never exit), for the tests that wait for one.
 #[cfg(test)]
 pub(crate) static EXIT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -827,6 +892,7 @@ pub fn exit_process(at: &str, code: i32, stop_and_flush: impl FnOnce() -> Flushe
         crate::console_edit::restore_terminal();
     }
     let Flushed(()) = stop_and_flush();
+    crate::devlog::DEVLOG.sync();
     if !exiting {
         eprintln!("iris: exit at {at} suppressed (IRIS_NO_EXIT_ON_POWEROFF)");
         #[cfg(test)]
@@ -905,8 +971,14 @@ pub(crate) fn register_system_controller(
                         // does not kill the host process.
                         #[cfg(not(feature = "developer"))]
                         exit_process("power-off", 0, flush);
+                        // A developer build stays up after a power-off; the count
+                        // still tells tests the flush is done.
                         #[cfg(feature = "developer")]
-                        let _ = flush();
+                        {
+                            let _ = flush();
+                            #[cfg(test)]
+                            EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -993,7 +1065,6 @@ impl Device for SystemController {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { false }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![
@@ -1111,5 +1182,36 @@ mod exit_file_tests {
         remove_listed(&mine);
         assert!(!listed.exists());
         assert!(kept.exists());
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use crate::config::{GraphicsBoard, MachineProfile as P, ScsiDeviceConfig};
+    use crate::devices::{DeviceModel, ConfiguredDevice};
+
+    /// Every machine builds with a disk on each SCSI bus its slot list declares, and a bus bound to every PCI bus slot.
+    #[test]
+    fn each_machine_builds_with_a_disk_on_every_bus_its_map_declares() {
+        for p in P::EVERY.into_iter().filter(|p| !p.is_ip35_bricks()) {
+            let dir = crate::display_stop_tests::scratch(&format!("map-{}", p.name()));
+            let mut cfg = match p {
+                P::Origin200Ip29 | P::Origin2000Ip27 | P::Onyx2Ip27 => crate::ip27::test_support::config(p, &dir, 1),
+                P::FuelIp34 => crate::ip35::test_support::fuel_config(&dir),
+                P::TezroIp53 => crate::ip35::test_support::tezro_config(&dir, 1),
+                _ => crate::display_stop_tests::config(&dir, p, if p.ip28() { Some(GraphicsBoard::SolidImpact) } else { p.default_board() }),
+            };
+            cfg.headless = true;
+            let disk = dir.join("disk.raw");
+            std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+            let buses = crate::topology::scsi_buses(&p.slots());
+            let dev = ScsiDeviceConfig { path: disk.to_string_lossy().into_owned(), overlay: true, ..Default::default() };
+            cfg.devices = buses.iter().map(|b| ConfiguredDevice::new(&format!("{}/t1", b.1), DeviceModel::Scsi(dev.clone()))).collect();
+            assert_eq!(cfg.disks().len(), buses.len(), "{p:?}");
+            let built = crate::display_stop_tests::big_stack(move || super::build(cfg).map(|m| (m.disk_activity().len(), m.get_ps2().has_keyboard())));
+            let (n, keyboard) = built.unwrap_or_else(|e| panic!("{p:?}: {e}"));
+            assert!(n >= buses.len(), "{p:?}: {n} disk buses for {} in the map", buses.len());
+            assert!(!keyboard, "{p:?}: headless leaves the keyboard unplugged");
+        }
     }
 }

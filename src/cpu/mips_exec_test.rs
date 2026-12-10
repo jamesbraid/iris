@@ -1165,6 +1165,38 @@ mod tests {
                     0xAAAAAAAA means a stale nanotlb slot survived the switch");
     }
 
+    /// A `MTC0 EntryHi` that keeps the ASID is not a barrier: only the ASID
+    /// bits [7:0] feed a cached translation, so a refill write that changes
+    /// VPN2/region must leave the nutlb working set intact.
+    #[cfg(feature = "tlbstats")]
+    #[test]
+    fn test_mtc0_entryhi_with_same_asid_keeps_the_nutlb() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| { test_mtc0_entryhi_with_same_asid_keeps_the_nutlb_inner(); })
+            .unwrap().join().unwrap();
+    }
+    #[cfg(feature = "tlbstats")]
+    fn test_mtc0_entryhi_with_same_asid_keeps_the_nutlb_inner() {
+        use crate::cpu::mips_tlb::MipsTlb;
+
+        let (mut exec, mem) = create_executor_with_tlb(MipsTlb::default());
+        setup_asid_aliased_page(&mut exec, &mem);
+
+        // A different VPN2 with the same ASID 10: a real register write, no
+        // ASID change, therefore no flush.
+        exec.core.write_gpr(8, (2 << 13) | 10);
+        let mtc0_entryhi = (OP_COP0 << 26) | (0x04 << 21) | (8 << 16) | (10 << 11);
+        assert_eq!(exec.exec(mtc0_entryhi), EXEC_COMPLETE);
+        assert_eq!(exec.core.cp0_entryhi & 0xFF, 10);
+
+        let at = crate::cpu::mips_tlb::AccessType::Read as usize;
+        let before = exec.tlb.stats.by_type[at].nutlb_hit;
+        assert_eq!(exec.read_data::<4>(0x1000).unwrap(), 0xAAAA_AAAA);
+        assert_eq!(exec.tlb.stats.by_type[at].nutlb_hit - before, 1,
+                   "same-ASID MTC0 EntryHi must not evict the cached translation");
+    }
+
     /// The nutlb must actually serve repeat accesses, not silently fall
     /// through to `translate_fn` every time. A structure that is never hit is
     /// indistinguishable from one that is absent — except in benchmark noise
@@ -1324,6 +1356,65 @@ mod tests {
         assert!(r.is_err(),
                 "user mode read of KSEG0 {kva:#x} must raise an address error, \
                  got {r:?} — a kernel-filled nutlb entry leaked into user mode");
+    }
+
+    /// An `MTC0 Status` that changes no translation bit keeps the nutlb; one
+    /// that changes a translation bit still flushes it.
+    ///
+    /// IRIX writes Status mostly to raise and lower the interrupt mask, and
+    /// those writes leave privilege (EXL/ERL/KSU) and addressing mode
+    /// (KX/SX/UX) alone, so the cached translations stay right and are kept
+    /// (`TRANSLATION_STATUS_MASK`). A write that stores the same value keeps
+    /// them too. A write that moves any bit of the mask must flush: the
+    /// nutlb's tags carry no mode, so a stale entry would otherwise answer
+    /// for the new mode (see `test_nutlb_kernel_entry_unreachable_from_user`
+    /// for the privilege case).
+    #[test]
+    fn test_mtc0_status_flushes_nutlb_only_on_translation_bits() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| { test_mtc0_status_flushes_nutlb_only_on_translation_bits_inner(); })
+            .unwrap().join().unwrap();
+    }
+    fn test_mtc0_status_flushes_nutlb_only_on_translation_bits_inner() {
+        use crate::cpu::mips_tlb::MipsTlb;
+        use crate::cpu::mips_core::{STATUS_ERL, STATUS_FR, STATUS_IE, STATUS_IM_SHIFT, STATUS_KX};
+
+        let (mut exec, mem) = create_executor_with_tlb(MipsTlb::default());
+        exec.install_status_cb();
+        exec.core.cp0_status &= !STATUS_ERL;
+        exec.update_translate_fn();
+
+        let kva: u64 = 0xFFFF_FFFF_8000_4000;
+        mem.set_word(0x4000, 0xDEAD_BEEF);
+        let nutlb_live = |e: &MipsExecutor<MipsTlb, PassthroughCache>| e.core.nutlb_valid.iter().flatten().any(|w| *w != 0);
+        let mtc0_status = |e: &mut MipsExecutor<MipsTlb, PassthroughCache>, v: u32| {
+            e.core.write_gpr(8, v as u64);
+            let op = (OP_COP0 << 26) | (0x04 << 21) | (8 << 16) | (12 << 11);
+            assert_eq!(e.exec(op), EXEC_COMPLETE);
+        };
+        let fill = |e: &mut MipsExecutor<MipsTlb, PassthroughCache>| {
+            assert_eq!(e.read_data::<4>(kva).unwrap(), 0xDEAD_BEEF);
+            assert!(nutlb_live(e), "setup: a kernel read must fill the nutlb");
+        };
+
+        fill(&mut exec);
+        // Interrupt enable and mask, and FR: no translation bit moves.
+        let base = exec.core.cp0_status;
+        mtc0_status(&mut exec, base ^ STATUS_IE ^ (0xFF << STATUS_IM_SHIFT) ^ STATUS_FR);
+        assert!(nutlb_live(&exec), "an interrupt-mask/FR write must keep the nutlb");
+        // The same value again: nothing changes at all.
+        let cur = exec.core.cp0_status;
+        mtc0_status(&mut exec, cur);
+        assert!(nutlb_live(&exec), "a write of the current value must keep the nutlb");
+        assert_eq!(exec.read_data::<4>(kva).unwrap(), 0xDEAD_BEEF, "the kept entry still translates");
+
+        // KX (kernel 64-bit addressing) is a translation bit: flush, while
+        // staying in kernel mode so the entry would otherwise still be used.
+        let kx_flipped = exec.core.cp0_status ^ STATUS_KX;
+        mtc0_status(&mut exec, kx_flipped);
+        assert!(!nutlb_live(&exec), "a KX change must flush the nutlb");
+        assert_eq!(exec.read_data::<4>(kva).unwrap(), 0xDEAD_BEEF, "and refill on the next access");
     }
 
     /// Segment (unmapped-window) translations must be cached just like TLB
@@ -8407,6 +8498,9 @@ mod tests {
     /// and BadVAddr, and the bus is asked only after a read has failed.
     #[test]
     fn test_described_uncached_read_fault_still_raises_the_bus_error() {
+        // `describe_fault` is asked only when the notice prints; keep other
+        // tests' notices at the same site and key from suppressing it.
+        let _due = crate::devlog::NoticeAlwaysDue::new();
         let mut outcome = Vec::new();
         for explains in [false, true] {
             let bus = Arc::new(FailingProbe { explains, asked: Mutex::new(Vec::new()) });
@@ -8434,6 +8528,9 @@ mod tests {
     /// and BadVAddr, and the bus is asked once, after the fetch failed.
     #[test]
     fn test_described_uncached_fetch_fault_still_raises_the_bus_error() {
+        // `describe_fault` is asked only when the notice prints; keep other
+        // tests' notices at the same site and key from suppressing it.
+        let _due = crate::devlog::NoticeAlwaysDue::new();
         let mut outcome = Vec::new();
         for explains in [false, true] {
             let bus = Arc::new(FailingProbe { explains, asked: Mutex::new(Vec::new()) });
@@ -8927,5 +9024,91 @@ mod tests {
             check::<crate::cpu::mips_cache_shadow::R12000ShadowCache>(true);
             check::<crate::cpu::mips_cache_shadow::R16000ShadowCache>(true);
         });
+    }
+
+    /// The dispatch gate counts hot-lane arrivals per CPU and folds them into
+    /// the page's shared counter in batches, so the CPU thread's hot path
+    /// keeps no shared write at all (see `jitv2_note_arrival`). The batch
+    /// must still count every arrival: the promotion threshold is on
+    /// arrivals, not on calls, so a page that is executed hard while its
+    /// request waits must still be promoted to the hot lane.
+    #[cfg(feature = "jitv2")]
+    #[test]
+    fn hot_lane_arrivals_are_counted_per_cpu_and_folded_in_batches() {
+        use crate::cpu::jitv2::jitv2::{PhysicalCodePage, HOT_ARRIVAL_BATCH, HOT_PROMOTE_ARRIVALS};
+
+        let (mut exec, _mem) = create_executor();
+        let page = PhysicalCodePage::new(1, std::ptr::null());
+        assert!(page.try_schedule_page(), "the page's request is queued");
+
+        // Nothing is promoted before the threshold: the per-CPU count is
+        // folded in every batch of arrivals, so the shared counter only
+        // moves in batches, and the promotion lands on the first arrival
+        // after a fold reaches the threshold.
+        let folds = HOT_PROMOTE_ARRIVALS.div_ceil(HOT_ARRIVAL_BATCH);
+        for _ in 0..(folds * HOT_ARRIVAL_BATCH - 1) {
+            assert!(!exec.jitv2_note_arrival(&page), "not hot yet");
+        }
+        assert!(exec.jitv2_note_arrival(&page), "promoted once the batch crosses the threshold");
+        assert!(!exec.jitv2_note_arrival(&page), "and only once per wait");
+    }
+
+    /// The arrivals counted for a page the CPU leaves belong to that page:
+    /// the count is folded into its shared counter when the CPU moves on, so
+    /// a page the CPU visits in short bursts still reaches the promotion
+    /// threshold. Counting at another page folds the first one too, and the
+    /// executor forgets the page once folded (it may be recycled after the
+    /// CPU leaves it).
+    #[cfg(feature = "jitv2")]
+    #[test]
+    fn hot_lane_arrivals_are_folded_into_the_page_the_cpu_leaves() {
+        use crate::cpu::jitv2::jitv2::{PhysicalCodePage, HOT_ARRIVAL_BATCH, HOT_PROMOTE_ARRIVALS};
+
+        let (mut exec, _mem) = create_executor();
+        let page = PhysicalCodePage::new(1, std::ptr::null());
+        let other = PhysicalCodePage::new(2, std::ptr::null());
+        assert!(page.try_schedule_page(), "the page's request is queued");
+        assert!(other.try_schedule_page(), "the other page's request is queued");
+
+        // Fewer arrivals than a batch: lost unless folded when the CPU leaves.
+        let held = HOT_ARRIVAL_BATCH - 1;
+        for _ in 0..held {
+            assert!(!exec.jitv2_note_arrival(&page), "not hot yet");
+        }
+        // The CPU leaves the page (what `jitv2_track_pcp` does on a page
+        // change): the held count lands on the page it was made at.
+        exec.jitv2_fold_arrivals();
+        // Exactly `held` arrivals reached the shared counter: one short of
+        // the threshold stays cold, the rest crosses it.
+        page.note_waiting_arrivals(HOT_PROMOTE_ARRIVALS - held - 1);
+        assert!(!page.take_hot_promotion(), "the fold added exactly the held arrivals");
+        page.note_waiting_arrivals(1);
+        assert!(page.take_hot_promotion(), "the page reached the threshold across the fold");
+
+        // A second fold has nothing left to add: the page was forgotten.
+        exec.jitv2_fold_arrivals();
+
+        // Counting at another page folds the count held for the first one.
+        for _ in 0..held {
+            exec.jitv2_note_arrival(&other);
+        }
+        exec.jitv2_note_arrival(&page);
+        other.note_waiting_arrivals(HOT_PROMOTE_ARRIVALS - held);
+        assert!(other.take_hot_promotion(), "switching pages folded the other page's count");
+    }
+
+    /// A page whose request has already been served must not collect the
+    /// arrivals counted for it: the shared counter is reset with the
+    /// request, so folding them in afterwards would count them against the
+    /// *next* wait.
+    #[cfg(feature = "jitv2")]
+    #[test]
+    fn hot_lane_arrivals_are_dropped_when_the_page_is_no_longer_scheduled() {
+        use crate::cpu::jitv2::jitv2::PhysicalCodePage;
+
+        let (mut exec, _mem) = create_executor();
+        let page = PhysicalCodePage::new(1, std::ptr::null());
+        // The page has no request in flight.
+        assert!(!exec.jitv2_note_arrival(&page), "an unscheduled page is never promoted");
     }
 }

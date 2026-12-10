@@ -1,5 +1,7 @@
 use egui::{Color32, ComboBox, DragValue, Grid, RichText, ScrollArea, TextEdit, Ui};
 use iris::build_features;
+use iris::dev::serial_dev::{SerialDeviceConfig, SerialKind};
+use iris::devices::{ConfiguredDevice, DeviceModel};
 use iris::cpu::parts::Part;
 use std::path::Path;
 use iris::config::{AudioHost, CacheModel,
@@ -11,6 +13,7 @@ use iris::net::nfsudp::NfsVersion;
 use iris::dev::ng1::vc2_timings::NewportResolution;
 
 use crate::i18n::{subtitle, ResponseExt};
+use iris_gui_core::model::hardware::ethernet;
 use crate::ram::{ram_summary, ram_presets};
 
 /// Memory-tab context: whether the VM is running and what banks were last started with.
@@ -115,9 +118,7 @@ impl Tab {
         if !build_features::LIGHTNING {
             tabs.push(Tab::Debug);
         }
-        if !cfg!(feature = "appstore") {
-            tabs.push(Tab::Ci);
-        }
+        tabs.push(Tab::Ci);
         // The benchmark runs entirely inside this process — the guest image is
         // linked in and the emulated machine is one this app builds itself — so
         // unlike the CI tab it works in a sandbox and ships to everyone. Its
@@ -154,7 +155,7 @@ pub enum ConfigAction {
     /// profile's built-in PROM loader in `iris::dev::prom::Prom`).
     RequestEmbeddedProm,
     /// User clicked "Test Camera" on the Video-In tab; the app should open the
-    /// host camera and show a live preview (using the current `[vino]` standard
+    /// host camera and show a live preview (using the current camera standard
     /// and camera index).
     TestCamera,
     /// User clicked "Refresh" on the Network tab's PCAP selector; the app should
@@ -190,7 +191,6 @@ pub fn show_tab(
     tab: Tab,
     cfg: &mut MachineConfig,
     host: &[crate::netplan::HostIface],
-    disk_folders: &[String],
     pcap_ifaces: &Option<Result<Vec<PcapIface>, String>>,
     mem_ctx: MemoryUiContext,
     bench: &mut crate::bench_ui::BenchState,
@@ -199,7 +199,7 @@ pub fn show_tab(
         Tab::General => TabOutcome { action: show_general(ui, cfg, mem_ctx), ..Default::default() },
         Tab::Disks   => { let (e, a) = show_disks(ui, cfg); TabOutcome { action: a, disks_changed: e.changed, disk_picked: e.picked, ..Default::default() } }
         Tab::Network => {
-            let net = show_network(ui, cfg, host, disk_folders, pcap_ifaces, mem_ctx.running);
+            let net = show_network(ui, cfg, host, pcap_ifaces, mem_ctx.running);
             TabOutcome { action: net.action.clone(), net, ..Default::default() }
         }
         Tab::Memory  => { show_memory(ui, cfg, mem_ctx); TabOutcome::default() }
@@ -230,7 +230,7 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
     let octane = cfg.machine.profile == MachineProfile::OctaneIp30;
     let o2 = cfg.machine.profile == MachineProfile::O2Ip32;
     if cfg.machine.profile != profile_before {
-        crate::extra_ui::switch_profile(cfg);
+        crate::extra_ui::switch_profile(cfg, profile_before);
     }
     subtitle(ui, t!("config-platform-subtitle"));
     subtitle(ui, t!("config-viewport-subtitle"));
@@ -334,14 +334,14 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
     } else {
         show_board_picker(ui, cfg, mem_ctx.running);
     }
-    if !o2 && !octane && cfg.graphics_board() == GraphicsBoard::Newport {
-        ui.horizontal(|ui| {
-            ui.label(t!("config-newport-heads"));
-            ui.add(egui::DragValue::new(&mut cfg.graphics.heads).range(1..=2).speed(0.1));
-            if cfg.graphics.heads == 2 {
-                subtitle(ui, t!("config-newport-dual-subtitle"));
-            }
-        });
+    if cfg.machine.profile.second_newport_beside(cfg.graphics_board()) {
+        let mut dual = cfg.dual_head();
+        if ui.checkbox(&mut dual, t!("config-newport-heads")).changed() {
+            cfg.set_dual_head(dual);
+        }
+        if dual {
+            subtitle(ui, t!("config-newport-dual-subtitle"));
+        }
     }
     if !octane {
         show_resolution_picker(ui, cfg, false);
@@ -396,7 +396,7 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
         path_row_opt(ui, "serial_log", &mut cfg.serial_log, Pick::SaveFile, &any_filters());
         ui.end_row();
 
-        // `serial_log_overwrite`: every log (`serial_log`, `serial_log_a/_b`)
+        // `serial_log_overwrite`: every log (`serial_log` and a line's `log:` ends)
         // is added to by default; this starts them over each run.
         ui.label("");
         ui.checkbox(&mut cfg.serial_log_overwrite, t!("config-serial-log-overwrite"))
@@ -418,15 +418,6 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
             ui.checkbox(&mut cfg.o2.mouse, "")
                 .tip(t!("config-o2-mouse-tip"));
             ui.end_row();
-            ui.label(t!("config-o2-control-port"));
-            let mut port = cfg.o2.control_port.unwrap_or(0) as i32;
-            if ui.add(DragValue::new(&mut port).range(0..=65535))
-                .tip(t!("config-o2-control-port-tip"))
-                .changed()
-            {
-                cfg.o2.control_port = if port == 0 { None } else { Some(port as u16) };
-            }
-            ui.end_row();
             ui.label(t!("config-o2-arcs-fpu"));
             ui.checkbox(&mut cfg.o2.arcs_fpu, "")
                 .tip(t!("config-o2-arcs-fpu-tip"));
@@ -440,11 +431,14 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
     // read once at VM start. The toggle is never shown in App Store builds:
     // the sandbox can't open the named shm or run the external gopher64
     // process it talks to.
-    #[cfg(not(feature = "appstore"))]
     {
         ui.separator();
-        ui.checkbox(&mut cfg.ultra64.enabled, t!("config-ultra64"))
-            .tip(t!("config-ultra64-tip"));
+        let mut on = cfg.has_device("ultra64");
+        if crate::extra_ui::mc_machine(cfg.machine.profile)
+            && ui.checkbox(&mut on, t!("config-ultra64")).tip(t!("config-ultra64-tip")).changed()
+        {
+            cfg.set_device("ultra64", on);
+        }
         subtitle(ui, t!("config-autosave-subtitle"));
     }
 
@@ -453,32 +447,47 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
 
 /// The monitor console's loopback port, default filled in.
 pub fn monitor_port(cfg: &MachineConfig) -> u16 {
-    cfg.monitor_port.unwrap_or(iris::monitor::DEFAULT_PORT)
+    iris_gui_core::controller::debug::monitor_port(cfg)
 }
 
-/// `monitor_port`, `serial_port_a`, `serial_port_b`: the loopback TCP ports of
-/// the monitor console and the two serial channels. Two machines running at
-/// once (this app and a CLI `iris`, say) need different ones. Read at Start.
+/// `monitor_port` and each serial port's TCP listener (its `serial` entry's `tcp:` end, else the default): loopback ports that
+/// two machines running at once (this app and a CLI `iris`, say) need different. Read at Start.
 fn show_host_ports(ui: &mut Ui, cfg: &mut MachineConfig) {
     ui.separator();
     ui.heading(t!("config-host-ports"));
-    let [def_a, def_b] = iris::dev::z85c30::DEFAULT_PORTS;
+    let mut ports = vec![monitor_port(cfg)];
     Grid::new("host_ports_grid").num_columns(2).striped(true).show(ui, |ui| {
         port_row(ui, t!("config-port-monitor"), t!("config-port-monitor-tip"),
                  &mut cfg.monitor_port, iris::monitor::DEFAULT_PORT);
-        // The console is channel B on the Indy and Indigo2 and channel A on
-        // the other machines (whose L1, where fitted, is in Advanced).
-        if crate::extra_ui::mc_machine(cfg.machine.profile) {
-            port_row(ui, t!("config-port-serial1"), t!("config-port-serial1-tip"),
-                     &mut cfg.serial_port_b, def_b);
-            port_row(ui, t!("config-port-serial2"), t!("config-port-serial2-tip"), &mut cfg.serial_port_a, def_a);
-        } else {
-            port_row(ui, t!("config-port-serial1"), t!("config-port-serial1-tip"),
-                     &mut cfg.serial_port_a, def_a);
-            port_row(ui, t!("config-port-serial2"), t!("config-port-serial2-tip"), &mut cfg.serial_port_b, def_b);
+        for (n, default) in iris::dev::serial_dev::ports(cfg.machine.profile).iter().filter_map(|p| Some((p.0, p.1?))) {
+            let at = format!("serial{n}");
+            let entry = cfg.devices.iter().position(|d| d.at.as_deref() == Some(&at));
+            let mut port = match entry.map(|i| &cfg.devices[i].device) {
+                None => None,
+                // An entry with no `tcp:` end listens on no port.
+                Some(DeviceModel::Serial(s)) if s.kind == SerialKind::Line => match s.tcp_port() {
+                    Some(p) => Some(p),
+                    None => continue,
+                },
+                Some(_) => continue,
+            };
+            let before = port;
+            port_row(ui, t!("config-port-serial", line = at.clone()), t!("config-port-serial-tip"), &mut port, default);
+            // The default is written out too: an entry with no `tcp:` end would leave the port unplugged.
+            let listen = port.unwrap_or(default);
+            ports.push(listen);
+            if port == before {
+                continue;
+            }
+            match entry {
+                Some(i) => if let DeviceModel::Serial(s) = &mut cfg.devices[i].device { s.set_tcp_port(Some(listen)) },
+                None => {
+                    let line = SerialDeviceConfig { kind: SerialKind::Line, backend: vec![format!("tcp:{listen}")], ..Default::default() };
+                    cfg.devices.push(ConfiguredDevice::new(&at, DeviceModel::Serial(line)));
+                }
+            }
         }
     });
-    let mut ports = vec![monitor_port(cfg), cfg.serial_ports()[0], cfg.serial_ports()[1]];
     if let Some(g) = cfg.gdb_port { ports.push(g); }
     let mut sorted = ports.clone();
     sorted.sort_unstable();
@@ -573,30 +582,30 @@ fn show_board_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
         ui.label(t!("extra-gbe"));
         return;
     }
-    let before = cfg.graphics_board();
-    let mut choice = before;
+    let before = cfg.graphics_entry();
+    let mut picked = None;
     ui.horizontal(|ui| {
         ui.label(t!("config-graphics-board"));
         ui.add_enabled_ui(!running, |ui| {
             ComboBox::from_id_salt("graphics_board")
-                .selected_text(choice.label())
+                .selected_text(crate::extra_ui::board_label(&before))
                 .show_ui(ui, |ui| {
-                    for c in GraphicsBoard::ALL {
-                        if crate::extra_ui::board_supported(c, cfg.machine.profile) {
-                            ui.selectable_value(&mut choice, c, c.label());
+                    for c in crate::extra_ui::board_choices(cfg.machine.profile) {
+                        let same = c.as_ref().map(|b| (b.model, b.raster_managers)) == before.as_ref().map(|b| (b.model, b.raster_managers));
+                        if ui.selectable_label(same, crate::extra_ui::board_label(&c)).clicked() && !same {
+                            picked = Some(c);
                         }
                     }
                 });
         });
     });
-    // Every non-Newport choice is single-head with no VC2 presets;
-    // clear those so the config still passes `validate()`.
-    if choice != before {
-        cfg.graphics.board = Some(choice);
-        if choice != GraphicsBoard::Newport {
-            cfg.graphics.heads = 1;
-            cfg.graphics.resolution = NewportResolution::Guest;
+    // A second head needs a board that takes one; clear it so the config still passes `validate()`.
+    let choice = picked.clone().unwrap_or_else(|| before.clone());
+    if let Some(c) = picked {
+        if !cfg.machine.profile.second_newport_beside(c.as_ref().map(|b| b.model)) {
+            cfg.set_dual_head(false);
         }
+        cfg.set_graphics(c);
     }
     if running {
         ui.label(
@@ -605,10 +614,11 @@ fn show_board_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                 .small(),
         );
     }
-    if matches!(choice, GraphicsBoard::Xz | GraphicsBoard::Extreme) {
+    let choice = choice.map(|b| b.model);
+    if matches!(choice, Some(GraphicsBoard::Xz | GraphicsBoard::Extreme)) {
         subtitle(ui, t!("config-graphics-gr2-subtitle"));
     }
-    if choice.is_impact() {
+    if choice.is_some_and(GraphicsBoard::is_impact) {
         subtitle(ui, if cfg.machine.profile == MachineProfile::Indigo2Ip28 {
             t!("config-graphics-impact-ip28-subtitle")
         } else {
@@ -623,7 +633,8 @@ fn show_octane_graphics_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bo
 }
 
 fn show_resolution_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
-    let newport = crate::extra_ui::mc_machine(cfg.machine.profile) && cfg.graphics_board() == GraphicsBoard::Newport && !cfg.headless;
+    let board = cfg.graphics_entry().filter(|b| b.model == GraphicsBoard::Newport);
+    let newport = crate::extra_ui::mc_machine(cfg.machine.profile) && board.is_some();
     ui.horizontal(|ui| {
         let label = ui.label(t!("config-resolution"));
         if !newport {
@@ -631,13 +642,18 @@ fn show_resolution_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
             subtitle(ui, t!("config-resolution-newport-only-subtitle"));
             return;
         }
+        let mut board = board.expect("newport implies a board");
+        let before = board.resolution;
         ComboBox::from_id_salt("graphics_resolution")
-            .selected_text(cfg.graphics.resolution.label())
+            .selected_text(board.resolution.label())
             .show_ui(ui, |ui| {
                 for mode in NewportResolution::ALL {
-                    ui.selectable_value(&mut cfg.graphics.resolution, mode, mode.label());
+                    ui.selectable_value(&mut board.resolution, mode, mode.label());
                 }
             });
+        if board.resolution != before {
+            cfg.set_graphics(Some(board));
+        }
     });
     if newport {
         subtitle(ui, t!("config-resolution-subtitle"));
@@ -753,7 +769,8 @@ fn show_display(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
         });
         ui.end_row();
     });
-    if !cfg.no_audio {
+    if let Some(before) = cfg.audio_output().filter(|_| !cfg.no_audio) {
+        let mut audio = before.clone();
         ui.separator();
         ui.heading(t!("config-audio"));
         subtitle(ui, t!("config-audio-subtitle"));
@@ -774,43 +791,46 @@ fn show_display(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                 AudioHost::Pulse
             };
             ComboBox::from_id_salt("audio_host")
-                .selected_text(label(cfg.audio.host))
+                .selected_text(label(audio.host))
                 .show_ui(ui, |ui| {
                     for h in [AudioHost::Default, native, AudioHost::Null] {
-                        ui.selectable_value(&mut cfg.audio.host, h, label(h));
+                        ui.selectable_value(&mut audio.host, h, label(h));
                     }
                 });
             ui.end_row();
             ui.label(t!("config-audio-prebuffer"));
-            ui.add(DragValue::new(&mut cfg.audio.prebuf_ms).range(5..=200));
+            ui.add(DragValue::new(&mut audio.prebuf_ms).range(5..=200));
             ui.end_row();
             ui.label(t!("config-audio-host-buffer"));
-            let mut ms = cfg.audio.latency_ms.unwrap_or(0);
+            let mut ms = audio.latency_ms.unwrap_or(0);
             if ui.add(DragValue::new(&mut ms).range(0..=200)).changed() {
-                cfg.audio.latency_ms = if ms == 0 { None } else { Some(ms) };
+                audio.latency_ms = if ms == 0 { None } else { Some(ms) };
             }
             ui.end_row();
-            // `[audio] channels`: only the Tezro's multichannel card reads it.
+            // Channels: only the Tezro's multichannel card reads them.
             if cfg.machine.profile == MachineProfile::TezroIp53 {
                 ui.label(t!("config-audio-channels"))
                     .tip(t!("config-audio-channels-tip"));
                 ComboBox::from_id_salt("audio_channels")
-                    .selected_text(cfg.audio.channels.to_string())
+                    .selected_text(audio.channels.to_string())
                     .show_ui(ui, |ui| {
                         for n in [2usize, 4, 6, 8] {
-                            ui.selectable_value(&mut cfg.audio.channels, n, n.to_string());
+                            ui.selectable_value(&mut audio.channels, n, n.to_string());
                         }
                     });
                 ui.end_row();
             }
-            // `[audio] file`: a WAV recording in place of the sound card.
+            // A WAV recording in place of the sound card.
             ui.label(t!("config-audio-file"))
                 .tip(t!("config-audio-file-tip"));
-            let mut file = cfg.audio.file.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let mut file = audio.file.as_ref().map(|p| p.to_string_lossy().into_owned());
             path_row_opt(ui, "audio_file", &mut file, Pick::SaveFile, &wav_filters());
-            cfg.audio.file = file.map(std::path::PathBuf::from);
+            audio.file = file.map(std::path::PathBuf::from);
             ui.end_row();
         });
+        if audio != before {
+            cfg.set_audio(audio);
+        }
         subtitle(ui, t!("config-audio-rate-subtitle"));
     }
 }
@@ -827,26 +847,21 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
         subtitle(ui, t!("config-scsi-subtitle"));
     });
     let mut to_delete: Option<u8> = None;
-    // Every (controller, id) the profile has: two controllers on the
-    // Indigo2, O2, Octane, SN0, Fuel and Tezro; ids up to 15 on wide buses.
-    // A target's `[scsi.KEY]` is found through its placement, so an older
-    // `controller = 1` table keyed by the bare id still shows where it is.
-    let profile = cfg.machine.profile;
-    let controllers = profile.scsi_controllers();
-    let max_id = profile.max_scsi_id();
-    for controller in 0..controllers {
-        if controllers > 1 {
+    // Every SCSI target the machine's slot list has, by controller.
+    let buses = iris::topology::scsi_buses(&cfg.machine.profile.slots());
+    // Placed once for the frame: attaching adds an entry at the end, and a removal waits until after the loop.
+    let placed = cfg.disks();
+    for (controller, _, ids) in &buses {
+        let controller = *controller;
+        if buses.len() > 1 {
             ui.separator();
             ui.heading(t!("config-scsi-controller", controller = controller));
         }
-        for id in 1u8..=max_id {
+        for &id in ids {
             ui.separator();
-            let found = crate::extra_ui::scsi_key(cfg, controller, id);
-            let exists = found.is_some();
-            let key = found.unwrap_or(iris::config::scsi_slot(controller, id));
-            // An older `[scsi.N] controller = 1` table holds key N, so the
-            // controller-0 target with that id has no key left to take.
-            let key_taken = !exists && cfg.scsi.contains_key(&key);
+            let key = iris::config::scsi_slot(controller, id);
+            let at = placed.iter().find(|d| d.0 == key).map(|d| d.1);
+            let exists = at.is_some();
             ui.horizontal(|ui| {
                 if controller == 0 {
                     ui.strong(t!("config-scsi-id", id = id));
@@ -857,16 +872,14 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                     if ui.button(t!("config-remove")).clicked() {
                         to_delete = Some(key);
                     }
-                } else if key_taken {
-                    ui.label(RichText::new(t!("config-scsi-key-taken", key = key)).weak());
                 } else if ui.button(t!("config-scsi-attach")).clicked() {
-                    cfg.scsi.insert(key, ScsiDeviceConfig {
+                    cfg.set_disk(key, ScsiDeviceConfig {
                         path: crate::settings::GuiSettings::default_disk_path(key),
                         ..Default::default()
                     });
                 }
             });
-            if let Some(dev) = cfg.scsi.get_mut(&key).filter(|_| exists) {
+            if let Some(dev) = at.and_then(|i| cfg.devices[i].device.scsi_mut()) {
                 // A DaynaPort has no image, no media and no overlay — it is an
                 // Ethernet adapter on the SCSI bus. Show its own short form
                 // instead of the storage rows below.
@@ -908,9 +921,9 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                     // the running machine (equivalent to Ctrl+F12). The core's
                     // count-driven queue decides whether this replaces the current
                     // disc or joins the changer cycle.
-                    if controller == 0 && dev.is_cdrom() && e.picked && !dev.path.is_empty() {
+                    if dev.is_cdrom() && e.picked && !dev.path.is_empty() {
                         action = ConfigAction::LoadDisc {
-                            id, path: dev.path.clone(), remount: true,
+                            id: key, path: dev.path.clone(), remount: true,
                         };
                     }
                     ui.end_row();
@@ -955,11 +968,14 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                         ui.end_row();
                     }
 
-                    ui.label(t!("config-scsi-cow"))
-                        .tip(t!("config-scsi-cow-tip"));
-                    ui.checkbox(&mut dev.overlay, "")
-                        .tip(t!("config-scsi-cow-check-tip"));
-                    ui.end_row();
+                    // Copy-on-write only for what IRIX can write: a CD-ROM is read-only.
+                    if !dev.is_cdrom() {
+                        ui.label(t!("config-scsi-cow"))
+                            .tip(t!("config-scsi-cow-tip"));
+                        ui.checkbox(&mut dev.overlay, "")
+                            .tip(t!("config-scsi-cow-check-tip"));
+                        ui.end_row();
+                    }
 
                     // `write_cache`: hard disks only; a CD-ROM is read-only and
                     // a scratch volume is written straight through.
@@ -1003,7 +1019,7 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
             }
         }
     }
-    if let Some(key) = to_delete { cfg.scsi.remove(&key); }
+    if let Some(key) = to_delete { cfg.remove_disk(key); }
     (edit, action)
 }
 
@@ -1043,7 +1059,6 @@ fn show_network(
     ui: &mut Ui,
     cfg: &mut MachineConfig,
     host: &[crate::netplan::HostIface],
-    disk_folders: &[String],
     pcap_ifaces: &Option<Result<Vec<PcapIface>, String>>,
     running: bool,
 ) -> NetworkOutcome {
@@ -1052,7 +1067,7 @@ fn show_network(
     ui.heading(t!("config-tab-network"));
 
     // Only MC machines keep the editable Ethernet address in these battery
-    // files. Newer platforms use `[network] mac` or their generated default.
+    // files. Newer platforms use the `net` entry's mac or their generated default.
     if crate::extra_ui::mc_machine(cfg.machine.profile) {
         ethernet_address_row(ui, cfg, running);
     }
@@ -1063,12 +1078,13 @@ fn show_network(
     // without `--features pcap`, where NAT is the only backend — so PCAP must
     // not appear anywhere in the UI (a dangling, non-functional option risks an
     // App Store rejection). Such builds also force NAT at runtime regardless of
-    // a stale `mode = "pcap"` carried in from an imported config.
+    // a stale `pcap` backend carried in from an imported config.
+    let mut eth = ethernet(cfg);
     if build_features::PCAP {
         Grid::new("net_mode_grid").num_columns(2).striped(true).show(ui, |ui| {
             ui.label(t!("config-net-mode"));
             ComboBox::from_id_salt("net_mode")
-                .selected_text(match cfg.network.mode {
+                .selected_text(match eth.mode {
                     NetMode::Nat  => t!("config-net-mode-nat"),
                     NetMode::Pcap => t!("config-net-mode-pcap"),
                     // These backends and the stream peer are also editable in Advanced.
@@ -1076,20 +1092,26 @@ fn show_network(
                     NetMode::Stream => "stream".to_string(),
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut cfg.network.mode, NetMode::Nat, t!("config-net-mode-nat"));
-                    ui.selectable_value(&mut cfg.network.mode, NetMode::Pcap, t!("config-net-mode-pcap"));
+                    let (was, mut mode) = (eth.mode, eth.mode);
+                    ui.selectable_value(&mut mode, NetMode::Nat, t!("config-net-mode-nat"));
+                    ui.selectable_value(&mut mode, NetMode::Pcap, t!("config-net-mode-pcap"));
+                    if mode != was {
+                        cfg.set_net(mode, None);
+                        eth = ethernet(cfg);
+                    }
                 });
             ui.end_row();
         });
 
-        if cfg.network.mode == NetMode::Pcap {
-            let (a, iface_committed) = pcap_interface_picker(ui, cfg, pcap_ifaces);
+        if eth.mode == NetMode::Pcap {
+            let (a, iface_committed) = pcap_interface_picker(ui, cfg, pcap_ifaces, eth.iface.clone());
             if let ConfigAction::RefreshPcapIfaces = a {
                 out.action = a;
             }
             if iface_committed {
                 out.iface_changed = true;
                 out.changed = true;
+                eth = ethernet(cfg);
             }
 
             ui.colored_label(Color32::from_rgb(0xd0, 0xa0, 0x40), t!("config-net-pcap-note"));
@@ -1115,7 +1137,7 @@ fn show_network(
     // gateway. In PCAP bridged mode the guest is directly on your real LAN, so
     // they're meaningless — hide the whole block. (The NFS share further below
     // works in both modes.)
-    if cfg.network.mode != NetMode::Pcap {
+    if eth.mode != NetMode::Pcap {
     subtitle(ui, t!("config-net-nat-subtitle"));
     ui.add_space(6.0);
 
@@ -1302,40 +1324,15 @@ fn show_network(
     let has_port = |p: u16| cfg.port_forward.iter().any(|f| f.guest_port == p);
     let mut add: Option<PortForwardConfig> = None;
     ui.menu_button(t!("config-forward-add"), |ui| {
-        if ui.add_enabled(!has_port(23), egui::Button::new(t!("config-forward-telnet")))
-            .tip(t!("config-forward-telnet-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 2323, guest_port: 23, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(21), egui::Button::new(t!("config-forward-ftp")))
-            .tip(t!("config-forward-ftp-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 2121, guest_port: 21, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(22), egui::Button::new(t!("config-forward-ssh")))
-            .tip(t!("config-forward-ssh-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 2222, guest_port: 22, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(5900), egui::Button::new(t!("config-forward-vnc")))
-            .tip(t!("config-forward-vnc-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 5901, guest_port: 5900, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(177), egui::Button::new(t!("config-forward-xdmcp")))
-            .tip(t!("config-forward-xdmcp-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Udp, host_port: 11177, guest_port: 177, bind: ForwardBind::Any });
-            ui.close();
+        // The suggestions are the controller's, as the Mac app's.
+        for preset in iris_gui_core::controller::settings::forward_presets() {
+            if ui.add_enabled(!has_port(preset.row.guest_port), egui::Button::new(&preset.label))
+                .tip(preset.tip.clone())
+                .clicked()
+            {
+                add = Some(preset.config());
+                ui.close();
+            }
         }
         if ui.button(t!("config-forward-custom")).clicked() {
             add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 0, guest_port: 0, bind: ForwardBind::Localhost });
@@ -1366,7 +1363,7 @@ fn show_network(
     // on the bridged LAN (see `NfsVirtualHost`), so it needs its own IP on the
     // guest's subnet. NAT mode mounts from the gateway and doesn't use this. The
     // change takes effect on the next Start (the virtual host is built then).
-    if cfg.nfs.is_some() && cfg.network.mode == NetMode::Pcap {
+    if cfg.nfs.is_some() && eth.mode == NetMode::Pcap {
         out.changed |= pcap_nfs_ip_row(ui, cfg, host);
     }
     if let Some(nfs) = cfg.nfs.as_mut() {
@@ -1389,33 +1386,12 @@ fn show_network(
             ui.end_row();
         });
 
-        // App Store: the in-core NFS server can only reach a folder the sandbox
-        // has granted. Easiest path — put the share inside a granted disk folder,
-        // whose recursive grant flows down to it (you can also pick any folder
-        // above; the folder picker grants that one directly).
-        if cfg!(feature = "appstore") {
-            ui.add_space(4.0);
-            if disk_folders.is_empty() {
-                ui.label(RichText::new(t!("config-nfs-appstore-grant")).weak());
-            } else {
-                ui.label(RichText::new(t!("config-nfs-appstore-shared")).weak());
-                for folder in disk_folders {
-                    let shared = std::path::Path::new(folder).join("shared");
-                    if ui.button(t!("config-use", value = shared.display())).clicked()
-                        && std::fs::create_dir_all(&shared).is_ok()
-                    {
-                        nfs.shared_dir = shared.to_string_lossy().into_owned();
-                        out.changed = true;
-                    }
-                }
-            }
-        }
 
         // Live mount command — the server IP fills in to match the backend. The
         // export is the single root, so the path is just "/". NAT: the gateway IP
         // of the configured subnet. PCAP: the in-process NFS server's own virtual
         // LAN IP (the guest is bridged, so there's no NAT gateway to mount from).
-        let gw = if cfg.network.mode == NetMode::Pcap {
+        let gw = if eth.mode == NetMode::Pcap {
             cfg.network.nfs_pcap_ip
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| t!("config-nfs-ip-placeholder"))
@@ -1710,13 +1686,13 @@ fn pcap_interface_picker(
     ui: &mut Ui,
     cfg: &mut MachineConfig,
     pcap_ifaces: &Option<Result<Vec<PcapIface>, String>>,
+    current: Option<String>,
 ) -> (ConfigAction, bool) {
     let mut action = ConfigAction::None;
     let mut committed = false;
 
     // Selected text for the combo: the current name, "Auto-pick", or the raw
     // value if it's something not in the list (e.g. an index or manual name).
-    let current = cfg.network.pcap_interface.clone();
     let selected_text = match &current {
         None => t!("config-pcap-auto"),
         Some(v) if v.is_empty() => t!("config-pcap-auto"),
@@ -1733,7 +1709,7 @@ fn pcap_interface_picker(
                 // Auto-pick entry.
                 let mut is_auto = current.as_deref().unwrap_or("").is_empty();
                 if ui.selectable_label(is_auto, t!("config-pcap-auto")).clicked() {
-                    cfg.network.pcap_interface = None;
+                    cfg.set_net(NetMode::Pcap, None);
                     is_auto = true;
                     committed = true;
                 }
@@ -1745,7 +1721,7 @@ fn pcap_interface_picker(
                         for iface in list {
                             let selected = current.as_deref() == Some(iface.name.as_str());
                             if ui.selectable_label(selected, iface.summary()).clicked() {
-                                cfg.network.pcap_interface = Some(iface.name.clone());
+                                cfg.set_net(NetMode::Pcap, Some(&iface.name));
                                 committed = true;
                             }
                         }
@@ -1779,7 +1755,7 @@ fn pcap_interface_picker(
             .hint_text(t!("config-pcap-manual-hint"))
             .desired_width(260.0));
         if resp.changed() {
-            cfg.network.pcap_interface = if manual.trim().is_empty() { None } else { Some(manual) };
+            cfg.set_net(NetMode::Pcap, Some(manual.trim()).filter(|m| !m.is_empty()));
         }
         // Commit (reopen the live capture) only when the field loses focus, so a
         // running reswap doesn't fire on every keystroke.
@@ -1798,37 +1774,42 @@ fn pcap_interface_picker(
 
 fn show_vino(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
     let mut action = ConfigAction::None;
+    let before = cfg.vino();
+    let mut vino = before.clone();
     ui.heading(t!("config-vino"));
     Grid::new("vino_grid").num_columns(2).striped(true).show(ui, |ui| {
         ui.label(t!("config-vino-source"));
         ComboBox::from_id_salt("vino_src")
-            .selected_text(match cfg.vino.source {
+            .selected_text(match vino.source {
                 VinoSource::Camera      => t!("config-vino-source-camera"),
                 VinoSource::TestPattern => t!("config-vino-source-test"),
                 VinoSource::Black       => t!("config-vino-source-black"),
                 VinoSource::Off         => t!("config-vino-source-off"),
             })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::Off, t!("config-vino-source-off"));
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::TestPattern, t!("config-vino-source-test"));
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::Camera, t!("config-vino-source-camera"));
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::Black, t!("config-vino-source-black"));
+                ui.selectable_value(&mut vino.source, VinoSource::Off, t!("config-vino-source-off"));
+                ui.selectable_value(&mut vino.source, VinoSource::TestPattern, t!("config-vino-source-test"));
+                ui.selectable_value(&mut vino.source, VinoSource::Camera, t!("config-vino-source-camera"));
+                ui.selectable_value(&mut vino.source, VinoSource::Black, t!("config-vino-source-black"));
             });
         ui.end_row();
 
         ui.label(t!("config-vino-standard"));
         ComboBox::from_id_salt("vino_std")
-            .selected_text(match cfg.vino.standard { VinoStandard::Ntsc => t!("config-vino-ntsc"), VinoStandard::Pal => t!("config-vino-pal") })
+            .selected_text(match vino.standard { VinoStandard::Ntsc => t!("config-vino-ntsc"), VinoStandard::Pal => t!("config-vino-pal") })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut cfg.vino.standard, VinoStandard::Ntsc, t!("config-vino-ntsc"));
-                ui.selectable_value(&mut cfg.vino.standard, VinoStandard::Pal, t!("config-vino-pal"));
+                ui.selectable_value(&mut vino.standard, VinoStandard::Ntsc, t!("config-vino-ntsc"));
+                ui.selectable_value(&mut vino.standard, VinoStandard::Pal, t!("config-vino-pal"));
             });
         ui.end_row();
 
         ui.label(t!("config-vino-camera"));
-        ui.add(DragValue::new(&mut cfg.vino.camera_index).range(0..=15));
+        ui.add(DragValue::new(&mut vino.camera_index).range(0..=15));
         ui.end_row();
     });
+    if vino != before {
+        cfg.set_vino(vino);
+    }
 
     // Live host-camera test: opens the selected camera directly (no IRIX boot
     // needed) so the user can confirm the capture path works — and, on macOS,
@@ -1935,7 +1916,7 @@ fn show_debug(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
         ui.checkbox(&mut cfg.debug.no_idle, "");
         ui.end_row();
         ui.label(t!("config-debug-log"));
-        ui.add(TextEdit::singleline(&mut cfg.debug.debug_log).hint_text(t!("config-debug-log-hint")).desired_width(280.0));
+        ui.add(TextEdit::singleline(&mut cfg.debug.log).hint_text(t!("config-debug-log-hint")).desired_width(280.0));
         ui.end_row();
     });
     ui.separator();
@@ -2226,8 +2207,8 @@ pub(crate) enum Pick {
 pub fn reveal_in_file_manager(path: &str) {
     #[cfg(target_os = "macos")]
     {
-        // NSWorkspace, not `open` — sandbox-safe (see macos_sandbox::reveal_in_finder).
-        crate::macos_sandbox::reveal_in_finder(&crate::abs_path(path));
+        // NSWorkspace, not `open` — sandbox-safe (see host::reveal_in_finder).
+        crate::host::reveal_in_finder(&crate::abs_path(path));
     }
     #[cfg(target_os = "windows")]
     {

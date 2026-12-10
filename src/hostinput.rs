@@ -504,7 +504,7 @@ impl HostInput {
     /// it did.
     pub fn frame(&self, n: usize) -> Result<(usize, usize, Vec<u32>, bool), String> {
         if self.displays.is_empty() {
-            return Err("no display (headless)".into());
+            return Err("no display (no graphics board)".into());
         }
         let d = self.displays.get(n).ok_or_else(|| self.no_screen(n))?;
         let fresh = crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
@@ -606,7 +606,6 @@ impl crate::traits::Device for HostInput {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![

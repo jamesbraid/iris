@@ -233,20 +233,19 @@ fn config(machine: Machine, dir: &Dir, ci: bool) -> MachineConfig {
         Machine::Octane => {
             std::fs::write(dir.file("prom"), vec![0u8; 1024 * 1024]).unwrap();
             cfg.prom = dir.file("prom").display().to_string();
-            cfg.graphics.board = Some(crate::config::GraphicsBoard::None);
+            cfg.set_graphics(None);
         }
         Machine::Tezro => {
             std::fs::write(dir.file("prom"), vec![0u8; 1024 * 1024]).unwrap();
             cfg.prom = dir.file("prom").display().to_string();
-            cfg.graphics.board = Some(crate::config::GraphicsBoard::None);
+            cfg.set_graphics(None);
             // One 1 GiB bank, and the boot flash with the other files.
             cfg.banks = crate::config::banks_from4([1024, 0, 0, 0]);
             cfg.banks_set = true;
             cfg.tezro.flash = Some(dir.file("flash").display().to_string());
             // The IOC4 ports the CI console does not take listen on TCP: any
             // free port, as for the monitor.
-            (cfg.serial_port_a, cfg.serial_port_b) = (Some(0), Some(0));
-            (cfg.tezro.serial_port_c, cfg.tezro.serial_port_d) = (Some(0), Some(0));
+            crate::dev::serial_host::tests::free_ports(&mut cfg);
         }
         _ => {}
     }
@@ -261,10 +260,10 @@ fn config(machine: Machine, dir: &Dir, ci: bool) -> MachineConfig {
     // monitor takes any free port.
     cfg.ci = ci;
     cfg.monitor_port = Some(0);
-    cfg.scsi.clear();
+    cfg.devices.clear();
     for (id, kind) in DISKS {
         let path = dir.file(&image_name(kind)).display().to_string();
-        cfg.scsi.insert(
+        cfg.set_disk(
             id,
             ScsiDeviceConfig {
                 path,
@@ -594,6 +593,53 @@ macro_rules! machines {
     )*};
 }
 
+/// The front-end's read hook sees each disk as the guest left it, diffs and
+/// overlays included, from any byte offset, and knows its size.
+fn read_hook(machine: Machine) {
+    let _serial = serial();
+    let tag = format!("{machine:?}-read-hook");
+    on_big_stack(move || {
+        let dir = Dir::new(&tag);
+        make_images(&dir);
+        let mut m = build(config(machine, &dir, true));
+        let mut expect = Expect::new();
+        expect.write_wave(&mut *m, 1);
+        for (i, (id, kind)) in DISKS.iter().enumerate() {
+            // The CHDs are bigger than the part the waves write.
+            let size = match kind {
+                Kind::ChdDiff | Kind::ChdCow => 256 * 1024,
+                _ => BLOCKS * BLOCK,
+            };
+            assert_eq!(m.disk_size(0, *id), Some(size as u64), "{machine:?} id {id} ({kind:?})");
+            for (at, len) in [(0, BLOCKS * BLOCK), (3, 1000), (BLOCK - 1, 2 * BLOCK + 2)] {
+                let mut got = vec![0u8; len];
+                m.read_disk(0, *id, at as u64, &mut got).unwrap();
+                assert!(got == expect.0[i][at..at + len], "{machine:?} id {id} ({kind:?}): {len} bytes at {at}");
+            }
+        }
+        assert!(m.read_disk(0, 9, 0, &mut [0u8; 4]).is_err(), "nothing at id 9");
+        assert!(m.read_disk(7, 1, 0, &mut [0u8; 4]).is_err(), "no bus 7");
+        end_session(m, Exit::Drop, &dir);
+    });
+}
+
+macro_rules! read_hooks {
+    ($($name:ident: $machine:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            read_hook($machine)
+        }
+    )*};
+}
+
+read_hooks! {
+    indy_read_hook: Machine::Indy;
+    indigo2_read_hook: Machine::Indigo2;
+    o2_read_hook: Machine::O2;
+    octane_read_hook: Machine::Octane;
+    tezro_read_hook: Machine::Tezro;
+}
+
 machines! {
     indy_power_off_then_drop: Machine::Indy;
     indigo2_power_off_then_drop: Machine::Indigo2;
@@ -628,6 +674,28 @@ fn signal() {
 #[test]
 fn plain_main_return_then_drop() {
     round_trip(Machine::Indy, &[Exit::MainReturn, Exit::Drop], false, false)
+}
+
+/// A built machine's monitor answers `devices` and `config show` from the config the machine was built with.
+#[test]
+fn a_built_machines_monitor_answers_devices_and_config_show() {
+    use std::io::{Read, Write};
+    let _serial = serial();
+    on_big_stack(|| {
+        let dir = Dir::new("monitor-devices");
+        make_images(&dir);
+        let m = build(config(Machine::Indy, &dir, false));
+        let monitor = m.monitor().clone();
+        monitor.clone().start_server("127.0.0.1:0".to_string());
+        let addr = (0..500).find_map(|_| monitor.bound_addr().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None })).expect("bound");
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        s.write_all(b"devices\nconfig show\nquit\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        monitor.shutdown();
+        assert!(out.contains("c0 (scsi0)") && out.contains("built-in") && out.contains("SCC channel B (console)") && out.contains("profile = \"indy_ip24\""), "{out}");
+    });
 }
 
 /// A `--ci` run boots its disks from the images, not from an overlay an
@@ -701,7 +769,7 @@ impl Workstation for Probe {
     fn monitor(&self) -> &std::sync::Arc<crate::monitor::Monitor> { self.0.monitor() }
     fn lifecycle(&self) -> crate::machine_state::GuestState { self.0.lifecycle() }
     fn set_lifecycle(&mut self, state: crate::machine_state::GuestState) { self.0.set_lifecycle(state) }
-    fn get_display(&self) -> Option<std::sync::Arc<dyn crate::gfx_display::GfxDisplay>> { self.0.get_display() }
+    fn display(&self, n: usize) -> Option<std::sync::Arc<dyn crate::gfx_display::GfxDisplay>> { self.0.display(n) }
     fn get_ps2(&self) -> std::sync::Arc<crate::dev::ps2::Ps2Controller> { self.0.get_ps2() }
     fn register_monitor_device(&self, device: std::sync::Arc<dyn crate::traits::Device>) { self.0.register_monitor_device(device) }
     fn get_timer_manager(&self) -> std::sync::Arc<crate::hptimer::TimerManager> { self.0.get_timer_manager() }
@@ -795,7 +863,7 @@ fn no_process_exit_bypasses_the_flush() {
         // The bare-metal test device ends the run with the guest's exit code.
         ("dev/testdev.rs", 1, "bare-metal test device, a harness only"),
         // Command-line and configuration front ends: nothing is running yet.
-        ("config.rs", 9, "command-line and configuration errors, the --validate result and --machine"),
+        ("config.rs", 16, "command-line and configuration errors, the --validate result, --machine, --device, --list-slots, --config-dump and leaving --tui"),
         ("iris_ci_main.rs", 1, "the iris-ci client"),
         ("crash_diag.rs", 1, "fatal-signal handler: the process is already dying"),
     ];

@@ -23,16 +23,16 @@ selects `machine.profile = "fuel_ip34"`. The machine always runs its one R14000 
 `machine.cpu` may name it or be left out, and any other value is
 refused. The sample sets `banks = [256, 256]`, `headless = true`,
 `no_audio = true` and serial ports 18880 and 18881. `[machine]` also
-selects the boot-flash backing file, the console (`l1`, `ioc3_a` or
-`ioc3_b`) and the L1's TCP port and log; [FEATURES.md](../FEATURES.md#fuel)
+selects the boot-flash backing file, the console (`l1`, `serial1` or
+`serial2`) and the L1's TCP port and log; [FEATURES.md](../FEATURES.md#fuel)
 lists its keys.
 
-`[machine] audio_card = true` fits an audio card: the IC Ensemble ICE1724 with
+An `ice1724` device fits an audio card: the IC Ensemble ICE1724 with
 the DMediaPro DM8's converters, the same model as the
-[Tezro's](tezro-ip53.md). It sits at device 2 of head F, beside the base I/O;
+[Tezro's](tezro-ip53.md). It takes the first free PCI slot (device 1 of head E) unless `at` names another, such as device 2 of head F beside the base I/O;
 which device a real Fuel's option slots are is not established, so the slot is
 the model's choice. IRIX 6.5.30 lists it as `Iris Audio Processor: version MAD
-revision 1` and plays through it. It plays to the host as `[audio]` sets, or
+revision 1` and plays through it. It plays to the host as the `audio` entry at `CARD/audio` sets, or
 silently with `no_audio`.
 
 `prom` overrides the built-in PROM; a file it names must load, and
@@ -41,15 +41,15 @@ accepts a raw payload or a supported version-six, single-segment stored or
 gzip container. The `iris-prom` tool shows what a PROM file holds
 (`cargo run -p iris-prom -- show FILE`) and writes its payload or one segment
 (`extract FILE`). The sample attaches a raw IRIX
-disk at SCSI ID 1 and writes guest changes to its overlay. `[network]
-mode` defaults to `nat`; `off` disconnects the link.
+disk at SCSI ID 1 and writes guest changes to its overlay. A `net`
+device at `ethernet` picks the backend, `nat` by default; `none` disconnects the link.
 
 The L1 reports firmware revision 1.48.1, the one a real Fuel's L1
 prints, and the made-up brick serial `EMUN00`; `[machine] l1_revision` and
 `brick_serial` replace them. Its system serial is the machine's Ethernet
 address as twelve uppercase hexadecimal digits, the text the PROM
 converts back into that address, and IRIX's `sysinfo -s` and `lmhostid`
-print the address's last four bytes. The address is `[network] mac`, or
+print the address's last four bytes. The address is the `mac` of the `net` device at `ethernet`, or
 for a nonzero `[machine] emu_id` (0 to 4095) `08:00:69:e2:` and the
 emu_id (emu_id 7: `08:00:69:e2:00:70`, host id `69e20070`), or
 `08:00:69:12:34:56`; iris prints the id and the address at start-up.
@@ -61,7 +61,7 @@ machine; a power down turns it off.
 
 ## Graphics
 
-`[graphics] board = "v12"` (or `"v10"`) fits a VPro board in the graphics
+A `vpro` device entry with `model = "v12"` (or `"v10"`) puts a VPro board in the graphics
 slot, crossbar widget 13: a Fuel IRIX inventory lists its board under
 xtalk/13, and Fuels have been reported with both the V12 and the V10. It is
 the Octane's VPro model. Its interrupt packets reach Bedrock as the PCI

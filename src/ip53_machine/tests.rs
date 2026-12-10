@@ -3,7 +3,6 @@ use super::*;
 use crate::cpu::mips_cache_v2::{CpuModel as CacheCpuModel, MipsCache};
 use crate::cpu::mips_exec::MipsExecutor;
 use crate::cpu::mips_tlb::MipsTlb;
-use crate::ip35::serial::connect_serial_ports;
 use crate::ip35::test_support::{machine, tezro_config, widget, with_machine};
 use crate::dev::bedrock::Bedrock;
 use crate::dev::bedrock_flash::Flash;
@@ -262,7 +261,7 @@ fn the_io9_has_a_ti_bridge_with_an_empty_bus_at_device_2() {
     }
 }
 
-/// With `[tezro] audio`, the ICE1724 answers at device 2 of the TI bridge's secondary bus and
+/// With an `ice1724` entry, the ICE1724 answers at device 2 of the TI bridge's secondary bus and
 /// nowhere else on it, and its reset state is the DM8 board's; without it the bus stays empty.
 #[test]
 fn the_audio_controller_is_the_only_function_behind_the_bridge_when_audio_is_on() {
@@ -284,7 +283,7 @@ fn the_audio_controller_is_the_only_function_behind_the_bridge_when_audio_is_on(
         })
     };
     let mut silent = tezro_config(&dir, 1);
-    silent.tezro.audio = true;
+    silent.devices.push(crate::devices::ConfiguredDevice { at: None, ..crate::devices::ConfiguredDevice::new("", crate::devices::DeviceModel::Ice1724) });
     silent.no_audio = true;
     let (ids, [class, subsystem, interrupt], monitors, reports) = behind(silent);
     assert!(reports, "the monitor has an audio report with the card");
@@ -659,7 +658,7 @@ const ODSY_IDENTITY: u64 = 0x00;
 
 fn config_with_vpro(dir: &TempPath, cpus: u8) -> MachineConfig {
     let mut cfg = tezro_config(dir, cpus);
-    cfg.graphics.board = Some(GraphicsBoard::V12);
+    cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
     cfg
 }
 
@@ -677,6 +676,40 @@ fn the_vpro_answers_at_widget_12_on_both_boards() {
         });
     }
     with_machine(tezro_config(&dir, 1), |m| assert_eq!(pio_read(m, widget(12, ODSY_IDENTITY), 4).status, BUS_ERR));
+}
+
+/// A second V12 in the optional XIO slot is widget 13 beside widget 12, each with its own head.
+#[test]
+fn a_second_vpro_sits_at_widget_13_with_a_head_of_its_own() {
+    let dir = TempPath::dir("tezro-two-v12");
+    let mut cfg = config_with_vpro(&dir, 2);
+    cfg.devices.push(crate::devices::ConfiguredDevice::new("xio13", crate::devices::DeviceModel::Board(crate::devices::BoardConfig::new(GraphicsBoard::V12))));
+    with_machine(cfg, |m| {
+        for w in [12, 13] {
+            assert_eq!(pio_read(m, widget(w, ODSY_IDENTITY + 4), 4).data, 0xac01_3047, "widget {w}");
+            assert_eq!(alive_and_present(m, w), (true, true), "link {w}");
+        }
+        let heads: Vec<_> = (0..3).map(|n| crate::workstation::Workstation::display(m, n)).collect();
+        assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none());
+        assert!(!Arc::ptr_eq(heads[0].as_ref().unwrap(), heads[1].as_ref().unwrap()));
+    });
+}
+
+/// A one-processor interface board has one XIO slot, and the Tezro has no XIO port at 8, 9 or 14.
+#[test]
+fn only_the_larger_board_takes_a_second_board_and_no_other_port_exists() {
+    let dir = TempPath::dir("tezro-no-second");
+    let board = |at: &str| crate::devices::ConfiguredDevice::new(at, crate::devices::DeviceModel::Board(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
+    let mut cfg = config_with_vpro(&dir, 1);
+    cfg.devices.push(board("xio13"));
+    let e = machine(&cfg).err().expect("a second slot on the one-processor board");
+    assert!(e.contains("one XIO slot") && e.contains("007-4564-001"), "{e}");
+    for at in ["xio8", "xio9", "xio14"] {
+        let mut cfg = config_with_vpro(&dir, 4);
+        cfg.devices.push(board(at));
+        let e = crate::topology::DevicePlacement::new(&cfg).err().expect("a port the board has no slot at");
+        assert!(e.contains(&format!("no slot {at}")), "{e}");
+    }
 }
 
 /// IRIX names the V12 from the board area the node's L1 gives for component
@@ -732,25 +765,6 @@ fn a_fresh_flash_starts_with_no_environment_records() {
     for cpus in [1, 2, 4] {
         let bytes = with_machine(tezro_config(&dir, cpus), |m| m.nodes[0].flash.contents());
         assert!(bytes[0x9e0100..0x9e0200].iter().all(|&b| b == 0xff), "{cpus} CPUs");
-    }
-}
-
-/// The connector adds to an existing console log, and starts it over when `serial_log_overwrite` is
-/// set.
-#[test]
-fn the_serial_connector_appends_to_the_log_unless_told_to_overwrite() {
-    let dir = crate::test_temp::TempPath::dir("ip53-serial-log");
-    let log = dir.join("console.log");
-    for (overwrite, want) in [(false, &b"stale"[..]), (true, &b""[..])] {
-        std::fs::write(&log, "stale").unwrap();
-        let mut cfg = MachineConfig::default();
-        cfg.ci = true;
-        cfg.serial_log = Some(log.to_string_lossy().into_owned());
-        cfg.serial_log_overwrite = overwrite;
-        let ci = Arc::new(CiSerialBackend::new());
-        let ports = [SerialPort { label: "L1", port: 0, setting: "test", ci: ci.clone(), log: None, socket: None, connect: Box::new(|_| ()) }];
-        connect_serial_ports(&cfg, "Test", &ports, 0).unwrap();
-        assert_eq!(std::fs::read(&log).unwrap(), want, "serial_log_overwrite = {overwrite}");
     }
 }
 
@@ -909,5 +923,22 @@ fn a_failed_nvram_save_is_an_error() {
         std::fs::remove_file(&nvram).unwrap();
         std::fs::create_dir(&nvram).unwrap();
         assert!((m.io.flush_nvram)().is_err(), "the save reported success");
+    });
+}
+
+/// virtio goes in the IO9 PIC's empty bus 1, devices 1 and 2, in entry order.
+#[cfg(unix)]
+#[test]
+fn virtio_takes_the_second_bus_of_the_io9() {
+    use crate::dev::pic::HEAD_OFFSET;
+    let dir = TempPath::dir("tezro-virtio");
+    let mut cfg = tezro_config(&dir, 1);
+    for text in ["type = \"virtio_serial\"", "type = \"virtio_9p\"\npath = \"/tmp\""] {
+        cfg.devices.push(crate::devices::ConfiguredDevice::from_table(toml::from_str(text).unwrap()).unwrap());
+    }
+    with_machine(cfg, |m| {
+        let io = Pio(m.nodes[0].chip.pio());
+        let id = |device: u64| io.pio_read(widget(15, HEAD_OFFSET + 0x2_0000 + (device << 12)), 4).data;
+        assert_eq!((id(1), id(2)), (0x1043_1af4, 0x1049_1af4));
     });
 }

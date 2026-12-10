@@ -140,8 +140,6 @@ pub mod build_features {
             ("pcap", cfg!(feature = "pcap")),
             ("ci_clock", cfg!(feature = "ci_clock")),
             ("developer", cfg!(feature = "developer")),
-            ("developer_ip7", cfg!(feature = "developer_ip7")),
-            ("debug_cache", cfg!(feature = "debug_cache")),
             ("jitv2_lockstep", cfg!(feature = "jitv2_lockstep")),
             ("jitv2_smc_check", cfg!(feature = "jitv2_smc_check")),
             ("fetchverify", cfg!(feature = "fetchverify")),
@@ -161,6 +159,11 @@ pub mod build_features {
 
 pub mod validate_config;
 pub mod config;
+pub mod backend;
+pub mod devices;
+pub mod slot_path;
+pub mod topology;
+pub mod tree;
 pub mod identity;
 pub mod traits;
 #[macro_use]
@@ -172,7 +175,6 @@ pub mod workstation;
 /// The SGI O2 (IP32): its bus and devices -- see `docs/o2-ip32.md` (and, for how it was built, `clanker/devices/ip32-o2-bringup-log.md`).
 /// Not yet wired into `Physical`; `ip32_machine` drives the CPU against it.
 pub mod ip32;
-pub mod ip32_screen;
 pub mod ip32_machine;
 /// The SGI Octane (IP30): its bus and machine -- see `docs/octane-ip30-address-map.md`.
 pub mod ip30;
@@ -200,6 +202,9 @@ pub mod ip22_bus;
 pub mod monitor;
 pub mod console_edit;
 pub mod locks;
+pub mod host_simd;
+#[cfg(feature = "tui")]
+pub mod tui;
 pub mod sync;
 pub mod net;
 pub mod bench_report;
@@ -230,6 +235,7 @@ pub mod wgpu;
 pub type SharedGpu = std::sync::Arc<wgpu::Gpu>;
 #[cfg(not(feature = "wgpu"))]
 pub type SharedGpu = std::convert::Infallible;
+pub mod trace_sink;
 pub mod trace_writer;
 pub mod gfx_display;
 pub mod display;
@@ -264,7 +270,6 @@ pub mod video_source;
 pub mod ultra_proto;
 pub mod crash_diag;
 mod nv_storage;
-pub mod hwwatch;
 #[macro_use]
 mod perfetto_macros;
 pub use perfetto_macros::{PfBits, PfLevel, PfValue};

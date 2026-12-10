@@ -186,9 +186,13 @@ impl Ds1x86 {
         let centiseconds = Self::from_bcd(regs[base + 0x00]) as u64;
         let seconds = Self::from_bcd(regs[base + 0x01]) as u64;
         let minutes = Self::from_bcd(regs[base + 0x02]) as u64;
-        let hours = Self::from_bcd(regs[base + 0x04]) as u64;
-        let day = Self::from_bcd(regs[base + 0x08]) as u64;
-        let month = Self::from_bcd(regs[base + 0x09]) as u64;
+        // Only each register's own field: the month register also holds the
+        // oscillator and square-wave enables (bits 7, 6), the hours register
+        // the 12/24-hour mode. The guest writes one register at a time, so
+        // the registers can hold any mix on the way; clamp rather than trust.
+        let hours = (Self::from_bcd(regs[base + 0x04] & 0x3f) as u64).min(23);
+        let day = (Self::from_bcd(regs[base + 0x08] & 0x3f) as u64).clamp(1, 31);
+        let month = (Self::from_bcd(regs[base + 0x09] & 0x1f) as u64).clamp(1, 12);
         let year = Self::from_bcd(regs[base + 0x0A]) as u64 + 1940;
 
         //if crate::devlog::devlog_is_active(LogModule::Rtc) {
@@ -391,28 +395,17 @@ impl Device for Ds1x86 {
     }
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
-        vec![("rtc".to_string(), "RTC commands: rtc status | rtc save [file] | rtc debug <on|off> | rtc dump | rtc r <offset> | rtc w <offset> <val> [DEV]".to_string())]
+        vec![("rtc".to_string(), "RTC commands: rtc status | rtc save [file] | rtc dump | rtc r <offset> | rtc w <offset> <val> [DEV]".to_string())]
     }
 
     fn execute_command(&self, cmd: &str, args: &[&str], mut writer: Box<dyn IoWrite + Send>) -> Result<(), String> {
         if cmd == "rtc" {
             if args.is_empty() {
-                return Err("Usage: rtc <debug|status|save|dump|r|w> ...".to_string());
+                return Err("Usage: rtc <status|save|dump|r|w> ...".to_string());
             }
             match args[0] {
-                "debug" => {
-                    let val = match args.get(1).map(|s| *s) {
-                        Some("on") => true,
-                        Some("off") => false,
-                        _ => return Err("Usage: rtc debug <on|off>".to_string()),
-                    };
-                    if val { crate::devlog::devlog().enable(LogModule::Rtc); } else { crate::devlog::devlog().disable(LogModule::Rtc); }
-                    writeln!(writer, "RTC debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
                 "status" => {
                     let mut data = self.data.lock();
                     if (data.regs[CMD_REG_OFFSET] & TE_BIT) != 0 {
@@ -476,7 +469,7 @@ impl Device for Ds1x86 {
                     writeln!(writer, "{:04X}: {:02X}", offset, val).unwrap();
                     return Ok(());
                 }
-                _ => return Err("Usage: rtc <debug|status|save|dump|r|w> ...".to_string()),
+                _ => return Err("Usage: rtc <status|save|dump|r|w> ...".to_string()),
             }
         }
         Err("Command not found".to_string())
@@ -614,6 +607,26 @@ mod tests {
         rtc.write(CMD_REG_OFFSET as u32, TE_BIT);
     }
 
+    /// Any guest byte in a time register is survivable: IRIX 4.0.5 crashed
+    /// iris here (month 13 indexing the month table) while setting the clock.
+    /// The month register's oscillator / square-wave bits are not the month.
+    #[test]
+    fn odd_time_register_values_do_not_panic() {
+        let path = std::env::temp_dir().join(format!("ds1x86-odd-{}", std::process::id()));
+        let rtc = Ds1x86::new(8192, path.to_str().unwrap().to_string(), RtcOffset::default(), Clock::new());
+        rtc.write(CMD_REG_OFFSET as u32, 0x00);
+        for (r, v) in [(9u32, 0x00u8), (9, 0x13), (9, 0xff), (8, 0x00), (8, 0x99), (4, 0xff)] {
+            rtc.write(r, v);
+        }
+        set_2004(&rtc);
+        rtc.write(9, 0x46); // June with the square-wave enable set
+        let d = rtc.data.lock();
+        let got = rtc.regs_to_centiseconds(&d.regs, 0) as i64 / 100;
+        drop(d);
+        assert_eq!(format_unix_utc(got).get(..10), Some("2004-06-01"));
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// The time registers as seconds since 1970.
     fn now(rtc: &Ds1x86) -> i64 {
         let mut d = rtc.data.lock();
@@ -669,6 +682,8 @@ mod tests {
         rtc.write(100, 0x5a);
         // As if the date had been set an hour ago.
         rtc.clock.step(3600 * 1_000_000_000);
+        // The relaunch adds the host time since the save, however slow the host.
+        let saved = std::time::Instant::now();
         rtc.save_nvram(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
         assert_eq!(&std::fs::read(&clock).unwrap()[..8], b"DS138RF1");
@@ -676,7 +691,8 @@ mod tests {
         let again = Ds1x86::new(8192, path.clone(), RtcOffset { years: -5, ..Default::default() }, Clock::new());
         assert_eq!(again.read(100).data, 0x5a);
         let t = now(&again);
-        assert!((set + 3599..=set + 3601).contains(&t), "2004-06-01 20:00:30, got {}", format_unix_utc(t));
+        let late = saved.elapsed().as_secs() as i64 + 1;
+        assert!((set + 3599..=set + 3600 + late).contains(&t), "2004-06-01 20:00:30, got {}", format_unix_utc(t));
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&clock).ok();
     }

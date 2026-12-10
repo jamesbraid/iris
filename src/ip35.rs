@@ -26,7 +26,6 @@
 
 use crate::dev::bedrock::{Bedrock, RamExtent};
 use crate::clock::Clock;
-use crate::dev::ice1724::{Ice1724, Variant};
 use crate::dev::ioc3::{ByteBus, Ioc3, Ioc3Board};
 use crate::dev::odyssey::Odyssey;
 use crate::dev::ohci::hid::{HidFunction, UsbHidInput};
@@ -41,13 +40,11 @@ use crate::cpu::smp::World;
 use crate::dev::bedrock_flash::Flash;
 use crate::dev::l1::L1;
 use crate::dev::prom_image;
-use crate::dev::serial_host::CiSerialBackend;
 use crate::hptimer::TimerManager;
 use crate::sn::{BoardIo, Machine, NodeBoard, MAX_NODES};
 use crate::traits::Device;
 use crate::workstation::Workstation;
 use node::{connect_cpus, NodeSpec};
-use serial::SerialPort;
 use std::path::PathBuf;
 use crate::traits::MachineEvents;
 
@@ -82,116 +79,33 @@ pub(crate) fn xbridge_on(bedrock: &Bedrock) -> Arc<XBridge> {
     xbridge
 }
 
-/// The IOC3 of `board` at device 4 of head `pci`, with its SuperIO interrupt, and the board's serial
-/// connections in console order: the L1 (on `l1_port`, named by `l1_setting`, logging to `l1_log`),
-/// then the IOC3's two ports.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn attach_ioc3(
-    timers: &Arc<TimerManager>,
-    cfg: &MachineConfig,
-    pci: &PciBus,
-    board: &'static Ioc3Board,
-    l1: &Arc<L1>,
-    timekeeper: &Arc<Timekeeper>,
-    l1_port: u16,
-    l1_setting: &'static str,
-    l1_log: Option<String>,
-) -> (Arc<Ioc3>, Vec<SerialPort>) {
+/// The IOC3 of `board` at device 4 of head `pci`, with its SuperIO interrupt.
+pub(crate) fn attach_ioc3(timers: &Arc<TimerManager>, pci: &PciBus, board: &'static Ioc3Board, l1: &Arc<L1>, timekeeper: &Arc<Timekeeper>) -> Arc<Ioc3> {
     let ioc3 = Arc::new(Ioc3::new(timers, board, l1.station_mac(), ByteBus::M48t35(timekeeper.clone())));
     pci.attach(DevFn { device: 4, function: 0 }, ioc3.clone());
     ioc3.connect_superio_interrupt(pci.board_irq(BoardIrq(0)));
-    let serial: [Arc<CiSerialBackend>; 3] = std::array::from_fn(|_| Arc::new(CiSerialBackend::new()));
-    l1.set_serial_backend(serial[0].clone());
-    ioc3.set_serial_backend(0, serial[1].clone());
-    ioc3.set_serial_backend(1, serial[2].clone());
-    let [a, b] = cfg.serial_ports();
-    let (l1, ioc3_a, ioc3_b) = (l1.clone(), ioc3.clone(), ioc3.clone());
-    let ports = vec![
-        SerialPort {
-            label: "L1",
-            port: l1_port,
-            setting: l1_setting,
-            ci: serial[0].clone(),
-            log: l1_log,
-            socket: None,
-            connect: Box::new(move |backend| l1.set_serial_backend(backend)),
-        },
-        SerialPort {
-            label: "IOC3 A",
-            port: a,
-            setting: "serial_port_a",
-            ci: serial[1].clone(),
-            log: cfg.serial_log_a.clone(),
-            socket: cfg.serial_socket_a.clone().map(|p| (p, "serial_socket_a")),
-            connect: Box::new(move |backend| ioc3_a.set_serial_backend(0, backend)),
-        },
-        SerialPort {
-            label: "IOC3 B",
-            port: b,
-            setting: "serial_port_b",
-            ci: serial[2].clone(),
-            log: cfg.serial_log_b.clone(),
-            socket: cfg.serial_socket_b.clone().map(|p| (p, "serial_socket_b")),
-            connect: Box::new(move |backend| ioc3_b.set_serial_backend(1, backend)),
-        },
-    ];
-    (ioc3, ports)
+    ioc3
 }
 
-/// The OHCI controller at device 5 of head `pci`. With `input`, a USB keyboard and mouse sit on its
-/// first two root ports and take the host's input instead of `ioc3`'s PS/2 pair, or a guest that
-/// opened both would see every key twice.
-pub(crate) fn attach_usb(pci: &PciBus, ioc3: &Ioc3, timers: &Arc<TimerManager>, input: bool) -> Result<Arc<Ohci>, String> {
+/// The OHCI controller at device 5 of head `pci`. With `input`, a USB keyboard (unless `keyboard` is
+/// false, an empty slot) and mouse sit on its first two root ports and take the host's input instead of
+/// `ioc3`'s PS/2 pair, or a guest that opened both would see every key twice.
+pub(crate) fn attach_usb(pci: &PciBus, ioc3: &Ioc3, timers: &Arc<TimerManager>, input: bool, keyboard: bool) -> Result<Arc<Ohci>, String> {
     let usb = Ohci::new(timers);
     if input {
-        let (keyboard, mouse) = (HidFunction::keyboard(), HidFunction::mouse());
-        usb.attach(0, keyboard.clone())?;
-        usb.attach(1, mouse.clone())?;
-        ioc3.ps2().redirect_input(UsbHidInput::new(keyboard, mouse));
+        let mouse = HidFunction::mouse();
+        let sink = if keyboard {
+            let kb = HidFunction::keyboard();
+            usb.attach(0, kb.clone())?;
+            UsbHidInput::new(kb, mouse.clone())
+        } else {
+            UsbHidInput::without_keyboard(mouse.clone())
+        };
+        usb.attach(1, mouse)?;
+        ioc3.ps2().redirect_input(sink);
     }
     pci.attach(DevFn { device: 5, function: 0 }, usb.clone());
     Ok(usb)
-}
-
-/// Said at startup and by `--validate` when the audio card is added with
-/// `no_audio` set: the guest sees the card and nothing is played.
-pub(crate) const AUDIO_WITH_NO_AUDIO: &str =
-    "machine.audio_card is set but no_audio is too: the audio card is added and plays to nowhere";
-
-/// The audio card's device on head F of a Fuel's or an I-brick's XBridge. A model choice: the
-/// base I/O holds 1, 4, 5 and (unmodelled, I-brick) 6, and which devices the option slots are
-/// is not established.
-pub(crate) const AUDIO_CARD_DEVICE: u8 = 2;
-
-/// The ICE1724 audio card as `[machine] audio_card` fits it, playing to the host as `[audio]`
-/// sets unless `no_audio`. The board attaches it to a bus.
-pub(crate) fn audio_card(cfg: &MachineConfig, timers: &Arc<TimerManager>) -> Arc<Ice1724> {
-    let card = Arc::new(Ice1724::new(timers, Variant::Dm8));
-    if cfg.no_audio {
-        eprintln!("iris: {AUDIO_WITH_NO_AUDIO}");
-    } else {
-        card.enable_output(cfg.audio.clone());
-    }
-    card
-}
-
-/// The audio card in its slot of `pci` (head F of the base I/O's XBridge) when `[machine]
-/// audio_card` asks for it, added to the board's devices, monitor and reset.
-pub(crate) fn fit_audio_card(cfg: &MachineConfig, pci: &PciBus, timers: &Arc<TimerManager>, io: &mut BoardIo) {
-    if !cfg.audio_card() {
-        return;
-    }
-    let card = audio_card(cfg, timers);
-    pci.attach(DevFn { device: AUDIO_CARD_DEVICE, function: 0 }, card.clone());
-    card.register_locks();
-    eprintln!("iris: ICE1724 audio card at PCI device {AUDIO_CARD_DEVICE} of the base I/O");
-    io.monitor.push(card.clone());
-    io.devices.push(card.clone());
-    let base_reset = std::mem::replace(&mut io.reset, Box::new(|| {}));
-    io.reset = Box::new(move || {
-        base_reset();
-        card.reset();
-    });
 }
 
 /// A VPro at crossbar `widget` of `bedrock`'s node: its DMA enters Bedrock as that widget's inbound
@@ -208,11 +122,11 @@ pub(crate) fn attach_vpro(
 ) -> Result<Arc<Odyssey>, String> {
     let vpro = Odyssey::new_widget_relative(
         widget,
-        cfg.graphics_board().as_str(),
+        cfg.graphics_board().ok_or("no graphics board is placed")?.as_str(),
         packets,
         bedrock.inbound(widget),
         status.clone(),
-        (cfg.graphics.threads, cfg.graphics.tile),
+        (cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile),
         gpu,
     )?;
     bedrock.io.connect_widget(widget, attach(vpro.clone())?);
@@ -307,6 +221,7 @@ pub(crate) fn machine(
                     let cpu_id = node.first_cpu + n;
                     let bus = node.bus.clone();
                     let mut exec = build_cpu::<C>(bus, node.chip.decode.physical().clone(), memory.clone(), spec.module, &timers, count_hz, cpu_id, smp);
+                    exec.set_ids(cfg.machine.prid, cfg.machine.fpu_prid);
                     if let Some(fasttick) = fasttick {
                         exec.core.fasttick_count = fasttick;
                     }
@@ -364,7 +279,6 @@ pub(crate) fn machine(
 
 pub(crate) mod node;
 pub(crate) mod presence;
-pub(crate) mod serial;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

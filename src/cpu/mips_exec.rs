@@ -5,7 +5,7 @@ use crate::cpu::mips_isa::*;
 use crate::traits::*;
 use crate::cpu::mips_tlb::*;
 use crate::cpu::mips_cache_v2::*;
-use crate::devlog::{LogModule, devlog_mask, devlog_is_active};
+use crate::devlog::{devlog_on, event, LogModule};
 use crate::cpu::mips_dis;
 use std::fmt::Write as FmtWrite;
 use crate::cpu::mips_dis::SymbolTable;
@@ -18,42 +18,18 @@ use std::time::Duration;
 use crate::exp::{self, Expr, RegTarget};
 use crate::snapshot::{get_field, u64_slice_to_toml, load_u64_slice, toml_u64, toml_u32, toml_bool, hex_u64, hex_u32};
 
-// LogModule::Mips bitmask categories
-pub const MIPS_LOG_INSN: u32 = 0x0001; // per-instruction disassembly trace
-pub const MIPS_LOG_TLB:  u32 = 0x0002; // TLB read/write/probe
-pub const MIPS_LOG_MEM:  u32 = 0x0004; // uncached memory accesses
-pub const MIPS_LOG_FPU:  u32 = 0x0008; // FP compare/condmove/convert operand+result trace
-pub const MIPS_LOG_CP0:  u32 = 0x0010; // CP0 register traffic: EPC/EntryHi/XContext writes,
-                                       // ECC and CacheErr accesses, Status.DE transitions
-
-/// Opt-in gate for the `developerx` Coprocessor-Unusable break (see the three
-/// `handle_exception*` wrappers). Off unless `IRIS_BREAK_CPU=1`.
-///
-/// Must be opt-in: a CpU exception is a perfectly ordinary event — lazy FPU
-/// enable raises one on purpose every time a process first touches the FPU —
-/// so breaking on all of them unconditionally stops the machine constantly and
-/// breaks any test that exercises the CU0/CU1 gates on purpose.
-#[cfg(feature = "developerx")]
-fn cpu_unusable_break_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("IRIS_BREAK_CPU").map(|v| v == "1").unwrap_or(false))
-}
+/// The `mips.*` trace points: per-instruction disassembly, TLB ops, uncached accesses and FP
+/// operands and results.
+pub const EVENTS: &[&str] = &["insn", "tlb", "mem", "fpu"];
+pub const MIPS_LOG_INSN: u32 = event(EVENTS, "insn");
+pub const MIPS_LOG_TLB:  u32 = event(EVENTS, "tlb");
+pub const MIPS_LOG_MEM:  u32 = event(EVENTS, "mem");
+pub const MIPS_LOG_FPU:  u32 = event(EVENTS, "fpu");
 
 #[cfg(feature = "developer")]
 #[inline(always)]
 fn mips_log(bit: u32) -> bool {
-    devlog_is_active(LogModule::Mips) && (devlog_mask(LogModule::Mips) & bit) != 0
-}
-
-/// Like `mips_log`, but live in every build.
-///
-/// The IP28 bring-up traces this gates were plain environment variables that
-/// worked in release, and the machines they diagnose are booted in release —
-/// so they keep that reach. The cost is two relaxed atomic loads, against the
-/// `getenv` per call some of them used to do.
-#[inline(always)]
-fn mips_log_always(bit: u32) -> bool {
-    devlog_is_active(LogModule::Mips) && (devlog_mask(LogModule::Mips) & bit) != 0
+    devlog_on(LogModule::Mips, bit)
 }
 
 // Without `developer`, dlog_dev! is a no-op, so callers gate on this constant `false`
@@ -1222,6 +1198,22 @@ pub struct MipsExecutor<T: Tlb, C: CpuModel> {
     /// lazily rather than cached across a flush.
     #[cfg(feature = "jitv2")]
     pub(crate) pcp: *mut crate::cpu::jitv2::PhysicalCodePage,
+    /// The page [`Self::jitv2_arrival_count`] is counting arrivals for —
+    /// null when there is none. Compared by pointer: a different page has
+    /// its own counter, so the count restarts there. Reset to null whenever
+    /// the CPU leaves the page ([`Self::jitv2_fold_arrivals`]), so it never
+    /// outlives this CPU's tenancy of the slot.
+    ///
+    /// The count is per CPU on purpose: this executor belongs to this
+    /// thread alone (§6.1.3), so the counter needs no atomics, and the
+    /// CPU thread's hot path keeps no shared write at all (see
+    /// [`Self::jitv2_note_arrival`]).
+    #[cfg(feature = "jitv2")]
+    jitv2_arrival_page: *const crate::cpu::jitv2::PhysicalCodePage,
+    /// Arrivals at [`Self::jitv2_arrival_page`] since the last fold into the
+    /// page's shared hot-lane counter.
+    #[cfg(feature = "jitv2")]
+    jitv2_arrival_count: u32,
     /// `jitv2_smc_check` dedup set, keyed `(pc, target code pfn)` — see
     /// [`Self::smc_check_report`].
     #[cfg(all(feature = "jitv2", feature = "jitv2_smc_check"))]
@@ -1347,8 +1339,6 @@ pub struct MipsExecutor<T: Tlb, C: CpuModel> {
     /// with `core.cur_code_pfn`, where this CPU reached `pcp`.
     #[cfg(feature = "jitv2")]
     pcp_uncached: bool,
-    /// Refused posted stores so far, so `post_refused_store` can log sparsely.
-    refused_stores: u64,
     /// `jitcheck`'s hardware-read fixup: `validate_jit_determinism`'s two
     /// passes run at genuinely different real wall-clock speed, so any
     /// device register whose value is driven by host time (e.g. the MC's
@@ -1473,14 +1463,21 @@ fn translate_64_user<T: Tlb, C: CpuModel>(e: &mut MipsExecutor<T,C>, va: u64, at
 unsafe impl<T: Tlb, C: CpuModel> Send for MipsExecutor<T, C> {}
 unsafe impl<T: Tlb, C: CpuModel> Sync for MipsExecutor<T, C> {}
 
-fn mips_executor_status_cb<T: Tlb, C: CpuModel>(ctx: *mut core::ffi::c_void, _old: u32, _new: u32) {
+fn mips_executor_status_cb<T: Tlb, C: CpuModel>(ctx: *mut core::ffi::c_void, old: u32, new: u32) {
     // SAFETY: ctx is `&mut MipsExecutor<T,C>` cast to void, alive for the executor's lifetime,
     // and only ever called from the CPU thread that exclusively owns the executor.
     //
-    // The (old, new) pair is `MipsCore::status_changed_cb`'s declared signature; the resync
-    // is unconditional, so neither is read. See `resync_privilege_state`.
+    // `MipsCore::write_cp0` only invokes this when `old != new`.
     let exec = unsafe { &mut *(ctx as *mut MipsExecutor<T, C>) };
-    exec.resync_privilege_state();
+    // Re-derive `translate_fn` / FPR mode unconditionally, but only pay the
+    // untagged-TLB barrier when a translation-relevant Status bit actually
+    // moved. A Status write that leaves privilege (EXL/ERL/KSU) and
+    // addressing mode (KX/SX/UX) untouched cannot invalidate any cached
+    // translation; flushing anyway would discard a live working set on every
+    // `MTC0 Status` for, e.g., interrupt-mask or FR changes. See
+    // `TRANSLATION_STATUS_MASK`. SMP-safe: nutlb/nanotlb are per-CPU.
+    let tlb_flush = (old ^ new) & crate::cpu::mips_core::TRANSLATION_STATUS_MASK != 0;
+    exec.resync_privilege_state_filtered(tlb_flush);
 }
 
 // ---- JIT v2 memory-access / exception-delivery trampolines ------
@@ -2749,7 +2746,7 @@ impl<T: Tlb, C: CpuModel> MipsExecutor<T, C> {
     #[allow(clippy::too_many_arguments)]
     fn report_bus_error(&self, op: BusErrorOp, size: usize, virt_addr: u64, phys_addr: u64, val: u64, mask: u64, status: u32) {
         match op {
-            BusErrorOp::Fetch => eprintln!("Bus error on instruction fetch: PC={:016x} PA={:08x} status={:08x}{}", virt_addr, phys_addr, status, self.fault_note(phys_addr, size)),
+            BusErrorOp::Fetch => crate::notice!(phys_addr >> 12, "Bus error on instruction fetch: PC={:016x} PA={:08x} status={:08x}{}", virt_addr, phys_addr, status, self.fault_note(phys_addr, size)),
             BusErrorOp::Read => {
                 // jitcheck tag: which pass this read happened in, so a
                 // divergence investigation can tell at a glance whether
@@ -2767,10 +2764,10 @@ impl<T: Tlb, C: CpuModel> MipsExecutor<T, C> {
                 };
                 #[cfg(not(feature = "developer"))]
                 let jitcheck_pass = "";
-                eprintln!("Bus error on uncached read{}: PC={:016x} VA={:016x} PA={:016x} status={:08x}{}{}", size*8, self.core.pc, virt_addr, phys_addr, status, jitcheck_pass, self.fault_note(phys_addr, size));
+                crate::notice!((self.core.pc, phys_addr >> 12), "Bus error on uncached read{}: PC={:016x} VA={:016x} PA={:016x} status={:08x}{}{}", size*8, self.core.pc, virt_addr, phys_addr, status, jitcheck_pass, self.fault_note(phys_addr, size));
             }
-            BusErrorOp::Write => eprintln!("Bus error on uncached write{}: PC={:016x} VA={:016x} PA={:016x} val={:016x} status={:08x}{}", size*8, self.core.pc, virt_addr, phys_addr, val, status, self.fault_note(phys_addr, size)),
-            BusErrorOp::MaskedWrite => eprintln!("Bus error on uncached write64_masked: PC={:016x} VA={:016x} PA={:016x} val={:016x} mask={:016x} status={:08x}{}", self.core.pc, virt_addr, phys_addr, val, mask, status, self.fault_note(phys_addr, size)),
+            BusErrorOp::Write => crate::notice!((self.core.pc, phys_addr >> 12), "Bus error on uncached write{}: PC={:016x} VA={:016x} PA={:016x} val={:016x} status={:08x}{}", size*8, self.core.pc, virt_addr, phys_addr, val, status, self.fault_note(phys_addr, size)),
+            BusErrorOp::MaskedWrite => crate::notice!((self.core.pc, phys_addr >> 12), "Bus error on uncached write64_masked: PC={:016x} VA={:016x} PA={:016x} val={:016x} mask={:016x} status={:08x}{}", self.core.pc, virt_addr, phys_addr, val, mask, status, self.fault_note(phys_addr, size)),
         }
     }
 
@@ -2789,12 +2786,8 @@ impl<T: Tlb, C: CpuModel> MipsExecutor<T, C> {
     #[inline(never)]
     fn post_refused_store(&mut self, virt_addr: u64, phys_addr: u64, size: usize, val: u64, status: u32) {
         // The guest never learns a posted store failed, so a probe loop repeats it.
-        self.refused_stores += 1;
-        let n = self.refused_stores;
-        if n <= 4 || n.is_power_of_two() {
-            eprintln!("Unsupported uncached write{} (posted, completes, #{n}): PC={:016x} VA={:016x} PA={:016x} val={:016x} status={:08x}{}",
-                size * 8, self.core.pc, virt_addr, phys_addr, val, status, self.fault_note(phys_addr, size));
-        }
+        crate::notice!((self.core.pc, phys_addr >> 12), "Unsupported uncached write{} (posted, completes): PC={:016x} VA={:016x} PA={:016x} val={:016x} status={:08x}{}",
+            size * 8, self.core.pc, virt_addr, phys_addr, val, status, self.fault_note(phys_addr, size));
     }
 
     /// The bus the JIT reads code from and its compile pool is started on.
@@ -2815,6 +2808,25 @@ impl<T: Tlb, C: CpuModel> MipsExecutor<T, C> {
         self.cached_bus = bus;
         #[cfg(feature = "jitv2")]
         self.jitv2.lock().buses().set(self.jitv2_cpu, self.jitv2_space, self.cached_bus.clone(), self.sysad.clone());
+    }
+
+    /// The identity the guest reads in place of the part's: `[machine] prid` (CP0 PRId) and
+    /// `fpu_prid` (the FPU's FIR), each kept across a reset. `None` leaves that one as built.
+    pub fn set_ids(&mut self, prid: Option<u32>, fir: Option<u32>) {
+        if let Some(prid) = prid {
+            (self.core.reset_prid, self.core.cp0_prid) = (prid, prid);
+        }
+        if let Some(fir) = fir {
+            (self.core.reset_fir, self.core.fpu_fir) = (fir, fir);
+        }
+    }
+
+    /// Config.EC (bits 30:28), the processor-to-system clock ratio an R4400 or R5000 reports; read-only to
+    /// software, so it holds across resets. `None` leaves it as built.
+    pub fn set_clock_ec(&mut self, ec: Option<u32>) {
+        if let Some(ec) = ec {
+            self.core.cp0_config = (self.core.cp0_config & !(7 << CONFIG_EC)) | (ec & 7) << CONFIG_EC;
+        }
     }
 
     /// Create a new executor from a config and a bus (sysad) and a TLB.
@@ -3055,6 +3067,10 @@ impl<T: Tlb, C: CpuModel> MipsExecutor<T, C> {
             jitv2_stats,
             #[cfg(feature = "jitv2")]
             pcp: std::ptr::null_mut(),
+            #[cfg(feature = "jitv2")]
+            jitv2_arrival_page: std::ptr::null(),
+            #[cfg(feature = "jitv2")]
+            jitv2_arrival_count: 0,
             #[cfg(all(feature = "jitv2", feature = "jitv2_smc_check"))]
             smc_seen: std::collections::HashSet::new(),
             #[cfg(feature = "jitv2_lockstep")]
@@ -3108,7 +3124,6 @@ impl<T: Tlb, C: CpuModel> MipsExecutor<T, C> {
             jitv2_space: 0,
             #[cfg(feature = "jitv2")]
             pcp_uncached: false,
-            refused_stores: 0,
             #[cfg(feature = "developer")]
             hw_read_fixup_replay: None,
             #[cfg(feature = "developer")]
@@ -3700,6 +3715,10 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     #[cfg(feature = "jitv2")]
     #[inline]
     fn clear_pcp(&mut self) {
+        // The arrivals counted here belong to the page being dropped: fold
+        // them in while its pool is certainly alive (`jitv2_share` drops the
+        // executor's own pool right after this) and forget the page.
+        self.jitv2_fold_arrivals();
         self.set_pcp(std::ptr::null_mut(), u32::MAX, false);
     }
 
@@ -3852,6 +3871,11 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         if same_page {
             return;
         }
+        // Leaving the tracked page: fold its arrival count in now, while this
+        // CPU still holds its tenancy. The lookup below publishes the new
+        // slot, after which the pool may recycle the old one for other
+        // memory, and a late fold would count against that.
+        self.jitv2_fold_arrivals();
         // Diagnostic (`j2 pagewb [on|off]`, default off): write back any
         // dirty L1-D/L2 lines covering the page we're about to fetch/compile
         // from, phys-only (no known virt_addr here, and none needed — see
@@ -4003,15 +4027,38 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     /// so a stale `translate_fn` is not merely tolerated across a privilege change, it is
     /// guaranteed to be consulted.
     ///
-    /// Unconditional by design — no `(old ^ new)` guard. ERET and exception delivery
-    /// always toggle EXL/ERL, which `get_privilege_mode` reads, so a guard would fire on
-    /// 100% of the transitions that matter while adding a branch and a mask constant to
-    /// get subtly wrong. The flush it rides behind already costs far more.
+    /// Unconditional by design — no `(old ^ new)` guard for *re-deriving*
+    /// `translate_fn` and FPR mode, nor for flushing. ERET and exception
+    /// delivery always toggle EXL/ERL, which `get_privilege_mode` reads, so a
+    /// guard would fire on 100% of the transitions that matter while adding a
+    /// branch and a mask constant to get subtly wrong. The flush it rides
+    /// behind already costs far more.
+    ///
+    /// The one exception is the CP0 Status callback
+    /// ([`mips_executor_status_cb`]), which can *prove* no
+    /// translation-relevant bit changed and call
+    /// [`Self::resync_privilege_state_filtered`] with `tlb_flush=false`.
     #[inline]
     pub fn resync_privilege_state(&mut self) {
+        self.resync_privilege_state_filtered(true);
+    }
+
+    /// [`Self::resync_privilege_state`], but the caller decides whether the
+    /// untagged-TLB barrier (`nanotlb_invalidate`) must run.
+    ///
+    /// `tlb_flush=false` is only sound when *nothing* that a cached
+    /// translation depends on has changed — in particular no translation-
+    /// relevant CP0 Status bit (see `TRANSLATION_STATUS_MASK`) and no ASID.
+    /// `translate_fn` and FPR mode are re-derived regardless. The nanotlb +
+    /// nutlb are per-CPU, so this has no SMP interaction. Everyone else uses
+    /// [`Self::resync_privilege_state`].
+    #[inline]
+    pub fn resync_privilege_state_filtered(&mut self, tlb_flush: bool) {
         self.update_translate_fn();
         self.update_fpr_mode();
-        self.nanotlb_invalidate();
+        if tlb_flush {
+            self.nanotlb_invalidate();
+        }
         // The clock interrupt's mask, for the trace (IE and IM7; see
         // events::IP7_MASKED).
         crate::pf_level!(
@@ -4308,6 +4355,41 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let pc = self.core.pc;
 
         let fetch = self.fetch_instr(pc);
+        self.step_int_finish(pc, fetch)
+    }
+
+    /// `step_int`, but reusing a fetch translation the caller already
+    /// computed for `pre_pc`.
+    ///
+    /// The jitv2 dispatch gate translates the fetch before it decides
+    /// whether the instruction runs on the CPU or in compiled code; every
+    /// interpreter fallback used to translate the same address a second
+    /// time (`fetch_instr` → `nanotlb_translate`). The translation is only
+    /// reused when `core.pc` still names the same address after the
+    /// preamble — an interrupt delivered by the preamble moves the PC — so
+    /// this can never run an instruction against a stale translation.
+    #[cfg(feature = "jitv2")]
+    fn step_int_pretranslated(&mut self, pre_pc: u64, t: TranslateResult) -> ExecStatus {
+        step_preamble!(self);
+        let pc = self.core.pc;
+
+        let fetch = if pre_pc == pc {
+            self.fetch_instr_pretranslated(pc, t)
+        } else {
+            self.fetch_instr(pc)
+        };
+        self.step_int_finish(pc, fetch)
+    }
+
+    /// The second half of [`Self::step_int`]: decode the fetched
+    /// instruction and run it.
+    ///
+    /// `inline(always)`: this used to be the body of `step_int` itself, and
+    /// the interpreter's per-instruction path paid a call (and a
+    /// `FetchInstrResult` round-trip) that the old code did not have — a
+    /// measurable slowdown in a build with the dispatch gate off.
+    #[inline(always)]
+    fn step_int_finish(&mut self, pc: u64, fetch: FetchInstrResult) -> ExecStatus {
         let result = if fetch.status == EXEC_COMPLETE {
             {
                 let slot = fetch.instr as *mut DecodedInstr;
@@ -4375,7 +4457,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             self.handle_exception(t.status)
         } else if self.pcp.is_null() {
             // Fetched from above the JIT's pfn map (`jitv2_track_pcp`).
-            self.step_int()
+            self.step_int_pretranslated(pc, t)
         } else {
             // Shared: another CPU may be on this page too.
             let page = unsafe { &*self.pcp };
@@ -4393,6 +4475,8 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                     { page.call_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                     let jit_fn: crate::cpu::jitv2::JitFn = unsafe { std::mem::transmute(func) };
                     let status = unsafe { jit_fn(&mut self.core as *mut MipsCore) };
+                    // The compiled code may have moved the PC, so this
+                    // fallback cannot reuse the gate's translation.
                     break 'gate if status != EXEC_FALLBACK { status } else { self.step_int() };
                 }
                 // A denylisted offset has nothing to compile against these
@@ -4406,7 +4490,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 // `current_gen`), the next publish resets `denied`, so the
                 // arrival asks again as before.
                 if page.is_denylisted(entry_offset) && page.entry_gen() == page.current_gen() {
-                    break 'gate self.step_int();
+                    break 'gate self.step_int_pretranslated(pc, t);
                 }
                 let inline_compile = self.jitv2_inline_compile;
                 self.core.jit_trigger = false;
@@ -4433,7 +4517,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                     if !page.has_code() || page.note_waiting_arrival() {
                         break 'gate self.jitv2_compile_inline(req, trigger);
                     }
-                    break 'gate self.step_int();
+                    break 'gate self.step_int_pretranslated(pc, t);
                 } else {
                     #[cfg(feature = "developer")]
                     page.mark_schedule_attempt();
@@ -4463,7 +4547,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                             crate::pf_level!(crate::perfetto::events::JIT_QUEUE_FULL_LEVEL, crate::perfetto::events::JIT_QUEUE_FULL, false);
                             crate::pf_instant!(crate::perfetto::events::JIT_REQUEST, pc);
                         }
-                    } else if page.note_waiting_arrival() {
+                    } else if self.jitv2_note_arrival(page) {
                         // Already queued, and being executed hard while it
                         // waits: jump the queue (`CompileQueue::hot`).
                         crate::pf_instant!(crate::perfetto::events::JIT_HOT_REQUEST, pc);
@@ -4471,10 +4555,10 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                             page.rearm_promotion();
                         }
                     }
-                    break 'gate self.step_int();
+                    break 'gate self.step_int_pretranslated(pc, t);
                 }
             }
-            self.step_int()
+            self.step_int_pretranslated(pc, t)
             }
         };
 
@@ -4482,6 +4566,91 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             self.skip_breakpoints = false;
         }
         result
+    }
+
+    /// Count one arrival at `page` for the hot lane, in per-CPU batches.
+    ///
+    /// The page's shared arrival counter is what decides when a page that
+    /// is being executed hard while its request sits in a full FIFO gets
+    /// promoted to the hot lane (`HOT_PROMOTE_ARRIVALS`). Writing that
+    /// counter on every arrival put a shared atomic write on the CPU
+    /// thread's hot path, where it ping-ponged with the compile worker's
+    /// copy of the same cache line. This counts per CPU instead — a field
+    /// of this executor, which belongs to this thread alone — and folds the
+    /// total into the page's counter in batches, so every arrival is still
+    /// counted and the promotion threshold is unchanged.
+    ///
+    /// The count belongs to the page it was made at. When the CPU leaves
+    /// that page, [`Self::jitv2_fold_arrivals`] folds the count in before
+    /// the CPU gives up its tenancy of the page (`jitv2_track_pcp`,
+    /// `clear_pcp`); a count for any other page is folded here before
+    /// counting starts at `page`.
+    ///
+    /// Each CPU holds up to `HOT_ARRIVAL_BATCH - 1` arrivals it has not
+    /// folded yet, so with N CPUs on one page the shared counter lags the
+    /// true total by up to N × (`HOT_ARRIVAL_BATCH - 1`). For the same
+    /// reason a batch that spans a wait boundary (the page's request
+    /// completes while CPUs still hold part of a batch) carries up to that
+    /// many arrivals into the *next* wait, so the page can be promoted early
+    /// by that much out of `HOT_PROMOTE_ARRIVALS`. The threshold is a
+    /// heuristic; neither changes what it is for.
+    ///
+    /// Returns `true` when the page is due for the hot lane, i.e. when the
+    /// caller should put a copy of the request on it.
+    #[cfg(feature = "jitv2")]
+    #[inline(always)]
+    pub(crate) fn jitv2_note_arrival(&mut self, page: &crate::cpu::jitv2::PhysicalCodePage) -> bool {
+        /// Arrivals folded into the page's shared counter at a time. The
+        /// shared counter is written once per batch instead of once per
+        /// arrival; the total counted is the same.
+        const BATCH: u32 = crate::cpu::jitv2::jitv2::HOT_ARRIVAL_BATCH;
+
+        if !page.is_scheduled() {
+            // The page's request is over and its shared counter went with
+            // it: this arrival belongs to no wait.
+            return false;
+        }
+        let p = page as *const crate::cpu::jitv2::PhysicalCodePage;
+        if self.jitv2_arrival_page != p {
+            self.jitv2_fold_arrivals();
+            self.jitv2_arrival_page = p;
+        }
+        self.jitv2_arrival_count += 1;
+        if self.jitv2_arrival_count >= BATCH {
+            let n = self.jitv2_arrival_count;
+            self.jitv2_arrival_count = 0;
+            page.note_waiting_arrivals(n);
+        }
+        page.take_hot_promotion()
+    }
+
+    /// Fold the arrivals this CPU has counted into the page they were
+    /// counted at, and forget that page.
+    ///
+    /// The page's own counter is what the hot lane's threshold is measured
+    /// against. Folding the count in when the CPU leaves the page keeps that
+    /// total exact — a page the CPU visits in short bursts would otherwise
+    /// never reach the threshold.
+    ///
+    /// Must run while the CPU still holds the page's tenancy (before the
+    /// next page's slot is published, or before `set_pcp(null)` releases
+    /// it): after that the pool may recycle the slot for other memory, and
+    /// the count would land on a page it does not belong to.
+    #[cfg(feature = "jitv2")]
+    #[inline(always)]
+    pub(crate) fn jitv2_fold_arrivals(&mut self) {
+        let old = std::mem::replace(&mut self.jitv2_arrival_page, std::ptr::null());
+        let n = std::mem::take(&mut self.jitv2_arrival_count);
+        if n == 0 || old.is_null() {
+            return;
+        }
+        // Still this CPU's tenancy (see above), in a pool that is alive.
+        let page = unsafe { &*old };
+        if !page.is_scheduled() {
+            // Its request is over and its counter went with it.
+            return;
+        }
+        page.note_waiting_arrivals(n);
     }
 
     /// What entering compiled code at `pc` still needs from the fetch once
@@ -4719,142 +4888,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
 
     /// Handle an exception: update CP0 registers and jump to handler vector.
     /// Takes an ExecStatus with EXEC_IS_EXCEPTION set; extracts code and TLB-refill flag.
-    /// IP28 bring-up: dump everything about the one exception whose BadVAddr
-    /// is `IRIS_IP28_EXC_VADDR`.
-    ///
-    /// A first-N trace is useless for a fault that lands after thousands of
-    /// ordinary TLB misses, and reading the register file from the monitor
-    /// afterwards shows the guest's panic handler, not the fault. Costs one
-    /// relaxed load per exception on the R10000 model and folds away on every
-    /// other; exceptions are not a hot path.
-    #[inline]
-    fn ip28_trace_exception(&self, status: ExecStatus) {
-        if !C::R10K_CACHE_OPS {
-            return;
-        }
-        static WANT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let want = *WANT.get_or_init(|| {
-            std::env::var("IRIS_IP28_EXC_VADDR").ok().and_then(|v| {
-                let v = v.trim();
-                if v.is_empty() { return None; }
-                u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()
-            })
-        });
-        let Some(want) = want else { return };
-
-        // Keep the run-up. The exception that panics the guest is the second
-        // one: the first is an ordinary miss, and its handler then faults.
-        // Only the run-up says what the handler was handed, and BadVAddr has
-        // already been overwritten by the time the match fires.
-        static RING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        const KEEP: usize = 12;
-        let line = format!(
-            "code={:<2} pc={:#018x} bd={} badvaddr={:#018x} xcontext={:#018x} \
-             context={:#018x} entryhi={:#018x} ra={:#018x}",
-            (status & CAUSE_EXCCODE_MASK) >> 2,
-            self.core.pc,
-            self.core.in_delay_slot as u8,
-            self.core.cp0_badvaddr,
-            self.core.cp0_xcontext,
-            self.core.cp0_context,
-            self.core.cp0_entryhi,
-            self.core.read_gpr(31),
-        );
-        if let Ok(mut ring) = RING.lock() {
-            if ring.len() == KEEP {
-                ring.remove(0);
-            }
-            ring.push(line);
-            if want == self.core.cp0_badvaddr {
-                eprintln!("ip28exc: --- last {} exceptions, oldest first ---", ring.len());
-                for (i, l) in ring.iter().enumerate() {
-                    eprintln!("ip28exc: [{i}] {l}");
-                }
-            }
-        }
-
-        if want != self.core.cp0_badvaddr {
-            return;
-        }
-        const NAMES: [&str; 32] = [
-            "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
-            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
-            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
-            "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
-        ];
-        let code = (status & CAUSE_EXCCODE_MASK) >> 2;
-        eprintln!(
-            "ip28exc: code={code} pc={:#018x} delay_slot={} badvaddr={:#018x} status={:#010x}",
-            self.core.pc, self.core.in_delay_slot, self.core.cp0_badvaddr,
-            self.core.cp0_status,
-        );
-        for i in 0..32u32 {
-            if self.core.read_gpr(i) == self.core.cp0_badvaddr {
-                eprintln!("ip28exc:   {} (${i}) holds the bad address", NAMES[i as usize]);
-            }
-        }
-        for chunk in (0..32u32).collect::<Vec<_>>().chunks(4) {
-            let mut line = String::from("ip28exc: ");
-            for &i in chunk {
-                line.push_str(&format!(" {:>4}={:#018x}", NAMES[i as usize], self.core.read_gpr(i)));
-            }
-            eprintln!("{line}");
-        }
-    }
-
     fn handle_exception(&mut self, status: ExecStatus) -> ExecStatus {
-        self.ip28_trace_exception(status);
-        // In developer builds, bus/address error exceptions break into the
-        // monitor at the fault site rather than dispatching to the MIPS
-        // vector — must be decided before deliver_exception runs, since that
-        // overwrites core.pc with the vector address. EPC's predicted value
-        // (what deliver_exception is about to write) is computed the same
-        // way deliver_exception itself computes it, just far enough ahead to
-        // decide whether to bail on vectoring at all.
-        #[cfg(feature = "developerx")]
-        {
-            let was_exl = (self.core.cp0_status & STATUS_EXL) != 0;
-            let epc = if was_exl {
-                self.core.cp0_epc // preserved from the first exception
-            } else if self.core.in_delay_slot {
-                self.core.pc.wrapping_sub(4)
-            } else {
-                self.core.pc
-            };
-            let exc_code = (status & CAUSE_EXCCODE_MASK) >> 2;
-            if exc_code == EXC_IBE || exc_code == EXC_DBE {
-                eprintln!("BUS ERROR ({}) at PC={:#010x} EPC={:#010x}",
-                    if exc_code == EXC_IBE { "IBE" } else { "DBE" },
-                    self.core.pc, epc);
-                return EXEC_BREAKPOINT;
-            }
-            if exc_code == EXC_ADEL || exc_code == EXC_ADES {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_ADEL { "ADEL" } else { "ADES" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-            // Coprocessor Unusable. Worth breaking at the fault site: IRIX's
-            // `VEC_cpfault` panics "kernel used coprocessor" whenever a CpU
-            // arrives with SR_PREVMODE == 0, and it checks that *before*
-            // looking at Cause.CE — so the guest message names no coprocessor,
-            // and by the time it prints, the handler has rewritten Status.
-            // Stopping here preserves the state that actually caused it.
-            if exc_code == EXC_CPU && cpu_unusable_break_enabled() {
-                let ce = (self.core.cp0_cause & CAUSE_CE_MASK) >> CAUSE_CE_SHIFT;
-                eprintln!("COPROCESSOR UNUSABLE (CE={}) at PC={:#018x} EPC={:#018x} Status={:#010x} Cause={:#010x} priv={:?}",
-                    ce, self.core.pc, epc, self.core.cp0_status, self.core.cp0_cause,
-                    self.core.get_privilege_mode());
-                return EXEC_BREAKPOINT;
-            }
-            if (exc_code == EXC_TLBL || exc_code == EXC_TLBS) && (self.core.cp0_badvaddr as u32 == 0xFF800000) {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_TLBL { "TLBL" } else { "TLBS" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-        }
-
         // Clear LLBit on any exception
         self.cache.set_llbit(false);
 
@@ -4875,13 +4909,20 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         }
         // Architectural effect (Cause/EPC/Status/vector) — the portable part
         // shared with jitv2-verify (§4.2 single-implementation delivery).
+        let old_status = self.core.cp0_status;
         crate::cpu::mips_core::deliver_exception(&mut self.core, status);
 
-        // deliver_exception forces kernel privilege by setting EXL directly on
-        // cp0_status, without going through write_cp0, so this is the only barrier on
-        // the path — and it must re-derive translate_fn, not just flush. The handler
-        // vector is in KSEG0/KSEG1, which only the kernel translator will accept.
-        self.resync_privilege_state();
+        // deliver_exception forces kernel privilege by setting EXL/ERL
+        // directly on cp0_status, without going through write_cp0, so this is
+        // the only barrier on the path — and it must re-derive translate_fn,
+        // not just flush. The handler vector is in KSEG0/KSEG1, which only the
+        // kernel translator will accept. A nested exception that arrives with
+        // EXL already set changes no translation bit (EPC/Cause/vector do not
+        // feed translation), so the per-CPU nutlb working set survives; only
+        // re-derive the cached translators in that case.
+        let tlb_flush = (old_status ^ self.core.cp0_status)
+            & crate::cpu::mips_core::TRANSLATION_STATUS_MASK != 0;
+        self.resync_privilege_state_filtered(tlb_flush);
         // `deliver_exception` clears in_delay_slot itself — see its doc comment.
         status
     }
@@ -4892,59 +4933,10 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     /// this (it knows both as compile-time constants and would otherwise
     /// have to store them to memory purely to have them read straight back).
     ///
-    /// Identical in every other respect, including the `developerx`
-    /// bus/address-error monitor break, the LLBit clear, `syscall_pending`,
-    /// the nutlb flush, and the trailing `in_delay_slot = false`.
+    /// Identical in every other respect, including the LLBit clear,
+    /// `syscall_pending`, the nutlb flush, and the trailing `in_delay_slot = false`.
     #[cfg(feature = "jitv2")]
     fn handle_exception_at(&mut self, status: ExecStatus, fault_pc: u64, bd: bool) -> ExecStatus {
-        #[cfg(feature = "developerx")]
-        {
-            let was_exl = (self.core.cp0_status & STATUS_EXL) != 0;
-            let epc = if was_exl {
-                self.core.cp0_epc
-            } else if bd {
-                fault_pc.wrapping_sub(4)
-            } else {
-                fault_pc
-            };
-            let exc_code = (status & CAUSE_EXCCODE_MASK) >> 2;
-            if exc_code == EXC_IBE || exc_code == EXC_DBE {
-                eprintln!("BUS ERROR ({}) at PC={:#010x} EPC={:#010x}",
-                    if exc_code == EXC_IBE { "IBE" } else { "DBE" },
-                    fault_pc, epc);
-                return EXEC_BREAKPOINT;
-            }
-            if exc_code == EXC_ADEL || exc_code == EXC_ADES {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_ADEL { "ADEL" } else { "ADES" },
-                    fault_pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-            // Coprocessor Unusable. Worth breaking at the fault site: IRIX's
-            // `VEC_cpfault` panics "kernel used coprocessor" whenever a CpU
-            // arrives with SR_PREVMODE == 0, and it checks that *before*
-            // looking at Cause.CE — so the guest message names no coprocessor,
-            // and by the time it prints, the handler has rewritten Status.
-            // Stopping here preserves the state that actually caused it.
-            if exc_code == EXC_CPU && cpu_unusable_break_enabled() {
-                let ce = (self.core.cp0_cause & CAUSE_CE_MASK) >> CAUSE_CE_SHIFT;
-                // `fault_pc`, NOT `core.pc`: on this (jitv2) path compiled code
-                // supplies the faulting address explicitly and may not have
-                // materialized `core.pc` yet, so reading the field would report
-                // a stale or unrelated PC.
-                eprintln!("COPROCESSOR UNUSABLE (CE={}) at PC={:#018x} EPC={:#018x} Status={:#010x} Cause={:#010x} priv={:?} [jit]",
-                    ce, fault_pc, epc, self.core.cp0_status, self.core.cp0_cause,
-                    self.core.get_privilege_mode());
-                return EXEC_BREAKPOINT;
-            }
-            if (exc_code == EXC_TLBL || exc_code == EXC_TLBS) && (self.core.cp0_badvaddr as u32 == 0xFF800000) {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_TLBL { "TLBL" } else { "TLBS" },
-                    fault_pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-        }
-
         self.cache.set_llbit(false);
         self.core.syscall_pending = false;
 
@@ -4961,8 +4953,11 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         if status & EXEC_IS_CACHE_ERR != 0 {
             self.core.cp0_cacheerr = self.cache.take_cache_err();
         }
+        let old_status = self.core.cp0_status;
         crate::cpu::mips_core::deliver_exception_at(&mut self.core, status, fault_pc, bd);
-        self.resync_privilege_state();
+        let tlb_flush = (old_status ^ self.core.cp0_status)
+            & crate::cpu::mips_core::TRANSLATION_STATUS_MASK != 0;
+        self.resync_privilege_state_filtered(tlb_flush);
         status
     }
 
@@ -4976,54 +4971,13 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     /// varies for them.
     #[cfg(feature = "jitv2")]
     fn handle_exception_syscall(&mut self, status: ExecStatus) -> ExecStatus {
-        #[cfg(feature = "developerx")]
-        {
-            let was_exl = (self.core.cp0_status & STATUS_EXL) != 0;
-            let epc = if was_exl {
-                self.core.cp0_epc
-            } else if self.core.in_delay_slot {
-                self.core.pc.wrapping_sub(4)
-            } else {
-                self.core.pc
-            };
-            let exc_code = (status & CAUSE_EXCCODE_MASK) >> 2;
-            if exc_code == EXC_IBE || exc_code == EXC_DBE {
-                eprintln!("BUS ERROR ({}) at PC={:#010x} EPC={:#010x}",
-                    if exc_code == EXC_IBE { "IBE" } else { "DBE" },
-                    self.core.pc, epc);
-                return EXEC_BREAKPOINT;
-            }
-            if exc_code == EXC_ADEL || exc_code == EXC_ADES {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_ADEL { "ADEL" } else { "ADES" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-            // Coprocessor Unusable. Worth breaking at the fault site: IRIX's
-            // `VEC_cpfault` panics "kernel used coprocessor" whenever a CpU
-            // arrives with SR_PREVMODE == 0, and it checks that *before*
-            // looking at Cause.CE — so the guest message names no coprocessor,
-            // and by the time it prints, the handler has rewritten Status.
-            // Stopping here preserves the state that actually caused it.
-            if exc_code == EXC_CPU && cpu_unusable_break_enabled() {
-                let ce = (self.core.cp0_cause & CAUSE_CE_MASK) >> CAUSE_CE_SHIFT;
-                eprintln!("COPROCESSOR UNUSABLE (CE={}) at PC={:#018x} EPC={:#018x} Status={:#010x} Cause={:#010x} priv={:?}",
-                    ce, self.core.pc, epc, self.core.cp0_status, self.core.cp0_cause,
-                    self.core.get_privilege_mode());
-                return EXEC_BREAKPOINT;
-            }
-            if (exc_code == EXC_TLBL || exc_code == EXC_TLBS) && (self.core.cp0_badvaddr as u32 == 0xFF800000) {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_TLBL { "TLBL" } else { "TLBS" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-        }
-
         self.cache.set_llbit(false);
         self.core.syscall_pending = true;
+        let old_status = self.core.cp0_status;
         crate::cpu::mips_core::deliver_exception(&mut self.core, status);
-        self.resync_privilege_state();
+        let tlb_flush = (old_status ^ self.core.cp0_status)
+            & crate::cpu::mips_core::TRANSLATION_STATUS_MASK != 0;
+        self.resync_privilege_state_filtered(tlb_flush);
         status
     }
 
@@ -5554,6 +5508,20 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         } else {
             self.nanotlb_translate::<{AccessType::Fetch as u8}>(virt_addr)
         };
+        self.fetch_instr_translated::<DEBUG>(virt_addr, translate_result)
+    }
+
+    /// The second half of the fetch: everything after the address
+    /// translation. Split out so a caller that already translated the
+    /// address can hand the result in instead of translating it twice.
+    ///
+    /// `inline(always)`: this is the fetch's hot half, and it used to be the
+    /// body of `fetch_instr_impl` itself. Left as a plain call, the
+    /// interpreter's per-instruction fetch paid a call and a
+    /// `TranslateResult` round-trip that the old code did not have — a
+    /// measurable slowdown in a build with the dispatch gate off.
+    #[inline(always)]
+    fn fetch_instr_translated<const DEBUG: bool>(&mut self, virt_addr: u64, translate_result: TranslateResult) -> FetchInstrResult {
         if translate_result.is_exception() { return FetchInstrResult::exception(translate_result.status); }
         let phys_addr = translate_result.phys;
         if translate_result.is_cached() {
@@ -5588,6 +5556,25 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 FetchInstrResult::fault(r.status)
             }
         }
+    }
+
+    /// `fetch_instr` with the fetch translation already done by the caller.
+    ///
+    /// The jitv2 dispatch gate translates the fetch before it decides
+    /// whether the instruction runs on the CPU or in compiled code; when it
+    /// falls back to the interpreter, the instruction used to be translated
+    /// a second time. The virtual-address breakpoint check still runs here,
+    /// in the same order as in `fetch_instr_impl` — before the instruction
+    /// is fetched — so a breakpoint on an address whose fetch would fault
+    /// still reports the breakpoint rather than the fault.
+    #[cfg(feature = "jitv2")]
+    #[inline]
+    fn fetch_instr_pretranslated(&mut self, virt_addr: u64, t: TranslateResult) -> FetchInstrResult {
+        #[cfg(not(feature = "lightning"))]
+        if self.bp_enabled() && self.check_breakpoint::<{ BpType::VirtFetch as u8 }>(virt_addr) {
+            return FetchInstrResult::exception(EXEC_BREAKPOINT);
+        }
+        self.fetch_instr_translated::<false>(virt_addr, t)
     }
 
     /// Production data read (with breakpoints, updates CP0 state on exceptions).
@@ -7388,44 +7375,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         if C::R10K_CACHE_OPS {
             self.cache.set_cache_ecc(self.core.cp0_ecc);
         }
-        // IP28 cache-error investigation (`log mips mask cp0`). Two kinds
-        // of op are worth seeing: one carrying non-zero check bits, which is a
-        // guest staging a parity error on purpose, and any op from outside the
-        // PROM — i.e. from a loaded diagnostic, which runs out of XKPHYS.
-        //
-        // Both halves of that gate were learned the hard way. Gating on ECC
-        // alone hid every op the IDE issued, because the IDE's ECC reads back
-        // zero: the exact symptom under investigation was also blinding the
-        // instrument to its cause. The cap then has to be generous, because a
-        // cap of 600 silently truncated a run at precisely the boundary and
-        // made a partial picture look like the whole one. It exists only so a
-        // hot loop cannot rewrite the timing it is measuring.
-        if crate::cpu::mips_core::cachediag_on() {
-            let from_prom = (self.core.pc >> 32) == 0xFFFF_FFFF;
-            // CBARRIER is pure ordering: it names no line and carries no check
-            // bits, and it outnumbers everything else ~8:1 (83534 of 94322 in
-            // one IDE run). Tracing it swamped the log and slowed the guest
-            // enough that the run no longer reached the loop being studied —
-            // so drop it unless it is carrying staged check bits.
-            let noise = op == C_R10K_CBARRIER && self.core.cp0_ecc == 0;
-            if (self.core.cp0_ecc != 0 || !from_prom) && !noise {
-                const CACHE_TRACE_CAP: u32 = 200_000;
-                static SEEN: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n < CACHE_TRACE_CAP {
-                    crate::dlog!(LogModule::Mips,
-                        "ip28cd: CACHE op={:#04x} sel={} vaddr={:#018x} ECC={:#010x} \
-                         TagHi:Lo={:#010x}:{:#018x} pc={:#018x}",
-                        op, sel, virt_addr, self.core.cp0_ecc,
-                        self.core.cp0_taghi, self.core.cp0_taglo, self.core.pc);
-                } else if n == CACHE_TRACE_CAP {
-                    crate::dlog!(LogModule::Mips,
-                        "ip28cd: CACHE trace capped at {CACHE_TRACE_CAP} ops \
-                         — output past this point is incomplete");
-                }
-            }
-        }
         // Call unified cache interface
         let result = self.cache.cache_op(cache_op, virt_addr, phys_addr_or_taglo);
         // An I-cache write-back of a line with bad parity raises a Cache
@@ -7699,7 +7648,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let rt_reg = d.rt as u32;
         let rd_val = d.rd as u32;
         let value = self.core.read_cp0(rd_val);
-        self.ip28_cp0_trace("mfc0", rd_val, value);
         // Sign-extend 32-bit value to 64 bits
         self.core.write_gpr(rt_reg, value as u32 as i32 as i64 as u64);
         self.handle_exec_complete()
@@ -7710,7 +7658,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let rt_reg = d.rt as u32;
         let rd_val = d.rd as u32;
         let value = self.core.read_cp0(rd_val);
-        self.ip28_cp0_trace("dmfc0", rd_val, value);
         self.core.write_gpr(rt_reg, value);
         self.handle_exec_complete()
     }
@@ -7728,7 +7675,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
 
     fn exec_mtc0(&mut self, d: &DecodedInstr) -> ExecStatus {
         let rt_val = self.core.read_gpr(d.rt as u32);
-        self.ip28_cp0_trace("mtc0", d.rd as u32, rt_val);
         let rd_val = d.rd as u32;
 
         // MTC0 moves the whole register. DMTC0 differs in what the
@@ -7757,35 +7703,23 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         } else {
             rt_val as u32 as i32 as i64 as u64
         };
+        let old_entryhi = self.core.cp0_entryhi;
         self.core.write_cp0(rd_val, value);
-        self.handle_cp0_side_effects(rd_val);
+        self.handle_cp0_side_effects(rd_val, old_entryhi);
         self.handle_exec_complete()
     }
 
     // DMTC0 - Doubleword Move To CP0 (MIPS III)
-    /// IP28 bring-up: watch the cache-tag CP0 registers (26 ECC, 28 TagLo,
-    /// 29 TagHi) under `log mips mask cp0`. Only the R10000 model compiles
-    /// this in.
-    ///
-    /// The env-var form this replaced did an uncached `getenv` on every
-    /// DMTC0/MTC0, armed or not.
-    #[inline(always)]
-    fn ip28_cp0_trace(&self, what: &str, reg: u32, val: u64) {
-        if C::R10K_CACHE_OPS && matches!(reg, 26 | 28 | 29) && mips_log_always(MIPS_LOG_CP0) {
-            crate::dlog!(LogModule::Mips, "ip28cp0: {what} ${reg} = {val:#018x}");
-        }
-    }
-
     fn exec_dmtc0(&mut self, d: &DecodedInstr) -> ExecStatus {
         let rt_val = self.core.read_gpr(d.rt as u32);
-        self.ip28_cp0_trace("dmtc0", d.rd as u32, rt_val);
         let rd_val = d.rd as u32;
+        let old_entryhi = self.core.cp0_entryhi;
         self.core.write_cp0(rd_val, rt_val);
-        self.handle_cp0_side_effects(rd_val);
+        self.handle_cp0_side_effects(rd_val, old_entryhi);
         self.handle_exec_complete()
     }
 
-    fn handle_cp0_side_effects(&mut self, reg: u32) {
+    fn handle_cp0_side_effects(&mut self, reg: u32, old_entryhi: u64) {
         // EntryHi (reg 10) carries the current ASID in bits [7:0]. The nanotlb
         // tags hold only a VA, so their validity depends on the ASID that was
         // live when they were filled. Every *other* invalidation site is a
@@ -7808,8 +7742,14 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         if reg == 10 {
             // Flushes the nutlb too — its tags carry no ASID, so entries
             // filled under the old one would otherwise stay live and resolve
-            // to the wrong address space.
-            self.nanotlb_invalidate();
+            // to the wrong address space. Only the ASID bits (7:0) can
+            // change a cached translation: the VPN2/region bits are not in a
+            // nutlb tag. A refill write that keeps the ASID — the common
+            // case on IRIX — therefore needs no barrier at all.
+            const ASID_MASK: u64 = 0xFF;
+            if (old_entryhi ^ self.core.cp0_entryhi) & ASID_MASK != 0 {
+                self.nanotlb_invalidate();
+            }
         }
         // Config (reg 16), K0 field (bits 2:0): KSEG0's cache attribute, read
         // by `kseg0_cache_attr` on every KSEG0/ckseg0 translation.
@@ -7909,6 +7849,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let g_bit = (entry.entry_hi >> 12) & 1;
 
         // Write to CP0 registers, clearing G bit from EntryHi
+        let old_entryhi = self.core.cp0_entryhi;
         self.core.cp0_entryhi = entry.entry_hi & !0x1000; // Clear bit 12 (G bit)
         self.core.cp0_entrylo0 = (entry.entry_lo[0] & !1) | g_bit; // Set G bit from EntryHi
         self.core.cp0_entrylo1 = (entry.entry_lo[1] & !1) | g_bit; // Set G bit from EntryHi
@@ -7919,8 +7860,13 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         // though the TLB itself is untouched. Same hazard as `MTC0 EntryHi`
         // (see handle_cp0_side_effects): no privilege transition accompanies
         // a TLBR, so without this flush a stale nanotlb slot filled under the
-        // old ASID stays live. Cold path.
-        self.nanotlb_invalidate();
+        // old ASID stays live. Cold path. Skip the barrier when the read
+        // entry kept the same ASID: nothing a cached translation depends on
+        // moved (the TLB itself was not written).
+        const ASID_MASK: u64 = 0xFF;
+        if (old_entryhi ^ self.core.cp0_entryhi) & ASID_MASK != 0 {
+            self.nanotlb_invalidate();
+        }
 
         if mips_log(MIPS_LOG_TLB) { dlog_dev!(LogModule::Mips, "TLBR: Read Index {}\n{}", index, self.tlb.format_entry(index)); }
 
@@ -7959,31 +7905,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
 
     // TLBWI - Write Indexed TLB Entry
     // Writes CP0.EntryHi, CP0.EntryLo0, CP0.EntryLo1, and CP0.PageMask to the TLB entry indexed by CP0.Index
-    /// Report every TLB write, under `log mips mask tlb`.
-    ///
-    /// `IRIS_IP28_TLBW=wired` additionally narrows it to writes below CP0
-    /// Wired — the mappings a kernel means never to be evicted. That stays an
-    /// environment variable because it selects a *subset*, which the module
-    /// mask has no way to express; the on/off is devlog's.
-    #[inline]
-    fn ip28_trace_tlb_write(&self, op: &str, index: usize, entry: &crate::cpu::mips_tlb::TlbEntry) {
-        if !mips_log_always(MIPS_LOG_TLB) {
-            return;
-        }
-        static WIRED_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let wired_only = *WIRED_ONLY.get_or_init(|| {
-            matches!(std::env::var("IRIS_IP28_TLBW").as_deref(), Ok("wired"))
-        });
-        if wired_only && index >= self.core.cp0_wired as usize {
-            return;
-        }
-        crate::dlog!(LogModule::Mips,
-            "ip28tlbw: {op} idx={index:<2} wired={} entryhi={:#018x} lo0={:#018x} lo1={:#018x} \
-             mask={:#x} pc={:#018x}",
-            self.core.cp0_wired, entry.entry_hi, entry.entry_lo[0], entry.entry_lo[1],
-            entry.page_mask, self.core.pc);
-    }
-
     fn exec_tlbwi(&mut self) -> ExecStatus {
         // The slot is Index[5:0]. Masking rather than `%` matters twice:
         //
@@ -8009,7 +7930,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             return self.handle_exec_complete();
         }
         let entry = self.create_tlb_entry_from_cp0();
-        self.ip28_trace_tlb_write("tlbwi", index, &entry);
         self.tlb.write(index, entry);
         self.note_tlb_write_conflict();
         // Flushes the nutlb too — the TLB it caches just changed.
@@ -8039,7 +7959,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             return self.handle_exec_complete();
         }
         let entry = self.create_tlb_entry_from_cp0();
-        self.ip28_trace_tlb_write("tlbwr", index, &entry);
         self.tlb.write(index, entry);
         self.note_tlb_write_conflict();
         self.nanotlb_invalidate();
@@ -8236,16 +8155,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         // code through the kernel translator. The flush alone cannot cover it: it
         // *guarantees* the next access misses and therefore calls `translate_fn`.
         self.resync_privilege_state();
-
-        // `log mips mask cp0`. If the target's top half is already gone by
-        // the time we get here, the guest wrote a truncated EPC; if it is
-        // intact and the next fetch is truncated anyway, the loss is
-        // downstream of this.
-        if C::R10K_CACHE_OPS && mips_log_always(MIPS_LOG_CP0) {
-            crate::dlog!(LogModule::Mips,
-                "ip28epc: eret -> {target:#018x} (epc={:#018x} errorepc={:#018x} status={:#010x})",
-                self.core.cp0_epc, self.core.cp0_errorepc, self.core.cp0_status);
-        }
 
         // ERET jumps immediately without delay slot
         self.core.pc = target;
@@ -10840,9 +10749,7 @@ pub struct MipsCpu<T: Tlb, C: CpuModel> {
     /// Where another thread holds this CPU still.
     park: Arc<crate::cpu::smp::ParkSlot>,
     pub fasttick_count: Arc<AtomicU64>,
-    debug: Arc<AtomicBool>,
     exception_mask: Arc<AtomicU32>,
-    trace_file: Arc<Mutex<Option<std::io::BufWriter<std::fs::File>>>>,
     #[cfg(feature = "idle-pause")]
     idle_profile_on: Arc<AtomicBool>,
     #[cfg(feature = "idle-pause")]
@@ -10913,9 +10820,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> MipsCpu<T, C> {
             ppmem_bitmap_ptr,
             park,
             fasttick_count,
-            debug: Arc::new(AtomicBool::new(false)),
             exception_mask: Arc::new(AtomicU32::new(0)),
-            trace_file: Arc::new(Mutex::new(None)),
             #[cfg(feature = "idle-pause")]
             idle_profile_on,
             #[cfg(feature = "idle-pause")]
@@ -11736,10 +11641,6 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
 
     fn is_running(&self) -> bool { 
         self.running.load(Ordering::SeqCst) 
-    }
-    
-    fn get_clock(&self) -> u64 {
-        self.cycles_ptr.get()
     }
 
     fn signal(&self, signal: Signal) {

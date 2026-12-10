@@ -10,7 +10,7 @@ pub const TRACE_CPU: u32 = 4;
 pub struct Gr2Trace;
 
 impl Gr2Trace {
-    pub const fn new() -> Self {
+    pub const fn new(_classes: [&'static str; 3], _extra: usize) -> Self {
         Gr2Trace
     }
 }

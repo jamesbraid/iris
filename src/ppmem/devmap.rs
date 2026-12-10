@@ -75,19 +75,14 @@ const FIRST_FAULTS: usize = 8;
 
 const _: () = assert!(ENTRY_BYTES == 2 * std::mem::size_of::<usize>(), "fat pointer layout");
 
-/// Compare both halves of a fat pointer. Comparing only the data address is
-/// wrong here: a zero-sized device (`UnmappedRam`) shares its address with
-/// whatever field follows it, and only the vtable tells them apart.
+/// Data address only: a type can carry several vtables across codegen units.
+/// Devices must not be zero-sized, or they share an address with a neighbour.
 #[inline]
 fn same(a: Entry, b: Entry) -> bool {
-    // SAFETY: `Entry` is two words, asserted above; reading them as integers
-    // is the comparison `std::ptr::eq` would do on a stable `ptr_metadata`.
-    unsafe {
-        std::mem::transmute::<Entry, [usize; 2]>(a) == std::mem::transmute::<Entry, [usize; 2]>(b)
-    }
+    std::ptr::addr_eq(a, b)
 }
 
-/// Do two entries name the same device through the same vtable?
+/// Do two entries name the same device?
 pub fn entry_eq(a: Entry, b: Entry) -> bool {
     same(a, b)
 }
@@ -434,7 +429,7 @@ impl SparseDeviceMap {
         });
         let mut map = Self { inner };
         fault::install();
-        map.inner.reg = fault::register(&*map.inner)?;
+        map.inner.reg = fault::REGISTRY.register(&*map.inner)?;
         Ok(map)
     }
 
@@ -446,6 +441,7 @@ impl SparseDeviceMap {
     }
 
     /// Entries per table page.
+    #[cfg(test)]
     pub fn page_slots(&self) -> u64 {
         self.inner.per_page as u64
     }
@@ -493,6 +489,7 @@ impl SparseDeviceMap {
     }
 
     /// Whether the page holding `slot` has been written (or faulted in).
+    #[cfg(test)]
     pub fn is_mapped(&self, slot: u64) -> bool {
         let _g = self.inner.lock();
         let st = unsafe { &*self.inner.st.get() };
@@ -622,7 +619,7 @@ impl SparseDeviceMap {
 
 impl Drop for SparseDeviceMap {
     fn drop(&mut self) {
-        fault::unregister(self.inner.reg);
+        fault::REGISTRY.unregister(self.inner.reg);
     }
 }
 
@@ -657,51 +654,86 @@ mod fault {
     use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
     use std::sync::Once;
 
-    // Generous: a test binary builds many machines at once, each with a table.
-    const MAX_MAPS: usize = 64;
-    static REGISTRY: [AtomicPtr<Inner>; MAX_MAPS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_MAPS];
-    /// Fault handlers looking at each slot's table. A fault in one table
-    /// reads every other table's bounds, so a table being dropped waits for
-    /// these before it is freed.
-    static READERS: [AtomicUsize; MAX_MAPS] = [const { AtomicUsize::new(0) }; MAX_MAPS];
+    /// One table per live machine; a test binary builds many at once.
+    const MAX_MAPS: usize = 1024;
+
+    pub(super) struct Registry<const N: usize> {
+        slots: [AtomicPtr<Inner>; N],
+        /// Fault handlers looking at each slot's table. A fault in one table
+        /// reads every other table's bounds, so a table being dropped waits
+        /// for these before it is freed.
+        readers: [AtomicUsize; N],
+        /// One past the highest slot ever taken, so a fault scans only as many
+        /// as were ever alive at once. Never lowered: that would race a `register` above it.
+        high: AtomicUsize,
+    }
+
+    impl<const N: usize> Registry<N> {
+        pub(super) const fn new() -> Self {
+            Self {
+                slots: [const { AtomicPtr::new(std::ptr::null_mut()) }; N],
+                readers: [const { AtomicUsize::new(0) }; N],
+                high: AtomicUsize::new(0),
+            }
+        }
+
+        pub(super) fn register(&self, inner: *const Inner) -> io::Result<usize> {
+            for (i, slot) in self.slots.iter().enumerate() {
+                if slot
+                    .compare_exchange(std::ptr::null_mut(), inner as *mut Inner, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    // Release after the slot store: a fault that reads `high`
+                    // past `i` also sees the pointer.
+                    self.high.fetch_max(i + 1, Ordering::Release);
+                    return Ok(i);
+                }
+            }
+            Err(io::Error::other(format!(
+                "devmap: all {N} decode tables in use (one per live machine); \
+                 a test harness running more machines at once than that?"
+            )))
+        }
+
+        pub(super) fn unregister(&self, i: usize) {
+            if i < N {
+                // SeqCst with `dispatch`'s: a handler that still saw the table
+                // has raised its count by now.
+                self.slots[i].store(std::ptr::null_mut(), Ordering::SeqCst);
+                while self.readers[i].load(Ordering::SeqCst) != 0 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn high_water(&self) -> usize {
+            self.high.load(Ordering::Acquire)
+        }
+
+        /// Offer a faulting host address to every live table.
+        pub(super) fn dispatch(&self, addr: usize) -> bool {
+            let high = self.high.load(Ordering::Acquire);
+            self.slots.iter().zip(&self.readers).take(high).any(|(slot, readers)| {
+                // A null slot is no table anyone can fault in; a live one is
+                // loaded again below, under the handshake.
+                if slot.load(Ordering::Relaxed).is_null() {
+                    return false;
+                }
+                readers.fetch_add(1, Ordering::SeqCst);
+                let p = slot.load(Ordering::SeqCst);
+                // SAFETY: a table that unregisters waits for `readers` to fall to
+                // zero before it is freed, and nothing dispatches through its
+                // own table while it is being dropped.
+                let ours = !p.is_null() && unsafe { (*p).fault(addr) };
+                readers.fetch_sub(1, Ordering::Release);
+                ours
+            })
+        }
+    }
+
+    pub(super) static REGISTRY: Registry<MAX_MAPS> = Registry::new();
     static INSTALL: Once = Once::new();
-
-    pub(super) fn register(inner: *const Inner) -> io::Result<usize> {
-        for (i, slot) in REGISTRY.iter().enumerate() {
-            if slot
-                .compare_exchange(std::ptr::null_mut(), inner as *mut Inner, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Ok(i);
-            }
-        }
-        Err(io::Error::other(format!("devmap: more than {MAX_MAPS} tables alive")))
-    }
-
-    pub(super) fn unregister(i: usize) {
-        if i < MAX_MAPS {
-            // SeqCst with `dispatch`'s: a handler that still saw the table
-            // has raised its count by now.
-            REGISTRY[i].store(std::ptr::null_mut(), Ordering::SeqCst);
-            while READERS[i].load(Ordering::SeqCst) != 0 {
-                std::hint::spin_loop();
-            }
-        }
-    }
-
-    /// Offer a faulting host address to every live table.
-    pub(super) fn dispatch(addr: usize) -> bool {
-        REGISTRY.iter().zip(&READERS).any(|(slot, readers)| {
-            readers.fetch_add(1, Ordering::SeqCst);
-            let p = slot.load(Ordering::SeqCst);
-            // SAFETY: a table that unregisters waits for `readers` to fall to
-            // zero before it is freed, and nothing dispatches through its
-            // own table while it is being dropped.
-            let ours = !p.is_null() && unsafe { (*p).fault(addr) };
-            readers.fetch_sub(1, Ordering::Release);
-            ours
-        })
-    }
 
     pub(super) fn install() {
         INSTALL.call_once(imp::install);
@@ -729,7 +761,7 @@ mod fault {
         unsafe extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
             if !info.is_null() {
                 let addr = unsafe { (*info).si_addr() } as usize;
-                if super::dispatch(addr) {
+                if super::REGISTRY.dispatch(addr) {
                     return; // the load re-executes against the new page
                 }
             }
@@ -752,7 +784,8 @@ mod fault {
         pub(super) fn install() {
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
-                // Through `*const ()`: see `hwwatch.rs` on why not a direct cast.
+                // Through `*const ()`: a direct cast of the function item to an
+                // integer trips `function_casts_as_integer`.
                 sa.sa_sigaction = handler as *const () as usize;
                 // ONSTACK so a thread with an alternate stack keeps using it,
                 // as Rust's handler expects; NODEFER so a fault inside the
@@ -794,7 +827,7 @@ mod fault {
             if rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec.NumberParameters >= 2 {
                 // ExceptionInformation[0] is the access kind, [1] the address.
                 let addr = rec.ExceptionInformation[1];
-                if super::dispatch(addr) {
+                if super::REGISTRY.dispatch(addr) {
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
             }
@@ -952,18 +985,92 @@ mod tests {
     }
 
     #[test]
-    fn same_tells_zero_sized_devices_apart() {
-        struct A;
-        struct B;
-        impl BusDevice for A {}
-        impl BusDevice for B {}
+    fn same_ignores_the_vtable() {
         #[repr(C)]
-        struct Both(A, B);
-        let both = Both(A, B);
-        let a: Entry = &both.0;
-        let b: Entry = &both.1;
-        assert!(std::ptr::addr_eq(a, b), "the test needs them to share an address");
-        assert!(!same(a, b));
-        assert!(same(a, a));
+        struct Both {
+            first: Dummy,
+            _pad: u64,
+        }
+        impl BusDevice for Both {}
+        // A repr(C) struct's first field sits at offset 0: same address, another vtable.
+        let both = Both { first: Dummy(7), _pad: 0 };
+        let inner: Entry = &both.first;
+        let outer: Entry = &both;
+        assert!(same(inner, outer));
+        assert!(!same(dev(1), dev(2)));
+    }
+
+    /// An address in an untouched page of `m`: a fault there maps the default.
+    fn fault_addr(m: &SparseDeviceMap) -> usize {
+        m.base() as usize + 5 * m.inner.page_bytes
+    }
+
+    fn map_with_default() -> SparseDeviceMap {
+        let m = SparseDeviceMap::new().unwrap();
+        m.set_default(dev(0)).unwrap();
+        m
+    }
+
+    #[test]
+    fn dispatch_reaches_the_top_slot_and_the_high_water_mark_stays_up() {
+        let reg = fault::Registry::<4>::new();
+        let maps: Vec<_> = (0..3).map(|_| map_with_default()).collect();
+        assert_eq!(reg.high_water(), 0);
+        assert!(!reg.dispatch(fault_addr(&maps[0])), "nothing registered yet");
+        for (i, m) in maps.iter().enumerate() {
+            assert_eq!(reg.register(&*m.inner).unwrap(), i);
+            assert_eq!(reg.high_water(), i + 1);
+        }
+        assert!(reg.dispatch(fault_addr(&maps[2])));
+        // Freed slots below the top leave the scan as long as it was.
+        reg.unregister(0);
+        reg.unregister(1);
+        assert_eq!(reg.high_water(), 3);
+        assert!(reg.dispatch(fault_addr(&maps[2])));
+        assert!(!reg.dispatch(fault_addr(&maps[0])), "an unregistered table is not offered faults");
+        // A reused low slot does not move it either.
+        assert_eq!(reg.register(&*maps[1].inner).unwrap(), 0);
+        assert_eq!(reg.high_water(), 3);
+        reg.unregister(0);
+        reg.unregister(2);
+    }
+
+    #[test]
+    fn a_full_registry_errs_with_the_limit_and_a_hint() {
+        let reg = fault::Registry::<2>::new();
+        let m = map_with_default();
+        let p = &*m.inner as *const Inner;
+        for _ in 0..2 {
+            reg.register(p).unwrap();
+        }
+        let e = reg.register(p).unwrap_err().to_string();
+        assert!(e.contains("all 2 decode tables in use") && e.contains("one per live machine"), "{e}");
+        reg.unregister(0);
+        assert_eq!(reg.register(p).unwrap(), 0, "a freed slot is taken again");
+        reg.unregister(0);
+        reg.unregister(1);
+    }
+
+    /// `cargo test --release --lib dispatch_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dispatch_cost() {
+        let mut live = Vec::new();
+        // The no-spike rows come first: the mark never falls, so the spike rows must follow.
+        for spike in [0, 200] {
+            live.clear();
+            drop((0..spike).map(|_| SparseDeviceMap::new().unwrap()).collect::<Vec<_>>());
+            for n in [1, 4, 16] {
+                live.extend((live.len()..n).map(|_| SparseDeviceMap::new().unwrap()));
+                let best = (0..5).map(|_| {
+                    let t = std::time::Instant::now();
+                    for _ in 0..1_000_000 {
+                        assert!(!fault::REGISTRY.dispatch(std::hint::black_box(16)));
+                    }
+                    t.elapsed().as_nanos() / 1_000_000
+                });
+                println!("dispatch miss, {n} live after a spike of {spike}: {} ns", best.min().unwrap());
+            }
+        }
     }
 }

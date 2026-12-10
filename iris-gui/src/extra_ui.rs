@@ -1,145 +1,19 @@
 //! Less common machine settings and a validated editor for the complete config.
 use egui::{ComboBox, DragValue, TextEdit, Ui};
 use iris::config::*;
+use iris::dev::xio_pci::Kind;
+use iris::topology::{slots_take, DeviceFamily, DevicePlacement, MachineSlotKind};
+use iris::devices::{DeviceModel, ConfiguredDevice};
 
-/// The Indy and Indigo2 family: the machines built around the MC memory
-/// controller, with Newport resolution presets, a DS1386 NVRAM and (on the
-/// Indigo2) a motherboard EEPROM.
-pub fn mc_machine(profile: MachineProfile) -> bool {
-    matches!(profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28)
-}
+pub use iris_gui_core::model::hardware::{
+    board_choices, board_label, builtin_prom, has_nveeprom, mc_machine, new_nvme_path, parse_complete, scsi_name, switch_profile, takes_fibre_card,
+};
 
 /// A button filled with `fill` (the green Start, the red Stop, the blue
 /// confirm buttons). Its text is white: the theme's text colour is dark grey
 /// in light mode, which can hardly be read on these fills.
 pub fn filled_button<'a>(text: impl Into<egui::RichText>, fill: egui::Color32) -> egui::Button<'a> {
     egui::Button::new(text.into().color(egui::Color32::WHITE)).fill(fill)
-}
-
-/// Whether `profile` has the Indigo2's motherboard EEPROM (`nveeprom`). The
-/// Indy keeps its PROM environment in the NVRAM, the O2 in its flash.
-pub fn has_nveeprom(profile: MachineProfile) -> bool {
-    matches!(profile, MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28)
-}
-
-/// Whether `cfg.prom` runs the PROM built into iris: `(embedded)`, an empty
-/// value the GUI writes as `(embedded)` before a start, or the default name
-/// with neither it nor the machine's release file name in the machine
-/// folder (`prom_image::resolve`).
-pub fn builtin_prom(cfg: &MachineConfig) -> bool {
-    let prom = cfg.prom.as_str();
-    let exists = |p: &str| std::path::Path::new(p).exists();
-    prom.is_empty()
-        || iris::dev::prom_image::is_embedded_keyword(prom)
-        || (prom == DEFAULT_PROM
-            && !exists(prom)
-            && !cfg.machine.profile.release_prom_file().is_some_and(exists))
-}
-
-/// The `[scsi.KEY]` key of the target at (`controller`, `id`), whichever
-/// spelling the config used: the bare id with `controller = 1`, or `16 + id`.
-pub fn scsi_key(cfg: &MachineConfig, controller: u8, id: u8) -> Option<u8> {
-    cfg.scsi.iter().find(|(k, d)| d.placement(**k) == (controller, id)).map(|(k, _)| *k)
-}
-
-/// How a `[scsi.KEY]` target is named to the user: its id on controller 0,
-/// `controller:id` on another (so key 19 reads "1:3", not "19").
-pub fn scsi_name(cfg: &MachineConfig, key: u8) -> String {
-    let (controller, id) = cfg.scsi.get(&key).map_or((0, key), |d| d.placement(key));
-    if controller == 0 { id.to_string() } else { format!("{controller}:{id}") }
-}
-
-/// Choices reflect the boards actually fitted by machine constructors. The O2
-/// has a fixed GBE display; its shared board field is only a placeholder.
-pub fn board_supported(board: GraphicsBoard, profile: MachineProfile) -> bool {
-    board.supports(profile)
-        && (profile != MachineProfile::O2Ip32 || board == GraphicsBoard::Newport)
-        && (profile != MachineProfile::Onyx2Ip27 || board != GraphicsBoard::Ir3)
-}
-
-/// Refit hardware when the user explicitly changes profiles. Do not run this
-/// each frame: it would erase intentional edits and imported configurations.
-pub fn switch_profile(cfg: &mut MachineConfig) {
-    let p = cfg.machine.profile;
-    cfg.machine.cpu = None;
-    cfg.machine.cpus = None;
-    cfg.clock.fixed_mhz = None;
-    cfg.banks = crate::dialogs::new_machine::distribute_ram(crate::ram::ram_presets(p)[0], p);
-    cfg.banks_set = true;
-    cfg.graphics.board = Some(if p.ip28() {
-        GraphicsBoard::SolidImpact
-    } else {
-        GraphicsBoard::default_for(p)
-    });
-    cfg.graphics.heads = 1;
-    // `compile = "sync"` needs one CPU; the new machine may start with more.
-    if cfg.machine.cpus() > 1 {
-        cfg.jitv2.compile = JitCompile::Async;
-    }
-    cfg.graphics.resolution = Default::default();
-    cfg.octane.graphics = None;
-    // SN0 rejects another product's private table, even when it is inactive.
-    cfg.origin200 = Default::default();
-    cfg.origin2000 = Default::default();
-    cfg.onyx2 = Default::default();
-    if p.is_ip35_bricks() {
-        // These machines use the I-brick's Fibre Channel adapter. The core
-        // expects its historical default SCSI map to remain untouched.
-        cfg.scsi = MachineConfig::default().scsi;
-    } else {
-        // Targets the new machine's buses cannot hold, which the Disks tab
-        // would no longer show: a second controller, wide ids, DaynaPort.
-        let (controllers, max_id) = (p.scsi_controllers(), p.max_scsi_id());
-        let daynaport = matches!(p, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22
-            | MachineProfile::Indigo2Ip28 | MachineProfile::OctaneIp30);
-        cfg.scsi.retain(|k, d| {
-            let (c, id) = d.placement(*k);
-            c < controllers && id <= max_id && (daynaport || !d.is_daynaport())
-        });
-    }
-    // What `MachineConfig::validate` refuses on the new machine, and the
-    // Advanced tab no longer shows for it.
-    if !matches!(p, MachineProfile::FuelIp34 | MachineProfile::TezroIp53) {
-        cfg.machine.emu_id = 0;
-    }
-    let octane = p == MachineProfile::OctaneIp30;
-    if !octane {
-        cfg.xio_board.clear();
-    }
-    if !(octane || p == MachineProfile::O2Ip32) {
-        cfg.nvme = Default::default();
-    } else if !octane {
-        // The O2 has one slot: no option board to name.
-        cfg.nvme.board = None;
-        cfg.nvme.slot = None;
-    }
-    if !(octane || p.is_ip35_bricks()) {
-        cfg.fibre_channel = None;
-    } else if let (false, Some(fc)) = (octane, &mut cfg.fibre_channel) {
-        fc.board = None;
-        fc.slot = None;
-        fc.bridge = false;
-    }
-    // On the Octane both cards sit on an `[[xio_board]]`; with none left
-    // (an O2's NVMe, an IP35 loop) there is no slot for them.
-    if octane && cfg.xio_board.is_empty() {
-        cfg.nvme = Default::default();
-        cfg.fibre_channel = None;
-    }
-    if !(mc_machine(p) || octane || p == MachineProfile::TezroIp53) {
-        cfg.virtio_serial.enabled = false;
-        cfg.virtio_9p.enabled = false;
-    }
-    if mc_machine(p) && cfg.network.mode == NetMode::Off {
-        cfg.network.mode = NetMode::Nat;
-    }
-    // The console's own channel is logged by `serial_log`.
-    if matches!(p, MachineProfile::OctaneIp30 | MachineProfile::O2Ip32) {
-        cfg.serial_log_a = None;
-    }
-    if mc_machine(p) {
-        cfg.serial_log_b = None;
-    }
 }
 
 fn text(ui: &mut Ui, label: &str, value: &mut Option<String>) {
@@ -159,6 +33,48 @@ fn port(ui: &mut Ui, label: &str, value: &mut Option<u16>) {
             *value = (n != 0).then_some(n);
         }
     });
+}
+/// The port that serves CI and the console window, from the ones the machine has; the first is its own.
+fn console_port(ui: &mut Ui, cfg: &mut MachineConfig) {
+    let names = iris::dev::serial_dev::consoles(cfg.machine.profile);
+    ui.horizontal(|ui| {
+        ui.label(t!("extra-console-select"));
+        ComboBox::from_id_salt("console_port").selected_text(cfg.machine.console.as_deref().unwrap_or(&names[0])).show_ui(ui, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                if ui.selectable_label(cfg.machine.console.as_deref().unwrap_or(&names[0]) == name, name).clicked() {
+                    cfg.machine.console = (i != 0).then(|| name.clone());
+                }
+            }
+        });
+    });
+}
+/// Each serial port's Unix socket and log file; its TCP port is under Host ports.
+fn serial_ends(ui: &mut Ui, cfg: &mut MachineConfig) {
+    use iris::dev::serial_dev::{SerialDeviceConfig, SerialKind};
+    for (n, default) in iris::dev::serial_dev::ports(cfg.machine.profile) {
+        let at = format!("serial{n}");
+        let entry = cfg.devices.iter().position(|d| d.at.as_deref() == Some(&at));
+        let mut line = match entry.map(|i| &cfg.devices[i].device) {
+            None => SerialDeviceConfig { kind: SerialKind::Line, backend: default.map(|p| format!("tcp:{p}")).into_iter().collect(), ..Default::default() },
+            Some(DeviceModel::Serial(s)) if s.kind == SerialKind::Line => s.clone(),
+            Some(_) => continue,
+        };
+        let mut changed = false;
+        for (kind, label) in [("unix", t!("extra-serial-socket", line = at.clone())), ("log", t!("extra-serial-log", line = at.clone()))] {
+            let old = line.end(kind).map(str::to_string);
+            let mut value = old.clone();
+            text(ui, &label, &mut value);
+            if value != old {
+                line.set_end(kind, value.as_deref());
+                changed = true;
+            }
+        }
+        match (changed, entry) {
+            (false, _) => {}
+            (true, Some(i)) => cfg.devices[i].device = DeviceModel::Serial(line),
+            (true, None) => cfg.devices.push(ConfiguredDevice::new(&at, DeviceModel::Serial(line))),
+        }
+    }
 }
 /// A labelled picker over `choices`, each shown by its configuration spelling.
 fn choice<T: serde::Serialize + serde::de::DeserializeOwned + Copy>(
@@ -221,7 +137,10 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
             });
             ui.horizontal(|ui| {
                 ui.label(t!("extra-raster-threads"));
-                ui.add(DragValue::new(&mut cfg.graphics.threads).range(1..=256));
+                let mut n = cfg.graphics_threads();
+                if ui.add(DragValue::new(&mut n).range(1..=256)).changed() {
+                    cfg.graphics.threads = Some(n);
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(t!("extra-tile"));
@@ -233,13 +152,17 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                         }
                     });
             });
-            text(ui, &t!("extra-graphics-flash"), &mut cfg.graphics.flash);
+            if let Some(mut board) = cfg.graphics_entry().filter(|b| b.model.kona().is_some()) {
+                let before = board.flash.clone();
+                text(ui, &t!("extra-graphics-flash"), &mut board.flash);
+                if board.flash != before {
+                    cfg.set_graphics(Some(board));
+                }
+            }
         });
         ui.collapsing(t!("extra-connections"), |ui| {
-            text(ui, &t!("extra-socket-a"), &mut cfg.serial_socket_a);
-            text(ui, &t!("extra-socket-b"), &mut cfg.serial_socket_b);
-            text(ui, &t!("extra-log-a"), &mut cfg.serial_log_a);
-            text(ui, &t!("extra-log-b"), &mut cfg.serial_log_b);
+            console_port(ui, cfg);
+            serial_ends(ui, cfg);
             choice(
                 ui,
                 &t!("extra-log-timestamps"),
@@ -258,9 +181,20 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
             if !mc_machine(cfg.machine.profile) {
                 modes.push(NetMode::Off);
             }
-            choice(ui, &t!("extra-network-mode"), "network_mode", &mut cfg.network.mode, &modes);
-            text(ui, &t!("extra-mac"), &mut cfg.network.mac);
-            text(ui, &t!("extra-stream"), &mut cfg.network.stream);
+            let net = cfg.net_end();
+            let (mode, arg) = net.end().map_or((NetMode::Nat, None), |(m, a)| (m, a.map(String::from)));
+            let (mut new_mode, mut mac) = (mode, net.mac.clone());
+            let peer = arg.clone().filter(|_| mode == NetMode::Stream);
+            let mut stream = peer.clone();
+            choice(ui, &t!("extra-network-mode"), "network_mode", &mut new_mode, &modes);
+            text(ui, &t!("extra-mac"), &mut mac);
+            text(ui, &t!("extra-stream"), &mut stream);
+            if new_mode != mode {
+                cfg.set_net(new_mode, None);
+            } else if mac != net.mac || stream != peer {
+                let arg = if mode == NetMode::Stream { stream } else { arg };
+                cfg.set_net_end(iris::config::NetDevice::of(mode, arg.as_deref(), mac));
+            }
             let mut hold = cfg.network.rx_hold.unwrap_or(true);
             if ui.checkbox(&mut hold, t!("extra-rx-hold")).changed() {
                 cfg.network.rx_hold = Some(hold);
@@ -281,13 +215,16 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                 &mut cfg.jitv2.compile,
                 &[JitCompile::Async, JitCompile::Sync],
             );
-            ui.checkbox(&mut cfg.test_device, t!("extra-test-device"));
+            if mc_machine(cfg.machine.profile) {
+                let mut on = cfg.has_device("test_device");
+                if ui.checkbox(&mut on, t!("extra-test-device")).changed() {
+                    cfg.set_device("test_device", on);
+                }
+                if let Some(DeviceModel::TestDevice(t)) = cfg.devices.iter_mut().map(|d| &mut d.device).find(|d| matches!(d, DeviceModel::TestDevice(_))) {
+                    text(ui, &t!("extra-test-config"), &mut t.run_config);
+                }
+            }
             ui.checkbox(&mut cfg.cheritest_dump_hook, t!("extra-cheritest"));
-            text(
-                ui,
-                &t!("extra-test-config"),
-                &mut cfg.test_device_run_config,
-            );
         });
     });
     complete_editor(ui, cfg, running);
@@ -320,42 +257,18 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
             MachineProfile::FuelIp34 => {
                 let s = &mut cfg.fuel;
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "fuel_console",
-                    &mut s.console,
-                    &[Ip35Console::L1, Ip35Console::Ioc3A, Ip35Console::Ioc3B],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
                 text(ui, &t!("extra-l1-revision"), &mut s.l1_revision);
                 text(ui, &t!("extra-brick-serial"), &mut s.brick_serial);
-                ui.checkbox(&mut s.audio, t!("extra-tezro-audio"));
                 ui.checkbox(&mut s.ps2_input, t!("extra-ps2"));
                 ui.checkbox(&mut s.usb_input, t!("extra-usb-input"));
             }
             MachineProfile::TezroIp53 => {
                 let s = &mut cfg.tezro;
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "tezro_console",
-                    &mut s.console,
-                    &[
-                        TezroConsole::L1,
-                        TezroConsole::Ioc4A,
-                        TezroConsole::Ioc4B,
-                        TezroConsole::Ioc4C,
-                        TezroConsole::Ioc4D,
-                    ],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
-                port(ui, &t!("extra-port-c"), &mut s.serial_port_c);
-                port(ui, &t!("extra-port-d"), &mut s.serial_port_d);
-                ui.checkbox(&mut s.audio, t!("extra-tezro-audio"));
             }
             MachineProfile::Origin3200Ip35 => {
                 let s = &mut cfg.origin3200;
@@ -367,22 +280,10 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
                     }
                 });
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "origin_console",
-                    &mut s.console,
-                    &[
-                        Ip35Console::L1,
-                        Ip35Console::Ioc3A,
-                        Ip35Console::Ioc3B,
-                    ],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
                 text(ui, &t!("extra-l1-revision"), &mut s.l1_revision);
                 text(ui, &t!("extra-brick-serial"), &mut s.brick_serial);
-                ui.checkbox(&mut s.audio, t!("extra-tezro-audio"));
             }
             MachineProfile::Onyx3000Ip35 => {
                 let mut count = cfg.c_bricks() as u8;
@@ -394,24 +295,18 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
                     }
                 });
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "onyx_console",
-                    &mut s.console,
-                    &[
-                        Ip35Console::L1,
-                        Ip35Console::Ioc3A,
-                        Ip35Console::Ioc3B,
-                    ],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
                 text(ui, &t!("extra-l1-revision"), &mut s.l1_revision);
                 text(ui, &t!("extra-brick-serial"), &mut s.brick_serial);
-                ui.checkbox(&mut s.audio, t!("extra-tezro-audio"));
             }
             _ => (),
+        }
+        if matches!(p, MachineProfile::FuelIp34 | MachineProfile::TezroIp53) || p.is_ip35_bricks() {
+            let mut on = cfg.has_device("ice1724");
+            if ui.checkbox(&mut on, t!("extra-tezro-audio")).changed() {
+                cfg.set_device("ice1724", on);
+            }
         }
         // Only the Fuel and the Tezro take an identity (`validate`).
         if matches!(p, MachineProfile::FuelIp34 | MachineProfile::TezroIp53) {
@@ -423,182 +318,188 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
     });
 }
 
+/// The virtio-serial options being edited, if it is on.
+fn virtio_serial(cfg: &mut MachineConfig) -> Option<&mut VirtioSerialConfig> {
+    cfg.devices.iter_mut().find_map(|d| match &mut d.device {
+        DeviceModel::VirtioSerial(v) => Some(v),
+        _ => None,
+    })
+}
+
+fn virtio_9p(cfg: &mut MachineConfig) -> Option<&mut Virtio9pConfig> {
+    cfg.devices.iter_mut().find_map(|d| match &mut d.device {
+        DeviceModel::Virtio9p(v) => Some(v),
+        _ => None,
+    })
+}
+
+fn virtio_serial_ui(ui: &mut Ui, v: &mut VirtioSerialConfig) {
+    let mut remove = None;
+    for (i, p) in v.ports.iter_mut().enumerate() {
+        ui.push_id(i, |ui| {
+            ui.group(|ui| {
+                text(ui, &t!("extra-name"), &mut p.name);
+                ui.checkbox(&mut p.console, t!("extra-console"));
+                port(ui, &t!("extra-tcp-port"), &mut p.tcp_port);
+                text(ui, &t!("extra-socket"), &mut p.socket);
+                if ui.button(t!("extra-remove")).clicked() {
+                    remove = Some(i);
+                }
+            });
+        });
+    }
+    if let Some(i) = remove {
+        v.ports.remove(i);
+    }
+    if ui.button(t!("extra-add-port")).clicked() {
+        v.ports.push(Default::default());
+    }
+}
+
+/// virtio-9p shares a host directory; the device needs a Unix host.
+fn virtio_9p_ui(ui: &mut Ui, v: &mut Virtio9pConfig) {
+    ui.horizontal(|ui| {
+        ui.label(t!("extra-9p-path"));
+        crate::config_ui::path_row(ui, "virtio_9p_path", &mut v.path, crate::config_ui::Pick::Dir, &[]);
+    });
+    ui.horizontal(|ui| {
+        ui.label(t!("extra-9p-tag"));
+        ui.text_edit_singleline(&mut v.tag);
+    });
+    ui.checkbox(&mut v.readonly, t!("extra-9p-readonly"));
+    choice(
+        ui,
+        &t!("extra-9p-owners"),
+        "virtio_9p_owners",
+        &mut v.owners,
+        &[Virtio9pOwners::Squash, Virtio9pOwners::Passthrough],
+    );
+    ui.horizontal(|ui| {
+        ui.label(t!("extra-9p-uid"));
+        ui.add(DragValue::new(&mut v.uid));
+        ui.label(t!("extra-9p-gid"));
+        ui.add(DragValue::new(&mut v.gid));
+    });
+    if v.owners == Virtio9pOwners::Passthrough {
+        ui.horizontal(|ui| {
+            ui.label(t!("extra-9p-uid-map"));
+            ui.add(TextEdit::singleline(&mut v.uid_map).hint_text("0:1000,1000:1001:5"));
+        });
+        ui.horizontal(|ui| {
+            ui.label(t!("extra-9p-gid-map"));
+            ui.add(TextEdit::singleline(&mut v.gid_map).hint_text("0:1000"));
+        });
+    }
+}
+
 pub fn expansion(ui: &mut Ui, cfg: &mut MachineConfig) {
     let p = cfg.machine.profile;
-    // What each machine has room for, as `MachineConfig::validate` decides:
-    // virtio on a GIO slot of the Indy and Indigo2 or on the Octane's and
-    // Tezro's PCI; XIO option boards on the Octane; NVMe on the O2 or an
-    // Octane option board; Fibre Channel on an Octane option board or the
-    // IP35 I-brick.
-    let gio = mc_machine(p);
-    let octane = p == MachineProfile::OctaneIp30;
-    let virtio = gio || octane || p == MachineProfile::TezroIp53;
-    let nvme = octane || p == MachineProfile::O2Ip32;
-    let fibre = octane || p.is_ip35_bricks();
+    // What the machine has room for, from its slot list and what `validate` refuses.
+    let slots = p.slots();
+    let takes = |f| slots_take(&slots, f);
+    let (virtio, xio) = (takes(DeviceFamily::Virtio), takes(DeviceFamily::Xio));
+    let nvme = takes(DeviceFamily::Pci) && p.refuse_nvme().is_ok();
+    let fibre_card = takes_fibre_card(p);
+    let fibre = fibre_card || slots.iter().any(|s| s.kind == MachineSlotKind::Fixed("qla2200"));
     if !(virtio || nvme || fibre) {
         return;
     }
     ui.collapsing(t!("extra-expansion"), |ui| {
         if virtio {
-            ui.checkbox(&mut cfg.virtio_serial.enabled, t!("extra-virtio"));
-            if cfg.virtio_serial.enabled {
-                if gio {
-                    choice(
-                        ui,
-                        &t!("extra-gio-slot"),
-                        "virtio_slot",
-                        &mut cfg.virtio_serial.slot,
-                        &[VirtioGioSlot::Exp0, VirtioGioSlot::Exp1],
-                    );
-                }
-                let mut remove = None;
-                for (i, p) in cfg.virtio_serial.ports.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        ui.group(|ui| {
-                            text(ui, &t!("extra-name"), &mut p.name);
-                            ui.checkbox(&mut p.console, t!("extra-console"));
-                            port(ui, &t!("extra-tcp-port"), &mut p.tcp_port);
-                            text(ui, &t!("extra-socket"), &mut p.socket);
-                            if ui.button(t!("extra-remove")).clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    });
-                }
-                if let Some(i) = remove {
-                    cfg.virtio_serial.ports.remove(i);
-                }
-                if ui.button(t!("extra-add-port")).clicked() {
-                    cfg.virtio_serial.ports.push(Default::default());
-                }
+            let mut on = virtio_serial(cfg).is_some();
+            if ui.checkbox(&mut on, t!("extra-virtio")).changed() {
+                cfg.set_device("virtio_serial", on);
             }
-            // virtio-9p shares a host directory; the device needs a Unix host.
+            if let Some(v) = virtio_serial(cfg) {
+                virtio_serial_ui(ui, v);
+            }
             if cfg!(unix) {
                 ui.separator();
-                let mut on = cfg.virtio_9p.enabled;
+                let mut on = virtio_9p(cfg).is_some();
                 if ui.checkbox(&mut on, t!("extra-9p")).changed() {
-                    cfg.virtio_9p.enabled = on;
+                    cfg.set_device("virtio_9p", on);
                 }
-                if cfg.virtio_9p.enabled {
-                    let v = &mut cfg.virtio_9p;
-                    if gio {
-                        choice(
-                            ui,
-                            &t!("extra-gio-slot"),
-                            "virtio_9p_slot",
-                            &mut v.slot,
-                            &[VirtioGioSlot::Exp0, VirtioGioSlot::Exp1],
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(t!("extra-9p-path"));
-                        crate::config_ui::path_row(ui, "virtio_9p_path", &mut v.path, crate::config_ui::Pick::Dir, &[]);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(t!("extra-9p-tag"));
-                        ui.text_edit_singleline(&mut v.tag);
-                    });
-                    ui.checkbox(&mut v.readonly, t!("extra-9p-readonly"));
-                    choice(
-                        ui,
-                        &t!("extra-9p-owners"),
-                        "virtio_9p_owners",
-                        &mut v.owners,
-                        &[Virtio9pOwners::Squash, Virtio9pOwners::Passthrough],
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(t!("extra-9p-uid"));
-                        ui.add(DragValue::new(&mut v.uid));
-                        ui.label(t!("extra-9p-gid"));
-                        ui.add(DragValue::new(&mut v.gid));
-                    });
-                    if v.owners == Virtio9pOwners::Passthrough {
-                        ui.horizontal(|ui| {
-                            ui.label(t!("extra-9p-uid-map"));
-                            ui.add(TextEdit::singleline(&mut v.uid_map).hint_text("0:1000,1000:1001:5"));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(t!("extra-9p-gid-map"));
-                            ui.add(TextEdit::singleline(&mut v.gid_map).hint_text("0:1000"));
-                        });
-                    }
+                if let Some(v) = virtio_9p(cfg) {
+                    virtio_9p_ui(ui, v);
                 }
             }
         }
-        if octane {
+        if xio {
             ui.separator();
             let mut remove = None;
-            for (i, b) in cfg.xio_board.iter_mut().enumerate() {
+            for i in 0..cfg.devices.len() {
+                let DeviceModel::XioBoard(mut kind) = cfg.devices[i].device else { continue };
                 ui.push_id(("xio", i), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(format!("XIO {i}"));
-                        choice(
-                            ui,
-                            &t!("extra-xio-kind"),
-                            "kind",
-                            &mut b.kind,
-                            &[
-                                iris::dev::xio_pci::Kind::Cage,
-                                iris::dev::xio_pci::Kind::Shoehorn,
-                            ],
-                        );
+                        choice(ui, &t!("extra-xio-kind"), "kind", &mut kind, &[Kind::Cage, Kind::Shoehorn]);
+                        cfg.devices[i].device = DeviceModel::XioBoard(kind);
+                        slot_choice(ui, cfg, i);
                         if ui.button(t!("extra-remove")).clicked() {
                             remove = Some(i);
-                        }
-                    });
-                    let mut widget = b.widget.unwrap_or(0);
-                    ui.horizontal(|ui| {
-                        ui.label(t!("extra-widget"));
-                        if ui.add(DragValue::new(&mut widget).range(0..=15)).changed() {
-                            b.widget = (widget != 0).then_some(widget);
                         }
                     });
                 });
             }
             if let Some(i) = remove {
-                cfg.xio_board.remove(i);
+                cfg.devices.remove(i);
             }
             if ui.button(t!("extra-add-xio")).clicked() {
-                cfg.xio_board.push(XioBoardConfig {
-                    kind: iris::dev::xio_pci::Kind::Shoehorn,
-                    widget: None,
-                });
+                cfg.devices.push(ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::XioBoard(Kind::Shoehorn)) });
             }
         }
         if nvme {
             ui.separator();
-            // `[nvme]` is fitted when it differs from the default; unticking
-            // removes the whole table, so no half-set card is left behind.
-            let mut fitted = !cfg.nvme.is_default();
-            if ui.checkbox(&mut fitted, t!("extra-nvme-fit")).changed() {
-                cfg.nvme = Default::default();
-                if fitted {
-                    cfg.nvme.path = "disks/nvme.raw".into();
+            let mut remove = None;
+            for i in 0..cfg.devices.len() {
+                if !matches!(cfg.devices[i].device, DeviceModel::Nvme(_)) {
+                    continue;
                 }
+                ui.push_id(("nvme", i), |ui| {
+                    ui.label(t!("extra-nvme"));
+                    let n = cfg.devices[i].device.nvme_mut().expect("an nvme entry");
+                    crate::config_ui::path_row_disk(ui, ("nvme_path", i), &mut n.path, crate::config_ui::Pick::OpenFile, &crate::config_ui::disk_filters());
+                    ui.checkbox(&mut n.overlay, t!("extra-overlay"));
+                    slot_choice(ui, cfg, i);
+                    if ui.button(t!("extra-remove")).clicked() {
+                        remove = Some(i);
+                    }
+                });
             }
-            if fitted {
-                ui.label(t!("extra-nvme"));
-                crate::config_ui::path_row_disk(ui, "nvme_path", &mut cfg.nvme.path, crate::config_ui::Pick::OpenFile, &crate::config_ui::disk_filters());
-                ui.checkbox(&mut cfg.nvme.overlay, t!("extra-overlay"));
-                ui.checkbox(&mut cfg.nvme.bridge, t!("extra-bridge"));
-                if octane {
-                    placement(ui, &mut cfg.nvme.board, &mut cfg.nvme.slot);
-                }
+            if let Some(i) = remove {
+                cfg.devices.remove(i);
+            }
+            if ui.button(t!("extra-nvme-add")).clicked() {
+                let path = new_nvme_path(cfg);
+                cfg.devices.push(ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::Nvme(NvmeConfig { path, ..Default::default() })) });
             }
         }
         if fibre {
             ui.separator();
-            let mut enabled = cfg.fibre_channel.is_some();
-            if ui.checkbox(&mut enabled, t!("extra-fc")).changed() {
-                cfg.fibre_channel = enabled.then(Default::default);
-            }
-            if let Some(fc) = &mut cfg.fibre_channel {
-                if octane {
-                    ui.checkbox(&mut fc.bridge, t!("extra-bridge"));
-                    placement(ui, &mut fc.board, &mut fc.slot);
+            let card = |cfg: &MachineConfig| cfg.devices.iter().position(|d| matches!(d.device, DeviceModel::Qla2200));
+            if fibre_card {
+                let mut fitted = card(cfg).is_some();
+                if ui.checkbox(&mut fitted, t!("extra-fc")).changed() {
+                    match card(cfg) {
+                        Some(i) => {
+                            let name = cfg.devices.remove(i).name;
+                            cfg.devices.retain(|d| name.is_none() || d.at.as_deref().and_then(|a| a.split('/').next()) != name.as_deref());
+                        }
+                        None => cfg.devices.push(ConfiguredDevice { at: None, name: Some(LOOP_CARD.into()), ..ConfiguredDevice::new("", DeviceModel::Qla2200) }),
+                    }
                 }
+                if let Some(i) = card(cfg) {
+                    slot_choice(ui, cfg, i);
+                }
+            }
+            // The loop's slot: the Octane card's name, or the I-brick's fixed adapter.
+            let base = match card(cfg) {
+                Some(i) => cfg.devices[i].name.clone(),
+                None => p.slots().iter().find(|s| s.kind == MachineSlotKind::Fixed("qla2200")).map(|s| s.path.to_string()),
+            };
+            if let Some(base) = base {
                 let mut remove = None;
-                for (&id, disk) in &mut fc.disks {
+                for (id, i) in cfg.loop_disks() {
+                    let disk = cfg.devices[i].device.scsi_mut().expect("listed by loop_disks");
                     ui.push_id(("fc", id), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(format!("ID {id}"));
@@ -606,38 +507,48 @@ pub fn expansion(ui: &mut Ui, cfg: &mut MachineConfig) {
                             ui.checkbox(&mut disk.overlay, t!("extra-overlay"));
                             ui.checkbox(&mut disk.write_cache, t!("extra-write-cache"));
                             if ui.button(t!("extra-remove")).clicked() {
-                                remove = Some(id);
+                                remove = Some(i);
                             }
                         });
                     });
                 }
-                if let Some(id) = remove {
-                    fc.disks.remove(&id);
+                if let Some(i) = remove {
+                    cfg.devices.remove(i);
                 }
                 if ui.button(t!("extra-add-disk")).clicked() {
-                    if let Some(id) = (0..=iris::dev::isp2200::LOOP_ID_MAX).find(|id| !fc.disks.contains_key(id)) {
-                        fc.disks.insert(id, Default::default());
+                    let used: Vec<u8> = cfg.loop_disks().into_iter().map(|d| d.0).collect();
+                    if let Some(id) = (0..=iris::dev::isp2200::LOOP_ID_MAX).find(|id| !used.contains(id)) {
+                        cfg.devices.push(ConfiguredDevice::new(&format!("{base}/loop{id}"), DeviceModel::Scsi(Default::default())));
                     }
                 }
             }
         }
     });
 }
-fn placement(ui: &mut Ui, board: &mut Option<usize>, slot: &mut Option<u8>) {
-    ui.horizontal(|ui| {
-        ui.label(t!("extra-board"));
-        let mut n = board.unwrap_or(0);
-        if ui.add(DragValue::new(&mut n).range(0..=3)).changed() {
-            *board = Some(n);
-        }
-        ui.label(t!("extra-slot"));
-        let mut s = slot.unwrap_or(0);
-        if ui.add(DragValue::new(&mut s).range(0..=31)).changed() {
-            *slot = Some(s);
-        }
-        if ui.button(t!("common-auto")).clicked() {
-            *board = None;
-            *slot = None;
+
+/// The local name the GUI gives the Fibre Channel card, so its loop's disks can name it.
+const LOOP_CARD: &str = "fibre_channel";
+
+/// Where entry `i` goes: automatic, or a free slot of its family.
+fn slot_choice(ui: &mut Ui, cfg: &mut MachineConfig, i: usize) {
+    // What sits at or below this entry goes with it, so its own slot is not in the way.
+    let name = cfg.devices[i].name.clone();
+    let others: Vec<ConfiguredDevice> = cfg.devices.iter().enumerate()
+        .filter(|(j, d)| *j != i && (name.is_none() || d.at.as_deref().and_then(|a| a.split('/').next()) != name.as_deref()))
+        .map(|(_, d)| d.clone()).collect();
+    let others = DevicePlacement::lenient(cfg, &others);
+    let family = cfg.devices[i].device.spec().family;
+    let free: Vec<String> = others.slots.iter()
+        .filter(|s| s.kind.takes(family, false) && !others.placed().any(|(_, at)| *at == s.path))
+        .map(|s| s.path.to_string())
+        .collect();
+    let auto = t!("common-auto").to_string();
+    let at = &mut cfg.devices[i].at;
+    ui.label(t!("extra-slot"));
+    ComboBox::from_id_salt(("slot", i)).selected_text(at.clone().unwrap_or_else(|| auto.clone())).show_ui(ui, |ui| {
+        ui.selectable_value(at, None, auto);
+        for p in free {
+            ui.selectable_value(at, Some(p.clone()), p);
         }
     });
 }
@@ -652,7 +563,7 @@ fn complete_editor(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
     ui.collapsing(t!("extra-complete"), |ui| {
         ui.label(t!("extra-complete-help"));
         let id = ui.id().with("complete_config");
-        let current = crate::machines::to_toml(cfg).unwrap_or_default();
+        let current = cfg.to_toml(iris::config::Dump::Full).unwrap_or_default();
         let mut draft = ui
             .data_mut(|d| d.get_temp::<Draft>(id))
             .unwrap_or_else(|| Draft {
@@ -691,7 +602,7 @@ fn complete_editor(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                 match parse_complete(&draft.text) {
                     Ok(next) => {
                         *cfg = next;
-                        draft.baseline = crate::machines::to_toml(cfg).unwrap_or_default();
+                        draft.baseline = cfg.to_toml(iris::config::Dump::Full).unwrap_or_default();
                         draft.text = draft.baseline.clone();
                         draft.error.clear();
                     }
@@ -705,114 +616,19 @@ fn complete_editor(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
         ui.data_mut(|d| d.insert_temp(id, draft));
     });
 }
-fn parse_complete(text: &str) -> Result<MachineConfig, String> {
-    let cfg = MachineConfig::from_toml_str(text).map_err(|e| e.to_string())?;
-    cfg.validate()?;
-    Ok(cfg)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn every_profile_can_be_created_saved_and_switched_to() {
-        assert_eq!(MachineProfile::ALL, MachineProfile::EVERY);
-        for p in MachineProfile::ALL {
-            let mut cfg = MachineConfig::default();
-            cfg.machine.profile = p;
-            switch_profile(&mut cfg);
-            cfg.validate().unwrap_or_else(|e| panic!("{p:?}: {e}"));
-            let loaded = parse_complete(&toml::to_string(&cfg).unwrap()).unwrap();
-            assert_eq!(loaded.machine.profile, p);
-            assert_eq!(loaded.banks, cfg.banks);
-            // Changing away from an SN0 table must not leave a foreign table.
-            cfg.origin200.flash = Some("other-flash.bin".into());
-            switch_profile(&mut cfg);
-            cfg.validate()
-                .unwrap_or_else(|e| panic!("switch to {p:?}: {e}"));
-        }
-    }
-
-    /// Switching away from a machine with expansion, extra disks and an
-    /// identity leaves nothing the new machine refuses.
-    #[test]
-    fn switching_from_a_populated_machine_leaves_a_valid_config() {
-        for from in [MachineProfile::OctaneIp30, MachineProfile::TezroIp53, MachineProfile::O2Ip32] {
-            for to in MachineProfile::ALL {
-                let mut cfg = MachineConfig::default();
-                cfg.machine.profile = from;
-                switch_profile(&mut cfg);
-                match from {
-                    MachineProfile::OctaneIp30 => {
-                        cfg.xio_board.push(XioBoardConfig { kind: iris::dev::xio_pci::Kind::Shoehorn, widget: None });
-                        cfg.nvme.path = "nvme.raw".into();
-                        cfg.serial_log_b = Some("b.log".into());
-                        cfg.scsi.insert(iris::config::scsi_slot(1, 12), ScsiDeviceConfig { path: "w.raw".into(), ..Default::default() });
-                    }
-                    MachineProfile::TezroIp53 => {
-                        cfg.machine.emu_id = 7;
-                        cfg.machine.cpus = Some(1);
-                        cfg.jitv2.compile = JitCompile::Sync;
-                        cfg.network.mode = NetMode::Off;
-                    }
-                    _ => {
-                        cfg.nvme.path = "nvme.raw".into();
-                        cfg.serial_log_b = Some("b.log".into());
-                    }
-                }
-                cfg.validate().unwrap_or_else(|e| panic!("populated {from:?}: {e}"));
-                cfg.machine.profile = to;
-                switch_profile(&mut cfg);
-                cfg.validate().unwrap_or_else(|e| panic!("{from:?} -> {to:?}: {e}"));
-            }
-        }
-    }
-
-    /// An older `[scsi.3] controller = 1` table is found at (1, 3) only, and
-    /// is named 1:3; key 19 says the same.
-    #[test]
-    fn scsi_targets_are_found_by_placement() {
-        let mut cfg = MachineConfig::default();
-        cfg.machine.profile = MachineProfile::Indigo2Ip22;
-        cfg.scsi.clear();
-        cfg.scsi.insert(3, ScsiDeviceConfig { controller: 1, ..Default::default() });
-        cfg.scsi.insert(iris::config::scsi_slot(1, 5), ScsiDeviceConfig::default());
-        assert_eq!(scsi_key(&cfg, 0, 3), None);
-        assert_eq!(scsi_key(&cfg, 1, 3), Some(3));
-        assert_eq!(scsi_key(&cfg, 1, 5), Some(21));
-        assert_eq!((scsi_name(&cfg, 3), scsi_name(&cfg, 21)), ("1:3".to_string(), "1:5".to_string()));
-    }
-
-    #[test]
-    fn all_offered_ram_presets_validate() {
-        for p in MachineProfile::ALL {
-            for &mb in crate::ram::ram_presets(p) {
-                let mut cfg = MachineConfig::default();
-                cfg.machine.profile = p;
-                switch_profile(&mut cfg);
-                cfg.banks = crate::dialogs::new_machine::distribute_ram(mb, p);
-                assert_eq!(cfg.banks.iter().sum::<u32>(), mb, "{p:?}: {mb}");
-                cfg.validate()
-                    .unwrap_or_else(|e| panic!("{p:?} {mb} MB: {e}"));
-            }
-        }
-    }
-
-    #[test]
-    fn complete_editor_rejects_invalid_and_unknown_settings() {
-        assert!(parse_complete("scale = 0").is_err());
-        assert!(parse_complete("made_up = true").is_err());
-        assert!(parse_complete("[graphics]\ntile = 19").is_err());
-    }
-
-    #[test]
     fn new_controls_render_for_every_profile() {
         let ctx = egui::Context::default();
         for p in MachineProfile::ALL {
             let mut cfg = MachineConfig::default();
+            let from = cfg.machine.profile;
             cfg.machine.profile = p;
-            switch_profile(&mut cfg);
+            switch_profile(&mut cfg, from);
             ctx.run_ui(Default::default(), |ui| show(ui, &mut cfg, false))
                 .drop_without_applying_deltas();
         }

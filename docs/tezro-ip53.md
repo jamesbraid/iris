@@ -74,14 +74,14 @@ widget 11, with nothing on its buses. It sits on link 11 of the IO9 PIC's
 PXBOW, beside the hub's link 10 and the IO9's link 15, so the PROM and IRIX
 find it through that crossbar's link status. Whether it has a crossbar of
 its own in front of it is not known. Either board takes a V12 at widget 12
-with `[graphics] board = "v12"`.
+with a `vpro` entry whose `model` is `v12`; the larger one takes a second at widget 13.
 
 The IO9's PCI bus, head 0 of the PIC at widget 15, holds the IOC4 at device
 1, a TI PCI2050 PCI-to-PCI bridge (`104c:ac28`, revision 1) at device 2, the
 ISP12160 at device 3 and the BCM5701 at device 4. Every Tezro capture that
 prints widget 15 shows the TI bridge there, and no Origin 350 or Onyx 350 IO9
 capture does; why is not known. Its secondary bus is empty unless
-`[machine] audio_card = true` adds the audio controller, and only its type 1 header
+An `ice1724` device at `xio15/pci0/2/pci0/2` adds the audio controller, and only its type 1 header
 is modelled, with the PCI2050's wide windows: 32-bit I/O addressing and
 stored upper 32 bits of the prefetchable base and limit (the window itself is
 32-bit; one above 4 GiB is stored and never forwarded). IRIX lists it as an
@@ -98,8 +98,8 @@ recipe. That is a stated model choice, not Tezro evidence. Its two I/O
 BARs need the bridge's I/O window, which firmware opens. The controller's
 interrupt is masked at reset; its INTA is rotated by the bridge to INTC of the
 bridge's slot, which the PIC wires to input 1 (a model choice; the board's
-wiring is unknown). It plays to the host stream as `[audio]` sets, or silently
-with `no_audio`; `[audio] channels` (2, 4, 6 or 8, default 2) is the number of
+wiring is unknown). It plays to the host stream as the `audio` entry at `CARD/audio` sets, or silently
+with `no_audio`; its `channels` (2, 4, 6 or 8, default 2) is the number of
 host speakers it folds its channels down to.
 
 Memory comes from `banks`: one 512 or 1024 MiB bank per locational bank, from
@@ -115,13 +115,13 @@ the 4 GiB layout of 1024, 1024 and four 512 MiB banks, which follows QEMU and
 matches a captured Tezro. One processor needs at least 512 MiB, two or four at least
 1 GiB.
 
-`[machine]` also selects the flash backing file, the console and
-the L1 port and log. The console options are `l1` (the default) and `ioc4_a`
-to `ioc4_d`, the IOC4's ports 0 to 3. IOC4 ports 0 and 1 listen on
-`serial_port_a` and `serial_port_b`, ports 2 and 3 on `tezro.serial_port_c`
-and `tezro.serial_port_d`. The setting only picks the host connection: the
-PROM writes to the L1 until `console ioc4` is run in its Command Monitor and
-the machine is reset, after which the menu appears on UART A (`ioc4_a`) only.
+`[machine]` also selects the flash backing file, the console and the L1 port
+and log. The console options are `l1` (the default), `serial1` and `serial2`,
+the IOC4's ports 0 and 1, the two DB9s the case labels 1 and 2. Their host ends are `serial`
+devices (TCP 8880 and 8881 by default). The setting only picks the host
+connection: the PROM writes to the L1 until `console ioc4` is run in its
+Command Monitor and the machine is reset, after which the menu appears on UART
+A (`serial1`) only.
 The PROM keeps that choice in the flash, so set `flash` or it is lost on the
 next start. `nvram` names the 32 KiB DS1744 store; its clock
 reference is kept beside it with a `.clock` suffix.
@@ -266,7 +266,7 @@ The L1 answers the system serial request with `LEMU`, iris's kind digit 2,
 ten characters into the host id `sysinfo -s` and `lmhostid` print
 (`d5200420`). At start-up iris prints that id and the serial. A nonzero
 emu_id also gives the station address `08:00:69:e2:` and the emu_id, unless
-`[network] mac` names one; the address is never the id. The board serial in
+The `mac` of the `net` device at `ethernet` names one; the address is never the id. The board serial in
 the node board's L1 record stays `EMUN00`, so the PROM keeps its NVRAM when
 the emu_id changes. The serial is a synthetic value, not a factory identity;
 a real unit's is a letter and seven digits, and whether real L1 or L2
@@ -277,21 +277,21 @@ Tezro. On them the IOC4 serial ports appear as `tty3` and `tty4`, as on
 real single-node IP59 inventories.
 
 Boot from any IRIX 6.5.x disk installed on an IP35 machine (an Origin 300
-class install): attach it as `[scsi.1]`. A second data disk goes on another
-`[scsi.N]` with `overlay = true` when its filesystem needs recovery.
+class install): attach it as an `hdd` at `scsi0/t1`. A second data disk goes on another
+target with `overlay = true` when its filesystem needs recovery.
 
 A disk installed for another machine family, for example an Octane install,
 does not boot a Tezro: the PROM loads that disk's `/unix` and stops with
 `Cannot load dksc(0,1,0)unix`.
 
-With `[graphics] board = "v12"` the PROM autoboots (a fresh NVRAM has
+With that `vpro` entry the PROM autoboots (a fresh NVRAM has
 `AutoLoad=Yes` and `OSLoadFilename=unix`). Without graphics it stops at the
 PROM menu.
 
 `stopgfx` turns the `windowsystem` setting off, so a later reboot has no X
 until `chkconfig windowsystem on`.
 
-`[graphics] board = "v12"` fits a VPro V12 at widget 12 behind the PXBOW,
+A `vpro` entry with `model = "v12"` puts a VPro V12 at widget 12 behind the PXBOW,
 on either board, using the VPro model the Octane and the Fuel use. On the
 two- and four-processor board this is QEMU's graphics slot. On the
 one-processor board the tower guide gives one XIO connector for a VPro board
@@ -301,6 +301,14 @@ nothing counts a processor's stores into the graphics page or returns credits
 for them. IRIX 6.5.30 with the VPro driver reaches the X desktop on the V12
 that way.
 Without the V12 the machine has no graphics.
+
+The interface board of the two- and four-processor Tezro has a second XIO slot, for an optional
+board such as the DM3 (tower guide 007-4564-001, p. 38). A second `vpro` entry at `xio13` puts a
+V12 there: widget 13 is where the DM3 reports in two captured inventories, and the V12 on that
+slot is inferred. It has its own crossbar link, interrupts and window, so a GUI shows two heads,
+`screenshot head=1` captures the second, and the monitor takes `vpro xio13 status` for it. A
+one-processor Tezro has one XIO slot and refuses it, and the Tezro has no XIO port at 8, 9 or 14.
+Which board IRIX calls board 0 is not known; iris puts the one at widget 12 first.
 
 A guest `reboot` restarts the whole node. Bedrock's network-port reset ends in
 a machine hard reset, which powers the V12 on again with everything else, so
@@ -324,9 +332,10 @@ the next boot the guest sets it to the address of `tg0`, over the value set by
 hand. `reboot` returns to the PROM with all four processors found and the
 diagnostics passing.
 
-The two serial ports IRIX lists, `ttyd3` and `ttyd4`, are IOC4 ports 0 and 1,
-which listen on `serial_port_a` and `serial_port_b`. IRIX shows no device for
-ports 2 and 3.
+The case's two serial DB9s, labelled 1 and 2, are IOC4 ports 0 and 1: `serial1`
+and `serial2`. IRIX lists them as `ttyd3` and `ttyd4` on the observed install, but IRIX
+numbers ports per install, so iris does not use its names. IRIX shows no device
+for ports 2 and 3, and iris gives them no host end.
 
 The IOC4's ATA channel is not modelled beyond the readback word the PROM
 probes. IRIX's `hinv` lists "Integral SCSI controller 2: Version IDE
@@ -337,11 +346,9 @@ IO9.
 ## Shared directory and virtio-serial
 
 The IO9 PIC's second PCI bus is empty on the board, and iris puts the virtio
-devices there, as it uses the Octane's free Bridge slots: `[virtio_serial]
-enabled = true` adds a virtio-serial console at device 1 of that bus, and
-`[virtio_9p] enabled = true` a shared host directory at device 2, each with
-INTA on PIC input `device - 1`. The `slot` key of those sections is for the
-Indy and Indigo2 and does nothing here. Both need a guest driver; see
+devices there, as it uses the Octane's free Bridge devices: a `virtio_serial` device
+takes device 1 of that bus (`xio15/pci1/1`) and a `virtio_9p` device device 2, each with
+INTA on PIC input `device - 1`, unless `at` names another. Both need a guest driver; see
 [virtio-serial.md](dev/virtio-serial.md) and [virtio-9p.md](dev/virtio-9p.md).
 
 ## Where a boot's time goes

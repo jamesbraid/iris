@@ -36,54 +36,48 @@ use crate::ppmem::devmap::{entry_eq, Entry, SparseDeviceMap, PHYS_MASK, SLOTS, S
 /// bus-path access keep working whether or not the 4GB window was reserved.
 pub type RamBank = PpMemory;
 
-// Error device: a bus error for every access, optionally logged.
+// Error device: a bus error for every access, logged under `log phys`.
 struct ErrorBus {
-    debug: AtomicBool,
+    _pad: u8,
 }
 
 impl ErrorBus {
     fn new() -> Self {
-        Self {
-            debug: AtomicBool::new(false),
-        }
-    }
-
-    fn set_debug(&self, val: bool) {
-        self.debug.store(val, Ordering::Relaxed);
+        Self { _pad: 0 }
     }
 }
 
 impl BusDevice for ErrorBus {
     fn read8(&self, addr: u64) -> BusRead8 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Read8 {:08x}", addr); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Read8 {:08x}", addr);
         BusRead8::err()
     }
     fn write8(&self, addr: u64, val: u8) -> u32 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Write8 {:08x} val {:02x}", addr, val); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Write8 {:08x} val {:02x}", addr, val);
         crate::traits::BUS_ERR
     }
     fn read16(&self, addr: u64) -> BusRead16 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Read16 {:08x}", addr); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Read16 {:08x}", addr);
         BusRead16::err()
     }
     fn write16(&self, addr: u64, val: u16) -> u32 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Write16 {:08x} val {:04x}", addr, val); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Write16 {:08x} val {:04x}", addr, val);
         crate::traits::BUS_ERR
     }
     fn read32(&self, addr: u64) -> BusRead32 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Read32 {:08x}", addr); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Read32 {:08x}", addr);
         BusRead32::err()
     }
     fn write32(&self, addr: u64, val: u32) -> u32 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Write32 {:08x} val {:08x}", addr, val); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Write32 {:08x} val {:08x}", addr, val);
         crate::traits::BUS_ERR
     }
     fn read64(&self, addr: u64) -> BusRead64 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Read64 {:08x}", addr); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Read64 {:08x}", addr);
         BusRead64::err()
     }
     fn write64(&self, addr: u64, val: u64) -> u32 {
-        if self.debug.load(Ordering::Relaxed) { println!("BusError: Write64 {:08x} val {:016x}", addr, val); }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BusError: Write64 {:08x} val {:016x}", addr, val);
         crate::traits::BUS_ERR
     }
 }
@@ -331,9 +325,6 @@ pub struct Physical {
     black_hole: BlackHoleRegion,
     error_bus: ErrorBus,
 
-    trace: AtomicBool,
-    start_tick: u64,
-    host_freq: u64,
 }
 
 // Safety: the table's pointers point at devices this bus or its machine keeps
@@ -360,9 +351,6 @@ impl Physical {
     /// [`Self::with_window`] whose region bitmap counts `1 << shift` byte
     /// regions, as `PpMemSpace::over_window_regions`.
     pub fn with_window_regions(banks: Vec<RamBank>, window: u64, shift: u32) -> Arc<Self> {
-        let host_freq = crate::platform::get_host_tick_frequency();
-        let start_tick = crate::platform::get_host_ticks();
-
         let devmap = SparseDeviceMap::new().unwrap_or_else(|e| {
             panic!("iris: cannot reserve the physical address decode table: {e}")
         });
@@ -404,12 +392,9 @@ impl Physical {
             aliases: Mutex::new(Vec::new()),
             bank_views: Mutex::new(Vec::new()),
             default: Mutex::new(None),
-            unmapped_ram: UnmappedRam,
+            unmapped_ram: UnmappedRam::new(),
             black_hole: BlackHoleRegion::new(),
             error_bus: ErrorBus::new(),
-            trace: AtomicBool::new(false),
-            start_tick,
-            host_freq,
         })
     }
 
@@ -499,7 +484,7 @@ impl Physical {
     }
 
     /// `base..end` reads as zero and ignores writes, logging both under
-    /// `phys hole on`.
+    /// `log phys on`.
     pub fn map_black_hole(&self, base: u64, end: u64) {
         let p: Entry = &self.black_hole;
         self.fill_range(base, end, p);
@@ -653,16 +638,6 @@ impl Physical {
         &self.banks
     }
 
-    /// Save a bank's contents to a binary file.
-    pub fn save_bank(&self, bank: usize, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-        self.banks[bank].save_bin(path)
-    }
-
-    /// Load a bank's contents from a binary file.
-    pub fn load_bank(&self, bank: usize, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-        self.banks[bank].load_bin(path)
-    }
-
     /// Reset all banks to zero (power-on state).
     pub fn reset_memory(&self) {
         use crate::traits::Resettable;
@@ -806,9 +781,7 @@ impl Physical {
 }
 
 impl Device for Physical {
-    fn step(&self, _cycles: u64) {
-        // Timers are now updated on read/write based on host clock
-    }
+    fn step(&self, _cycles: u64) {}
 
     fn stop(&self) {
     }
@@ -820,18 +793,11 @@ impl Device for Physical {
         true
     }
 
-    fn get_clock(&self) -> u64 {
-        let now = crate::platform::get_host_ticks();
-        let diff = now.saturating_sub(self.start_tick);
-        ((diff as u128 * 50_000_000) / (self.host_freq as u128)) as u64
-    }
-
     fn register_commands(&self) -> Vec<(String, String)> {
         let cmds = vec![
-            ("phys".to_string(), "Physical Bus commands: mem, dis, map, trace, error <on|off>, hole <on|off>, bench".to_string()),
+            ("phys".to_string(), "Physical Bus commands: mem, dis, map, bench".to_string()),
             ("mm".to_string(), "Alias for phys mem".to_string()),
             ("md".to_string(), "Alias for phys dis".to_string()),
-            ("trace".to_string(), "Enable/disable tracing: trace <on|off>".to_string()),
             ("bench".to_string(), "Benchmark memory write performance".to_string()),
         ];
         cmds
@@ -898,48 +864,6 @@ impl Device for Physical {
                         r.start << SLOT_SHIFT, (r.end << SLOT_SHIFT) - 1, name).unwrap();
                 }
             }
-            "error" => {
-                if actual_args.is_empty() {
-                    return Err("Usage: error <on|off>".to_string());
-                }
-                let val = match actual_args[0] {
-                    "on" | "1" => true,
-                    "off" | "0" => false,
-                    _ => return Err("Usage: error <on|off>".to_string()),
-                };
-                self.error_bus.set_debug(val);
-                writeln!(writer, "Bus Error debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-            }
-            "hole" => {
-                if actual_args.is_empty() {
-                    return Err("Usage: hole <on|off>".to_string());
-                }
-                let val = match actual_args[0] {
-                    "on" | "1" => true,
-                    "off" | "0" => false,
-                    _ => return Err("Usage: hole <on|off>".to_string()),
-                };
-                self.black_hole.set_debug(val);
-                writeln!(writer, "Black Hole debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-            }
-            "trace" => {
-                if actual_args.is_empty() {
-                    let state = if self.trace.load(Ordering::Relaxed) { "on" } else { "off" };
-                    writeln!(writer, "MC trace is {}", state).unwrap();
-                } else {
-                    match actual_args[0] {
-                        "on" | "1" => {
-                            self.trace.store(true, Ordering::Relaxed);
-                            writeln!(writer, "MC trace enabled").unwrap();
-                        }
-                        "off" | "0" => {
-                            self.trace.store(false, Ordering::Relaxed);
-                            writeln!(writer, "MC trace disabled").unwrap();
-                        }
-                        _ => return Err("Usage: trace <on|off|1|0>".to_string()),
-                    }
-                }
-            }
             "bench" => {
                 // The first region the window maps whole: RAM on every
                 // machine, wherever its memory controller put it. Overwrites it.
@@ -991,11 +915,8 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let r = unsafe { (*device_ptr).read8(addr) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) {
-            if r.is_ok() { println!("PHYS8 Read {:08x} -> {:02x}", addr, r.data); }
-            else { println!("PHYS8 Read {:08x} -> err {:08x}", addr, r.status); }
-        }
+        dlog_dev!(LogModule::Phys, "PHYS8 Read {:08x} -> {}", addr,
+                  if r.is_ok() { format!("{:02x}", r.data) } else { format!("err {:08x}", r.status) });
         r
     }
 
@@ -1004,8 +925,7 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let ws = unsafe { (*device_ptr).write8(addr, val) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) { println!("PHYS8 Write {:08x} val={:02x} -> {:08x}", addr, val, ws); }
+        dlog_dev!(LogModule::Phys, "PHYS8 Write {:08x} val={:02x} -> {:08x}", addr, val, ws);
         ws
     }
 
@@ -1014,11 +934,8 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let r = unsafe { (*device_ptr).read16(addr) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) {
-            if r.is_ok() { println!("PHYS16 Read {:08x} -> {:04x}", addr, r.data); }
-            else { println!("PHYS16 Read {:08x} -> err {:08x}", addr, r.status); }
-        }
+        dlog_dev!(LogModule::Phys, "PHYS16 Read {:08x} -> {}", addr,
+                  if r.is_ok() { format!("{:04x}", r.data) } else { format!("err {:08x}", r.status) });
         r
     }
 
@@ -1027,8 +944,7 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let ws = unsafe { (*device_ptr).write16(addr, val) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) { println!("PHYS16 Write {:08x} val={:04x} -> {:08x}", addr, val, ws); }
+        dlog_dev!(LogModule::Phys, "PHYS16 Write {:08x} val={:04x} -> {:08x}", addr, val, ws);
         ws
     }
 
@@ -1037,11 +953,8 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let r = unsafe { (*device_ptr).read32(addr) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) {
-            if r.is_ok() { println!("PHYS32 Read {:08x} -> {:08x}", addr, r.data); }
-            else { println!("PHYS32 Read {:08x} -> err {:08x}", addr, r.status); }
-        }
+        dlog_dev!(LogModule::Phys, "PHYS32 Read {:08x} -> {}", addr,
+                  if r.is_ok() { format!("{:08x}", r.data) } else { format!("err {:08x}", r.status) });
         r
     }
 
@@ -1050,8 +963,7 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let ws = unsafe { (*device_ptr).write32(addr, val) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) { println!("PHYS32 Write {:08x} val={:08x} -> {:08x}", addr, val, ws); }
+        dlog_dev!(LogModule::Phys, "PHYS32 Write {:08x} val={:08x} -> {:08x}", addr, val, ws);
         ws
     }
 
@@ -1060,11 +972,8 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let r = unsafe { (*device_ptr).read64(addr) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) {
-            if r.is_ok() { println!("PHYS64 Read {:08x} -> {:016x}", addr, r.data); }
-            else { println!("PHYS64 Read {:08x} -> err {:08x}", addr, r.status); }
-        }
+        dlog_dev!(LogModule::Phys, "PHYS64 Read {:08x} -> {}", addr,
+                  if r.is_ok() { format!("{:016x}", r.data) } else { format!("err {:08x}", r.status) });
         r
     }
 
@@ -1073,8 +982,7 @@ impl BusDevice for Physical {
         let addr = addr & PHYS_MASK;
         let device_ptr = self.dev_at(addr);
         let ws = unsafe { (*device_ptr).write64(addr, val) };
-        #[cfg(not(feature = "lightning"))]
-        if self.trace.load(Ordering::Relaxed) { println!("PHYS64 Write {:08x} val={:016x} -> {:08x}", addr, val, ws); }
+        dlog_dev!(LogModule::Phys, "PHYS64 Write {:08x} val={:016x} -> {:08x}", addr, val, ws);
         ws
     }
 
@@ -1249,6 +1157,13 @@ mod tests {
 
     fn entry_of(phys: &Physical, m: &BankMapping) -> Entry {
         if m.base == m.src { phys.bank_entry(m.bank) } else { phys.bank_view(m.bank, m.base.wrapping_sub(m.src)) }
+    }
+
+    #[test]
+    fn the_sinks_each_have_an_address_of_their_own() {
+        let phys = banked(1);
+        let (a, b, c): (Entry, Entry, Entry) = (&phys.unmapped_ram, &phys.black_hole, &phys.error_bus);
+        assert!(!entry_eq(a, b) && !entry_eq(a, c) && !entry_eq(b, c));
     }
 
     #[test]

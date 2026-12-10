@@ -255,7 +255,10 @@ impl MaceRtc {
         if battery_clock::sets(self.now(), t) {
             self.set.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        *self.clock.lock().unwrap() = (t, self.machine.now());
+        // A time write does not reset the countdown chain (only DV2 does): the next second comes at the old phase.
+        let mut clock = self.clock.lock().unwrap();
+        let now = self.machine.now();
+        *clock = (t, now - now.saturating_sub(clock.1) % 1_000_000_000);
     }
 
     fn reg_of(addr: u32) -> Option<usize> {
@@ -278,7 +281,6 @@ impl Device for MaceRtc {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![("rtc".to_string(), "DS1687 RTC: rtc status | rtc dump | rtc r <reg> | rtc w <reg> <val>".to_string())]
@@ -444,6 +446,24 @@ impl BusDevice for MaceRtc {
 mod tests {
     use super::*;
 
+    /// Writing the time does not restart the second: IRIX on the O2 writes its
+    /// time back every 32 s, and each write lost the part second already run.
+    #[test]
+    fn a_time_write_keeps_the_seconds_phase() {
+        let r = MaceRtc::new(Clock::stepped());
+        let reg = |n: u32| ((n << 8) | 7) as u64;
+        let write_secs = |s: u8| {
+            r.write8(reg(0x0b), 0x80 | 0x04 | 0x02);
+            r.write8(reg(0), s);
+            r.write8(reg(0x0b), 0x04 | 0x02);
+        };
+        write_secs(10);
+        r.machine.step(900_000_000);
+        write_secs(10);
+        r.machine.step(100_000_000);
+        assert_eq!(r.read8(reg(0)).data, 11, "a second after the first write");
+    }
+
     /// The RTC runs, from host time, and a guest that sets it with SET moves it.
     #[test]
     fn the_rtc_runs_and_can_be_set() {
@@ -570,6 +590,8 @@ mod tests {
         src.write8(reg(0x0b), 0x02);
         assert_eq!(src.clock_reference(), None, "rewriting the same time is not a set");
         set_2004(&src);
+        // The restore adds the host time since the save, however slow the host.
+        let saved = std::time::Instant::now();
         let mut r = src.clock_reference().expect("set");
         // As if saved an hour ago.
         let saved_at = i64::from_le_bytes(r[8..16].try_into().unwrap()) - 3600;
@@ -577,8 +599,9 @@ mod tests {
         let dst = MaceRtc::new(Clock::stepped());
         let set = 1_086_116_400;
         let got = dst.restore_clock(&r).expect("a reference");
-        assert!((set + 3599..=set + 3601).contains(&got), "2004-06-01 20:00 UTC, got {got}");
-        assert!((set + 3599..=set + 3601).contains(&dst.now()));
+        let late = saved.elapsed().as_secs() as i64 + 1;
+        assert!((set + 3599..=set + 3600 + late).contains(&got), "2004-06-01 20:00 UTC, got {got}");
+        assert!((set + 3599..=set + 3600 + late).contains(&dst.now()));
         assert!(dst.clock_set(), "the restored clock is the guest's and is saved again");
         assert_eq!(MaceRtc::new(Clock::stepped()).restore_clock(&[0; 24]), None, "zeros are no reference");
     }

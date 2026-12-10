@@ -7,17 +7,21 @@
 //! register reads back zero and the firmware simply never transmits.
 
 use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::dev::ns16550::{com_reg, Ns16550};
 use crate::dev::serial_host::SerialBackend;
 use crate::hptimer::{Timer, TimerManager};
 use crate::ip32::*;
 use crate::irq::IrqLine;
+use crate::net::wake::{host_io, HostPump};
 use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, Saveable, BUS_OK};
 
-/// The TL16PIR552's crystal over 16: 1.8432 MHz.
+/// The TL16PIR552's reference over 16 until the guest programs the prescaler.
 const BAUDBASE: u32 = 115200;
+/// The clock MACE gives the TL16PIR552, which its prescaler divides: 22 MHz.
+/// IRIX picks a divide of 3 (7.33 MHz) for the ordinary rates.
+const UART_CLOCK_HZ: u32 = 22_000_000;
 
 pub struct MaceUart {
     core: Mutex<Ns16550>,
@@ -27,6 +31,9 @@ pub struct MaceUart {
     irq: OnceLock<IrqLine>,
     /// The receive timeout, on the machine clock.
     timer: Timer,
+    me: Weak<Self>,
+    /// The host-IO pump, while the machine runs.
+    host: Mutex<Option<HostPump>>,
 }
 
 impl MaceUart {
@@ -37,8 +44,9 @@ impl MaceUart {
     /// A UART answering monitor commands as `name`.
     pub fn named(name: &'static str, tm: &Arc<TimerManager>) -> Arc<Self> {
         Arc::new_cyclic(|me| {
-            let core = Ns16550::new(BAUDBASE, tm.clock().clone());
-            Self { core: Mutex::new(core), name, irq: OnceLock::new(), timer: Timer::new(tm, me, |u: &Self, _| u.pump()) }
+            let mut core = Ns16550::new(BAUDBASE, tm.clock().clone());
+            core.set_ti_prescaler(UART_CLOCK_HZ);
+            Self { core: Mutex::new(core), name, irq: OnceLock::new(), timer: Timer::new(tm, me, |u: &Self, _| _ = u.pump()), me: me.clone(), host: Mutex::new(None) }
         })
     }
 
@@ -49,19 +57,22 @@ impl MaceUart {
 
     /// Wire the host end of the line: a TCP console, a log tee, or nothing.
     pub fn set_backend(&self, backend: Arc<dyn SerialBackend>) {
+        self.timer.manager().inspect(|tm| backend.bind_timers(tm));
         self.core().set_backend(backend);
     }
 
     /// Move what the host end typed into the receive FIFO and let the receive timeout run
-    /// out; the service loop and status reads call it.
-    pub fn pump(&self) {
-        let changed = {
+    /// out; whether any input arrived.
+    pub fn pump(&self) -> bool {
+        let (moved, changed) = {
             let mut c = self.core();
-            c.pump() | c.check_timeout()
+            let moved = c.pump();
+            (moved, moved | c.check_timeout())
         };
         if changed {
             self.update_irq();
         }
+        moved
     }
 
     /// Queue characters for the guest to read, as if they arrived on the line.
@@ -119,14 +130,11 @@ impl MaceUart {
 
     /// Drive the interrupt and the timeout timer from the UART's state.
     pub fn update_irq(&self) {
-        // Under the lock, so an older deadline cannot land after a newer one.
-        let level = {
-            let c = self.core();
-            self.timer.set_due(c.timeout_due());
-            c.irq()
-        };
+        // The line is set under the lock too, so an older level cannot land after a newer one.
+        let c = self.core();
+        self.timer.set_due(c.timeout_due());
         if let Some(l) = self.irq.get() {
-            l.set(level);
+            l.set(c.irq());
         }
     }
 
@@ -168,10 +176,16 @@ impl MaceUart {
 
 impl Device for MaceUart {
     fn step(&self, _cycles: u64) {}
-    fn stop(&self) { self.timer.stop(); }
-    fn start(&self) { self.timer.start(); }
+    fn stop(&self) {
+        self.timer.stop();
+        self.host.lock().unwrap().take();
+    }
+    fn start(&self) {
+        self.timer.start();
+        let me = self.me.clone();
+        self.host.lock().unwrap().get_or_insert_with(|| host_io().add(move || me.upgrade().is_some_and(|u| u.pump())));
+    }
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![(self.name.to_string(), format!("16550 UART: {0} status | {0} output [bytes] | {0} type <text>", self.name))]
@@ -239,7 +253,7 @@ impl BusDevice for MaceUart {
     // (mapbase 0x1f390000, regshift 8).
     // Reading the data or IIR register and writing IER can each move the
     // interrupt, so every access drives it again: nothing else does on an
-    // access (the service thread covers input arriving from the host).
+    // access (the host-IO thread covers input arriving from the host).
     fn read8(&self, addr: u64) -> BusRead8 { BusRead8::ok(self.access_read(addr)) }
     fn read16(&self, addr: u64) -> BusRead16 { BusRead16::ok(self.access_read(addr) as u16) }
     fn write16(&self, addr: u64, val: u16) -> u32 { self.access_write(addr, val as u8) }
@@ -312,7 +326,8 @@ pub(crate) mod tests {
         clock.step(due - 1);
         assert!(!probe.level(), "not before the deadline");
         clock.step(1);
-        assert!(probe.level(), "the timer raised the cause");
+        // The host-IO thread may take the expiry first and raise the line just after step returns.
+        assert!(crate::test_board::until(|| probe.level()), "the timer raised the cause");
 
         let held = MaceUart::new(&clock.tm);
         let (probe, line) = LevelProbe::line();
@@ -328,6 +343,31 @@ pub(crate) mod tests {
         dst.load_state(&src.save_state()).unwrap();
         assert_eq!(dst.timer.due(), dst.core().timeout_due());
         assert!(dst.timer.due().is_some(), "a restore sets the deadline again");
+    }
+
+    /// A byte the host types reaches the receive FIFO through the host-IO thread, with no pass from the service loop.
+    #[test]
+    fn host_input_reaches_the_fifo_through_the_host_io_thread() {
+        let tm = Arc::new(TimerManager::new());
+        let u = MaceUart::new(&tm);
+        let host = Arc::new(crate::dev::serial_host::CiSerialBackend::new());
+        u.set_backend(host.clone());
+        u.start();
+        host.push_host(b"x");
+        assert!(crate::test_board::until(|| u.pending_input() == 1));
+        u.stop();
+    }
+
+    /// A read's fall must not be delivered before the host-IO rise it follows.
+    #[test]
+    fn a_fall_does_not_overtake_a_rise_held_in_the_parent() {
+        let u = MaceUart::new(&Arc::new(TimerManager::new()));
+        let (stall, line) = crate::irq::StallingProbe::line();
+        u.connect_irq(line);
+        u.write8(MACE_COM0 as u64 + ((com_reg::IER as u64) << 8) + 7, com_reg::IER_RX);
+        stall.race(|| u.feed(b"x"), || _ = u.read8(MACE_COM0 as u64 + 7));
+        assert_eq!(stall.probe.writes(), [false, true, false]);
+        assert_eq!(stall.probe.level(), u.interrupting());
     }
 
     struct Mace(Arc<MaceUart>);

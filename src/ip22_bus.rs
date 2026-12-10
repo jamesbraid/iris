@@ -262,18 +262,20 @@ pub struct Ip22Bus {
     /// The bus everything is mapped on: what the CPU and DMA masters use.
     pub phys: Arc<Physical>,
     pub rex3: Option<Arc<Rex3>>,
-    /// Second Newport head (dual-head Indigo2 / `graphics.heads = 2`).
+    /// Second Newport head, a `newport` device in GIO expansion slot 0.
     pub rex3_head1: Option<Arc<Rex3>>,
-    /// GR2 graphics (`graphics.board = xz | extreme`), see src/dev/gr2.
+    /// GR2 graphics (an `express` entry: `xz`, `elan` or `extreme`), see src/dev/gr2.
     pub gr2: Option<Arc<Gr2>>,
-    /// IMPACT/MGRAS graphics (`graphics.board = solidimpact | highimpact | maximpact`).
+    /// IMPACT/MGRAS graphics (an `impact` entry).
     pub mgras: Option<Arc<Mgras>>,
+    /// A second IMPACT board, in GIO expansion slot 0.
+    pub mgras_head1: Option<Arc<Mgras>>,
     pub ultra64: Option<Arc<Ultra64>>,
-    /// Bare-metal test device (`--test-device`), in GIO expansion slot 0.
+    /// Bare-metal test device, in GIO expansion slot 0.
     pub testdev: Option<Arc<crate::dev::testdev::TestDevice>>,
-    /// virtio-serial (`[virtio_serial]`) in a GIO expansion slot.
+    /// virtio-serial in a GIO expansion slot.
     pub virtio: Option<Arc<crate::dev::virtio::mmio::VirtioMmio>>,
-    /// virtio-9p (`[virtio_9p]`) in a GIO expansion slot.
+    /// virtio-9p in a GIO expansion slot.
     pub virtio_9p: Option<Arc<crate::dev::virtio::mmio::VirtioMmio>>,
     pub vino: Vino,
     /// Where the 512 KB alias at physical 0 points — see `alias_offset_for`.
@@ -291,6 +293,7 @@ pub struct Ip22Devices {
     pub rex3_head1: Option<Arc<Rex3>>,
     pub gr2: Option<Arc<Gr2>>,
     pub mgras: Option<Arc<Mgras>>,
+    pub mgras_head1: Option<Arc<Mgras>>,
     pub ultra64: Option<Arc<Ultra64>>,
     pub testdev: Option<Arc<crate::dev::testdev::TestDevice>>,
     /// A virtio device and the physical base of the GIO expansion slot it sits in.
@@ -375,6 +378,9 @@ impl Ip22Bus {
         if let Some(h1) = &d.rex3_head1 {
             set(GIO_SLOT0_BASE, GIO_SLOT1_BASE, h1.clone(), "newport head 1");
         }
+        if let Some(m1) = &d.mgras_head1 {
+            set(GIO_SLOT0_BASE, GIO_SLOT1_BASE, m1.clone(), "impact (mgras) head 1");
+        }
 
         // GIO expansion slot 0 (0x1F400000–0x1F5FFFFF): N64 dev board if enabled
         if let Some(u64) = &d.ultra64 {
@@ -385,15 +391,15 @@ impl Ip22Bus {
             set(RAMROM_BASE, RAMROM_BASE + RAMROM_SIZE, u64.clone(), "ultra64");
         }
 
-        // Test device (--test-device): GIO expansion slot 0, which is empty on a
+        // Test device: GIO expansion slot 0, which is empty on a
         // stock Indy and otherwise answers with a GIO timeout. See testdev.rs.
         if let Some(td) = &d.testdev {
             use crate::dev::testdev::{TEST_DEV_BASE, TEST_DEV_SIZE};
             set(TEST_DEV_BASE, TEST_DEV_BASE + TEST_DEV_SIZE, td.clone(), "test device");
         }
 
-        // virtio-serial (`[virtio_serial]`): a GIO expansion slot, 64 KB window.
-        // Machine::new refuses a slot another device already claims.
+        // virtio: a GIO expansion slot, 64 KB window. Placement has already
+        // refused a slot another card holds.
         if let Some((v, base)) = &d.virtio {
             set(*base, *base + crate::dev::virtio::mmio::WINDOW as u32, v.clone(), "virtio-serial");
         }
@@ -434,6 +440,7 @@ impl Ip22Bus {
             rex3_head1: d.rex3_head1,
             gr2: d.gr2,
             mgras: d.mgras,
+            mgras_head1: d.mgras_head1,
             ultra64: d.ultra64,
             testdev: d.testdev,
             virtio: d.virtio.map(|(v, _)| v),
@@ -637,7 +644,7 @@ mod ppmem_tests {
         use crate::dev::eeprom_93c56::Eeprom93c56;
         use parking_lot::Mutex;
         let mc = MemoryController::new_for_profile(
-            Arc::new(Mutex::new(Eeprom93c56::new())), false, [512, 512, 0, 0], true,
+            Arc::new(Mutex::new(Eeprom93c56::new())), false, [512, 512, 0, 0], true, crate::clock::Clock::new(),
         );
         let addrs = mc.parse_memcfg(0x7f20_7f40, 0);
         let banks = [RamBank::new(512), RamBank::new(512), RamBank::new(1), RamBank::new(1)];
@@ -681,7 +688,7 @@ mod ppmem_tests {
         use parking_lot::Mutex;
         const MB: u32 = 1 << 20;
         let mc = MemoryController::new_for_profile(
-            Arc::new(Mutex::new(Eeprom93c56::new())), false, [128, 128, 0, 0], true,
+            Arc::new(Mutex::new(Eeprom93c56::new())), false, [128, 128, 0, 0], true, crate::clock::Clock::new(),
         );
         let phys = Physical::new(vec![RamBank::new(128), RamBank::new(128), RamBank::new(1), RamBank::new(1)]);
         let mut outside = Vec::new();

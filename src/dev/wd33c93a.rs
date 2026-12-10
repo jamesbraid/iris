@@ -17,8 +17,8 @@ use std::thread;
 use std::sync::Arc;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, Device, FifoDevice, DmaClient, DmaStatus, Resettable, Saveable};
-use crate::devlog::{LogModule, devlog};
+use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, Device, DmaClient, DmaStatus, Resettable, Saveable};
+use crate::devlog::LogModule;
 use crate::snapshot::{get_field, toml_u8, toml_bool, u8_slice_to_toml, load_u8_slice, hex_u8};
 use crate::scsi::{self, ScsiBus, ScsiIdentities, scsi_cmd, ScsiRequest, ScsiDataLength};
 use std::io::Write;
@@ -72,57 +72,6 @@ impl ArmWaits {
             .map(|(l, c)| format!("{}={}", l, c.load(Ordering::Relaxed))).collect();
         let _ = writeln!(w, "armwait hist {}", hist.join(" "));
     }
-}
-
-// Ring-buffer trace of WD33C93 register accesses with consecutive-dedup, so
-// long polling loops compress to one "(x N)" line and the ring covers a much
-// wider window of activity.
-// Only compiled and active under --features developer.
-#[cfg(feature = "developer")]
-pub static WDT_SEQ: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "developer")]
-pub struct WdtRing {
-    entries: VecDeque<(u64, String, u64)>,   // (first_seq, message, repeat_count)
-}
-#[cfg(feature = "developer")]
-pub static WDT_RING: parking_lot::Mutex<WdtRing> = parking_lot::Mutex::new(WdtRing { entries: VecDeque::new() });
-#[cfg(feature = "developer")]
-const WDT_RING_CAP: usize = 4000;
-
-#[cfg(feature = "developer")]
-pub fn wdt_log(args: std::fmt::Arguments<'_>) {
-    let n = WDT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let msg = format!("{}", args);
-    let mut ring = WDT_RING.lock();
-    if let Some(last) = ring.entries.back_mut() {
-        if last.1 == msg {
-            last.2 += 1;
-            return;
-        }
-    }
-    if ring.entries.len() >= WDT_RING_CAP { ring.entries.pop_front(); }
-    ring.entries.push_back((n, msg, 1));
-}
-
-#[cfg(feature = "developer")]
-pub fn wdt_dump_tail() {
-    let ring = WDT_RING.lock();
-    for (seq, msg, cnt) in ring.entries.iter() {
-        if *cnt == 1 {
-            eprintln!("WDT {:8} {}", seq, msg);
-        } else {
-            eprintln!("WDT {:8} {}   (x{})", seq, msg, cnt);
-        }
-    }
-    eprintln!("WDT_DUMP_END (total_seen={})", WDT_SEQ.load(Ordering::Relaxed));
-}
-
-/// Log a WDT entry — no-op when developer feature is disabled.
-macro_rules! wdt {
-    ($($arg:tt)*) => {
-        #[cfg(feature = "developer")]
-        wdt_log(format_args!($($arg)*));
-    };
 }
 
 // Indirect Register Addresses (accessed via AR)
@@ -514,19 +463,6 @@ impl Wd33c93a {
         self.bus.import_overlays(dir, dirty_sets)
     }
 
-    pub fn read_fifo(&self) -> u8 {
-        let mut state = self.state.lock();
-        state.fifo.pop_front().unwrap_or(0)
-    }
-
-    pub fn write_fifo(&self, val: u8, notify: bool) {
-        let mut state = self.state.lock();
-        state.fifo.push_back(val);
-        if notify {
-            self.cond.notify_one();
-        }
-    }
-
     pub fn read(&self, addr: u32) -> BusRead8 {
         let mut state = self.state.lock();
 
@@ -539,8 +475,6 @@ impl Wd33c93a {
 
             if ar == regs::DATA {
                 let val = state.fifo.pop_front().unwrap_or(0);
-                wdt!("R FIFO -> {:02x} (fifo_remaining={})",
-                    val, state.fifo.len());
                 dlog!(state.log_module(), "WD33C93A({}): Read FIFO -> {:02x}", state.id, val);
 
                 // DBR-based PIO delivery: when DBR was set (data/status/msg byte ready),
@@ -560,17 +494,17 @@ impl Wd33c93a {
                         match cmd_phase {
                             command_phase::TRANSFER_COUNT => {
                                 state.regs[regs::TARGET_LUN as usize] = state.pending_status;
-                                wdt!("PIO_INT TRANSFER_COUNT→RECEIVE_STATUS phase={:02x}", cmd_phase);
+                                dlog_dev!(state.log_module(), "PIO_INT TRANSFER_COUNT→RECEIVE_STATUS phase={:02x}", cmd_phase);
                                 state.queue_interrupt(Some(command_phase::RECEIVE_STATUS), scsi_status::TRANSFER_STATUS_IN);
                                 fire_irq = true;
                             }
                             command_phase::RECEIVE_STATUS => {
-                                wdt!("PIO_INT RECEIVE_STATUS→STATUS_RECEIVED phase={:02x}", cmd_phase);
+                                dlog_dev!(state.log_module(), "PIO_INT RECEIVE_STATUS→STATUS_RECEIVED phase={:02x}", cmd_phase);
                                 state.queue_interrupt(Some(command_phase::STATUS_RECEIVED), scsi_status::TRANSFER_MSG_IN);
                                 fire_irq = true;
                             }
                             command_phase::STATUS_RECEIVED => {
-                                wdt!("PIO_INT STATUS_RECEIVED→COMPLETE_MSG phase={:02x}", cmd_phase);
+                                dlog_dev!(state.log_module(), "PIO_INT STATUS_RECEIVED→COMPLETE_MSG phase={:02x}", cmd_phase);
                                 state.queue_interrupt(Some(command_phase::COMPLETE_MSG), scsi_status::DISCONNECT);
                                 fire_irq = true;
                             }
@@ -611,97 +545,7 @@ impl Wd33c93a {
                 state.asr &= !asr::LCI;
                 let had_int = (state.asr & asr::INT) != 0;
                 state.update_irq();
-/*
-                let status_name = match val {
-                    0x00 => "RESET",
-                    0x01 => "RESET_EAF",
-                    0x10 => "RESELECT_SUCCESS",
-                    0x11 => "SELECT_SUCCESS",
-                    0x13 => "COMMAND_SUCCESS",
-                    0x14 => "COMMAND_ATN_SUCCESS",
-                    0x15 => "TRANSLATE_SUCCESS",
-                    0x16 => "SELECT_TRANSFER_SUCCESS",
-                    0x18 => "TRANSFER_DATA_OUT",
-                    0x19 => "TRANSFER_DATA_IN",
-                    0x1B => "TRANSFER_STATUS_IN",
-                    0x1F => "TRANSFER_MSG_IN",
-                    0x20 => "TRANSFER_PAUSE",
-                    0x21 => "SAVE_DATA_POINTERS",
-                    0x22 => "SELECTION_ABORTED",
-                    0x23 => "RECEIVE_SEND_ABORTED",
-                    0x24 => "RECEIVE_SEND_ABORTED_ATN",
-                    0x25 => "ABORT_DURING_SELECTION",
-                    0x27 => "RESELECTED_AFTER_DISC",
-                    0x28 => "TRANSFER_ABORTED",
-                    0x40 => "INVALID_COMMAND",
-                    0x41 => "UNEXPECTED_DISCONNECT",
-                    0x42 => "SELECTION_TIMEOUT",
-                    0x43 => "PARITY_ERROR",
-                    0x44 => "PARITY_ERROR_ATN",
-                    0x45 => "LOGICAL_ADDRESS_TOO_LARGE",
-                    0x46 => "RESELECTION_MISMATCH",
-                    0x47 => "INCORRECT_STATUS_BYTE",
-                    0x48 => "UNEXPECTED_RECV_DATA",
-                    0x49 => "UNEXPECTED_SEND_DATA",
-                    0x4A => "UNEXPECTED_CMD_PHASE",
-                    0x4B => "UNEXPECTED_SEND_STATUS",
-                    0x4E => "UNEXPECTED_REQ_MSG_OUT",
-                    0x4F => "UNEXPECTED_SEND_MSG_IN",
-                    0x80 => "RESELECTED",
-                    0x81 => "RESELECTED_EAF",
-                    0x82 => "SELECTED",
-                    0x83 => "SELECTED_ATN",
-                    0x84 => "ATN",
-                    0x85 => "DISCONNECT",
-                    0x87 => "UNKNOWN_GROUP",
-                    0x88 => "REQ_DATA_OUT",
-                    0x89 => "REQ_DATA_IN",
-                    0x8A => "REQ_CMD_PHASE",
-                    0x8B => "REQ_STATUS",
-                    0x8E => "REQ_SEND_MSG_OUT",
-                    0x8F => "REQ_MSG_IN",
-                    _    => "?",
-                };
-                let cmd_name = match state.last_cmd & 0x7F {
-                    0x00 => "RESET",
-                    0x01 => "ABORT",
-                    0x02 => "ASSERT_ATN",
-                    0x03 => "NEGATE_ACK",
-                    0x04 => "DISCONNECT",
-                    0x05 => "RESELECT",
-                    0x06 => "SELECT_ATN",
-                    0x07 => "SELECT",
-                    0x08 => "SELECT_ATN_XFER",
-                    0x09 => "SELECT_XFER",
-                    0x0A => "RESELECT_RECEIVE",
-                    0x0B => "RESELECT_SEND",
-                    0x0C => "WAIT_SELECT_RECEIVE",
-                    0x10 => "SEND_STATUS",
-                    0x11 => "SEND_DISCONNECT",
-                    0x12 => "SET_IDI",
-                    0x13 => "RECEIVE_COMMAND",
-                    0x14 => "RECEIVE_DATA",
-                    0x15 => "RECEIVE_MSG_OUT",
-                    0x16 => "RECEIVE_INFO",
-                    0x17 => "SEND_COMMAND",
-                    0x18 => "SEND_DATA",
-                    0x19 => "SEND_MSG_IN",
-                    0x1A => "SEND_INFO",
-                    0x20 => "TRANSFER_INFO",
-                    _    => "?",
-                };
-                eprintln!("SCSI INT: status={:#04x} ({}) cmd={:#04x} ({}{})",
-                    val, status_name,
-                    state.last_cmd, cmd_name,
-                    if state.last_cmd & 0x80 != 0 { "+SBT" } else { "" });
-*/                    
             }
-
-            wdt!("R REG[{:02x}] -> {:02x} (phase={:02x} stat={:02x} asr={:02x})",
-                ar, val,
-                state.regs[regs::COMMAND_PHASE as usize],
-                state.regs[regs::SCSI_STATUS as usize],
-                state.asr);
 
             // Auto-increment for registers except COMMAND (0x18), DATA (0x19), AUX_STATUS (0x1F)
             if ar != regs::COMMAND && ar != regs::AUX_STATUS_DIRECT {
@@ -737,7 +581,6 @@ impl Wd33c93a {
         if addr == 0 {
             // Write AR (Address Register)
             state.ar = val & 0x1F;
-            wdt!("W AR  <- {:02x}", val);
             dlog!(state.log_module(), "WD33C93A({}): Write AR <- {:02x}", state.id, val);
             state.last_read_asr = None;
             state.last_read_reg = None;
@@ -746,16 +589,6 @@ impl Wd33c93a {
             // Write register pointed to by AR
             let ar = state.ar & 0x1F;
 
-            {
-                let label = match ar {
-                    regs::DATA => "DATA",
-                    regs::COMMAND => "COMMAND",
-                    regs::AUX_STATUS_DIRECT => "ASR_DIR",
-                    _ => "REG",
-                };
-                wdt!("W {}[{:02x}] <- {:02x} (phase={:02x})",
-                    label, ar, val, state.regs[regs::COMMAND_PHASE as usize]);
-            }
             dlog!(state.log_module(), "WD33C93A({}): Write Reg {:02x} <- {:02x}", state.id, ar, val);
             state.last_read_asr = None;
             state.last_read_reg = None;
@@ -871,15 +704,6 @@ impl Wd33c93a {
     }
 }
 
-impl FifoDevice for Wd33c93a {
-    fn read_fifo(&self) -> u8 {
-        self.read_fifo()
-    }
-    fn write_fifo(&self, val: u8, notify: bool) {
-        self.write_fifo(val, notify)
-    }
-}
-
 impl Device for Wd33c93a {
     fn step(&self, _cycles: u64) {}
     fn stop(&self) {
@@ -957,11 +781,10 @@ impl Device for Wd33c93a {
         }).unwrap());
     }
     fn is_running(&self) -> bool { self.running.load(Ordering::SeqCst) }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![
-            ("scsi".to_string(), "SCSI: scsi regs | scsi status | scsi armwait [reset] | scsi dayna | scsi wdt [N] | scsi wdt file <path> | scsi eject <id> | scsi add <id> <path> | scsi list <id> | scsi del <id> <ord> | scsi next <id> <ord> | scsi debug <on|off> [DEV] | scsi defer <on|off>".to_string()),
+            ("scsi".to_string(), "SCSI: scsi regs | scsi status | scsi armwait [reset] | scsi dayna | scsi eject <id> | scsi add <id> <path> | scsi list <id> | scsi del <id> <ord> | scsi next <id> <ord> | scsi defer <on|off>".to_string()),
             ("cow".to_string(), "COW overlay: cow status | cow commit [id] | cow reset [id]".to_string()),
         ]
     }
@@ -978,45 +801,6 @@ impl Device for Wd33c93a {
                         ARM_WAITS.reset();
                     }
                     ARM_WAITS.report(&mut *writer);
-                    return Ok(());
-                }
-                Some("wdt") => {
-                    #[cfg(feature = "developer")] {
-                        // "scsi wdt [N]"          — dump last N entries to console
-                        // "scsi wdt file <path>"  — dump entire ring to file
-                        let file_mode = args.get(1).copied() == Some("file");
-                        if file_mode {
-                            let path = args.get(2).ok_or_else(|| "Usage: scsi wdt file <path>".to_string())?;
-                            let mut f = std::fs::File::create(path)
-                                .map_err(|e| format!("Cannot create {}: {}", path, e))?;
-                            let ring = WDT_RING.lock();
-                            for (seq, msg, cnt) in ring.entries.iter() {
-                                if *cnt == 1 {
-                                    writeln!(f, "WDT {:8} {}", seq, msg).unwrap();
-                                } else {
-                                    writeln!(f, "WDT {:8} {}   (x{})", seq, msg, cnt).unwrap();
-                                }
-                            }
-                            writeln!(f, "WDT_DUMP_END (total_seen={})", WDT_SEQ.load(Ordering::Relaxed)).unwrap();
-                            drop(ring);
-                            writeln!(writer, "WDT ring written to {}", path).unwrap();
-                        } else {
-                            let n: Option<usize> = args.get(1).and_then(|s| s.parse().ok());
-                            let ring = WDT_RING.lock();
-                            let entries = &ring.entries;
-                            let skip = n.map(|n| entries.len().saturating_sub(n)).unwrap_or(0);
-                            for (seq, msg, cnt) in entries.iter().skip(skip) {
-                                if *cnt == 1 {
-                                    writeln!(writer, "WDT {:8} {}", seq, msg).unwrap();
-                                } else {
-                                    writeln!(writer, "WDT {:8} {}   (x{})", seq, msg, cnt).unwrap();
-                                }
-                            }
-                            writeln!(writer, "(total_seen={})", WDT_SEQ.load(Ordering::Relaxed)).unwrap();
-                        }
-                    }
-                    #[cfg(not(feature = "developer"))]
-                    writeln!(writer, "WDT ring not available (build with --features developer)").unwrap();
                     return Ok(());
                 }
                 Some("regs") => {
@@ -1066,26 +850,6 @@ impl Device for Wd33c93a {
                         state.get_transfer_count()).unwrap();
                     return Ok(());
                 }
-                Some("debug") => {
-                    let val = match args.get(1).copied() {
-                        Some("on")  => true,
-                        Some("off") => false,
-                        _ => return Err("Usage: scsi debug <on|off>".to_string()),
-                    };
-                    // Bare `scsi debug` toggles both controllers' logging;
-                    // `scsi0 debug`/`scsi1 debug` toggle only their own —
-                    // see LogModule::Scsi1's doc comment.
-                    let modules: &[LogModule] = match cmd {
-                        "scsi1" => &[LogModule::Scsi1],
-                        "scsi0" => &[LogModule::Scsi],
-                        _       => &[LogModule::Scsi, LogModule::Scsi1],
-                    };
-                    for m in modules {
-                        if val { devlog().enable(*m); } else { devlog().disable(*m); }
-                    }
-                    writeln!(writer, "SCSI debug {} ({})", if val { "enabled" } else { "disabled" }, cmd).unwrap();
-                    return Ok(());
-                }
                 Some("defer") => {
                     let val = match args.get(1).copied() {
                         Some("on")  => true,
@@ -1096,7 +860,7 @@ impl Device for Wd33c93a {
                     writeln!(writer, "SCSI deferred interrupts {}", if val { "enabled" } else { "disabled" }).unwrap();
                     return Ok(());
                 }
-                _ => return Err(format!("Usage: {} | scsi regs | scsi wdt [N] | scsi defer <on|off> | scsi debug <on|off>", crate::scsi_monitor::SCSI_USAGE)),
+                _ => return Err(format!("Usage: {} | scsi regs | scsi defer <on|off>", crate::scsi_monitor::SCSI_USAGE)),
             }
         }
         if cmd == "cow" {
@@ -1194,8 +958,8 @@ impl Saveable for Wd33c93a {
 
 impl Wd33c93aState {
     /// LogModule::Scsi for controller 0, LogModule::Scsi1 for controller 1 —
-    /// lets `scsi debug`/`scsi1 debug` toggle each chip's logging
-    /// independently. See `id`'s doc comment.
+    /// lets `log scsi` and `log scsi1` toggle each chip independently.
+    /// See `id`'s doc comment.
     fn log_module(&self) -> LogModule {
         if self.id == 0 { LogModule::Scsi } else { LogModule::Scsi1 }
     }
@@ -1220,10 +984,6 @@ impl Wd33c93aState {
             self.last_read_asr = Some(val);
         }
         self.last_read_reg = None;
-        wdt!("R ASR -> {:02x} (phase={:02x} stat={:02x})",
-            val,
-            self.regs[regs::COMMAND_PHASE as usize],
-            self.regs[regs::SCSI_STATUS as usize]);
         val
     }
 
@@ -1239,7 +999,7 @@ impl Wd33c93aState {
         self.asr = val;
         let new_int = self.asr & asr::INT;
         if new_int != old_int {
-            wdt!("INT_LINE {} (asr={:02x})",
+            dlog_dev!(self.log_module(), "INT_LINE {} (asr={:02x})",
                 if new_int != 0 { "ASSERT" } else { "DEASSERT" }, self.asr);
             if let Some(irq) = &self.irq { irq.set(new_int != 0); }
         }
@@ -1266,7 +1026,7 @@ impl Wd33c93aState {
             // update_irq, giving wd33c93_loop time to exit before INT fires.
             self.update_asr(asr::CIP | asr::DBR, asr::INT);
             crate::pf_instant!(crate::perfetto::events::SCSI_INT, status);
-            wdt!("QUEUE_IRQ phase={:02x} stat={:02x} deferred={} (fifo_remaining={})",
+            dlog_dev!(self.log_module(), "QUEUE_IRQ phase={:02x} stat={:02x} deferred={} (fifo_remaining={})",
                 self.regs[regs::COMMAND_PHASE as usize], status, deferred, self.irq_fifo.len());
             true
         } else {
@@ -1370,7 +1130,7 @@ impl Wd33c93aState {
             && self.xfer_data.is_empty()
         {
             dlog!(self.log_module(), "WD33C93A({}): SELECT_ATN_XFER conclude (PH_DATA=0x46)", self.id);
-            wdt!("CONCLUDE tgt={} status={:02x} pending_data={} xfer_data={} phase={:02x}", self.target_id, self.pending_status, self.pending_data.len(), self.xfer_data.len(), self.regs[regs::COMMAND_PHASE as usize]);
+            dlog_dev!(self.log_module(), "CONCLUDE tgt={} status={:02x} pending_data={} xfer_data={} phase={:02x}", self.target_id, self.pending_status, self.pending_data.len(), self.xfer_data.len(), self.regs[regs::COMMAND_PHASE as usize]);
             self.regs[regs::TARGET_LUN as usize] = self.pending_status;
             self.queue_interrupt(Some(command_phase::COMPLETE_MSG), scsi_status::SELECT_TRANSFER_SUCCESS);
             return;
@@ -1421,15 +1181,19 @@ impl Wd33c93aState {
                 }
             }
             // Transfer complete — raise final completion interrupt
-            wdt!("CONCLUDE tgt={} status={:02x} (resume path)", self.target_id, self.pending_status);
+            dlog_dev!(self.log_module(), "CONCLUDE tgt={} status={:02x} (resume path)", self.target_id, self.pending_status);
             self.regs[regs::TARGET_LUN as usize] = self.pending_status;
             self.queue_interrupt(Some(command_phase::COMPLETE_MSG), scsi_status::SELECT_TRANSFER_SUCCESS);
             return;
         }
 
-        if !self.bus.has_target(self.target_id as u8) {
+        // Only a selection can time out. Other commands do not address a
+        // target: IRIX 4.0.5 follows a selection timeout with Disconnect,
+        // which must not look like a second selection of the absent target.
+        let selects = matches!(cmd, cmd::SELECT_ATN | cmd::SELECT_ATN_XFER | cmd::SELECT | cmd::SELECT_XFER);
+        if selects && !self.bus.has_target(self.target_id as u8) {
             dlog!(self.log_module(), "WD33C93A({}): No device at target {}, timing out", self.id, self.target_id);
-            wdt!("SEL_TIMEO tgt={} cmd={:02x} asr={:02x}", self.target_id, cmd, self.asr);
+            dlog_dev!(self.log_module(), "SEL_TIMEO tgt={} cmd={:02x} asr={:02x}", self.target_id, cmd, self.asr);
             // First interrupt (0x42): consumed by selectbus's SBIC_WAIT(INT) poll.
             // Second interrupt (0x41 DISC): consumed by wd33c93_poll's wd33c93_loop
             // call, which handles DISC via nextstate → scsidone → ITSDONE set.
@@ -1450,6 +1214,16 @@ impl Wd33c93aState {
             }
             cmd::ASSERT_ATN => {
                 self.update_asr(asr::CIP, 0);
+            }
+            // Disconnect after a selection timeout (the PROM and IRIX 4.0.5 both
+            // issue one to release the bus): the chip is already disconnected,
+            // so the bus is released with no further interrupt. The PROM
+            // retries a command for as long as LCI is set, so it is not set.
+            cmd::DISCONNECT
+                if self.regs[regs::COMMAND_PHASE as usize] == command_phase::DISCONNECTED
+                    && self.irq_fifo.is_empty() =>
+            {
+                self.update_asr(asr::CIP | asr::BSY, 0);
             }
             cmd::DISCONNECT => {
                 self.queue_interrupt(Some(command_phase::DISCONNECTED), scsi_status::DISCONNECT);
@@ -1476,7 +1250,7 @@ impl Wd33c93aState {
                     // SELECT (no ATN) goes straight to CMD phase in one interrupt.
                     if cmd == cmd::SELECT_ATN {
                         dlog!(self.log_module(), "WD33C93A({}): SELECT_ATN → 0x11 then 0x8E", self.id);
-                        wdt!("SEL_ATN tgt={}", self.target_id);
+                        dlog_dev!(self.log_module(), "SEL_ATN tgt={}", self.target_id);
                         self.queue_interrupt(Some(command_phase::SELECTED), scsi_status::SELECT_SUCCESS);
                         self.queue_interrupt(None, scsi_status::REQ_SEND_MSG_OUT);
                     } else {
@@ -1558,14 +1332,12 @@ impl Wd33c93aState {
                     command_phase::TRANSFER_COUNT => {
                         if !self.pending_data.is_empty() {
                             let data = std::mem::take(&mut self.pending_data);
-                            wdt!("CONSUME tgt={} pending_data=0x{:x} bytes CTRL={:02x} use_dma={} phase={:02x}", self.target_id, data.len(), self.regs[regs::CONTROL as usize], self.use_dma(), self.regs[regs::COMMAND_PHASE as usize]);
-                            //eprintln!("WD33C93A: TRANSFER_COUNT 0x{:x} bytes CTRL={:02x} use_dma={} dma={}",
-                            //    data.len(), self.regs[regs::CONTROL as usize], self.use_dma(), dma.is_some());
+                            dlog_dev!(self.log_module(), "CONSUME tgt={} pending_data=0x{:x} bytes CTRL={:02x} use_dma={} phase={:02x}", self.target_id, data.len(), self.regs[regs::CONTROL as usize], self.use_dma(), self.regs[regs::COMMAND_PHASE as usize]);
                             if self.use_dma() {
                                 // DMA path: CONTROL register now valid, driver has set up DMA.
                                 dlog!(self.log_module(), "WD33C93A({}): XFER_INFO DATA_IN DMA, {} bytes", self.id, data.len());
                                 if !self.send_data_chunked(data, 0, dma) {
-                                    eprintln!("WD33C93A: send_data_chunked paused");
+                                    crate::notice!((), "WD33C93A: send_data_chunked paused");
                                     return; // paused mid-chunk, interrupt already raised
                                 }
                                 self.regs[regs::TARGET_LUN as usize] = self.pending_status;
@@ -1837,12 +1609,12 @@ impl Wd33c93aState {
                         self.pending_status = response.status;
                         self.pending_msg = 0x00;
                         if !self.pending_data.is_empty() {
-                            eprintln!("WD33C93A: WARNING pending_data not empty ({} bytes) when staging new response!", self.pending_data.len());
+                            crate::notice!((), "WD33C93A: WARNING pending_data not empty ({} bytes) when staging new response!", self.pending_data.len());
                         }
                         self.pending_data = response.data;
                         self.set_transfer_count(self.pending_data.len() as u32);
                         dlog!(self.log_module(), "WD33C93A({}): DATA_IN 0x{:x} bytes staged, raising TRANSFER_DATA_IN", self.id, self.pending_data.len());
-                        wdt!("STAGE tgt={} pending_data=0x{:x} bytes tc=0x{:x}", self.target_id, self.pending_data.len(), self.get_transfer_count());
+                        dlog_dev!(self.log_module(), "STAGE tgt={} pending_data=0x{:x} bytes tc=0x{:x}", self.target_id, self.pending_data.len(), self.get_transfer_count());
                         self.queue_interrupt(Some(command_phase::TRANSFER_COUNT), scsi_status::TRANSFER_DATA_IN);
                         return;
                     }
@@ -1857,13 +1629,13 @@ impl Wd33c93aState {
 
         if auto_mode {
             // IRIX/PROM: auto mode expects S_XFERRED (0x16) directly after completion.
-            wdt!("CONCLUDE tgt={} status={:02x} (auto) phase={:02x}", self.target_id, self.pending_status, self.regs[regs::COMMAND_PHASE as usize]);
+            dlog_dev!(self.log_module(), "CONCLUDE tgt={} status={:02x} (auto) phase={:02x}", self.target_id, self.pending_status, self.regs[regs::COMMAND_PHASE as usize]);
             self.regs[regs::TARGET_LUN as usize] = self.pending_status;
             self.queue_interrupt(Some(command_phase::COMPLETE_MSG), scsi_status::SELECT_TRANSFER_SUCCESS);
         } else {
             // NetBSD/OpenBSD manual mode: signal STATUS phase; driver's nextstate STATUS case
             // calls xferdone() which then issues SELECT_ATN_XFER(cmd_phase=0x46) → our conclude.
-            wdt!("STATUS_IN tgt={} status={:02x} phase={:02x}", self.target_id, self.pending_status, self.regs[regs::COMMAND_PHASE as usize]);
+            dlog_dev!(self.log_module(), "STATUS_IN tgt={} status={:02x} phase={:02x}", self.target_id, self.pending_status, self.regs[regs::COMMAND_PHASE as usize]);
             self.regs[regs::TARGET_LUN as usize] = self.pending_status;
             // deferred=true: worker clears CIP and spins 10000 cycles before asserting INT,
             // giving wd33c93_loop time to exit before STATUS_IN fires.
@@ -1887,7 +1659,7 @@ impl Wd33c93aState {
     /// UNEXPECTED_RECV_DATA interrupt so IRIX's unex_info() can re-arm for the next chunk.
     fn send_data_chunked(&mut self, data: Vec<u8>, offset: usize, dma: Option<&dyn DmaClient>) -> bool {
         dlog!(self.log_module(), "WD33C93A({}): Sending 0x{:x} bytes via DMA (offset=0x{:x})", self.id, data.len() - offset, offset);
-        wdt!("DMA_OUT start: 0x{:x} bytes (offset=0x{:x})", data.len() - offset, offset);
+        dlog_dev!(self.log_module(), "DMA_OUT start: 0x{:x} bytes (offset=0x{:x})", data.len() - offset, offset);
         if let Some(dma_dev) = dma {
             let total = data.len();
             let last_idx = total.saturating_sub(1);
@@ -1927,20 +1699,18 @@ impl Wd33c93aState {
                 // XIE (irq without eox): descriptor boundary, chain continues — keep writing.
                 let pause = (st.eox() || st.refused()) && !is_last;
                 if pause {
-                    //eprintln!("WD33C93A: send_data_chunked pause: EOX={} XIE={} refused={} offset=0x{:x} remaining=0x{:x}",
-                    //    st.eox(), st.irq(), st.refused(), i, total - i);
                     dlog!(self.log_module(), "WD33C93A({}): EOX={} XIE={} refused={} at offset=0x{:x}, remaining=0x{:x} — pausing", self.id,
                         st.eox(), st.irq(), st.refused(), i, total - i);
                     self.xfer_data = data;
                     self.xfer_offset = i;
                     self.xfer_direction_in = true;
-                    wdt!("DMA_OUT pause: EOX={} refused={} at offset=0x{:x}", st.eox(), st.refused(), i);
+                    dlog_dev!(self.log_module(), "DMA_OUT pause: EOX={} refused={} at offset=0x{:x}", st.eox(), st.refused(), i);
                     self.queue_interrupt(Some(command_phase::TRANSFER_COUNT), scsi_status::UNEXPECTED_SEND_DATA);
                     return false;
                 }
             }
         }
-        wdt!("DMA_OUT done");
+        dlog_dev!(self.log_module(), "DMA_OUT done");
         true
     }
 
@@ -1954,7 +1724,7 @@ impl Wd33c93aState {
 
     fn receive_data_chunked_from(&mut self, total: usize, mut data: Vec<u8>, dma: Option<&dyn DmaClient>) -> Option<Vec<u8>> {
         dlog!(self.log_module(), "WD33C93A({}): Receiving 0x{:x} bytes via DMA (have=0x{:x})", self.id, total - data.len(), data.len());
-        wdt!("DMA_IN start: 0x{:x} bytes (have=0x{:x})", total - data.len(), data.len());
+        dlog_dev!(self.log_module(), "DMA_IN start: 0x{:x} bytes (have=0x{:x})", total - data.len(), data.len());
         if let Some(dma_dev) = dma {
             while data.len() < total {
                 match dma_dev.read() {
@@ -1967,7 +1737,7 @@ impl Wd33c93aState {
                         let pause = st.eox() && data.len() < total;
                         if pause {
                             dlog!(self.log_module(), "WD33C93A({}): EOX at offset=0x{:x}, remaining=0x{:x} — pausing", self.id, data.len(), total - data.len());
-                            wdt!("DMA_IN pause(EOX): at offset=0x{:x} remaining=0x{:x}", data.len(), total - data.len());
+                            dlog_dev!(self.log_module(), "DMA_IN pause(EOX): at offset=0x{:x} remaining=0x{:x}", data.len(), total - data.len());
                             self.xfer_data = data;
                             self.xfer_offset = total; // store total as sentinel; xfer_data.len() is progress
                             self.xfer_direction_in = false;
@@ -1983,7 +1753,7 @@ impl Wd33c93aState {
                                 // (NetBSD: SET_SBIC_cmd then sc_dmago on same CPU thread).
                                 // Wait up to 100ms for the CPU thread to call dmago, woken
                                 // by the arming itself (see send_data_chunked).
-                                wdt!("DMA_IN wait: channel not yet active");
+                                dlog_dev!(self.log_module(), "DMA_IN wait: channel not yet active");
                                 let start = std::time::Instant::now();
                                 let deadline = start + std::time::Duration::from_millis(100);
                                 let mut got = false;
@@ -2006,7 +1776,7 @@ impl Wd33c93aState {
                                         self.decrement_transfer_count();
                                         let pause = st.eox() && data.len() < total;
                                         if pause {
-                                            wdt!("DMA_IN pause(EOX after wait): offset=0x{:x}", data.len());
+                                            dlog_dev!(self.log_module(), "DMA_IN pause(EOX after wait): offset=0x{:x}", data.len());
                                             self.xfer_data = data;
                                             self.xfer_offset = total;
                                             self.xfer_direction_in = false;
@@ -2020,15 +1790,14 @@ impl Wd33c93aState {
                                 if !got {
                                     ARM_WAITS.record(polls, start.elapsed(), false);
                                     dlog!(self.log_module(), "WD33C93A({}): DMA channel still not active after 100ms — giving up", self.id);
-                                    //eprintln!("WD33C93A: receive_data_chunked: DMA not active after 100ms");
-                                    wdt!("DMA_IN wait TIMEOUT: channel never became active");
+                                    dlog_dev!(self.log_module(), "DMA_IN wait TIMEOUT: channel never became active");
                                     break;
                                 }
                                 // Successfully got first byte — continue outer loop
                             } else {
                                 // Mid-transfer: chain exhausted early — pause for IRIX resume
                                 dlog!(self.log_module(), "WD33C93A({}): EOX at offset=0x{:x}, remaining=0x{:x} — pausing", self.id, data.len(), remaining);
-                                wdt!("DMA_IN pause(inactive mid-xfer): offset=0x{:x} remaining=0x{:x}", data.len(), remaining);
+                                dlog_dev!(self.log_module(), "DMA_IN pause(inactive mid-xfer): offset=0x{:x} remaining=0x{:x}", data.len(), remaining);
                                 self.xfer_data = data;
                                 self.xfer_offset = total;
                                 self.xfer_direction_in = false;
@@ -2046,7 +1815,7 @@ impl Wd33c93aState {
                 data.push(self.fifo.pop_front().unwrap_or(0));
             }
         }
-        wdt!("DMA_IN done: 0x{:x} bytes", total);
+        dlog_dev!(self.log_module(), "DMA_IN done: 0x{:x} bytes", total);
         Some(data)
     }
 

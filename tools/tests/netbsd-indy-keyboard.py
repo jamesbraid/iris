@@ -105,13 +105,12 @@ class Guest:
             f'prom = "(embedded)"\nnvram = "nvram.bin"\nbanks = [128, 128, 0, 0]\n'
             f'headless = false\nno_audio = true\nmonitor_port = {b}\nci_socket = "{self.sock}"\n\n'
             f'[machine]\nprofile = "indy_ip24"\ncpu = "r4400_150"\n\n'
-            f'[graphics]\nboard = "newport"\n\n[network]\nmode = "nat"\n\n'
             f'[scsi.4]\npath = "{Path(self.args.iso).resolve()}"\ncdrom = true\n'
             f'kind = "cdrom"\noverlay = true\n')
         self.log = open(self.work / "iris.log", "w")
         self.proc = subprocess.Popen(
             [self.args.iris, "--config", str(cfg), "--ci",
-             "--serial-port-a", str(b + 1), "--serial-port-b", str(b + 2)],
+             "--device", f"serial@serial2,backend=tcp:{b + 1}", "--device", f"serial@serial1,backend=tcp:{b + 2}"],
             cwd=self.work, stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.time() + 120
         while not os.path.exists(self.sock):

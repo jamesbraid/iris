@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::sync::mpsc;
 use std::thread;
 
+use crate::devices::DeviceModel as Card;
 use crate::config::{GraphicsBoard, MachineConfig, MachineProfile, NetworkConfig, ScsiDeviceConfig};
 use crate::machine_state::GuestState;
 use crate::traits::{BusDevice, Device, Resettable, Saveable, MachineEventQueue, MachineEvents, MachineFatal};
@@ -38,7 +39,7 @@ use crate::dev::hpc3::Hpc3;
 use crate::dev::ioc::{Ioc, GioSlot, GIO_SLOT_MAP, profile_idx};
 use crate::monitor::Monitor;
 use crate::dev::ng1::rex3::Rex3;
-use crate::snapshot::{Snapshot, Manifest, SCHEMA_VERSION, ChunksManifest, DiskRef, Gr2Chunk, MgrasChunk, enabled_features};
+use crate::snapshot::{Snapshot, Manifest, SCHEMA_VERSION, ChunksManifest, DiskRef, NamedChunk, enabled_features};
 use crate::chunk_store::{ChunkStore, get_chunks_as_words, put_words_as_chunks};
 use crate::hptimer::TimerManager;
 use crate::workstation::{MachineRef, MachineSlot, SystemController, Workstation};
@@ -54,7 +55,7 @@ pub fn set_emulator_profile(profile: MachineProfile) {
     EMULATOR_PROFILE.store(profile as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn emulator_profile() -> Option<MachineProfile> {
+pub fn emulator_profile() -> Option<MachineProfile> {
     let raw = EMULATOR_PROFILE.load(std::sync::atomic::Ordering::Relaxed);
     MachineProfile::EVERY.into_iter().find(|p| *p as u8 == raw)
 }
@@ -136,15 +137,8 @@ pub struct Machine {
     /// The shared `--serial-log` sink, kept so `stop` can flush a final
     /// partial line (wall-timestamp mode holds one until its newline).
     serial_log: Option<Arc<crate::dev::serial_log::SerialLog>>,
-    /// Most recent snapshot restored via `ci_restore`. `rollback` reuses this
-    /// name as the fallback path if the in-memory checkpoint is absent.
-    last_restore: Option<String>,
-    /// In-memory copy of the just-loaded state, taken at the end of every
-    /// successful `ci_restore`. Lets `ci_rollback` skip disk IO and TOML
-    /// re-parsing — paste back the cached `toml::Value`s and `memcpy` the
-    /// bank/framebuffer buffers. Cleared on any explicit `load_snapshot`
-    /// outside the CI path.
-    last_restore_checkpoint: Option<RollbackCheckpoint>,
+    /// The last snapshot loaded, for `parent` and `rollback`.
+    restored: crate::snapshot::Restored,
     /// Path of the configured scratch SCSI volume, if any. The CI socket reads
     /// and writes this file directly (with the machine briefly stopped) to
     /// inject/exfiltrate files without going through the network. None when no
@@ -154,11 +148,13 @@ pub struct Machine {
     /// size per SCSI id). Written into snapshot manifests and validated on
     /// restore so captured state never lands on a different base disk.
     disks: Vec<DiskRef>,
+    /// The GIO cards and where they sit, recorded in snapshot manifests.
+    gio_slots: Vec<(String, crate::slot_path::MachineSlotPath)>,
     /// Configured nvram file path, recorded in snapshot manifests.
     nvram_path: String,
-    /// Host-forced Newport resolution from `[graphics] resolution` at construction.
-    display_resolution: crate::dev::ng1::vc2_timings::NewportResolution,
-    /// Whether Newport is active (not headless and Newport is selected).
+    /// Host-forced Newport resolution from a `newport` entry's `resolution` at construction.
+    display_resolution: [crate::dev::ng1::vc2_timings::NewportResolution; 2],
+    /// Whether Newport is the selected graphics board.
     newport_active: bool,
     /// Indigo2 IP22 fullhouse layout (`!guinness`).
     fullhouse: bool,
@@ -176,190 +172,11 @@ pub struct Machine {
     lifecycle: GuestState,
 }
 
+/// The snapshot state of an IMPACT board in the second GIO graphics slot; the one in the graphics slot keeps `mgras`.
+const MGRAS_HEAD1_STATE: &str = "mgras_gio0";
+
 #[cfg(feature = "wgpu")]
 type ResidentCheckpoint = (toml::Value, (Vec<u32>, Vec<u32>));
-type MgrasCheckpoint = (String, Vec<(String, Vec<u32>)>);
-type Gr2Checkpoint = crate::dev::gr2::Gr2SnapshotParts;
-
-/// In-memory snapshot of the just-restored guest state. Populated at the end
-/// of `ci_restore`; consumed by `ci_rollback`. Trades ~270 MB of RSS for
-/// disk-IO-free rollback.
-struct RollbackCheckpoint {
-    /// Snapshot directory (saves/<name>/) — re-used by rollback to reflink
-    /// the COW overlays back into place.
-    overlay_dir: std::path::PathBuf,
-    /// Per-SCSI-id dirty sector lists from cow.toml at the time of restore.
-    overlay_sets: Vec<(usize, Vec<u64>)>,
-    /// Same, for the second (fullhouse) SCSI controller — kept in a
-    /// separate list/subdirectory (see `capture_rollback_checkpoint`) since
-    /// controller 0 and controller 1 can each have a device at the same id.
-    overlay_sets1: Vec<(usize, Vec<u64>)>,
-
-    /// Native-endian RAM bank words. `bank_words[i].len() ==
-    /// banks[i].size_bytes / 4` for present banks; populated for all four.
-    bank_words: [Vec<u32>; 4],
-
-    /// Framebuffer contents (RGB, aux). `None` when running headless.
-    framebuffers: Option<(Vec<u32>, Vec<u32>)>,
-    #[cfg(feature = "wgpu")]
-    resident_head1_framebuffers: Option<(Vec<u32>, Vec<u32>)>,
-
-    /// Parsed device save_state TOMLs. Holding `toml::Value` directly skips
-    /// the ~80 ms cpu.toml string-parse cost on every rollback.
-    cpu: toml::Value,
-    mc: toml::Value,
-    ioc: toml::Value,
-    scc: toml::Value,
-    pit: toml::Value,
-    ps2: toml::Value,
-    rtc: toml::Value,
-    eeprom: toml::Value,
-    scsi: toml::Value,
-    /// Second SCSI controller's state — fullhouse only. `None` on guinness.
-    scsi1: Option<toml::Value>,
-    seeq: toml::Value,
-    hpc3: toml::Value,
-    rex3: Option<toml::Value>,
-    rex3_head1: Option<toml::Value>,
-    mgras: Option<MgrasCheckpoint>,
-    gr2: Option<Gr2Checkpoint>,
-}
-
-/// Parse a `cow.toml`/`cow1.toml`-shaped table (`{"scsi<id>": [dirty
-/// sectors...]}`) into `(id, dirty_sectors)` pairs. Shared by rollback
-/// capture and snapshot load so the two paths can't drift.
-/// Inverse of `parse_cow_table`: build a `{"scsi<id>": [dirty sectors...]}`
-/// table from `export_overlays`'s output.
-pub(crate) fn build_cow_table(overlays: Vec<(usize, Vec<u64>)>) -> toml::Value {
-    let mut tbl = toml::map::Map::new();
-    for (id, dirty) in overlays {
-        let arr: Vec<toml::Value> = dirty.into_iter().map(|v| toml::Value::Integer(v as i64)).collect();
-        tbl.insert(format!("scsi{}", id), toml::Value::Array(arr));
-    }
-    toml::Value::Table(tbl)
-}
-
-pub(crate) fn parse_cow_table(cow_toml: &toml::Value) -> Vec<(usize, Vec<u64>)> {
-    let mut sets = Vec::new();
-    if let Some(tbl) = cow_toml.as_table() {
-        for (k, v) in tbl {
-            let Some(id_str) = k.strip_prefix("scsi") else { continue };
-            let Ok(id) = id_str.parse::<usize>() else { continue };
-            let Some(arr) = v.as_array() else { continue };
-            let dirty: Vec<u64> = arr.iter()
-                .filter_map(|x| x.as_integer().map(|i| i as u64))
-                .collect();
-            sets.push((id, dirty));
-        }
-    }
-    sets
-}
-
-/// Full-machine in-memory checkpoint captured from *live* running state
-/// (unlike `RollbackCheckpoint`, which is specifically "the state right
-/// after the most recent `ci_restore` from a named snapshot on disk" and
-/// re-reads that snapshot's `cow.toml` to reflink SCSI overlays back into
-/// place on rollback). Used by the interactive monitor's `j2 trace <n>` /
-/// `j2 replay` (`SystemController::execute_command`) to get a real,
-/// byte-exact rewind point — including device state, not just CPU
-/// registers — for comparing an interpreter-only reference run against a
-/// real-JIT-dispatch run of the same instruction window.
-///
-/// Deliberately does **not** capture SCSI controller or COW-overlay dirty-
-/// sector state — there is no "just loaded from snapshot X" name to
-/// reference here (this captures live, mid-session state, not a disk
-/// snapshot restore), and building a live-capture equivalent of
-/// `RollbackCheckpoint`'s overlay handling is real, correctness-sensitive
-/// work (get it wrong and it's disk corruption, not just a debugging
-/// inconvenience) that early-boot PROM debugging — the actual motivating
-/// use case — doesn't need at all (PROM hasn't touched SCSI yet). Restoring
-/// a `LiveCheckpoint` taken after the guest has performed real disk I/O
-/// will silently leave SCSI/disk state at whatever it drifted to during the
-/// replayed window, not rewound — safe for CPU/JIT correctness comparisons
-/// (nothing here reads disk contents), unsafe to treat as a general
-/// save-state substitute once boot reaches real disk access.
-pub(crate) struct LiveCheckpoint {
-    bank_words: [Vec<u32>; 4],
-    framebuffers: Option<(Vec<u32>, Vec<u32>)>,
-    #[cfg(feature = "wgpu")]
-    resident_head1_framebuffers: Option<(Vec<u32>, Vec<u32>)>,
-    cpu: toml::Value,
-    mc: toml::Value,
-    ioc: toml::Value,
-    scc: toml::Value,
-    pit: toml::Value,
-    ps2: toml::Value,
-    rtc: toml::Value,
-    eeprom: toml::Value,
-    seeq: toml::Value,
-    hpc3: toml::Value,
-    rex3: Option<toml::Value>,
-    rex3_head1: Option<toml::Value>,
-    mgras: Option<MgrasCheckpoint>,
-    gr2: Option<Gr2Checkpoint>,
-}
-
-/// The test device, the ultra64 dev board and the second Newport head all
-/// decode GIO expansion slot 0, so the test device cannot share a machine
-/// with either. Panics rather than exiting: `Machine::new`
-/// already panics on bad input, and a host that embeds IRIS catches that
-/// (`iris-gui`'s worker wraps construction in `catch_unwind`) — killing the
-/// application over a configuration mistake is not a choice a library gets to
-/// make for its caller.
-fn check_testdev_slot_free(ultra64_present: bool, head1_present: bool) {
-    if ultra64_present {
-        panic!("--test-device and the ultra64 dev board both claim GIO slot 0");
-    }
-    if head1_present {
-        panic!("--test-device and the second graphics head (graphics.heads = 2) both claim GIO slot 0");
-    }
-}
-
-/// A virtio device's GIO slot must not be one another device decodes: the
-/// Ultra64 board, `--test-device` and the second Newport head take slot 0. Panics for the same reason `check_testdev_slot_free` does.
-fn check_virtio_slot_free(section: &str, slot: crate::dev::ioc::GioSlot, ultra64: bool, testdev: bool, head1: bool) {
-    use crate::dev::ioc::GioSlot;
-    match slot {
-        GioSlot::Exp0 if ultra64 || testdev || head1 => {
-            panic!("[{section}] slot = \"exp0\" is taken by the ultra64 board, --test-device or the second graphics head; use \"exp1\"")
-        }
-        _ => {}
-    }
-}
-
-/// One Newport head's monitor commands under numbered names: `rex1`,
-/// `vc21`, `xmap1`, `cmap1`, `bt4451`, `dcb1`, `disp1` for the second head.
-/// Both boards name their commands alike and the monitor gives a name to the
-/// first device that has it, so the plain names reach the first head; it has
-/// the `0` names as well.
-struct HeadCommands { rex: Arc<Rex3>, head: u8 }
-
-impl HeadCommands {
-    /// `rex1` on head 1 is the board's `rex`.
-    fn plain<'a>(&self, cmd: &'a str) -> Option<&'a str> {
-        let digit = (b'0' + self.head) as char;
-        cmd.strip_suffix(digit)
-    }
-}
-
-impl Device for HeadCommands {
-    fn step(&self, _cycles: u64) {}
-    fn stop(&self) {}
-    fn start(&self) {}
-    fn is_running(&self) -> bool { self.rex.is_running() }
-    fn get_clock(&self) -> u64 { 0 }
-
-    fn register_commands(&self) -> Vec<(String, String)> {
-        self.rex.register_commands().into_iter()
-            .map(|(c, _)| (format!("{c}{}", self.head), format!("`{c}` on Newport head {}", self.head)))
-            .collect()
-    }
-
-    fn execute_command(&self, cmd: &str, args: &[&str], writer: Box<dyn std::io::Write + Send>) -> Result<(), String> {
-        let plain = self.plain(cmd).ok_or("Command not found")?;
-        self.rex.execute_command(plain, args, writer)
-    }
-}
 
 impl Machine {
     /// Build the Indy or Indigo2 `cfg` describes. Panics if its PROM cannot
@@ -415,7 +232,11 @@ impl Machine {
     ) -> Result<Self, String> {
         cfg.validate_newport_raster_gate()?;
         // The rig takes any part: `MachineConfig::cpu_part` looks at this.
-        cfg.test_device |= testdev_override.is_some();
+        if testdev_override.is_some() && !cfg.has_device("test_device") {
+            cfg.set_device("test_device", true);
+        }
+        let resolved = crate::topology::DevicePlacement::new(&cfg)?;
+        let gio: Vec<(u8, Card)> = resolved.placed().filter_map(|(d, at)| Some((at.gio_slot()?, d.device.clone()))).collect();
         // Capture config flags that are needed after the local `cfg` binding
         // is shadowed later in this function.
         let ci_enabled = cfg.ci;
@@ -424,8 +245,11 @@ impl Machine {
         let (jitv2_threads, jitv2_threads_reason) = cfg.jitv2_pool_size();
         #[cfg(feature = "jitv2")]
         let jitv2_compile = cfg.jitv2.compile;
-        let display_resolution = cfg.graphics.resolution;
-        let newport_active = !cfg.headless && cfg.graphics_board() == GraphicsBoard::Newport;
+        let board = resolved.board().cloned();
+        let head = resolved.heads().next().map(|b| b.model);
+        let display_resolution = [board.as_ref(), resolved.heads().next()].map(|b| b.map_or_else(Default::default, |b| b.resolution));
+        let board = board.map(|b| b.model);
+        let newport_active = board == Some(GraphicsBoard::Newport);
         let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
         let cfg_cpu_model = cfg.cpu_part().expect("validate() accepted the cpu");
 
@@ -450,11 +274,16 @@ impl Machine {
             eeprom_mc.lock().set_cachsz(0);
         }
 
+        #[cfg(feature = "ci_clock")]
+        let timer_manager = Arc::new(TimerManager::with_clock(crate::clock::Clock::counting()));
+        #[cfg(not(feature = "ci_clock"))]
+        let timer_manager = Arc::new(TimerManager::new());
         // 1. Create all devices first
         // Memory Controller
         let mc_banks: [u32; 4] = cfg.banks[..4].try_into().expect("the MC has four banks");
         let mc = MemoryController::new_for_profile(
-            eeprom_mc.clone(), guinness, mc_banks, cfg.machine.profile.ip28());
+            eeprom_mc.clone(), guinness, mc_banks, cfg.machine.profile.ip28(), timer_manager.clock().clone());
+        if let Some(on) = cfg.machine.gio_timeout_aborts { mc.set_gio_timeout_aborts(on); }
         // IP28: IRIX takes the CPU speed from the PROM's `cpufreq` (194, i.e.
         // a 195 MHz R10000) instead of measuring it, and times with it: UST
         // assumes Count at half that, and the RPSS cycle counter the MC clock
@@ -500,58 +329,20 @@ impl Machine {
 
         // HPC3 (512KB at 0x1FB80000). The SCC's channels start wired to
         // nothing; each gets its host end below.
-        #[cfg(feature = "ci_clock")]
-        let timer_manager = Arc::new(TimerManager::with_clock(crate::clock::Clock::counting()));
-        #[cfg(not(feature = "ci_clock"))]
-        let timer_manager = Arc::new(TimerManager::new());
         let ioc = Ioc::new_for_profile(&timer_manager, guinness, cfg.machine.profile.ip28());
         ioc.ps2().set_layout(cfg.keyboard);
 
-        // One sink for both serial paths, so the CI and TCP logs are the same
-        // bytes (timestamps included). Opened once, before any peripheral
-        // `start()` clones the current backend Arc into the RX/TX threads.
+        // Channel B is serial1, the console; channel A is serial2. The log is opened here so a stop can flush it.
         let tag = if guinness { "Indy" } else { "Indigo2" };
         let serial_log = crate::dev::serial_host::open_log(&cfg, tag);
-
-        // Channel B (tty1) is the SGI serial console: in CI mode the
-        // in-process backend the control socket drives directly, otherwise
-        // TCP on `serial_port_b`, either teed to `serial_log`. Channel A
-        // (tty2) serves TCP on `serial_port_a` outside CI mode, so several
-        // `--ci` instances can run side by side.
-        let [port_a, port_b] = cfg.serial_ports();
         let ci_serial = ci_enabled.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
-        let label = format!("{tag} serial channel B");
-        let (console, _) = crate::dev::serial_host::serial_line(
-            &crate::dev::serial_host::SerialLine {
-                label: &label,
-                tcp_port: Some(port_b),
-                tcp_setting: "serial_port_b",
-                socket: cfg.serial_socket_b.as_deref(),
-                socket_setting: "serial_socket_b",
-            },
-            serial_log.clone(),
-            ci_serial.as_ref(),
-        );
-        ioc.scc().set_backend_b(console);
-        let label = format!("{tag} serial channel A");
-        let log_a = crate::dev::serial_host::open_log_at(&cfg, cfg.serial_log_a.as_deref(), &label);
-        let (channel_a, _) = crate::dev::serial_host::serial_line(
-            &crate::dev::serial_host::SerialLine {
-                label: &label,
-                tcp_port: (!ci_enabled).then_some(port_a),
-                tcp_setting: "serial_port_a",
-                socket: cfg.serial_socket_a.as_deref(),
-                socket_setting: "serial_socket_a",
-            },
-            log_a,
-            None,
-        );
-        ioc.scc().set_backend_a(channel_a);
+        let serial = |board, n| crate::dev::serial_dev::connect(&cfg, tag, board, n, ci_serial.as_ref(), serial_log.as_ref());
+        ioc.scc().set_backend_b(serial("SCC channel B", 1)?);
+        ioc.scc().set_backend_a(serial("SCC channel A", 2)?);
         ioc.set_heartbeat(heartbeat.clone());
         ioc.set_clock_ticks(fasttick_count.clone(), status.cpu(0).board_tick_rate());
-        // Attach SCSI devices from config: each `[scsi.KEY]` table puts a
-        // target on a controller (`ScsiDeviceConfig::placement`). The disks
-        // recorded here, and the scratch volume's path for the CI socket,
+        // Attach SCSI devices from config, each at its slot in the slot
+        // list. The disks recorded here, and the scratch volume's path for the CI socket,
         // come back with it. Disk provenance for snapshot manifests is
         // captured while the MachineConfig `cfg` is still in scope (it is
         // shadowed by the CPU config below): the slot (controller * 16 + id,
@@ -559,14 +350,14 @@ impl Machine {
         // size.
         // The buses are filled before the controllers exist and handed to them.
         let scsi_buses = Hpc3::new_scsi_buses(guinness);
-        let attached = match crate::scsi::attach_from_config(&cfg, None, &|c| Hpc3::route_scsi(&scsi_buses, c)) {
+        let attached = match crate::scsi::attach_from_config(&cfg, None, &resolved, &scsi_buses.iter().collect::<Vec<_>>()) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("iris: fatal: {e}");
                 std::process::exit(1);
             }
         };
-        let hpc3 = Hpc3::with_net(eeprom_hpc3.clone(), ioc.clone(), guinness, heartbeat.clone(), cfg.network(), cfg.no_audio, cfg.audio.clone(), cfg.nvram.clone(), cfg.rtc_offset, cfg.scsi_deferred_int, scsi_buses, &timer_manager);
+        let hpc3 = Hpc3::with_net(eeprom_hpc3.clone(), ioc.clone(), guinness, heartbeat.clone(), cfg.network(), cfg.no_audio, cfg.audio(), cfg.nvram.clone(), cfg.rtc_offset, cfg.scsi_deferred_int, scsi_buses, &timer_manager);
 
         // Backdoor-inject the configured (or default) Ethernet station
         // address before the CPU ever runs, since real hardware always has
@@ -610,8 +401,9 @@ impl Machine {
         }
         let scratch_path = attached.scratch;
         // The Indy and Indigo2 have always listed CD-ROMs beside the disks.
-        let disk_provenance: Vec<DiskRef> = attached.tables.iter()
-            .map(|t| DiskRef { id: t.slot, path: t.path.clone(), size_bytes: t.size_bytes })
+        let disk_provenance = DiskRef::from_tables(&attached.tables, true);
+        let gio_slots: Vec<(String, crate::slot_path::MachineSlotPath)> = gio.iter()
+            .map(|(slot, c)| (c.spec().name.to_string(), crate::slot_path::MachineSlotPath::root().gio(*slot)))
             .collect();
         let nvram_provenance = cfg.nvram.clone();
 
@@ -619,12 +411,6 @@ impl Machine {
         let resident_gpu = if newport_active
             && cfg.graphics.raster == crate::config::RasterUnit::Wgpu
         {
-            if std::env::var_os("IRIS_REX3_GPU").is_some() {
-                return Err(
-                    "IRIS_REX3_GPU and production Newport graphics.raster = \"wgpu\" are mutually exclusive"
-                        .into(),
-                );
-            }
             let options = crate::wgpu::GpuOptions {
                 backend: cfg.graphics.gpu_backend.clone(),
                 ..Default::default()
@@ -656,8 +442,8 @@ impl Machine {
                 crate::dev::ng1::rex3::ResidentDisplayMode::ReadbackCompatibility,
         };
 
-        // REX3 Graphics — Newport only; skipped in headless mode or when non-Newport board selected.
-        let rex3: Option<Arc<Rex3>> = if cfg.headless || cfg.graphics_board() != crate::config::GraphicsBoard::Newport {
+        // REX3 Graphics — Newport only; skipped when another board, or none, is selected.
+        let rex3: Option<Arc<Rex3>> = if board != Some(GraphicsBoard::Newport) {
             None
         } else {
             let r = Rex3::new(status.clone());
@@ -678,7 +464,7 @@ impl Machine {
             Some(r)
         };
 
-        let rex3_head1: Option<Arc<Rex3>> = if cfg.headless || cfg.graphics.heads < 2 {
+        let rex3_head1: Option<Arc<Rex3>> = if head != Some(GraphicsBoard::Newport) {
             None
         } else {
             let r = Rex3::new(status.clone());
@@ -711,8 +497,9 @@ impl Machine {
             Some(r)
         };
 
-        // The GPU for the IMPACT board when it draws on one, and the GR2's scan-out.
-        let gpu = if cfg.graphics_board().is_impact() || matches!(cfg.graphics_board(), crate::config::GraphicsBoard::Xz | crate::config::GraphicsBoard::Elan | crate::config::GraphicsBoard::Extreme) {
+        // The GPU for the IMPACT boards when they draw on one, and the GR2's scan-out.
+        let on_gpu = |b: Option<GraphicsBoard>| b.is_some_and(|b| b.is_impact() || matches!(b, GraphicsBoard::Xz | GraphicsBoard::Elan | GraphicsBoard::Extreme));
+        let gpu = if on_gpu(board) || on_gpu(head) {
             crate::workstation::open_gpu(&cfg, &fatal_tx).unwrap_or_else(|e| {
                 eprintln!("graphics: {e}");
                 std::process::exit(1)
@@ -721,17 +508,15 @@ impl Machine {
             None
         };
 
-        // GR2 (XZ / Extreme) in the GIO gfx slot. Created even when headless:
-        // selecting the board is explicit, and the PROM needs it to probe.
-        let gr2: Option<Arc<crate::dev::gr2::Gr2>> = match cfg.graphics_board() {
-            crate::config::GraphicsBoard::Xz | crate::config::GraphicsBoard::Elan | crate::config::GraphicsBoard::Extreme => {
-                use crate::config::GraphicsBoard;
+        // GR2 (XZ / Extreme) in the GIO gfx slot, when the board is selected.
+        let gr2: Option<Arc<crate::dev::gr2::Gr2>> = match board {
+            Some(GraphicsBoard::Xz | GraphicsBoard::Elan | GraphicsBoard::Extreme) => {
                 use crate::dev::gr2::{Gr2, Gr2Variant};
                 // The Indy's XZ has 4 GE7s (libGLcore calls it GR3-Elan);
                 // the Indigo2 sold XZ with 2 and Elan with 4.
-                let variant = match cfg.graphics_board() {
-                    GraphicsBoard::Extreme => Gr2Variant::Extreme,
-                    GraphicsBoard::Elan => Gr2Variant::Elan,
+                let variant = match board {
+                    Some(GraphicsBoard::Extreme) => Gr2Variant::Extreme,
+                    Some(GraphicsBoard::Elan) => Gr2Variant::Elan,
                     _ if guinness => Gr2Variant::Elan,
                     _ => Gr2Variant::Xz,
                 };
@@ -759,27 +544,31 @@ impl Machine {
             _ => None,
         };
 
-        // IMPACT graphics in the GIO graphics slot.
-        let mgras: Option<Arc<crate::dev::mgras::Mgras>> = match cfg.graphics_board() {
-            crate::config::GraphicsBoard::SolidImpact
-            | crate::config::GraphicsBoard::HighImpact
-            | crate::config::GraphicsBoard::MaxImpact => {
-                Some(crate::dev::mgras::Mgras::with_raster(cfg.graphics_board(), {
-                    use crate::dev::ioc::IocInterrupt::{GioSgFifo, GioSgGraphics, GioSgRetrace};
-                    [ioc.irq_line(GioSgFifo), ioc.irq_line(GioSgGraphics), ioc.irq_line(GioSgRetrace)]
-                }, status.clone(), crate::workstation::share_gpu(&gpu)).unwrap_or_else(|e| {
-                    eprintln!("mgras: {e}");
-                    std::process::exit(1)
-                }))
+        // IMPACT graphics in the GIO graphics slot, and a second in expansion slot 0 on the same three GIO lines
+        // through that slot's pending bits.
+        let impact = |kind, base, irqs| {
+            crate::dev::mgras::Mgras::with_raster_at(kind, base, irqs, status.clone(), crate::workstation::share_gpu(&gpu)).unwrap_or_else(|e| {
+                eprintln!("mgras: {e}");
+                std::process::exit(1)
+            })
+        };
+        let mgras: Option<Arc<crate::dev::mgras::Mgras>> = match board {
+            Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
+                use crate::dev::ioc::IocInterrupt::{GioSgFifo, GioSgGraphics, GioSgRetrace};
+                Some(impact(kind, crate::dev::mgras::GFX_SLOT_BASE, [ioc.irq_line(GioSgFifo), ioc.irq_line(GioSgGraphics), ioc.irq_line(GioSgRetrace)]))
+            }
+            _ => None,
+        };
+        let mgras_head1: Option<Arc<crate::dev::mgras::Mgras>> = match head {
+            Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
+                use crate::dev::ioc::IocInterrupt::{GioS0Fifo, GioS0Graphics, GioS0Retrace};
+                Some(impact(kind, crate::dev::mgras::GFX_SLOT_EXP0_BASE, [ioc.irq_line(GioS0Fifo), ioc.irq_line(GioS0Graphics), ioc.irq_line(GioS0Retrace)]))
             }
             _ => None,
         };
 
         // N64 development board (Ultra64) — GIO slot 0 at 0x1F400000
-        let ultra64: Option<Arc<crate::dev::ultra64::Ultra64>> = if cfg.ultra64.enabled && rex3_head1.is_some() {
-            eprintln!("ultra64: disabled, the second graphics head is in its GIO slot (graphics.heads = 2)");
-            None
-        } else if cfg.ultra64.enabled {
+        let ultra64: Option<Arc<crate::dev::ultra64::Ultra64>> = gio.iter().any(|c| matches!(c.1, Card::Ultra64)).then(|| {
             match crate::dev::ultra64::Ultra64::new(ioc.irq_line(crate::dev::ioc::IocInterrupt::GioExp0)) {
                 Ok(dev) => Some(Arc::new(dev)),
                 Err(e)  => {
@@ -787,9 +576,7 @@ impl Machine {
                     None
                 }
             }
-        } else {
-            None
-        };
+        }).flatten();
 
         // VINO (Video-In, No Out) — GIO64 at 0x1F080000
         let vino = crate::dev::vino::Vino::new();
@@ -799,19 +586,14 @@ impl Machine {
         // `cfg` is shadowed by MipsCpuConfig further down; grab this first.
         let cheritest_hook = cfg.cheritest_dump_hook;
 
-        // Bare-metal test device (--test-device): default off, and refused
-        // alongside the ultra64 dev board, which claims the same GIO slot.
+        // Bare-metal test device: default off.
         let testdev = if let Some(dev) = testdev_override {
-            check_testdev_slot_free(ultra64.is_some(), rex3_head1.is_some());
             Some(dev)
-        } else if cfg.test_device {
-            check_testdev_slot_free(ultra64.is_some(), rex3_head1.is_some());
-            let path = cfg.test_device_dump.clone()
-                .unwrap_or_else(|| crate::dev::testdev::DEFAULT_DUMP_PATH.to_string());
+        } else if let Some(Card::TestDevice(t)) = gio.iter().map(|c| &c.1).find(|c| matches!(c, Card::TestDevice(_))) {
+            let path = t.dump.clone().unwrap_or_else(|| crate::dev::testdev::DEFAULT_DUMP_PATH.to_string());
             eprintln!("iris: test device enabled at {:#010x}, dumps to {}",
                       crate::dev::testdev::TEST_DEV_BASE, path);
-            let run = cfg.test_device_run_config()
-                .expect("test_device_run_config: validate() should have caught this");
+            let run = t.run().expect("validate() checked the run config");
             Some(Arc::new(crate::dev::testdev::TestDevice::with_run_config(path, run)))
         } else {
             None
@@ -822,14 +604,9 @@ impl Machine {
         // virtio devices: GIO expansion slot 0 or 1, on the line the IOC gives
         // that slot (the Indy's two direct pins, or the Indigo2's EXT_IO
         // fan-out). They master the bus through `phys`.
-        let virtio_mmio = |section: &str, name: &str, slot: crate::config::VirtioGioSlot, core| {
-            use crate::config::VirtioGioSlot;
-            use crate::dev::ioc::{GioSlot, IocInterrupt, GIO_SLOT_BASES, GIO_SLOT_MAP, profile_idx};
-            let slot = match slot {
-                VirtioGioSlot::Exp0 => GioSlot::Exp0,
-                VirtioGioSlot::Exp1 => GioSlot::Exp1,
-            };
-            check_virtio_slot_free(section, slot, ultra64.is_some(), testdev.is_some(), rex3_head1.is_some());
+        let virtio_mmio = |name: &str, slot: u8, core| {
+            use crate::dev::ioc::{GIO_SLOT_BASES, IocInterrupt};
+            let slot = if slot == 0 { GioSlot::Exp0 } else { GioSlot::Exp1 };
             let source = match (guinness, slot) {
                 (true, GioSlot::Exp0) => IocInterrupt::GioExp0,
                 (true, _) => IocInterrupt::GioExp1,
@@ -844,21 +621,13 @@ impl Machine {
             );
             (Arc::new(dev), base)
         };
-        let virtio = cfg.virtio_serial.enabled.then(|| {
-            virtio_mmio(
-                "virtio_serial",
-                "virtio-serial",
-                cfg.virtio_serial.slot,
-                crate::dev::virtio::console::from_config(&cfg.virtio_serial),
-            )
+        let virtio = gio.iter().find_map(|(slot, c)| match c {
+            Card::VirtioSerial(v) => Some(virtio_mmio("virtio-serial", *slot, crate::dev::virtio::console::from_config(v))),
+            _ => None,
         });
-        let virtio_9p = cfg.virtio_9p.enabled.then(|| {
-            virtio_mmio(
-                "virtio_9p",
-                "virtio-9p",
-                cfg.virtio_9p.slot,
-                crate::dev::virtio::p9::from_config(&cfg.virtio_9p),
-            )
+        let virtio_9p = gio.iter().find_map(|(slot, c)| match c {
+            Card::Virtio9p(v) => Some(virtio_mmio("virtio-9p", *slot, crate::dev::virtio::p9::from_config(v))),
+            _ => None,
         });
 
         let board = Arc::new(Ip22Bus::new(phys.clone(), Ip22Devices {
@@ -866,6 +635,7 @@ impl Machine {
             rex3_head1: rex3_head1.clone(),
             gr2: gr2.clone(),
             mgras: mgras.clone(),
+            mgras_head1: mgras_head1.clone(),
             ultra64,
             testdev,
             virtio,
@@ -904,22 +674,28 @@ impl Machine {
         hpc3.set_phys(phys.clone());
 
         // Connect VINO to System Memory, install a video source, start DMA.
-        // Source kind + broadcast standard come from `[vino]` in iris.toml.
+        // Source kind + broadcast standard come from the `camera` entry at `video`.
         board.vino.set_phys(phys.clone());
         if let Some(mgras) = &board.mgras { mgras.set_phys(phys.clone()); }
+        if let Some(mgras) = &board.mgras_head1 { mgras.set_phys(phys.clone()); }
         // Host GL frames composite straight into the IMPACT framebuffer.
         #[cfg(feature = "hostgl")]
         if let Some(mgras) = &board.mgras {
             iris_hostcall::set_display(Arc::new(crate::dev::mgras::ImpactScreen(mgras.clone())));
         }
-        let standard = match cfg.vino.standard {
+        #[cfg(feature = "hostgl")]
+        if board.mgras_head1.is_some() {
+            eprintln!("iris: host GL is not available on the IMPACT board in gio0");
+        }
+        let vino = cfg.vino();
+        let standard = match vino.standard {
             crate::config::VinoStandard::Ntsc => crate::video_source::VideoStandard::Ntsc,
             crate::config::VinoStandard::Pal  => crate::video_source::VideoStandard::Pal,
         };
-        let source: Option<Arc<dyn crate::video_source::VideoSource>> = match cfg.vino.source {
+        let source: Option<Arc<dyn crate::video_source::VideoSource>> = match vino.source {
             crate::config::VinoSource::Camera => {
                 {
-                    let idx = cfg.vino.camera_index;
+                    let idx = vino.camera_index;
                     match crate::dev::camera::CameraSource::new_with_index(standard, idx) {
                         Ok(c)  => Some(Arc::new(c)),
                         Err(e) => {
@@ -948,12 +724,17 @@ impl Machine {
         let sysad: Arc<dyn BusDevice> = phys.clone();
         let memory = Arc::new(crate::ip22_bus::memory_map(cfg.machine.profile.ip28()));
         let cfg_ip28 = cfg.machine.profile.ip28();
+        let ids = (cfg.machine.prid, cfg.machine.fpu_prid);
+        // `validate` refused a ratio the part does not run at.
+        let clock_ec = cfg.clock_ec().ok().flatten();
         macro_rules! build_cpu { ($cache:ty) => {{
         let cfg = MipsCpuConfig::for_model::<$cache>(memory.clone()).with_prid(cfg_cpu_model.prid());
         let tlb = MipsTlb::new(cfg.tlb_entries);
         let mut executor: MipsExecutor<MipsTlb, $cache> = MipsExecutor::new(sysad.clone(), tlb, &cfg);
         // The MC decodes 32 physical address bits; see `MipsExecutor::phys_mask`.
         executor.phys_mask = u32::MAX as u64;
+        executor.set_ids(ids.0, ids.1);
+        executor.set_clock_ec(clock_ec);
         if cfg_ip28 {
             // R10000 Config.EC (bits 12:9), the SysClk divisor the mode
             // word latches at reset: 7 is divide by 4.
@@ -1070,25 +851,27 @@ impl Machine {
         #[cfg(feature = "jitv2")]
         crate::cpu::jitv2::jitv2::attach_pool(&cpu, (jitv2_threads, jitv2_threads_reason), jitv2_compile, phys.clone(), world.clone());
 
-        // Setup DevLog (must be before Monitor so log command is available)
-        let devlog = crate::devlog::init_devlog();
-
         // Setup Monitor
         let monitor = Monitor::new();
-        monitor.register_device(devlog.clone());
+        monitor.register_device(Arc::new(crate::devlog::LogDevice));
         monitor.register_device(Arc::new(crate::cpu::cpu_monitor::CpuMonitor::new(vec![cpu.clone()])));
         monitor.register_device(Arc::new(mc.clone()));
         monitor.register_device(Arc::new(hpc3.clone()));
         monitor.register_device(phys.clone());
-        if let Some(rex3) = &board.rex3 { monitor.register_device(rex3.clone()); }
-        if let Some(rex3) = &board.rex3_head1 {
-            // With two heads each has numbered commands; the plain ones stay head 0's.
-            if let Some(head0) = &board.rex3 { monitor.register_device(Arc::new(HeadCommands { rex: head0.clone(), head: 0 })); }
-            monitor.register_device(Arc::new(HeadCommands { rex: rex3.clone(), head: 1 }));
+        // With two Newport heads each answers `rex SLOT ...`; a bare `rex` is the first.
+        let heads = [(&board.rex3, "gfx"), (&board.rex3_head1, "gio0")]
+            .map(|(r, at)| r.clone().map(|r| (at.parse().expect("a slot path"), r as Arc<dyn Device>)));
+        for d in crate::monitor::commands_by_slot(&resolved.slots, heads.into_iter().flatten().collect()) {
+            monitor.register_device(d);
         }
         if let Some(td) = &board.testdev { monitor.register_device(td.clone()); }
         if let Some(gr2) = &board.gr2 { monitor.register_device(gr2.clone()); }
-        if let Some(mgras) = &board.mgras { monitor.register_device(mgras.clone()); }
+        // With two IMPACT boards each answers `mgras SLOT ...`; a bare `mgras` is the first.
+        let impacts = [(&board.mgras, "gfx"), (&board.mgras_head1, "gio0")]
+            .map(|(m, at)| m.clone().map(|m| (at.parse().expect("a slot path"), m as Arc<dyn Device>)));
+        for d in crate::monitor::commands_by_slot(&resolved.slots, impacts.into_iter().flatten().collect()) {
+            monitor.register_device(d);
+        }
         if let Some(u64) = &board.ultra64 { monitor.register_device(u64.clone()); }
         if let Some(v) = &board.virtio { monitor.register_device(v.clone()); }
         if let Some(v) = &board.virtio_9p { monitor.register_device(v.clone()); }
@@ -1116,6 +899,7 @@ impl Machine {
             if let Some(rex3) = &board.rex3 { rex3.register_locks(); }
             if let Some(rex3) = &board.rex3_head1 { rex3.register_locks(); }
             if let Some(mgras) = &board.mgras { mgras.register_locks(); }
+            if let Some(mgras) = &board.mgras_head1 { mgras.register_locks(); }
             cpu.register_locks();
         }
         {
@@ -1132,7 +916,7 @@ impl Machine {
 
         crate::thread_affinity::init(perf);
 
-        Ok(Self {
+        let machine = Self {
             memory,            cpu,
             board,
             mc,
@@ -1146,10 +930,10 @@ impl Machine {
             timer_manager,
             ci_serial,
             serial_log,
-            last_restore: None,
-            last_restore_checkpoint: None,
+            restored: Default::default(),
             scratch_path,
             disks: disk_provenance,
+            gio_slots,
             nvram_path: nvram_provenance,
             display_resolution,
             newport_active,
@@ -1157,36 +941,34 @@ impl Machine {
             controller_slot: None,
             controller_registered: false,
             lifecycle: GuestState::Idle,
-        })
+        };
+        // A recording opened before `start` saves its starting state here; `start` applies it again.
+        machine.apply_host_display_resolution();
+        Ok(machine)
     }
 
     fn apply_host_display_resolution(&self) {
         if !self.newport_active {
             return;
         }
-        let mode = if self.display_resolution.is_guest() {
-            // Fullhouse + guest-selected resolution: IRIX/PROM may never program VC2
-            // (embedded Indy PROM, gfxinit mismatch). Bootstrap 1280×1024 so the GUI
-            // refresh thread has non-zero dimensions; guest can reprogram VC2 later.
-            if self.fullhouse {
-                crate::dev::ng1::vc2_timings::NewportResolution::Res1280x1024
-            } else {
-                return;
-            }
-        } else {
-            self.display_resolution
-        };
-        let apply = |rex3: &Rex3| {
+        for (rex3, resolution) in [&self.board.rex3, &self.board.rex3_head1].into_iter().zip(self.display_resolution) {
+            let Some(rex3) = rex3 else { continue };
+            let mode = match (resolution.is_guest(), self.fullhouse) {
+                (false, _) => resolution,
+                // Fullhouse + guest-selected resolution: IRIX/PROM may never program VC2
+                // (embedded Indy PROM, gfxinit mismatch). Bootstrap 1280×1024 so the GUI
+                // refresh thread has non-zero dimensions; guest can reprogram VC2 later.
+                (true, true) => crate::dev::ng1::vc2_timings::NewportResolution::Res1280x1024,
+                (true, false) => continue,
+            };
             #[cfg(feature = "wgpu")]
             if rex3.resident_active() {
                 rex3.apply_resident_display_resolution(mode, true)
                     .unwrap_or_else(|error| panic!("REX3 {error}"));
-                return;
+                continue;
             }
             rex3.apply_display_resolution(mode);
-        };
-        if let Some(rex3) = &self.board.rex3 { apply(rex3); }
-        if let Some(rex3) = &self.board.rex3_head1 { apply(rex3); }
+        }
     }
 
     /// Path of the configured scratch SCSI volume, if any. Used by the CI
@@ -1216,6 +998,7 @@ impl Machine {
         self.apply_host_display_resolution();
         if let Some(rex3) = &self.board.rex3 { rex3.start(); }
         if let Some(mgras) = &self.board.mgras { mgras.start_display(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.start_display(); }
         if let Some(rex3) = &self.board.rex3_head1 { rex3.start(); }
         if let Some(gr2) = &self.board.gr2 { gr2.start(); }
         if let Some(u64) = &self.board.ultra64 { u64.start(); }
@@ -1278,6 +1061,7 @@ impl Machine {
         if let Some(v) = &self.board.virtio_9p { v.stop(); }
         if let Some(rex3) = &self.board.rex3 { rex3.stop(); }
         if let Some(mgras) = &self.board.mgras { mgras.stop_display(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.stop_display(); }
         if let Some(rex3) = &self.board.rex3_head1 { rex3.stop(); }
         if let Some(gr2) = &self.board.gr2 { gr2.stop(); }
         self.timer_manager.clock().stop();
@@ -1402,9 +1186,14 @@ impl Machine {
         self.board.gr2.clone()
     }
 
-    /// The second head's display (Newport dual-head only).
-    pub fn get_display_head1(&self) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> {
-        self.board.rex3_head1.clone().map(|r| r as Arc<dyn crate::gfx_display::GfxDisplay>)
+    /// Head `n`'s display: head 1 is the second Newport or IMPACT.
+    pub fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> {
+        match n {
+            0 => self.get_display(),
+            1 => self.board.rex3_head1.clone().map(|r| r as Arc<dyn crate::gfx_display::GfxDisplay>)
+                .or_else(|| self.board.mgras_head1.clone().map(|m| m as Arc<dyn crate::gfx_display::GfxDisplay>)),
+            _ => None,
+        }
     }
 
     pub fn get_timer_manager(&self) -> Arc<TimerManager> {
@@ -1458,13 +1247,14 @@ impl Machine {
         self.hpc3.ioc().scc().drain_console()
     }
 
-    /// csh one-liner to (re)mount `/CDROM` for SCSI unit `id` (EFS s7, else iso9660 vol).
-    pub fn irix_cdrom_remount_command(scsi_id: u8) -> String {
+    /// csh one-liner to (re)mount `/CDROM` for drive `16 * controller + id`
+    /// (EFS s7, else iso9660 vol).
+    pub fn irix_cdrom_remount_command(drive: u8) -> String {
+        let (c, id) = (drive / 16, drive % 16);
         format!(
             "umount /CDROM >& /dev/null; \
-             mount -t efs -o ro /dev/dsk/dks0d{id}s7 /CDROM || \
-             mount -t iso9660 /dev/rdsk/dks0d{id}vol /CDROM\n",
-            id = scsi_id
+             mount -t efs -o ro /dev/dsk/dks{c}d{id}s7 /CDROM || \
+             mount -t iso9660 /dev/rdsk/dks{c}d{id}vol /CDROM\n"
         )
     }
 
@@ -1504,6 +1294,11 @@ impl Machine {
     /// `BarStats::fasttick` uses (`src/disp.rs`).
     pub fn fasttick_count(&self) -> Arc<AtomicU64> {
         self.cpu.fasttick_count()
+    }
+
+    /// Where the GIO card of `ty` sits, if there is one.
+    fn gio_at(&self, ty: &str) -> Option<&crate::slot_path::MachineSlotPath> {
+        self.gio_slots.iter().find(|(t, _)| t == ty).map(|(_, at)| at)
     }
 
     /// Every SCSI bus on the board: the first controller's, and the second's
@@ -1593,57 +1388,6 @@ impl Machine {
         self.cpu.set_hw_read_fixup_replay(fixups)
     }
 
-    /// Full rewind: load the named snapshot, which now captures the COW
-    /// overlay too so the filesystem state is deterministic per snapshot.
-    /// The CPU resumes automatically (load_snapshot restarts it). After the
-    /// load, an in-memory checkpoint of the just-restored state is taken so
-    /// the next `ci_rollback` can run without touching disk.
-    pub fn ci_restore(&mut self, name: &str) -> Result<(), String> {
-        // Clear any leftover serial bytes from the previous run so the
-        // next command doesn't see stale output.
-        if let Some(ci) = &self.ci_serial {
-            ci.reset();
-        }
-
-        self.load_snapshot(name)?;
-        self.last_restore = Some(name.to_string());
-        // Capture the rollback checkpoint. If this fails, the restore still
-        // succeeded — rollback will fall back to the disk path.
-        match self.capture_rollback_checkpoint(name) {
-            Ok(cp) => self.last_restore_checkpoint = Some(cp),
-            Err(e) => {
-                eprintln!("ci_restore: rollback checkpoint capture failed: {} — rollback will use the disk path", e);
-                self.last_restore_checkpoint = None;
-            }
-        }
-        Ok(())
-    }
-
-    /// Roll back to the state captured at the last `ci_restore`. Uses the
-    /// in-memory checkpoint when present; falls back to a disk reload if it's
-    /// absent (legacy snapshot loaded outside CI, or capture failed).
-    pub fn ci_rollback(&mut self) -> Result<(), String> {
-        if let Some(ci) = &self.ci_serial {
-            ci.reset();
-        }
-
-        // Take the checkpoint out so the apply path can hold &cp without
-        // borrowing self at the same time. Restored after apply so repeated
-        // rollbacks work.
-        let cp = match self.last_restore_checkpoint.take() {
-            Some(cp) => cp,
-            None => {
-                let name = self.last_restore.clone()
-                    .ok_or_else(|| "no previous restore to roll back to".to_string())?;
-                eprintln!("ci_rollback: no in-memory checkpoint — falling back to disk reload");
-                return self.ci_restore(&name);
-            }
-        };
-        let result = self.apply_rollback_checkpoint(&cp);
-        self.last_restore_checkpoint = Some(cp);
-        result
-    }
-
     #[cfg(feature = "wgpu")]
     fn capture_resident_checkpoint(rex: Option<&Rex3>) -> Result<Option<ResidentCheckpoint>, String> {
         rex.filter(|rex| rex.resident_active())
@@ -1651,328 +1395,18 @@ impl Machine {
             .transpose()
     }
 
-    #[cfg(feature = "wgpu")]
-    fn validate_resident_primary_checkpoint(&self, registers: bool, planes: bool) -> Result<(), String> {
-        if self.board.rex3.as_ref().is_some_and(|rex| rex.resident_active()) && (!registers || !planes) {
-            return Err("resident REX3 checkpoint requires registers and both planes".into());
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "wgpu")]
-    fn validate_resident_head1_checkpoint(&self, registers: bool, planes: bool) -> Result<(), String> {
-        if self.board.rex3_head1.as_ref().is_some_and(|rex| rex.resident_active()) && (!registers || !planes) {
-            return Err("resident REX3 head 1 checkpoint requires registers and both planes".into());
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "wgpu")]
-    fn restore_resident_head1_framebuffers(
-        &self,
-        has_registers: bool,
-        planes: Option<&(Vec<u32>, Vec<u32>)>,
-    ) -> Result<(), String> {
-        if let Some(rex) = self.board.rex3_head1.as_ref().filter(|rex| rex.resident_active()) {
-            if !has_registers {
-                return Err("resident REX3 head 1 checkpoint has no registers".into());
-            }
-            let (rgb, aux) = planes.ok_or("resident REX3 head 1 checkpoint has no planes")?;
-            rex.try_restore_framebuffers_inmem(rgb, aux)
-                .map_err(|error| format!("restore resident REX3 head 1 framebuffers: {error}"))?;
-        }
-        Ok(())
-    }
-
-    /// Capture in-memory state for fast rollback. Stops the CPU briefly.
-    fn capture_rollback_checkpoint(&mut self, name: &str) -> Result<RollbackCheckpoint, String> {
+    /// The machine as it is, for `j2 trace` and `j2 replay` to rewind to: SCSI registers, not
+    /// disk contents. Leaves it stopped, as the restore that follows wants.
+    pub(crate) fn capture_live_checkpoint(&mut self) -> crate::snapshot::Image<'static> {
         self.stop();
-
-        #[cfg(feature = "wgpu")]
-        let resident_primary = Self::capture_resident_checkpoint(self.board.rex3.as_deref())?;
-        #[cfg(feature = "wgpu")]
-        let resident_head1 = Self::capture_resident_checkpoint(self.board.rex3_head1.as_deref())?;
-        let cpu = self.cpu.save_state();
-        let mc = self.mc.save_state();
-        let ioc = self.hpc3.ioc().save_state();
-        let scc = self.hpc3.ioc().scc().save_state();
-        let pit = self.hpc3.ioc().pit().save_state();
-        let ps2 = self.hpc3.ioc().ps2().save_state();
-        let rtc = self.hpc3.rtc().save_state();
-        let eeprom = self.hpc3.eeprom().lock().save_state_owned();
-        let scsi = self.hpc3.scsi().save_state();
-        let scsi1 = self.hpc3.scsi1().map(|dev| dev.save_state());
-        let seeq = self.hpc3.seeq().save_state();
-        let hpc3 = self.hpc3.save_state();
-        let rex3 = self.board.rex3.as_ref().map(|r| {
-            #[cfg(feature = "wgpu")]
-            if let Some((state, _)) = &resident_primary { return state.clone(); }
-            r.save_state()
-        });
-        let rex3_head1 = self.board.rex3_head1.as_ref().map(|r| {
-            #[cfg(feature = "wgpu")]
-            if let Some((state, _)) = &resident_head1 { return state.clone(); }
-            r.save_state()
-        });
-        let mgras = self.board.mgras.as_ref().map(|m| m.snapshot_parts()).transpose()?;
-        let gr2 = self.board.gr2.as_ref().map(|g| g.snapshot_parts()).transpose()?;
-
-        let bank_words: [Vec<u32>; 4] = [
-            self.board.phys.snapshot_bank_inmem(0),
-            self.board.phys.snapshot_bank_inmem(1),
-            self.board.phys.snapshot_bank_inmem(2),
-            self.board.phys.snapshot_bank_inmem(3),
-        ];
-
-        #[cfg(feature = "wgpu")]
-        let framebuffers = match resident_primary {
-            Some((_, planes)) => Some(planes),
-            None => self.board.rex3.as_ref().map(|r| r.snapshot_framebuffers_inmem()),
-        };
-        #[cfg(not(feature = "wgpu"))]
-        let framebuffers = self.board.rex3.as_ref().map(|r| r.snapshot_framebuffers_inmem());
-        #[cfg(feature = "wgpu")]
-        let resident_head1_framebuffers = resident_head1.map(|(_, planes)| planes);
-
-        // Re-read cow.toml (and cow1.toml, for controller 1) so rollback
-        // knows which dirty sectors to import back. The files were just
-        // consumed by load_snapshot but they're tiny and re-reading from
-        // page cache is cheap (~µs).
-        let overlay_dir = std::path::PathBuf::from("saves").join(name);
-        let snap = Snapshot::new(&overlay_dir);
-        let overlay_sets = snap.read_toml("cow.toml").map(|v| parse_cow_table(&v)).unwrap_or_default();
-        let overlay_sets1 = snap.read_toml("cow1.toml").map(|v| parse_cow_table(&v)).unwrap_or_default();
-
-        self.restart_peripherals();
-        self.cpu.start();
-
-        Ok(RollbackCheckpoint {
-            overlay_dir,
-            overlay_sets,
-            overlay_sets1,
-            bank_words,
-            framebuffers,
-            #[cfg(feature = "wgpu")]
-            resident_head1_framebuffers,
-            cpu, mc, ioc, scc, pit, ps2, rtc, eeprom, scsi, scsi1, seeq, hpc3, rex3, rex3_head1, mgras, gr2,
-        })
+        self.capture_image().unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Apply an in-memory checkpoint, restoring the guest to the state at
-    /// the moment of capture. Skips disk IO and TOML string-parsing.
-    fn apply_rollback_checkpoint(&mut self, cp: &RollbackCheckpoint) -> Result<(), String> {
+    /// Put back a checkpoint of [`Machine::capture_live_checkpoint`]. The peripherals run on and
+    /// the CPU stays stopped, for the caller's inline single-stepping.
+    pub(crate) fn restore_live_checkpoint(&mut self, cp: &crate::snapshot::Image) -> Result<(), String> {
         self.stop();
-        #[cfg(feature = "wgpu")]
-        self.validate_resident_primary_checkpoint(cp.rex3.is_some(), cp.framebuffers.is_some())?;
-        #[cfg(feature = "wgpu")]
-        self.validate_resident_head1_checkpoint(cp.rex3_head1.is_some(), cp.resident_head1_framebuffers.is_some())?;
-        self.power_on_devices();
-
-        self.cpu.load_state(&cp.cpu)?;
-        self.mc.load_state(&cp.mc)?;
-        self.hpc3.ioc().load_state(&cp.ioc)?;
-        self.hpc3.ioc().scc().load_state(&cp.scc)?;
-        self.hpc3.ioc().pit().load_state(&cp.pit)?;
-        self.hpc3.ioc().ps2().load_state(&cp.ps2)?;
-        self.hpc3.rtc().load_state(&cp.rtc)?;
-        self.hpc3.eeprom().lock().load_state_mut(&cp.eeprom)?;
-        self.hpc3.scsi().load_state(&cp.scsi)?;
-        if let (Some(dev), Some(scsi1_toml)) = (self.hpc3.scsi1(), &cp.scsi1) {
-            dev.load_state(scsi1_toml)?;
-        }
-        self.hpc3.seeq().load_state(&cp.seeq)?;
-        self.hpc3.load_state(&cp.hpc3)?;
-        if let (Some(rex3), Some(rex3_toml)) = (&self.board.rex3, &cp.rex3) {
-            rex3.load_state(rex3_toml)?;
-        }
-        if let (Some(rex3), Some(rex3_toml)) = (&self.board.rex3_head1, &cp.rex3_head1) {
-            rex3.load_state(rex3_toml)?;
-        }
-
-        for (i, words) in cp.bank_words.iter().enumerate() {
-            self.board.phys.restore_bank_inmem(i, words);
-        }
-        if let (Some(rex3), Some((rgb, aux))) = (&self.board.rex3, &cp.framebuffers) {
-            rex3.try_restore_framebuffers_inmem(rgb, aux)
-                .map_err(|error| format!("restore REX3 framebuffers: {error}"))?;
-        }
-        #[cfg(feature = "wgpu")]
-        self.restore_resident_head1_framebuffers(cp.rex3_head1.is_some(), cp.resident_head1_framebuffers.as_ref())?;
-        match (&self.board.mgras, &cp.mgras) {
-            (Some(mgras), Some((metadata, parts))) => mgras.restore_snapshot_parts(metadata, parts)?,
-            (Some(_), None) => return Err("rollback checkpoint has no state for the configured IMPACT board".into()),
-            (None, Some(_)) => return Err("rollback checkpoint contains IMPACT state but the machine has no IMPACT board".into()),
-            (None, None) => {}
-        }
-        match (&self.board.gr2, &cp.gr2) {
-            (Some(gr2), Some((metadata, parts))) => gr2.restore_snapshot_parts(metadata, parts)?,
-            (Some(_), None) => return Err("rollback checkpoint has no state for the configured GR2 board".into()),
-            (None, Some(_)) => return Err("rollback checkpoint contains GR2 state but the machine has no GR2 board".into()),
-            (None, None) => {}
-        }
-
-        // Reflink the overlay back into place. saves/<name>/scsi*.overlay is
-        // unchanged by guest writes (writes go to the live overlay), so this
-        // can re-import directly.
-        self.hpc3.scsi().import_overlays(&cp.overlay_dir, &cp.overlay_sets)
-            .map_err(|e| format!("rollback: COW overlay import: {}", e))?;
-        if let Some(dev) = self.hpc3.scsi1() {
-            // Controller 1's overlays live in a "ctrl1" subdirectory so a
-            // device at the same id on both controllers never collides on
-            // the same scsi<id>.overlay filename.
-            dev.import_overlays(&cp.overlay_dir.join("ctrl1"), &cp.overlay_sets1)
-                .map_err(|e| format!("rollback: COW overlay import (controller 1): {}", e))?;
-        }
-
-        self.restart_peripherals();
-        self.cpu.start();
-        Ok(())
-    }
-
-    /// Capture a `LiveCheckpoint` from the machine's current running state —
-    /// see that struct's doc comment for how this differs from
-    /// `capture_rollback_checkpoint` (no SCSI/overlay capture; no on-disk
-    /// snapshot name involved at all). Leaves the whole machine stopped on
-    /// return (CPU and peripherals) — every real caller immediately follows
-    /// this with a `restore_live_checkpoint` call anyway (which restarts
-    /// peripherals itself, CPU staying parked for inline single-stepping —
-    /// see its own doc comment), so there's no need to restart anything
-    /// here just to have it stopped again a moment later.
-    pub(crate) fn capture_live_checkpoint(&mut self) -> LiveCheckpoint {
-        self.stop();
-
-        #[cfg(feature = "wgpu")]
-        let resident_primary = Self::capture_resident_checkpoint(self.board.rex3.as_deref())
-            .unwrap_or_else(|error| panic!("REX3 {error}"));
-        #[cfg(feature = "wgpu")]
-        let resident_head1 = Self::capture_resident_checkpoint(self.board.rex3_head1.as_deref())
-            .unwrap_or_else(|error| panic!("REX3 {error}"));
-        let cpu = self.cpu.save_state();
-        let mc = self.mc.save_state();
-        let ioc = self.hpc3.ioc().save_state();
-        let scc = self.hpc3.ioc().scc().save_state();
-        let pit = self.hpc3.ioc().pit().save_state();
-        let ps2 = self.hpc3.ioc().ps2().save_state();
-        let rtc = self.hpc3.rtc().save_state();
-        let eeprom = self.hpc3.eeprom().lock().save_state_owned();
-        let seeq = self.hpc3.seeq().save_state();
-        let hpc3 = self.hpc3.save_state();
-        let rex3 = self.board.rex3.as_ref().map(|r| {
-            #[cfg(feature = "wgpu")]
-            if let Some((state, _)) = &resident_primary { return state.clone(); }
-            r.save_state()
-        });
-        let rex3_head1 = self.board.rex3_head1.as_ref().map(|r| {
-            #[cfg(feature = "wgpu")]
-            if let Some((state, _)) = &resident_head1 { return state.clone(); }
-            r.save_state()
-        });
-        let mgras = self
-            .board
-            .mgras
-            .as_ref()
-            .map(|m| m.snapshot_parts())
-            .transpose()
-            .unwrap_or_else(|error| panic!("IMPACT {error}"));
-        let gr2 = self
-            .board
-            .gr2
-            .as_ref()
-            .map(|g| g.snapshot_parts())
-            .transpose()
-            .unwrap_or_else(|error| panic!("GR2 {error}"));
-
-        let bank_words: [Vec<u32>; 4] = [
-            self.board.phys.snapshot_bank_inmem(0),
-            self.board.phys.snapshot_bank_inmem(1),
-            self.board.phys.snapshot_bank_inmem(2),
-            self.board.phys.snapshot_bank_inmem(3),
-        ];
-
-        #[cfg(feature = "wgpu")]
-        let framebuffers = match resident_primary {
-            Some((_, planes)) => Some(planes),
-            None => self.board.rex3.as_ref().map(|r| r.snapshot_framebuffers_inmem()),
-        };
-        #[cfg(not(feature = "wgpu"))]
-        let framebuffers = self.board.rex3.as_ref().map(|r| r.snapshot_framebuffers_inmem());
-        #[cfg(feature = "wgpu")]
-        let resident_head1_framebuffers = resident_head1.map(|(_, planes)| planes);
-
-        // Deliberately NOT restart_peripherals()/cpu.start() here — see this
-        // function's own doc comment.
-
-        LiveCheckpoint {
-            bank_words,
-            framebuffers,
-            #[cfg(feature = "wgpu")]
-            resident_head1_framebuffers,
-            cpu, mc, ioc, scc, pit, ps2, rtc, eeprom, seeq, hpc3, rex3, rex3_head1, mgras, gr2,
-        }
-    }
-
-    /// Restore a `LiveCheckpoint` captured by `capture_live_checkpoint`.
-    /// Does not touch SCSI controller state or disk contents at all — see
-    /// `LiveCheckpoint`'s doc comment. Leaves the CPU thread stopped on
-    /// return (so a caller doing its own inline single-stepping via
-    /// `cpu_step_one_inline_counting_instructions` doesn't race a
-    /// free-running CPU thread for the executor lock), but restarts
-    /// MC/HPC3/REX3 before returning — the full `self.stop()` below is only
-    /// needed transiently, to safely load device state without a live
-    /// device thread mutating it mid-load; there's no reason to leave
-    /// peripherals stopped after that's done, and every prior version of
-    /// this function that did was a real, repeatedly-hit bug (the rest of
-    /// the monitor console — symbol lookups, device register reads —
-    /// stayed unresponsive after every `jitcheck` for no reason).
-    pub(crate) fn restore_live_checkpoint(&mut self, cp: &LiveCheckpoint) -> Result<(), String> {
-        self.stop();
-        self.event_tx.powered_on();
-        #[cfg(feature = "wgpu")]
-        self.validate_resident_primary_checkpoint(cp.rex3.is_some(), cp.framebuffers.is_some())?;
-        #[cfg(feature = "wgpu")]
-        self.validate_resident_head1_checkpoint(cp.rex3_head1.is_some(), cp.resident_head1_framebuffers.is_some())?;
-
-        self.cpu.load_state(&cp.cpu)?;
-        self.mc.load_state(&cp.mc)?;
-        self.hpc3.ioc().load_state(&cp.ioc)?;
-        self.hpc3.ioc().scc().load_state(&cp.scc)?;
-        self.hpc3.ioc().pit().load_state(&cp.pit)?;
-        self.hpc3.ioc().ps2().load_state(&cp.ps2)?;
-        self.hpc3.rtc().load_state(&cp.rtc)?;
-        self.hpc3.eeprom().lock().load_state_mut(&cp.eeprom)?;
-        self.hpc3.seeq().load_state(&cp.seeq)?;
-        self.hpc3.load_state(&cp.hpc3)?;
-        if let (Some(rex3), Some(rex3_toml)) = (&self.board.rex3, &cp.rex3) {
-            rex3.load_state(rex3_toml)?;
-        }
-        if let (Some(rex3), Some(rex3_toml)) = (&self.board.rex3_head1, &cp.rex3_head1) {
-            rex3.load_state(rex3_toml)?;
-        }
-
-        for (i, words) in cp.bank_words.iter().enumerate() {
-            self.board.phys.restore_bank_inmem(i, words);
-        }
-        if let (Some(rex3), Some((rgb, aux))) = (&self.board.rex3, &cp.framebuffers) {
-            rex3.try_restore_framebuffers_inmem(rgb, aux)
-                .map_err(|error| format!("restore REX3 framebuffers: {error}"))?;
-        }
-        #[cfg(feature = "wgpu")]
-        self.restore_resident_head1_framebuffers(cp.rex3_head1.is_some(), cp.resident_head1_framebuffers.as_ref())?;
-        match (&self.board.mgras, &cp.mgras) {
-            (Some(mgras), Some((metadata, parts))) => mgras.restore_snapshot_parts(metadata, parts)?,
-            (Some(_), None) => return Err("live checkpoint has no state for the configured IMPACT board".into()),
-            (None, Some(_)) => return Err("live checkpoint contains IMPACT state but the machine has no IMPACT board".into()),
-            (None, None) => {}
-        }
-        match (&self.board.gr2, &cp.gr2) {
-            (Some(gr2), Some((metadata, parts))) => gr2.restore_snapshot_parts(metadata, parts)?,
-            (Some(_), None) => return Err("live checkpoint has no state for the configured GR2 board".into()),
-            (None, Some(_)) => return Err("live checkpoint contains GR2 state but the machine has no GR2 board".into()),
-            (None, None) => {}
-        }
-
-        // Peripherals back up; CPU deliberately left stopped — see this
-        // function's own doc comment.
+        self.apply_image(cp)?;
         self.restart_peripherals();
         Ok(())
     }
@@ -1987,9 +1421,15 @@ impl Machine {
         self.timer_manager.clock().start();
         self.mc.start();
         self.hpc3.start();
-        if let Some(rex3) = &self.board.rex3 { rex3.start(); }
+        // A board whose resident raster has faulted panics in `start`; a failed save restarts too.
+        #[cfg(feature = "wgpu")]
+        let faulted = |r: &Rex3| r.resident_fault().is_some();
+        #[cfg(not(feature = "wgpu"))]
+        let faulted = |_: &Rex3| false;
+        if let Some(rex3) = self.board.rex3.as_ref().filter(|r| !faulted(r)) { rex3.start(); }
         if let Some(mgras) = &self.board.mgras { mgras.start_display(); }
-        if let Some(rex3) = &self.board.rex3_head1 { rex3.start(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.start_display(); }
+        if let Some(rex3) = self.board.rex3_head1.as_ref().filter(|r| !faulted(r)) { rex3.start(); }
         if let Some(gr2) = &self.board.gr2 { gr2.start(); }
         if let Some(u64) = &self.board.ultra64 { u64.start(); }
         if let Some(v) = &self.board.virtio { v.start(); }
@@ -2046,219 +1486,10 @@ impl Machine {
         self.restart_peripherals();
     }
 
-    /// Save full machine snapshot to `saves/<name>/`.
-    pub fn save_snapshot(&mut self, name: &str) -> Result<(), String> {
-        self.stop();
-
-        #[cfg(feature = "wgpu")]
-        let mut resident_primary = Self::capture_resident_checkpoint(self.board.rex3.as_deref())?;
-        #[cfg(feature = "wgpu")]
-        let resident_head1 = Self::capture_resident_checkpoint(self.board.rex3_head1.as_deref())?;
-        let dir = std::path::PathBuf::from("saves").join(name);
-        let snap = Snapshot::new(&dir);
-        snap.ensure_dir().map_err(|e| e.to_string())?;
-        #[cfg(feature = "wgpu")]
-        let incomplete = dir.join("resident_snapshot_incomplete");
-        #[cfg(feature = "wgpu")]
-        let remove_incomplete = {
-            let resident = resident_primary.is_some() || resident_head1.is_some();
-            if resident {
-                std::fs::write(&incomplete, b"resident machine snapshot is incomplete\n")
-                    .map_err(|e| e.to_string())?;
-            }
-            resident || incomplete.try_exists().map_err(|e| e.to_string())?
-        };
-
-        // Write the manifest first so `read_manifest` succeeds even if a later
-        // step crashes — the partial snapshot is at least diagnosable.
-        let mut manifest = Manifest::for_current_save();
-        manifest.parent = self.last_restore.clone();
-        // Provenance: which disks + nvram this state was captured against, so a
-        // later restore can refuse a mismatched base disk / build. (features are
-        // filled by for_current_save.)
-        manifest.disks = self.disks.clone();
-        manifest.nvram = Some(self.nvram_path.clone());
-        // The CPU is a runtime choice now, so it is state the restore must match.
-        manifest.cpu_model = Some(self.cpu.model_name().to_string());
-        manifest.cpu_cache = Some(self.cpu.cache_kind().to_string());
-        snap.write_manifest(&manifest).map_err(|e| e.to_string())?;
-        let sv = manifest.schema_version;
-
-        // Device state — schema_version=2 writes *.bin (postcard-encoded
-        // BinValue tree); legacy writes *.toml. write_state encapsulates the
-        // choice so this orchestrator stays format-agnostic.
-        snap.write_state("cpu",    &self.cpu.save_state(),                         sv).map_err(|e| e.to_string())?;
-        snap.write_state("mc",     &self.mc.save_state(),                          sv).map_err(|e| e.to_string())?;
-        snap.write_state("ioc",    &self.hpc3.ioc().save_state(),                  sv).map_err(|e| e.to_string())?;
-        snap.write_state("scc",    &self.hpc3.ioc().scc().save_state(),            sv).map_err(|e| e.to_string())?;
-        snap.write_state("pit",    &self.hpc3.ioc().pit().save_state(),            sv).map_err(|e| e.to_string())?;
-        snap.write_state("ps2",    &self.hpc3.ioc().ps2().save_state(),            sv).map_err(|e| e.to_string())?;
-        snap.write_state("rtc",    &self.hpc3.rtc().save_state(),                  sv).map_err(|e| e.to_string())?;
-        snap.write_state("eeprom", &self.hpc3.eeprom().lock().save_state_owned(),  sv).map_err(|e| e.to_string())?;
-        snap.write_state("scsi",   &self.hpc3.scsi().save_state(),                 sv).map_err(|e| e.to_string())?;
-        if let Some(dev) = self.hpc3.scsi1() {
-            snap.write_state("scsi1", &dev.save_state(), sv).map_err(|e| e.to_string())?;
-        }
-        snap.write_state("seeq",   &self.hpc3.seeq().save_state(),                 sv).map_err(|e| e.to_string())?;
-        snap.write_state("hpc3",   &self.hpc3.save_state(),                        sv).map_err(|e| e.to_string())?;
-
-        // REX3 (optional — absent in headless config). Framebuffers are
-        // included in the chunks manifest below for v3+; v2 wrote them as
-        // standalone .bin files.
-        if let Some(rex3) = &self.board.rex3 {
-            #[cfg(feature = "wgpu")]
-            let resident_state = resident_primary.as_ref().map(|(state, _)| state);
-            #[cfg(not(feature = "wgpu"))]
-            let resident_state: Option<&toml::Value> = None;
-            match resident_state {
-                Some(state) => snap.write_state("rex3", state, sv),
-                None => snap.write_state("rex3", &rex3.save_state(), sv),
-            }.map_err(|e| e.to_string())?;
-            if sv < 3 {
-                #[cfg(feature = "wgpu")]
-                if let Some((_, (rgb, aux))) = &resident_primary {
-                    Rex3::write_captured_resident_framebuffers(&snap.dir, "rex3", rgb, aux)
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    rex3.save_framebuffers(&snap.dir).map_err(|e| e.to_string())?;
-                }
-                #[cfg(not(feature = "wgpu"))]
-                rex3.save_framebuffers(&snap.dir).map_err(|e| e.to_string())?;
-            }
-        }
-        if let Some(td) = &self.board.testdev {
-            snap.write_state("testdev", &td.save_state(), sv).map_err(|e| e.to_string())?;
-        }
-        if let Some(rex3) = &self.board.rex3_head1 {
-            #[cfg(feature = "wgpu")]
-            let resident_state = resident_head1.as_ref().map(|(state, _)| state);
-            #[cfg(not(feature = "wgpu"))]
-            let resident_state: Option<&toml::Value> = None;
-            match resident_state {
-                Some(state) => snap.write_state("rex3_head1", state, sv),
-                None => snap.write_state("rex3_head1", &rex3.save_state(), sv),
-            }.map_err(|e| e.to_string())?;
-            // The v3 chunk manifest covers only the primary head. Keep the
-            // second head in the existing named-plane format in every raster
-            // mode so overwriting a snapshot cannot retain stale resident planes.
-            let dir = &snap.dir;
-            #[cfg(feature = "wgpu")]
-            if let Some((_, (rgb, aux))) = &resident_head1 {
-                Rex3::write_captured_resident_framebuffers(dir, "rex3_head1", rgb, aux)
-                    .map_err(|e| e.to_string())?;
-            } else {
-                rex3.save_framebuffers_named(dir, "rex3_head1").map_err(|e| e.to_string())?;
-            }
-            #[cfg(not(feature = "wgpu"))]
-            rex3.save_framebuffers_named(dir, "rex3_head1").map_err(|e| e.to_string())?;
-        }
-        let gr2_snapshot = self.board.gr2.as_ref().map(|gr2| gr2.snapshot_parts()).transpose()?;
-        if let Some((metadata, _)) = &gr2_snapshot {
-            snap.write_state("gr2", &toml::Value::String(metadata.clone()), sv).map_err(|e| e.to_string())?;
-        }
-        let mgras_snapshot = self.board.mgras.as_ref().map(|mgras| mgras.snapshot_parts()).transpose()?;
-        if let Some((metadata, _)) = &mgras_snapshot {
-            snap.write_state("mgras", &toml::Value::String(metadata.clone()), sv).map_err(|e| e.to_string())?;
-        }
-
-        // Bulk memory: v3+ goes to the content-addressable chunk store
-        // shared across all snapshots in `saves/.cas/`. v2 (legacy) writes
-        // raw bank{N}.bin files. Chunk hashes go in chunks.bin so load can
-        // walk the right chunks back out.
-        if sv >= 3 {
-            let store = ChunkStore::new("saves");
-            let mut chunks = ChunksManifest::default();
-            for i in 0..4 {
-                let words = self.board.phys.snapshot_bank_inmem(i);
-                chunks.bank_chunks[i] = put_words_as_chunks(&store, &words)
-                    .map_err(|e| format!("CAS bank{} put: {}", i, e))?;
-            }
-            if let Some(rex3) = &self.board.rex3 {
-                #[cfg(feature = "wgpu")]
-                let planes = resident_primary.take().map(|(_, planes)| planes);
-                #[cfg(not(feature = "wgpu"))]
-                let planes: Option<(Vec<u32>, Vec<u32>)> = None;
-                let (rgb, aux) = planes.unwrap_or_else(|| rex3.snapshot_framebuffers_inmem());
-                let rgb_chunks = put_words_as_chunks(&store, &rgb)
-                    .map_err(|e| format!("CAS rex3 rgb put: {}", e))?;
-                let aux_chunks = put_words_as_chunks(&store, &aux)
-                    .map_err(|e| format!("CAS rex3 aux put: {}", e))?;
-                chunks.framebuffer_chunks = Some((rgb_chunks, aux_chunks));
-            }
-            if let Some((_, parts)) = mgras_snapshot {
-                for (name, words) in parts {
-                    let hashes = put_words_as_chunks(&store, &words)
-                        .map_err(|e| format!("CAS IMPACT {name} put: {e}"))?;
-                    chunks.mgras_chunks.push(MgrasChunk { name, words: words.len(), hashes });
-                }
-            }
-            if let Some((_, parts)) = gr2_snapshot {
-                for (name, words) in parts {
-                    let hashes = put_words_as_chunks(&store, &words)
-                        .map_err(|e| format!("CAS GR2 {name} put: {e}"))?;
-                    chunks.gr2_chunks.push(Gr2Chunk { name, words: words.len(), hashes });
-                }
-            }
-            snap.write_chunks_manifest(&chunks).map_err(|e| e.to_string())?;
-        } else {
-            for i in 0..4 {
-                self.board.phys.save_bank(i, dir.join(format!("bank{}.bin", i))).map_err(|e| e.to_string())?;
-            }
-        }
-
-        // COW overlays per SCSI device, plus a `cow.toml` with the dirty
-        // sector set for each one. Keeps the on-disk filesystem state
-        // consistent with the captured RAM.
-        let overlays = self.hpc3.scsi().export_overlays(&snap.dir)
-            .map_err(|e| format!("COW overlay export: {}", e))?;
-        snap.write_toml("cow.toml", &build_cow_table(overlays))
-            .map_err(|e| e.to_string())?;
-        if let Some(dev) = self.hpc3.scsi1() {
-            // Own subdirectory + cow1.toml so controller 1 never collides
-            // with controller 0's scsi<id>.overlay filenames.
-            let ctrl1_dir = snap.dir.join("ctrl1");
-            std::fs::create_dir_all(&ctrl1_dir).map_err(|e| e.to_string())?;
-            let overlays1 = dev.export_overlays(&ctrl1_dir)
-                .map_err(|e| format!("COW overlay export (controller 1): {}", e))?;
-            snap.write_toml("cow1.toml", &build_cow_table(overlays1))
-                .map_err(|e| e.to_string())?;
-        }
-
-        #[cfg(feature = "wgpu")]
-        if remove_incomplete {
-            for rex3 in [self.board.rex3.as_ref(), self.board.rex3_head1.as_ref()].into_iter().flatten() {
-                if rex3.resident_active() {
-                    rex3.resident_status().map_err(|error| error.to_string())?;
-                }
-            }
-            std::fs::remove_file(incomplete).map_err(|e| e.to_string())?;
-        }
-        self.restart_peripherals();
-        // Resume execution so the session feels like it never paused.
-        // Without this the user sees JIT shutdown stats and a dead prompt
-        // after `save` — the CPU would otherwise stay stopped.
-        self.cpu.start();
-        println!("Snapshot saved to saves/{}", name);
-        Ok(())
-    }
-
-    /// Restore full machine snapshot from `saves/<name>/`. CPU is auto-started
-    /// at the end so the guest resumes from the snapshotted PC.
-    /// For determinism validation use `load_snapshot_paused` instead.
-    pub fn load_snapshot(&mut self, name: &str) -> Result<(), String> {
-        self.load_snapshot_inner(name)?;
-        self.cpu.start();
-        println!("Snapshot loaded from saves/{}", name);
-        Ok(())
-    }
-
-    /// Same body as `load_snapshot` but leaves CPU and peripheral threads
-    /// stopped on return. Used by the Phase 3.3 determinism validator which
-    /// must prevent any thread from running between load and digest, since
-    /// thread scheduling jitter would mask CPU determinism issues.
+    /// Load `saves/<name>/` and leave every thread stopped, for the determinism validator.
     pub fn load_snapshot_paused(&mut self, name: &str) -> Result<(), String> {
-        self.load_snapshot_inner(name)?;
-        // load_snapshot_inner restarted peripherals; stop them again.
+        let kept = crate::snapshot::read(self, std::path::Path::new("saves"), name)?;
+        crate::snapshot::restore(self, &kept, false)?;
         self.hpc3.stop();
         self.mc.stop();
         if let Some(rex3) = &self.board.rex3 { rex3.stop(); }
@@ -2267,327 +1498,63 @@ impl Machine {
         Ok(())
     }
 
-    /// Restore full machine snapshot from `saves/<name>/`.
-    ///
-    /// JIT-cache invariant: `self.stop()` exits the CPU thread, which drops
-    /// the `CodeCache` owned by `run_jit_dispatch`. Subsequent `cpu.start()`
-    /// (in the public `load_snapshot` wrapper) builds a fresh cache. So no
-    /// explicit invalidation is needed here as long as that ownership
-    /// pattern holds. The persistent JIT profile uses content_hash to skip
-    /// stale entries (see `profile_stale` in dispatch.rs).
-    fn load_snapshot_inner(&mut self, name: &str) -> Result<(), String> {
-        self.stop();
+    /// Call `f` with each device kept as one table, by file name, in the order they load.
+    fn each_saved_device(&self, f: &mut dyn FnMut(&str, &dyn Saveable) -> Result<(), String>) -> Result<(), String> {
+        let (ioc, hpc3) = (self.hpc3.ioc(), &self.hpc3);
+        f("cpu", &*self.cpu)?;
+        f("mc", &self.mc)?;
+        f("ioc", ioc)?;
+        f("scc", ioc.scc())?;
+        f("pit", ioc.pit())?;
+        f("ps2", &*ioc.ps2())?;
+        f("rtc", &**hpc3.rtc())?;
+        f("eeprom", &**hpc3.eeprom())?;
+        f("scsi", &**hpc3.scsi())?;
+        if let Some(scsi1) = hpc3.scsi1() {
+            f("scsi1", &**scsi1)?;
+        }
+        f("seeq", &**hpc3.seeq())?;
+        f("hpc3", hpc3)?;
+        if let (Some(td), Some(at)) = (&self.board.testdev, self.gio_at("test_device")) {
+            f(&at.to_string(), &**td)?;
+        }
+        if let (Some(v), Some(at)) = (&self.board.virtio, self.gio_at("virtio_serial")) {
+            f(&at.to_string(), v.core())?;
+        }
+        Ok(())
+    }
 
-        let dir = std::path::PathBuf::from("saves").join(name);
+    /// A Newport head's registers and planes, whichever raster holds them.
+    fn capture_rex3(rex3: &Rex3) -> Result<(toml::Value, (Vec<u32>, Vec<u32>)), String> {
         #[cfg(feature = "wgpu")]
-        if dir.join("resident_snapshot_incomplete").try_exists().map_err(|e| e.to_string())? {
-            return Err("resident machine snapshot is incomplete".into());
+        if let Some(resident) = Self::capture_resident_checkpoint(Some(rex3))? {
+            rex3.resident_status().map_err(|e| e.to_string())?;
+            return Ok(resident);
         }
+        Ok((rex3.save_state(), rex3.snapshot_framebuffers_inmem()))
+    }
 
-        // Any prior in-memory rollback checkpoint is now stale (it described
-        // a different snapshot). ci_restore will recapture if reached via
-        // that path; the monitor `load` command leaves it cleared.
-        self.last_restore_checkpoint = None;
-
-        // Reset to clean state before loading
-        self.power_on_devices();
-
-        let snap = Snapshot::new(&dir);
-
-        // Validate the manifest before reading anything else. Legacy snapshots
-        // (no snapshot.toml) are accepted with a warning. Cross-arch loads are
-        // refused — FPU bit-layout differs between aarch64 and x86_64 and we
-        // don't have migration plumbing yet.
-        let schema_version = match snap.read_manifest()? {
-            Some(m) => {
-                if let Some(other) = &m.machine {
-                    return Err(format!("snapshot {name} is of another machine ({other})"));
-                }
-                if m.host_arch != std::env::consts::ARCH {
-                    return Err(format!(
-                        "snapshot host_arch '{}' does not match current host '{}'; cross-arch load is not supported",
-                        m.host_arch, std::env::consts::ARCH
-                    ));
-                }
-                if m.schema_version > SCHEMA_VERSION {
-                    return Err(format!(
-                        "snapshot schema_version {} is newer than this iris build supports ({})",
-                        m.schema_version, SCHEMA_VERSION
-                    ));
-                }
-                if let Some(rev) = &m.iris_git_rev {
-                    if let Some(my_rev) = option_env!("IRIS_GIT_REV") {
-                        if rev != my_rev {
-                            eprintln!("load_snapshot: snapshot was captured at iris {} but current build is {}", rev, my_rev);
-                        }
-                    }
-                }
-
-                // Provenance validation: build features + disk presence/size = hard
-                // error; disk path and nvram = warn. IRIS_SNAPSHOT_SKIP_CHECK=1
-                // downgrades the hard errors to warnings.
-                let skip_check = std::env::var("IRIS_SNAPSHOT_SKIP_CHECK")
-                    .map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
-                let mut fatal: Vec<String> = Vec::new();
-
-                if m.features.is_empty() && m.disks.is_empty() {
-                    eprintln!("load_snapshot: snapshot {} predates provenance recording — skipping disk/feature checks", name);
-                } else {
-                    // Build features must match exactly.
-                    let cur_features = enabled_features();
-                    let snap_features: Vec<String> = m.features.iter()
-                        .filter(|f| !crate::snapshot::RETIRED_FEATURES.contains(&f.as_str()))
-                        .cloned().collect();
-                    if !m.features.is_empty() && snap_features != cur_features {
-                        fatal.push(format!(
-                            "build features differ: snapshot [{}] vs current [{}]",
-                            m.features.join(","), cur_features.join(",")
-                        ));
-                    }
-                    // The CPU model is guest-visible (PRId/FIR, cache geometry) and
-                    // no longer a build flag, so a mismatch is as fatal as a feature one.
-                    if let Some(e) = crate::snapshot::cpu_model_mismatch(
-                        m.cpu_model.as_deref(), self.cpu.model_name()) { fatal.push(e); }
-                    if let Some(e) = crate::snapshot::cache_model_mismatch(
-                        m.cpu_cache.as_deref(), m.cpu_model.as_deref(), self.cpu.cache_kind()) { fatal.push(e); }
-                    // Every recorded disk must still be configured at the same SCSI
-                    // id with the same size. The host *path* is only where the file
-                    // happens to live (it moves when disks are relocated, e.g. into a
-                    // dist/ dir), so a path-only difference is a warning, not fatal —
-                    // a disk's identity for restore is its id + size, not its path.
-                    for d in &m.disks {
-                        match self.disks.iter().find(|c| c.id == d.id) {
-                            None => fatal.push(format!(
-                                "snapshot disk SCSI {} ('{}') is not configured in this run", d.id, d.path)),
-                            Some(cur) if cur.size_bytes != d.size_bytes => fatal.push(format!(
-                                "SCSI {} ('{}') size differs: snapshot {} bytes vs current {} bytes",
-                                d.id, d.path, d.size_bytes, cur.size_bytes)),
-                            Some(cur) if cur.path != d.path => eprintln!(
-                                "load_snapshot: SCSI {} path differs: snapshot '{}' vs current '{}' (same size — continuing)",
-                                d.id, d.path, cur.path),
-                            Some(_) => {}
-                        }
-                    }
-                    // nvram mismatch is non-fatal (eeprom state is in the snapshot).
-                    if let Some(nv) = &m.nvram {
-                        if nv != &self.nvram_path {
-                            eprintln!("load_snapshot: nvram differs: snapshot '{}' vs current '{}' (continuing)", nv, self.nvram_path);
-                        }
-                    }
-                }
-
-                if !fatal.is_empty() {
-                    let msg = format!("snapshot provenance mismatch:\n  - {}", fatal.join("\n  - "));
-                    if skip_check {
-                        eprintln!("load_snapshot: {} [IRIS_SNAPSHOT_SKIP_CHECK set — continuing anyway]", msg);
-                    } else {
-                        return Err(format!("{}\n(set IRIS_SNAPSHOT_SKIP_CHECK=1 to override)", msg));
-                    }
-                }
-
-                m.schema_version
-            }
-            None => {
-                eprintln!("load_snapshot: no snapshot.toml in {} — treating as legacy v0 (no manifest)", dir.display());
-                0
-            }
-        };
-
-        // Device state — read_state picks <base>.bin (v2+) or <base>.toml
-        // (legacy). v2 also falls back to .toml if .bin is absent.
-        let cpu = snap.read_state("cpu", schema_version).map_err(|e| e.to_string())?;
-        self.cpu.load_state(&cpu)?;
-
-        let mc = snap.read_state("mc", schema_version).map_err(|e| e.to_string())?;
-        self.mc.load_state(&mc)?;
-
-        let ioc = snap.read_state("ioc", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().load_state(&ioc)?;
-
-        let scc = snap.read_state("scc", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().scc().load_state(&scc)?;
-
-        let pit = snap.read_state("pit", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().pit().load_state(&pit)?;
-
-        let ps2 = snap.read_state("ps2", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().ps2().load_state(&ps2)?;
-
-        let rtc = snap.read_state("rtc", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.rtc().load_state(&rtc)?;
-
-        let eeprom = snap.read_state("eeprom", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.eeprom().lock().load_state_mut(&eeprom)?;
-
-        let scsi = snap.read_state("scsi", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.scsi().load_state(&scsi)?;
-
-        // scsi1.* is absent from snapshots saved before the second SCSI
-        // controller existed, and from guinness machines — both are
-        // legitimate "leave controller 1 untouched" cases, not errors.
-        if let Some(dev) = self.hpc3.scsi1() {
-            if let Ok(scsi1) = snap.read_state("scsi1", schema_version) {
-                dev.load_state(&scsi1)?;
-            }
-        }
-
-        let seeq = snap.read_state("seeq", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.seeq().load_state(&seeq)?;
-
-        let hpc3 = snap.read_state("hpc3", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.load_state(&hpc3)?;
-
+    fn capture_image(&self) -> Result<crate::snapshot::Image<'static>, String> {
+        use crate::snapshot::{Board, BoardList};
+        let mut image = crate::snapshot::Image::default();
+        self.each_saved_device(&mut |name, dev| Ok(image.states.push((name.into(), dev.save_state()))))?;
         if let Some(rex3) = &self.board.rex3 {
-            let rex3_v = snap.read_state("rex3", schema_version).map_err(|e| e.to_string())?;
-            rex3.load_state(&rex3_v)?;
-            if schema_version < 3 {
-                rex3.load_framebuffers(&snap.dir).map_err(|e| e.to_string())?;
-            }
-        }
-        if let Some(td) = &self.board.testdev {
-            if let Ok(v) = snap.read_state("testdev", schema_version) {
-                td.load_state(&v)?;
-            }
+            let (state, planes) = Self::capture_rex3(rex3)?;
+            image.states.push(("rex3".into(), state));
+            image.framebuffer = Some(planes);
         }
         if let Some(rex3) = &self.board.rex3_head1 {
-            let head1_state = snap.read_state("rex3_head1", schema_version);
-            #[cfg(feature = "wgpu")]
-            if rex3.resident_active() {
-                if let Err(error) = &head1_state {
-                    return Err(format!("resident REX3 head 1 state: {error}"));
-                }
-            }
-            if let Ok(rex3_v) = head1_state {
-                rex3.load_state(&rex3_v)?;
-                let rgb_path = snap.dir.join("rex3_head1_rgb.bin");
-                let aux_path = snap.dir.join("rex3_head1_aux.bin");
-                let named_planes_present = rgb_path.try_exists().map_err(|e| e.to_string())?
-                    || aux_path.try_exists().map_err(|e| e.to_string())?;
-                #[cfg(feature = "wgpu")]
-                let load_planes = schema_version < 3 || rex3.resident_active() || named_planes_present;
-                #[cfg(not(feature = "wgpu"))]
-                let load_planes = schema_version < 3 || named_planes_present;
-                if load_planes {
-                    rex3.load_framebuffers_named(&snap.dir, "rex3_head1").map_err(|e| e.to_string())?;
-                }
-            }
+            let (state, (rgb, aux)) = Self::capture_rex3(rex3)?;
+            image.states.push(("rex3_head1".into(), state));
+            let be = |words: Vec<u32>| words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            image.files = vec![("rex3_head1_rgb.bin".into(), be(rgb)), ("rex3_head1_aux.bin".into(), be(aux))];
         }
-        let gr2_metadata = if schema_version >= 10 && self.board.gr2.is_some() {
-            let value = snap.read_state("gr2", schema_version).map_err(|e| e.to_string())?;
-            Some(value.as_str().ok_or("GR2 snapshot metadata is not a string")?.to_string())
-        } else {
-            if schema_version < 10 {
-                if let Some(gr2) = &self.board.gr2 {
-                    if let Ok(gr2_v) = snap.read_state("gr2", schema_version) {
-                        gr2.load_state(&gr2_v)?;
-                    }
-                }
-            }
-            None
-        };
-        let mgras_metadata = if schema_version >= 8 && self.board.mgras.is_some() {
-            let value = snap.read_state("mgras", schema_version).map_err(|e| e.to_string())?;
-            Some(value.as_str().ok_or("mgras snapshot metadata is not a string")?.to_string())
-        } else {
-            None
-        };
-
-        // Bulk memory: v3+ comes from the content-addressable chunk store
-        // shared across snapshots; v2 reads raw bank{N}.bin files.
-        if schema_version >= 3 {
-            let store = ChunkStore::new("saves");
-            let chunks = snap.read_chunks_manifest()
-                .map_err(|e| format!("read chunks.bin: {}", e))?;
-            #[cfg(feature = "wgpu")]
-            self.validate_resident_primary_checkpoint(true, chunks.framebuffer_chunks.is_some())?;
-            for (i, hashes) in chunks.bank_chunks.iter().enumerate() {
-                if hashes.is_empty() { continue; }
-                let words = get_chunks_as_words(&store, hashes)
-                    .map_err(|e| format!("CAS bank{} get: {}", i, e))?;
-                self.board.phys.restore_bank_inmem(i, &words);
-            }
-            if let (Some(rex3), Some((rgb_h, aux_h))) = (&self.board.rex3, &chunks.framebuffer_chunks) {
-                let rgb = get_chunks_as_words(&store, rgb_h)
-                    .map_err(|e| format!("CAS rex3 rgb get: {}", e))?;
-                let aux = get_chunks_as_words(&store, aux_h)
-                    .map_err(|e| format!("CAS rex3 aux get: {}", e))?;
-                rex3.try_restore_framebuffers_inmem(&rgb, &aux)
-                    .map_err(|error| format!("restore REX3 framebuffer chunks: {error}"))?;
-            }
-            match (&self.board.mgras, mgras_metadata.as_deref(), chunks.mgras_chunks.is_empty()) {
-                (Some(mgras), Some(metadata), false) => {
-                    let mut parts = Vec::with_capacity(chunks.mgras_chunks.len());
-                    for part in &chunks.mgras_chunks {
-                        let words = get_chunks_as_words(&store, &part.hashes)
-                            .map_err(|e| format!("CAS IMPACT {} get: {e}", part.name))?;
-                        if words.len() != part.words {
-                            return Err(format!(
-                                "CAS IMPACT {} has {} words, expected {}",
-                                part.name,
-                                words.len(),
-                                part.words
-                            ));
-                        }
-                        parts.push((part.name.clone(), words));
-                    }
-                    mgras.restore_snapshot_parts(metadata, &parts)?;
-                }
-                (Some(_), Some(_), true) => return Err("snapshot has IMPACT metadata but no IMPACT chunks".into()),
-                (Some(_), None, false) => return Err("snapshot has IMPACT chunks but no IMPACT metadata".into()),
-                (None, _, false) => return Err("snapshot contains IMPACT state but this machine has no IMPACT board".into()),
-                _ => {}
-            }
-            if schema_version >= 10 {
-                match (&self.board.gr2, gr2_metadata.as_deref(), chunks.gr2_chunks.is_empty()) {
-                    (Some(gr2), Some(metadata), false) => {
-                        let mut parts = Vec::with_capacity(chunks.gr2_chunks.len());
-                        for part in &chunks.gr2_chunks {
-                            let words = get_chunks_as_words(&store, &part.hashes)
-                                .map_err(|e| format!("CAS GR2 {} get: {e}", part.name))?;
-                            if words.len() != part.words {
-                                return Err(format!(
-                                    "CAS GR2 {} has {} words, expected {}",
-                                    part.name,
-                                    words.len(),
-                                    part.words
-                                ));
-                            }
-                            parts.push((part.name.clone(), words));
-                        }
-                        gr2.restore_snapshot_parts(metadata, &parts)?;
-                    }
-                    (Some(_), Some(_), true) => return Err("snapshot has GR2 metadata but no GR2 chunks".into()),
-                    (Some(_), None, false) => return Err("snapshot has GR2 chunks but no GR2 metadata".into()),
-                    (Some(_), None, true) => return Err("snapshot has no state for the configured GR2 board".into()),
-                    (None, _, false) => return Err("snapshot contains GR2 state but this machine has no GR2 board".into()),
-                    _ => {}
-                }
-            }
-        } else {
-            for i in 0..4 {
-                self.board.phys.load_bank(i, dir.join(format!("bank{}.bin", i))).map_err(|e| e.to_string())?;
-            }
-        }
-
-        // COW overlays — best-effort for backward compatibility with
-        // snapshots saved before overlay capture was added.
-        if let Ok(cow_toml) = snap.read_toml("cow.toml") {
-            let sets = parse_cow_table(&cow_toml);
-            self.hpc3.scsi().import_overlays(&snap.dir, &sets)
-                .map_err(|e| format!("COW overlay import: {}", e))?;
-            if let Some(dev) = self.hpc3.scsi1() {
-                if let Ok(cow1_toml) = snap.read_toml("cow1.toml") {
-                    let sets1 = parse_cow_table(&cow1_toml);
-                    dev.import_overlays(&snap.dir.join("ctrl1"), &sets1)
-                        .map_err(|e| format!("COW overlay import (controller 1): {}", e))?;
-                }
-            }
-        } else {
-            eprintln!("load_snapshot: no cow.toml in snapshot — overlays left unchanged");
-        }
-
-        self.restart_peripherals();
-        Ok(())
+        let mgras = [(&self.board.mgras, "mgras"), (&self.board.mgras_head1, MGRAS_HEAD1_STATE)]
+            .into_iter().filter_map(|(m, state)| Some(m.as_ref()?.snapshot_parts().map(|p| Board::new(state, BoardList::Impact, p))));
+        let gr2 = self.board.gr2.as_ref().map(|g| g.snapshot_parts().map(|p| Board::new("gr2", BoardList::Gr2, p)));
+        image.boards = mgras.chain(gr2).collect::<Result<_, _>>()?;
+        image.memory = (0..4).map(|i| (i, self.board.phys.snapshot_bank_inmem(i).into())).collect();
+        Ok(image)
     }
 }
 
@@ -2645,8 +1612,7 @@ impl Workstation for Machine {
         }
     }
 
-    fn get_display(&self) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { Machine::get_display(self) }
-    fn get_display_head1(&self) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { Machine::get_display_head1(self) }
+    fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { Machine::display(self, n) }
     fn get_ps2(&self) -> Arc<crate::dev::ps2::Ps2Controller> { Machine::get_ps2(self) }
     fn register_monitor_device(&self, device: Arc<dyn crate::traits::Device>) { self.monitor.register_device(device); }
     fn get_timer_manager(&self) -> Arc<TimerManager> { Machine::get_timer_manager(self) }
@@ -2657,10 +1623,69 @@ impl Workstation for Machine {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 
     fn load_elf(&self, path: &str) -> Result<String, String> { Machine::load_elf(self, path) }
-    fn save_snapshot(&mut self, name: &str) -> Result<(), String> { Machine::save_snapshot(self, name) }
-    fn load_snapshot(&mut self, name: &str) -> Result<(), String> { Machine::load_snapshot(self, name) }
-    fn ci_restore(&mut self, name: &str) -> Result<(), String> { Machine::ci_restore(self, name) }
-    fn ci_rollback(&mut self) -> Result<(), String> { Machine::ci_rollback(self) }
+    fn snapshot_refusal(&self) -> Option<String> {
+        self.board.virtio_9p.as_ref().map(|_| "a virtio-9p share keeps the guest's open files, which a snapshot does not hold".into())
+    }
+    fn snapshot_layout(&self) -> crate::snapshot::Layout {
+        use crate::snapshot::BoardList;
+        let mut states = Vec::new();
+        let _ = self.each_saved_device(&mut |name, _| Ok(states.push(name.to_string())));
+        states.extend(self.board.rex3.iter().map(|_| "rex3".to_string()));
+        states.extend(self.board.rex3_head1.iter().map(|_| "rex3_head1".to_string()));
+        let head1 = |f: &str| (f.to_string(), 0);
+        let impact = [(&self.board.mgras, "mgras"), (&self.board.mgras_head1, MGRAS_HEAD1_STATE)]
+            .map(|(m, state)| m.is_some().then(|| (state.to_string(), BoardList::Impact)));
+        let boards = impact.into_iter().chain([self.board.gr2.is_some().then_some(("gr2".to_string(), BoardList::Gr2))]);
+        crate::snapshot::Layout {
+            disks: self.disks.clone(),
+            slots: self.gio_slots.clone(),
+            nvram: Some(self.nvram_path.clone()),
+            cpu: (self.cpu.model_name().into(), self.cpu.cache_kind().into()),
+            states,
+            files: if self.board.rex3_head1.is_some() { vec![head1("rex3_head1_rgb.bin"), head1("rex3_head1_aux.bin")] } else { Vec::new() },
+            memory: self.board.phys.banks().iter().map(|b| b.size() / 4).collect(),
+            framebuffer: self.board.rex3.is_some(),
+            boards: boards.flatten().collect(),
+            ..Default::default()
+        }
+    }
+    fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> { self.capture_image() }
+    fn apply_image(&mut self, image: &crate::snapshot::Image) -> Result<(), String> {
+        self.power_on_devices();
+        self.each_saved_device(&mut |name, dev| dev.load_state(image.state(name)?).map_err(|e| format!("{name}: {e}")))?;
+        if let Some(rex3) = &self.board.rex3 {
+            rex3.load_state(image.state("rex3")?)?;
+        }
+        if let Some(rex3) = &self.board.rex3_head1 {
+            rex3.load_state(image.state("rex3_head1")?)?;
+            let planes = |f| image.file(f).map(|b| b.chunks_exact(4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect::<Vec<u32>>());
+            rex3.try_restore_framebuffers_inmem(&planes("rex3_head1_rgb.bin")?, &planes("rex3_head1_aux.bin")?)
+                .map_err(|e| format!("restore REX3 head 1 framebuffers: {e}"))?;
+        }
+        for (bank, words) in &image.memory {
+            self.board.phys.restore_bank_inmem(*bank, words);
+        }
+        if let (Some(rex3), Some((rgb, aux))) = (&self.board.rex3, &image.framebuffer) {
+            rex3.try_restore_framebuffers_inmem(rgb, aux).map_err(|e| format!("restore REX3 framebuffers: {e}"))?;
+        }
+        if let Some(mgras) = &self.board.mgras {
+            let b = image.board("mgras").ok_or("image has no state for the configured IMPACT board")?;
+            mgras.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
+        if let Some(mgras) = &self.board.mgras_head1 {
+            let b = image.board(MGRAS_HEAD1_STATE).ok_or("image has no state for the IMPACT board in gio0")?;
+            mgras.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
+        if let Some(gr2) = &self.board.gr2 {
+            let b = image.board("gr2").ok_or("image has no state for the configured GR2 board")?;
+            gr2.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
+        Ok(())
+    }
+    fn with_disk_buses(&self, f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
+        f(&crate::snapshot::disk_buses((0..).map(Hpc3::scsi_at), self.scsi_buses(), None))
+    }
+    fn snapshots(&mut self) -> Option<&mut crate::snapshot::Restored> { Some(&mut self.restored) }
 
     fn save_nvram(&self, path: Option<&str>) -> Result<String, String> {
         let rtc = self.hpc3.rtc();
@@ -2676,6 +1701,13 @@ impl Workstation for Machine {
     fn pending_chd_sync_count(&self) -> usize { Machine::pending_chd_sync_count(self) }
     fn disk_activity(&self) -> Vec<Vec<crate::scsi::DiskCounts>> {
         self.scsi_buses().iter().map(|b| b.activity()).collect()
+    }
+    fn read_disk(&self, bus: usize, id: u8, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.scsi_buses().get(bus).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such disk bus"))?
+            .read_media(id, offset, buf)
+    }
+    fn disk_size(&self, bus: usize, id: u8) -> Option<u64> {
+        self.scsi_buses().get(bus).and_then(|b| b.media_size(id))
     }
     fn flush_disks(&self) -> std::io::Result<()> {
         self.scsi_buses().iter().try_for_each(|b| b.flush())
@@ -2757,7 +1789,7 @@ mod drop_tests {
             (MachineProfile::Indigo2Ip22, GraphicsBoard::Xz),
             (MachineProfile::Indigo2Ip28, GraphicsBoard::SolidImpact),
         ] {
-            let cfg = config(&dir, profile, board);
+            let cfg = config(&dir, profile, Some(board));
             let machine = big_stack(move || Machine::new(cfg));
             let bus = Arc::downgrade(&machine.board.phys);
             let cpu = Arc::downgrade(&machine.cpu);
@@ -2830,8 +1862,7 @@ mod controller_lifetime_tests {
                     let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
                     nvram_in(&mut cfg, &dir);
                     cfg.serial_log = Some(log);
-                    cfg.serial_port_a = Some(0);
-                    cfg.serial_port_b = Some(0);
+                    crate::dev::serial_host::tests::free_ports(&mut cfg);
                     cfg.serial_log_overwrite = overwrite;
                     Box::new(Machine::new(cfg))
                 })
@@ -2926,7 +1957,7 @@ mod controller_lifetime_tests {
             .spawn(move || {
                 let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
                 nvram_in(&mut cfg, &nv_dir);
-                cfg.scsi.insert(1, crate::config::ScsiDeviceConfig { path: path_str, overlay: true, ..Default::default() });
+                cfg.set_disk(1, crate::config::ScsiDeviceConfig { path: path_str, overlay: true, ..Default::default() });
                 Box::new(Machine::new(cfg))
             })
             .unwrap()
@@ -3025,7 +2056,7 @@ mod production_newport_wgpu_tests {
     fn production_config(nv_dir: &std::path::Path) -> MachineConfig {
         let mut cfg = MachineConfig::default();
         nvram_in(&mut cfg, nv_dir);
-        cfg.scsi.clear();
+        cfg.devices.clear();
         cfg.no_audio = true;
         cfg.ci = true;
         cfg.monitor_port = Some(0);
@@ -3044,7 +2075,7 @@ mod production_newport_wgpu_tests {
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 let mut cfg = production_config(&nv_dir);
-                cfg.graphics.heads = 2;
+                cfg.set_dual_head(true);
 
                 let mut machine = Machine::try_new(cfg).expect("construct production resident machine");
                 let primary = machine.get_rex3().expect("primary Newport");
@@ -3108,7 +2139,7 @@ mod stop_order_tests {
         let mut machine = big_stack(move || {
             let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
             crate::test_temp::nvram_in(&mut cfg, &nv);
-            cfg.headless = false;
+            cfg.set_graphics(Some(crate::devices::BoardConfig::default()));
             Box::new(Machine::new(cfg))
         });
         let hpc3 = machine.hpc3.clone();
@@ -3121,8 +2152,7 @@ mod stop_order_tests {
         assert!(!overlap.load(SeqCst), "HPC3 was still running when the graphics stopped");
     }
 
-    /// A CD-ROM on the Indigo2's second controller is `[scsi.20]`; disc
-    /// changes must reach it by that key.
+    /// A CD-ROM on the Indigo2's second controller takes disc changes by its slot.
     #[test]
     fn second_controller_cdrom_takes_disc_changes() {
         use crate::config::{MachineProfile, ScsiDeviceConfig};
@@ -3133,16 +2163,25 @@ mod stop_order_tests {
             let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
             crate::test_temp::nvram_in(&mut cfg, &nv);
             cfg.machine.profile = MachineProfile::Indigo2Ip22;
-            cfg.scsi.insert(20, ScsiDeviceConfig { cdrom: true, controller: 1, ..Default::default() });
+            cfg.set_disk(20, ScsiDeviceConfig { cdrom: true, ..Default::default() });
             Box::new(Machine::new(cfg))
         });
         let changer = Workstation::disc_changer(&*machine).expect("a disc changer");
-        assert_eq!(changer.disc_status().iter().map(|d| d.0).collect::<Vec<_>>(), [20]);
+        let id = crate::topology::drive_id(MachineProfile::Indigo2Ip22, "hpc3/c1/t4").unwrap();
+        assert_eq!(changer.disc_status().iter().map(|d| d.0).collect::<Vec<_>>(), [id]);
         let iso = dir.join("a.iso");
         std::fs::write(&iso, vec![0u8; 2048]).unwrap();
         let path = iso.to_string_lossy().into_owned();
-        assert_eq!(changer.load_disc(20, path.clone()), Ok(path));
+        assert_eq!(changer.load_disc(id, path.clone()), Ok(path));
         assert!(changer.load_disc(4, "x.iso".into()).is_err(), "controller 0 has no id 4");
+    }
+
+    /// The second controller is `dks1` to IRIX, so its drive's remount names it.
+    #[test]
+    fn remount_names_the_drives_controller() {
+        let cmd = |drive| Machine::irix_cdrom_remount_command(drive);
+        assert!(cmd(4).contains("dks0d4s7") && cmd(4).contains("dks0d4vol"));
+        assert!(cmd(20).contains("dks1d4s7") && cmd(20).contains("dks1d4vol"));
     }
 }
 
@@ -3159,7 +2198,7 @@ mod gr2_checkpoint_tests {
     use std::path::Path;
 
     fn config(dir: &Path, board: GraphicsBoard) -> MachineConfig {
-        let mut cfg = crate::display_stop_tests::config(dir, MachineProfile::Indigo2Ip22, board);
+        let mut cfg = crate::display_stop_tests::config(dir, MachineProfile::Indigo2Ip22, Some(board));
         cfg.headless = true;
         cfg
     }
@@ -3194,7 +2233,7 @@ mod gr2_checkpoint_tests {
     }
 
     #[test]
-    fn gr2_live_and_rollback_checkpoints_restore_complete_state() {
+    fn gr2_live_and_captured_checkpoints_restore_complete_state() {
         crate::display_stop_tests::big_stack(|| {
             let dir = crate::display_stop_tests::scratch("gr2-memory-checkpoints");
             let mut machine = Box::new(Machine::new(config(&dir, GraphicsBoard::Xz)));
@@ -3209,20 +2248,51 @@ mod gr2_checkpoint_tests {
             machine.stop();
 
             draw_test_pixel(&gr2, 0x52);
-            let rollback = machine.capture_rollback_checkpoint("gr2-memory-checkpoint").unwrap();
             machine.stop();
+            let image = machine.capture_image().unwrap();
             gr2.power_on();
             assert_eq!(gr2.vram()[20 * FB_W + 30], 0);
-            machine.apply_rollback_checkpoint(&rollback).unwrap();
+            machine.apply_image(&image).unwrap();
             assert_eq!(gr2.vram()[20 * FB_W + 30], 0x52);
             machine.stop();
 
             let mut missing = machine.capture_live_checkpoint();
-            missing.gr2 = None;
+            missing.boards.clear();
             assert!(machine
                 .restore_live_checkpoint(&missing)
                 .unwrap_err()
                 .contains("no state for the configured GR2 board"));
+            machine.stop();
+        });
+    }
+
+    /// A rollback puts back the image the restore read, and a snapshot of another machine
+    /// is refused before the running machine is touched.
+    #[test]
+    fn rollback_keeps_the_read_image_and_a_refused_load_leaves_the_machine_alone() {
+        crate::display_stop_tests::big_stack(|| {
+            let dir = crate::display_stop_tests::scratch("indy-rollback");
+            let saves = dir.join("saves");
+            let mut machine = Box::new(Machine::new(config(&dir, GraphicsBoard::Xz)));
+            let gr2 = machine.get_gr2().unwrap();
+            draw_test_pixel(&gr2, 0x31);
+            crate::snapshot::save_in(&mut *machine, &saves, "s").unwrap();
+            crate::snapshot::ci_restore(&mut *machine, &saves, "s").unwrap();
+            machine.stop();
+            std::fs::remove_file(saves.join("s/snapshot.toml")).unwrap();
+            draw_test_pixel(&gr2, 0x52);
+            crate::snapshot::ci_rollback(&mut *machine, &saves).unwrap();
+            machine.stop();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0x31);
+
+            crate::snapshot::save_in(&mut *machine, &saves, "other").unwrap();
+            machine.stop();
+            let path = saves.join("other/snapshot.toml");
+            std::fs::write(&path, std::fs::read_to_string(&path).unwrap() + "machine = \"o2_ip32\"\n").unwrap();
+            draw_test_pixel(&gr2, 0x66);
+            let e = crate::snapshot::load_in(&mut *machine, &saves, "other").unwrap_err();
+            assert!(e.contains("another machine"), "{e}");
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0x66, "the machine is as it was");
             machine.stop();
         });
     }
@@ -3276,12 +2346,14 @@ mod gr2_checkpoint_tests {
                 .contains("running board"));
             extreme.stop();
 
-            let mut newport = Box::new(Machine::new(config(&path, GraphicsBoard::Newport)));
-            assert!(newport
+            let mut cfg = config(&path, GraphicsBoard::Xz);
+            cfg.set_graphics(None);
+            let mut bare = Box::new(Machine::new(cfg));
+            assert!(bare
                 .load_snapshot_paused("gr2-m15")
                 .unwrap_err()
                 .contains("machine has no GR2 board"));
-            newport.stop();
+            bare.stop();
         });
     }
 }
@@ -3291,10 +2363,15 @@ mod gr2_checkpoint_tests {
 #[cfg(test)]
 mod virtio_tests {
     use super::*;
-    use crate::config::{MachineProfile, VirtioGioSlot};
+    use crate::config::MachineProfile;
     use crate::dev::virtio::mmio::{MAGIC, REG_DEVICE_ID, REG_MAGIC};
 
-    fn probe(profile: MachineProfile, slot: VirtioGioSlot, base: u64) {
+    /// A `[[devices]]` entry from its TOML text.
+    fn card(text: &str) -> crate::devices::ConfiguredDevice {
+        crate::devices::ConfiguredDevice::from_table(toml::from_str(text).unwrap()).unwrap()
+    }
+
+    fn probe(profile: MachineProfile, slot: &'static str, base: u64) {
         let nv = crate::test_temp::TempPath::dir("virtio-nv");
         let nv_dir = nv.to_path_buf();
         std::thread::Builder::new()
@@ -3302,18 +2379,16 @@ mod virtio_tests {
             .spawn(move || {
                 let mut cfg = MachineConfig::default();
                 crate::test_temp::nvram_in(&mut cfg, &nv_dir);
-                cfg.scsi.clear();
+                cfg.devices.clear();
                 cfg.headless = true;
                 cfg.machine.profile = profile;
                 if profile == MachineProfile::Indigo2Ip28 {
                     cfg.machine.cpu = Some("r10000".into());
                     cfg.banks = [512, 512, 0, 0, 0, 0, 0, 0];
-                    cfg.graphics.board = Some(crate::config::GraphicsBoard::SolidImpact);
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact)));
                 }
-                cfg.virtio_serial.enabled = true;
-                cfg.virtio_serial.slot = slot;
                 // One unconnected port: no sockets in a unit test.
-                cfg.virtio_serial.ports = vec![Default::default()];
+                cfg.devices.push(card(&format!("type = \"virtio_serial\"\nat = \"{slot}\"\n[[port]]")));
                 let m = Machine::new(cfg);
                 let phys = &m.board.phys;
                 assert_eq!(phys.read32(base + REG_MAGIC).data, MAGIC, "{profile:?} {slot:?}");
@@ -3324,6 +2399,33 @@ mod virtio_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// The Indy keeps a virtio-serial device's state in a snapshot, and refuses one with a virtio-9p share.
+    #[test]
+    fn an_indy_snapshot_keeps_virtio_serial_and_refuses_9p() {
+        crate::display_stop_tests::big_stack(|| {
+            let dir = crate::display_stop_tests::scratch("indy-virtio");
+            let saves = dir.join("saves");
+            let cfg = |extra: String| {
+                let mut cfg = crate::display_stop_tests::config(&dir, MachineProfile::IndyIp24, Some(crate::config::GraphicsBoard::Newport));
+                cfg.devices.push(card(&extra));
+                cfg
+            };
+            let mut m = Box::new(Machine::new(cfg("type = \"virtio_serial\"\nat = \"exp1\"\n[[port]]".into())));
+            crate::snapshot::save_in(&mut *m, &saves, "v").unwrap();
+            assert!(saves.join("v/gio1.bin").exists(), "the device's state is in the snapshot");
+            crate::snapshot::load_in(&mut *m, &saves, "v").unwrap();
+            m.stop();
+            drop(m);
+            // virtio-9p is refused at config time on Windows, so it cannot be built there.
+            #[cfg(unix)]
+            {
+                let share = format!("type = \"virtio_9p\"\nat = \"exp0\"\npath = {:?}\ntag = \"share\"", dir.to_str().unwrap());
+                let nine_p = Box::new(Machine::new(cfg(share)));
+                assert!(nine_p.snapshot_refusal().unwrap().contains("virtio-9p"));
+            }
+        });
     }
 
     /// IRIX looks for a second Newport only at 0x1F4F0000 (expansion slot 0)
@@ -3338,12 +2440,10 @@ mod virtio_tests {
             .spawn(move || {
                 let mut cfg = MachineConfig::default();
                 crate::test_temp::nvram_in(&mut cfg, &nv_dir);
-                cfg.scsi.clear();
+                cfg.devices.clear();
                 cfg.machine.profile = MachineProfile::IndyIp24;
-                cfg.graphics.heads = 2;
-                cfg.ultra64.enabled = true;
+                cfg.set_dual_head(true);
                 let m = Machine::new(cfg);
-                assert!(m.board.ultra64.is_none(), "the second head has the Ultra64's slot");
                 let sys_id = m.board.phys.read32((IOC_BASE + crate::dev::ioc::IOC_SYS_ID) as u64).data;
                 assert!((sys_id >> 1) & 0xF >= 4, "a baseboard revision that takes a second board");
                 let phys = &m.board.phys;
@@ -3374,19 +2474,159 @@ mod virtio_tests {
             .unwrap();
     }
 
+    /// With two Newport heads a command names the head by its slot, and a bare one is the first.
+    #[cfg(feature = "gputrace")]
+    #[test]
+    fn a_rex_trace_starts_on_the_head_in_the_slot_it_names() {
+        let nv = crate::test_temp::TempPath::dir("head-trace");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = MachineConfig::default();
+                crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                cfg.devices.clear();
+                cfg.machine.profile = MachineProfile::IndyIp24;
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
+                cfg.set_dual_head(true);
+                let m = Machine::new(cfg);
+                let run = |line: &str| m.monitor().run_line(line).unwrap();
+                run(&format!("rex gio0 trace {}", nv_dir.join("trace.txt").display()));
+                assert!(run("rex trace off").contains("not active"), "the first head");
+                assert!(run("rex gio0 trace off").contains("closed"), "the second head");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// An Indigo2's board in logical slot 0 takes a second Newport in slot 1 whatever it is (007-9206-003, table 3-1,
+    /// for an Extreme and an XL); an Indy's does not.
+    #[test]
+    fn an_indigo2_takes_a_second_newport_beside_any_board() {
+        let nv = crate::test_temp::TempPath::dir("indigo2-heads");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                for (profile, board) in [(MachineProfile::Indigo2Ip22, GraphicsBoard::Extreme), (MachineProfile::Indigo2Ip28, GraphicsBoard::SolidImpact)] {
+                    let mut cfg = MachineConfig::default();
+                    crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                    cfg.devices.clear();
+                    cfg.machine.profile = profile;
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(board)));
+                    cfg.set_dual_head(true);
+                    cfg.validate().unwrap();
+                    let m = Machine::new(cfg);
+                    let heads: Vec<_> = (0..3).map(|n| m.display(n)).collect();
+                    assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none(), "{board}");
+                }
+                let mut cfg = MachineConfig::default();
+                cfg.machine.profile = MachineProfile::IndyIp24;
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Xz)));
+                cfg.set_dual_head(true);
+                assert!(cfg.validate().unwrap_err().contains("Indy's second Newport head"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A second IMPACT answers in expansion slot 0 beside any board, on its own interrupt bits and snapshot state, and an Indy
+    /// has no slot for one.
+    #[test]
+    fn an_indigo2_takes_a_second_impact_in_the_second_graphics_slot() {
+        use crate::dev::ioc::ext_io_regs::{S0_IRQ_1, S0_RETRACE, SG_IRQ_1, SG_RETRACE};
+        use crate::dev::ioc::IocInterrupt::{GioS0Retrace, GioSgRetrace};
+        use crate::dev::mgras::{GIO_ID, GFX_SLOT_EXP0_BASE};
+        let nv = crate::test_temp::TempPath::dir("indigo2-impact-head");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                for (profile, first, second) in [
+                    (MachineProfile::Indigo2Ip22, GraphicsBoard::Extreme, GraphicsBoard::SolidImpact),
+                    (MachineProfile::Indigo2Ip28, GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact),
+                ] {
+                    let mut cfg = MachineConfig::default();
+                    crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                    cfg.devices.clear();
+                    cfg.machine.profile = profile;
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(first)));
+                    cfg.devices.push(crate::devices::ConfiguredDevice::new("gio0", crate::devices::DeviceModel::Board(crate::devices::BoardConfig::new(second))));
+                    cfg.validate().unwrap();
+                    assert!(cfg.has_second_head());
+                    cfg.set_dual_head(true);
+                    assert!(cfg.devices.iter().any(|d| matches!(&d.device, crate::devices::DeviceModel::Board(b) if b.model == second)), "a head is kept");
+                    let m = Machine::new(cfg);
+                    let heads: Vec<_> = (0..3).map(|n| m.display(n)).collect();
+                    assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none(), "{first}");
+                    assert!(!Arc::ptr_eq(heads[0].as_ref().unwrap(), heads[1].as_ref().unwrap()));
+                    assert!(m.get_rex3_head1().is_none());
+
+                    // The board answers in its slot, decodes the same 1 MB there and nothing mirrors above it.
+                    let phys = &m.board.phys;
+                    assert_eq!(phys.read32(GFX_SLOT_EXP0_BASE as u64).data, GIO_ID);
+                    assert_eq!(phys.read32(GFX_SLOT_EXP0_BASE as u64 + 0x10_0000).data, 0, "no mirror above 1 MB");
+                    assert_eq!(phys.read32(0x1F00_0000).data == GIO_ID, first != GraphicsBoard::Extreme);
+
+                    // Its general interrupt reaches the slot's pending bit and not the graphics slot's.
+                    let ext = || phys.read32((crate::dev::ioc::IOC_BASE + crate::dev::ioc::IOC_EXT_IO) as u64).data as u16;
+                    assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), S0_IRQ_1 | SG_IRQ_1);
+                    const ENABLE_SET: u64 = 0x5_0018;
+                    const SET_FLAGS: u64 = 0x7_0008;
+                    const CLEAR_FLAGS: u64 = 0x7_000C;
+                    const FLAG_DONE: u32 = 1 << 16;
+                    let base = GFX_SLOT_EXP0_BASE as u64;
+                    assert_eq!(phys.write32(base + ENABLE_SET, FLAG_DONE), crate::traits::BUS_OK);
+                    assert_eq!(phys.write32(base + SET_FLAGS, FLAG_DONE), crate::traits::BUS_OK);
+                    assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), SG_IRQ_1, "slot 0's bit is low");
+                    assert_eq!(phys.write32(base + CLEAR_FLAGS, FLAG_DONE), crate::traits::BUS_OK);
+                    assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), S0_IRQ_1 | SG_IRQ_1);
+
+                    // PORT_CONFIG bit 4 clears slot 0's retrace latch and leaves the graphics slot's.
+                    m.hpc3().ioc().set_interrupt(GioSgRetrace, true);
+                    m.hpc3().ioc().set_interrupt(GioS0Retrace, true);
+                    assert_eq!(ext() & (S0_RETRACE | SG_RETRACE), 0);
+                    assert_eq!(phys.write8(0x1FBD_901F, 0x1F & !0x10), crate::traits::BUS_OK);
+                    assert_eq!(ext() & (S0_RETRACE | SG_RETRACE), S0_RETRACE);
+
+                    // Each board saves and restores under its own slot.
+                    let mut m = m;
+                    let (reg, saves) = (0x4_0010, nv_dir.join("saves"));
+                    let both = |m: &Machine, v: [u32; 2]| {
+                        for (base, v) in [(0x1F00_0000u64, v[0]), (base, v[1])] {
+                            if m.board.phys.read32(base).data == GIO_ID { m.board.phys.write32(base + reg, v); }
+                        }
+                    };
+                    both(&m, [0x11_1222, 0x33_3444]);
+                    crate::snapshot::save_in(&mut m, &saves, "x").unwrap();
+                    both(&m, [0xaa_aaaa, 0xbb_bbbb]);
+                    crate::snapshot::load_in(&mut m, &saves, "x").unwrap();
+                    assert_eq!(m.board.phys.read32(base + reg).data, 0x33_3444, "{first}: the second board's own state");
+                }
+                let indy = "[machine]\nprofile = \"indy_ip24\"\n[[devices]]\ntype = \"impact\"\nmodel = \"solid\"\nat = \"gio0\"\n";
+                let e = MachineConfig::from_toml_str(indy).unwrap().validate().unwrap_err();
+                assert!(e.contains("gio0 does not take the impact") && e.contains("an Indy's GIO slots do not take one"), "{e}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn indy_slot_exp1() {
-        probe(MachineProfile::IndyIp24, VirtioGioSlot::Exp1, 0x1F60_0000);
+        probe(MachineProfile::IndyIp24, "gio1", 0x1F60_0000);
     }
 
     #[test]
     fn indy_slot_exp0() {
-        probe(MachineProfile::IndyIp24, VirtioGioSlot::Exp0, 0x1F40_0000);
+        probe(MachineProfile::IndyIp24, "gio0", 0x1F40_0000);
     }
 
     #[test]
     fn ip28_slot_exp1() {
-        probe(MachineProfile::Indigo2Ip28, VirtioGioSlot::Exp1, 0x1F60_0000);
+        probe(MachineProfile::Indigo2Ip28, "gio1", 0x1F60_0000);
     }
 
     #[cfg(unix)]
@@ -3396,18 +2636,14 @@ mod virtio_tests {
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
                 let mut cfg = MachineConfig::default();
-                cfg.scsi.clear();
+                cfg.devices.clear();
                 cfg.headless = true;
                 cfg.machine.profile = MachineProfile::Indigo2Ip28;
                 cfg.machine.cpu = Some("r10000".into());
                 cfg.banks = [512, 512, 0, 0, 0, 0, 0, 0];
-                cfg.graphics.board = Some(crate::config::GraphicsBoard::SolidImpact);
-                cfg.virtio_serial.enabled = true;
-                cfg.virtio_serial.slot = VirtioGioSlot::Exp1;
-                cfg.virtio_serial.ports = vec![Default::default()];
-                cfg.virtio_9p.enabled = true;
-                cfg.virtio_9p.slot = VirtioGioSlot::Exp0;
-                cfg.virtio_9p.path = std::env::temp_dir().display().to_string();
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact)));
+                cfg.devices.push(card("type = \"virtio_serial\"\nat = \"gio1\"\n[[port]]"));
+                cfg.devices.push(card(&format!("type = \"virtio_9p\"\nat = \"gio0\"\npath = {:?}", std::env::temp_dir().display().to_string())));
                 assert_eq!(cfg.validate(), Ok(()));
                 let m = Machine::new(cfg);
                 let phys = &m.board.phys;
@@ -3424,33 +2660,47 @@ mod virtio_tests {
     fn one_slot_holds_one_device() {
         let mut cfg = MachineConfig::default();
         cfg.machine.profile = MachineProfile::Indigo2Ip28;
-        cfg.virtio_serial.enabled = true;
-        cfg.virtio_9p.enabled = true;
-        cfg.virtio_9p.path = "/tmp".into();
-        assert!(cfg.validate_virtio_9p_for_test().unwrap_err().contains("a GIO slot holds one device"));
+        cfg.devices.push(card("type = \"virtio_serial\"\nat = \"gio1\""));
+        cfg.devices.push(card("type = \"virtio_9p\"\nat = \"gio1\"\npath = \"/tmp\""));
+        assert!(cfg.validate().unwrap_err().contains("gio1 is taken by the virtio_serial"));
     }
 
-    /// On the Octane the virtio devices take Bridge slots 4 and 5 unless
-    /// `bridge_slot` names one of 4 to 7, and two cannot share one.
-    #[cfg(unix)]
+    /// On the Octane the virtio devices take the Bridge's extra slots, 7 then 5.
     #[test]
-    fn octane_virtio_bridge_slots() {
-        let mut cfg = MachineConfig::default();
-        cfg.machine.profile = MachineProfile::OctaneIp30;
-        cfg.virtio_serial.enabled = true;
-        cfg.virtio_9p.enabled = true;
-        cfg.virtio_9p.path = "/tmp".into();
-        assert_eq!(cfg.octane_virtio_slots(), Ok((7, 5)));
-        cfg.virtio_serial.bridge_slot = Some(6);
-        cfg.virtio_9p.bridge_slot = Some(7);
-        assert_eq!(cfg.octane_virtio_slots(), Ok((6, 7)));
-        assert_eq!(cfg.validate_virtio_9p_for_test(), Ok(()));
-        cfg.virtio_9p.bridge_slot = Some(6);
-        assert!(cfg.validate_virtio_9p_for_test().unwrap_err().contains("both in Bridge slot 6"));
-        cfg.virtio_9p.bridge_slot = Some(3);
-        assert!(cfg.validate_virtio_9p_for_test().unwrap_err().contains("slots 4 to 7"));
-        cfg.virtio_9p.enabled = false;
-        cfg.virtio_9p.bridge_slot = Some(6);
-        assert_eq!(cfg.octane_virtio_slots(), Ok((6, 6)), "a disabled device holds no slot");
+    fn octane_virtio_takes_the_bridge_extra_rows() {
+        let places = |text: &str| {
+            let mut cfg = MachineConfig::from_toml_str(&format!("devices = []\n[machine]\nprofile = \"octane_ip30\"\n{text}")).unwrap();
+            cfg.resolve_slots()?;
+            let p = crate::topology::DevicePlacement::new(&cfg)?;
+            Ok::<_, String>((0..cfg.devices.len()).filter_map(|i| Some(p.at(i)?.to_string())).collect::<Vec<_>>())
+        };
+        let both = "[virtio_serial]\nenabled = true\n[virtio_9p]\nenabled = true\npath = \"/tmp\"\n";
+        assert_eq!(places(both).unwrap(), ["xio15/pci0/7", "xio15/pci0/5"]);
+    }
+}
+
+#[cfg(test)]
+mod headless_tests {
+    use super::*;
+    use crate::display_stop_tests::{big_stack, scratch};
+
+    fn build(dir: &std::path::Path, profile: MachineProfile) -> Box<Machine> {
+        let nv = dir.to_path_buf();
+        big_stack(move || {
+            let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+            crate::test_temp::nvram_in(&mut cfg, &nv);
+            cfg.machine.profile = profile;
+            cfg.headless = true;
+            cfg.set_graphics(Some(crate::devices::BoardConfig::default()));
+            Box::new(Machine::new(cfg))
+        })
+    }
+
+    #[test]
+    fn headless_keeps_the_newport() {
+        for (profile, name) in [(MachineProfile::IndyIp24, "headless-indy"), (MachineProfile::Indigo2Ip22, "headless-indigo2")] {
+            let dir = scratch(name);
+            assert!(build(&dir, profile).board.rex3.is_some(), "{profile:?}");
+        }
     }
 }

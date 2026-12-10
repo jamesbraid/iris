@@ -29,12 +29,11 @@ guest ELF — see
 
 ## Startup logging
 
-`src/main.rs` applies `IRIS_DEBUG_LOG` after `Machine::new` initializes the
-devlog registry. It adds a stderr sink and enables the named modules. This
-startup path no longer has the initialization-order problem recorded here.
-Devlog output requires a `developer` build; ordinary `log` warnings use the
+`src/main.rs` applies `--log` (or `[debug] log`) before `Machine::new`: the
+devlog state is a static, so there is no initialization order to get wrong. It
+adds a stderr sink and turns on the named trace points. Devlog output requires a `developer` build; ordinary `log` warnings use the
 CLI's `env_logger` backend.
 
-Use the monitor instead (`Monitor listening on 127.0.0.1:8888`): `scsi debug on`,
-`scsi regs`, `scsi wdt`. `scsi regs` in particular is how the WD33C93A constants
+Use the monitor instead (`Monitor listening on 127.0.0.1:8888`): `log scsi on`,
+`scsi regs`. `scsi regs` in particular is how the WD33C93A constants
 in `cpu-tests/harness/scsilog.c` were derived from the PROM's own driver.

@@ -1,14 +1,19 @@
+#[cfg(test)]
 use std::cell::UnsafeCell;
+#[cfg(test)]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "jitv2")]
+use std::sync::atomic::Ordering;
+#[cfg(all(test, feature = "jitv2"))]
 use std::sync::atomic::AtomicU64;
-use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BusDevice, BUS_OK, BUS_ERR, Resettable};
+use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BusDevice, BUS_OK, BUS_ERR};
+#[cfg(test)]
+use crate::traits::Resettable;
 
-#[cfg(feature = "jitv2")]
+#[cfg(all(test, feature = "jitv2"))]
 const JITV2_PAGE_SIZE: usize = crate::cpu::jitv2::jitv2::PAGE_SIZE as usize;
 
-/// Memory Module with direct word access
+/// Memory Module with direct word access. Test-only: `PpMemory` is the machines' RAM,
+/// and the tests keep this as an independent reference for it.
 ///
 /// Stores memory as u32 words in native (host) byte order for maximum performance.
 /// Big Endian conversion happens only on sub-word (8/16-bit) accesses.
@@ -23,6 +28,7 @@ const JITV2_PAGE_SIZE: usize = crate::cpu::jitv2::jitv2::PAGE_SIZE as usize;
 /// Uses UnsafeCell for zero-overhead memory access. Safe because:
 /// - Memory access is serialized through the bus interface
 /// - Alignment and bounds guaranteed by caller/decoder
+#[cfg(test)]
 pub struct Memory {
     data: UnsafeCell<Vec<u32>>,
     size_words: usize,
@@ -41,8 +47,10 @@ pub struct Memory {
 
 // Safety: Memory is safe to share across threads because access is controlled
 // through the BusDevice interface which serializes access through the bus.
+#[cfg(test)]
 unsafe impl Sync for Memory {}
 
+#[cfg(test)]
 impl Memory {
     /// Create a new memory block.
     ///
@@ -99,31 +107,6 @@ impl Memory {
         &mut *self.data.get()
     }
 
-    /// Save memory contents to a raw binary file.
-    /// Words are stored as big-endian bytes matching the MIPS memory layout.
-    pub fn save_bin(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-        let data = unsafe { self.data() };
-        // Convert each u32 word to big-endian bytes
-        let mut bytes = Vec::with_capacity(data.len() * 4);
-        for &word in data.iter() {
-            bytes.extend_from_slice(&word.to_be_bytes());
-        }
-        std::fs::write(path, &bytes)
-    }
-
-    /// Load memory contents from a raw binary file saved by save_bin().
-    pub fn load_bin(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-        let bytes = std::fs::read(path)?;
-        let data = unsafe { self.data() };
-        let words = bytes.len() / 4;
-        let count = words.min(data.len());
-        for i in 0..count {
-            let b = &bytes[i * 4..(i + 1) * 4];
-            data[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-        }
-        Ok(())
-    }
-
     /// Clone the bank's word buffer in native endian. Used by the in-memory
     /// rollback checkpoint to capture state without touching disk. Caller
     /// should ensure the CPU/peripheral threads are stopped to avoid a
@@ -156,6 +139,7 @@ impl Memory {
     }
 }
 
+#[cfg(test)]
 impl Resettable for Memory {
     fn power_on(&self) {
         let data = unsafe { self.data() };
@@ -165,6 +149,7 @@ impl Resettable for Memory {
     }
 }
 
+#[cfg(test)]
 impl BusDevice for Memory {
     #[inline(always)]
     fn read8(&self, addr: u64) -> BusRead8 {
@@ -354,6 +339,7 @@ impl BusDevice for Memory {
 }
 
 // Implement BusDevice for Arc<Memory> to allow using Arc-wrapped memory directly
+#[cfg(test)]
 impl BusDevice for Arc<Memory> {
     fn read8(&self, addr: u64) -> BusRead8 {
         (**self).read8(addr)
@@ -415,78 +401,64 @@ impl BusDevice for Arc<Memory> {
 /// Swallows writes and returns all 1s on reads.
 /// That is typical for regular machines like PC.
 pub struct BlackHoleRegion {
-    debug: AtomicBool,
+    _pad: u8,
 }
 
 impl BlackHoleRegion {
     pub fn new() -> Self {
-        Self {
-            debug: AtomicBool::new(false),
-        }
-    }
-
-    pub fn set_debug(&self, val: bool) {
-        self.debug.store(val, Ordering::Relaxed);
+        Self { _pad: 0 }
     }
 }
 
 impl BusDevice for BlackHoleRegion {
     fn read8(&self, addr: u64) -> BusRead8 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Read8 {:08x}", addr);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Read8 {:08x}", addr);
         BusRead8::ok(0xFF)
     }
     fn write8(&self, addr: u64, val: u8) -> u32 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Write8 {:08x} val {:02x}", addr, val);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Write8 {:08x} val {:02x}", addr, val);
         BUS_OK
     }
 
     fn read16(&self, addr: u64) -> BusRead16 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Read16 {:08x}", addr);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Read16 {:08x}", addr);
         BusRead16::ok(0xFFFF)
     }
     fn write16(&self, addr: u64, val: u16) -> u32 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Write16 {:08x} val {:04x}", addr, val);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Write16 {:08x} val {:04x}", addr, val);
         BUS_OK
     }
 
     fn read32(&self, addr: u64) -> BusRead32 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Read32 {:08x}", addr);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Read32 {:08x}", addr);
         BusRead32::ok(0xFFFFFFFF)
     }
     fn write32(&self, addr: u64, val: u32) -> u32 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Write32 {:08x} val {:08x}", addr, val);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Write32 {:08x} val {:08x}", addr, val);
         BUS_OK
     }
 
     fn read64(&self, addr: u64) -> BusRead64 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Read64 {:08x}", addr);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Read64 {:08x}", addr);
         BusRead64::ok(0xFFFFFFFFFFFFFFFF)
     }
     fn write64(&self, addr: u64, val: u64) -> u32 {
-        if self.debug.load(Ordering::Relaxed) {
-            println!("BlackHole: Write64 {:08x} val {:016x}", addr, val);
-        }
+        crate::dlog!(crate::devlog::LogModule::Phys, "BlackHole: Write64 {:08x} val {:016x}", addr, val);
         BUS_OK
     }
 }
 
 /// Unmapped RAM region: silently returns 0 for reads, ignores writes.
 /// Used for lomem/himem slots when no bank is mapped there.
-pub struct UnmappedRam;
+pub struct UnmappedRam {
+    _pad: u8,
+}
+
+impl UnmappedRam {
+    pub fn new() -> Self {
+        Self { _pad: 0 }
+    }
+}
 
 impl BusDevice for UnmappedRam {
     fn read8(&self, _addr: u64) -> BusRead8 { BusRead8::ok(0) }

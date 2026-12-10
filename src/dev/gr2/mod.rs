@@ -30,6 +30,7 @@ pub mod ge7;
 pub mod gr2comp;
 pub mod gr2disp;
 pub mod hq2;
+pub mod microcode;
 pub mod re3;
 pub mod rows;
 #[cfg(feature = "gr2-jit")]
@@ -191,10 +192,6 @@ impl Device for Gr2 {
 
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
-    }
-
-    fn get_clock(&self) -> u64 {
-        0
     }
 
     fn register_commands(&self) -> Vec<(String, String)> {

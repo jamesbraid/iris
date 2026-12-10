@@ -27,11 +27,9 @@ fn main() {
     // the backend then auto-picks.
     #[cfg(feature = "pcap")]
     {
-        if cfg.network.mode == iris::config::NetMode::Pcap
-            && cfg.network.pcap_interface.as_deref().map(str::trim).unwrap_or("").is_empty()
-        {
+        if cfg.network().mode == iris::config::NetMode::Pcap && cfg.network().pcap_interface.as_deref().is_none_or(|i| i.trim().is_empty()) {
             if let Some(name) = iris::net::net_pcap::prompt_for_interface() {
-                cfg.network.pcap_interface = Some(name);
+                cfg.set_net(iris::config::NetMode::Pcap, Some(&name));
             }
         }
     }
@@ -53,6 +51,15 @@ fn main() {
     // Apply [debug] and [jitv2] from TOML (env vars still override if set externally).
     cfg.debug.apply_env();
     cfg.jitv2.apply_env();
+
+    // Before the machine exists, so what it logs while it is built is seen.
+    if std::env::var_os("IRIS_DEBUG_LOG").is_some() {
+        eprintln!("iris: IRIS_DEBUG_LOG is no longer read; use --log or [debug] log");
+    }
+    if let Err(e) = iris::devlog::DEVLOG.start(&cfg) {
+        eprintln!("iris: --log: {}", e);
+        std::process::exit(1);
+    }
 
     // A window is wanted unless the run is headless or windowless CI (whether
     // a board is fitted is known only once the machine is built). A board
@@ -101,31 +108,6 @@ fn main() {
             Err(e) => {
                 eprintln!("iris: --load-elf {}: {}", path, e);
                 std::process::exit(1);
-            }
-        }
-    }
-
-    // DIAG: optionally enable verbose logging from startup via IRIS_DEBUG_LOG.
-    // IRIS_DEBUG_LOG="mc,mips" enables those modules. "all" enables everything.
-    // Output is broadcast to a stderr sink so jit-diag.sh's tee captures it inline.
-    if let Ok(spec) = std::env::var("IRIS_DEBUG_LOG") {
-        if let Some(dl) = iris::devlog::DEVLOG.get() {
-            // Register stderr as a sink so dlog output reaches our captured log.
-            let stderr_sink: iris::devlog::DevLogWriter = std::sync::Arc::new(
-                parking_lot::Mutex::new(std::io::stderr()),
-            );
-            dl.add_sink(stderr_sink);
-
-            for name in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if name == "all" {
-                    for m in iris::devlog::LogModule::all() { dl.enable(*m); }
-                    eprintln!("DIAG: enabled all log modules -> stderr");
-                } else if let Some(m) = iris::devlog::LogModule::from_str(name) {
-                    dl.enable(m);
-                    eprintln!("DIAG: enabled log module {} -> stderr", m.name());
-                } else {
-                    eprintln!("DIAG: unknown log module '{}'", name);
-                }
             }
         }
     }
@@ -196,7 +178,7 @@ fn main() {
     let show_window = !headless && !no_board && !(ci_enabled && !ci_display);
     if !show_window {
         if headless {
-            eprintln!("iris: running headless (no REX3, no window)");
+            eprintln!("iris: running headless (no window)");
         } else if no_board {
             eprintln!("iris: no graphics board attached: running on the serial console, no window");
         } else if ci_enabled {
@@ -225,8 +207,9 @@ fn main() {
                 return;
             }
         };
-        if let Some(head1) = machine.get_display_head1() {
-            if let Err(error) = ui.add_head(head1, &event_loop) {
+        let more_heads: Vec<_> = (1..).map_while(|n| machine.display(n)).collect();
+        for head in more_heads {
+            if let Err(error) = ui.add_head(head, &event_loop) {
                 eprintln!("iris: cannot initialize the secondary graphics window: {error}");
                 iris::workstation::exit_process("secondary graphics initialization failure", 1, || {
                     iris::workstation::stop_and_flush(&mut *machine, "secondary graphics initialization failure")

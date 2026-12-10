@@ -304,8 +304,8 @@ impl Rex3Screen {
             Some(gap) if cursor_on && self.cursor_gap_warned != Some(gap) => {
                 self.cursor_gap_warned = Some(gap);
                 match gap {
-                    Some(d) => println!("Rex3: WARNING: hpos_to_visible={d} is out of the cursor adjustment's range, using 11"),
-                    None => println!("Rex3: WARNING: HPOS leading edge not found in the video table, using cursor_x_adjust=11"),
+                    Some(d) => eprintln!("Rex3: WARNING: hpos_to_visible={d} is out of the cursor adjustment's range, using 11"),
+                    None => eprintln!("Rex3: WARNING: HPOS leading edge not found in the video table, using cursor_x_adjust=11"),
                 }
             }
             None => self.cursor_gap_warned = None,
@@ -489,7 +489,7 @@ impl Rex3Screen {
 
             self.cursor_x_adjust = cursor_x_adjust;
             if w > 0 && h > 0 && (w != self.width || h != self.height) {
-                println!("Rex3: Resolution changed to {}x{} cursor_x_adjust={}", w, h, cursor_x_adjust);
+                crate::dlog!(crate::devlog::LogModule::Rex3, "Rex3: Resolution changed to {}x{} cursor_x_adjust={}", w, h, cursor_x_adjust);
                 self.width  = w;
                 self.height = h;
                 resized = true;

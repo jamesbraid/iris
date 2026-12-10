@@ -1,9 +1,15 @@
-use clap::{CommandFactory, FromArgMatches, Parser};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 use crate::cpu::parts::{self, Part};
 use crate::dev::kona::KonaProduct;
+use crate::devices::{BoardConfig, ConfiguredDevice, DeviceModel};
+use crate::topology::{scsi_target, DevicePlacement};
+
+pub(crate) mod legacy;
+mod write;
+pub use write::Dump;
 
 /// Every memory bank size in MB, for the front-ends' menus; `bank_sizes` says
 /// which of them a machine takes.
@@ -96,20 +102,13 @@ pub struct ScsiDeviceConfig {
     pub scratch: bool,
     /// Size in MB for an auto-created scratch volume. Ignored when the file
     /// already exists or `scratch=false`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_mb: Option<u32>,
-    /// Which SCSI controller this target lives on: 0 (default) or 1. Indigo2
-    /// (IP22 fullhouse) has two independent WD33C93A controllers and the O2
-    /// two Adaptec 7880s (0 the internal bus, 1 the external connector);
-    /// Indy (IP24 guinness) only has controller 0, so `controller = 1` is
-    /// rejected there — see `MachineConfig::validate`.
-    #[serde(default)]
-    pub controller: u8,
 }
 
-/// The `[scsi.N]` key, and the snapshot manifest's disk number, that names
-/// `id` on `controller`: the id itself on controller 0, 16 + id on
-/// controller 1. Sixteen slots per controller, as SCSI ids go.
+/// The disk number the GUI and the disc changer use for `id` on `controller`: the id
+/// itself on controller 0, 16 + id on controller 1. Sixteen slots per
+/// controller, as SCSI ids go.
 pub fn scsi_slot(controller: u8, id: u8) -> u8 {
     controller * 16 + id
 }
@@ -137,7 +136,6 @@ impl Default for ScsiDeviceConfig {
             overlay: false,
             scratch: false,
             size_mb: None,
-            controller: 0,
         }
     }
 }
@@ -154,15 +152,6 @@ impl ScsiDeviceConfig {
 
     pub fn is_cdrom(&self) -> bool { self.kind() == ScsiKind::Cdrom }
     pub fn is_daynaport(&self) -> bool { self.kind() == ScsiKind::Daynaport }
-
-    /// Where the `[scsi.KEY]` table puts this target, as (controller, id).
-    /// Keys 1–15 are ids on `controller` (default 0). The profile's
-    /// `max_scsi_id()` restricts narrow buses to IDs 1–7;
-    /// a key of 16 + id names controller 1 directly, so the same id can be
-    /// used on both controllers. See [`scsi_slot`].
-    pub fn placement(&self, key: u8) -> (u8, u8) {
-        if key >= 16 { (key / 16, key % 16) } else { (self.controller, key) }
-    }
 
     /// The media this target starts with: the active image and, for a
     /// CD-ROM, the changer list built from `path` and `discs` with empty
@@ -270,7 +259,7 @@ pub struct DaynaportParams {
     pub subnet: NatSubnet,
 }
 
-/// Default Ethernet station address for `ec0` when `[network] mac` is unset.
+/// Default Ethernet station address for `ec0` when the `net` entry has no `mac`.
 /// SGI's registered OUI (08:00:69) plus an arbitrary host part; matches the
 /// address used throughout `clanker/irix/networking.md` and CI test fixtures.
 pub const DEFAULT_MAC: [u8; 6] = [0x08, 0x00, 0x69, 0x12, 0x34, 0x56];
@@ -376,9 +365,8 @@ pub enum NetMode {
     /// No Ethernet: the adapter is not plugged into anything. Not on the
     /// Indy and Indigo2, which always have a network (`MachineConfig::validate`).
     Off,
-    /// A private segment carried over a stream socket in QEMU's `-netdev
-    /// stream` framing, to a peer that serves it (`[network] stream`). iris
-    /// provides no gateway services on it.
+    /// A private segment carried over a stream socket, each frame behind a 4-byte length, to a peer that serves it
+    /// (`backend = "stream:..."`). iris provides no gateway services on it.
     Stream,
 }
 
@@ -401,7 +389,7 @@ pub struct NetworkConfig {
     /// PCAP-only virtual IP for the in-process NFS server (so a bridged guest can
     /// mount it). None = NFS-in-PCAP not configured.
     pub nfs_pcap_ip: Option<std::net::Ipv4Addr>,
-    /// Ethernet station address, resolved from `[network] mac` and the
+    /// Ethernet station address, resolved from the `net` entry's `mac` and the
     /// platform's default identity. MC machines inject it into their
     /// NVRAM/EEPROM; newer platforms pass it to their onboard adapter.
     pub mac: [u8; 6],
@@ -435,36 +423,16 @@ impl Default for NetworkConfig {
     }
 }
 
-/// `[network]` section: backend selection and PCAP options.
+/// `[network]` section: the gateway's services. The backend and the MAC belong to the `net` entry at the Ethernet port.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkSection {
-    /// Backend: "nat" (default), "pcap", "stream" (with `stream`) or "off",
-    /// which unplugs the Ethernet (not on the Indy and Indigo2).
-    #[serde(default)]
-    pub mode: NetMode,
-    /// Host interface to bridge onto in PCAP mode (e.g. "eth0", "en0").
-    /// Run `iris --list-net-interfaces` to enumerate candidates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pcap_interface: Option<String>,
     /// PCAP-only: the virtual LAN IP the in-process NFS server answers on, so a
     /// bridged guest (which is directly on your real LAN, with no NAT gateway to
     /// reach) can mount it. None = NFS-in-PCAP not configured. NAT mode ignores
     /// this and serves NFS at the gateway IP instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfs_pcap_ip: Option<std::net::Ipv4Addr>,
-    /// Ethernet station address for the onboard adapter, e.g.
-    /// "08:00:69:12:34:56" (SGI's registered OUI). Defaults to
-    /// `08:00:69:12:34:56` when unset, or on a machine that takes
-    /// `[machine] emu_id` to the address that gives. Real hardware has no way to leave this
-    /// unset — every SGI ships with a MAC burned into NVRAM (Indy) or a serial
-    /// EEPROM (Indigo2) — so iris backdoor-injects it into the emulated
-    /// NVRAM/EEPROM before boot rather than requiring a guest-side `setenv`.
-    /// On Indy this only patches NVRAM if the `eaddr` slot is still blank
-    /// (00:00:00:00:00:00), so it never clobbers a value you've already set
-    /// from the PROM monitor and saved with `rtc save`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mac: Option<String>,
     /// Directory served read-only over TFTP (UDP 69) at the gateway address, so
     /// the PROM can `boot -f bootp()<file>`. Unset disables TFTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,17 +448,81 @@ pub struct NetworkSection {
     /// driver's interrupt pass. Default true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rx_hold: Option<bool>,
-    /// With `mode = "stream"`: the server of the private segment, as
-    /// `tcp:IP:PORT` or `unix:PATH` (QEMU `-netdev stream` framing).
+    /// The older `mode`, `pcap_interface`, `stream` and `mac`, until `legacy` turns them into a `net` entry.
+    #[serde(default, rename = "mode", skip_serializing)]
+    pub legacy_mode: Option<NetMode>,
+    #[serde(default, rename = "pcap_interface", skip_serializing)]
+    pub legacy_pcap_interface: Option<String>,
+    #[serde(default, rename = "stream", skip_serializing)]
+    pub legacy_stream: Option<String>,
+    #[serde(default, rename = "mac", skip_serializing)]
+    pub legacy_mac: Option<String>,
+}
+
+/// A `net` entry: the host end of an Ethernet port, and its station address.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NetDevice {
+    /// `nat` (the built-in gateway), `pcap` or `pcap:IFACE` (a host interface), `stream:tcp:IP:PORT` or
+    /// `stream:unix:PATH` (a private segment). `none` at the port unplugs it.
+    #[serde(default = "nat")]
+    pub backend: String,
+    /// The port's station address, e.g. "08:00:69:12:34:56" (SGI's OUI). Unset: the machine's own, which iris
+    /// writes into the NVRAM or EEPROM where the PROM reads it, unless that already holds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<String>,
+    pub mac: Option<String>,
+}
+
+fn nat() -> String { "nat".into() }
+
+impl Default for NetDevice {
+    fn default() -> Self { NetDevice { backend: nat(), mac: None } }
+}
+
+impl NetDevice {
+    /// The mode `backend` names, with the interface or peer after its colon. `none` is only what an emptied port reads
+    /// as; `check` refuses it in an entry.
+    pub fn end(&self) -> Result<(NetMode, Option<&str>), String> {
+        match self.backend.as_str() {
+            "nat" => Ok((NetMode::Nat, None)),
+            "none" => Ok((NetMode::Off, None)),
+            "pcap" => Ok((NetMode::Pcap, None)),
+            b if b.starts_with("stream:") => Ok((NetMode::Stream, Some(&b["stream:".len()..]))),
+            b => match crate::backend::split(b)? {
+                ("pcap", iface) => Ok((NetMode::Pcap, Some(iface))),
+                (kind, _) => Err(format!("backend \"{b}\": no host end {kind}; the ends are nat, pcap, pcap:IFACE, stream:tcp:IP:PORT and stream:unix:PATH")),
+            },
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.backend == "none" {
+            return Err("backend none is not a host end: unplug the port with type = \"none\" at it".into());
+        }
+        if let (NetMode::Stream, Some(peer)) = self.end()? {
+            crate::net::stream::StreamEndpoint::parse(peer).map_err(|e| format!("backend {}: {e}", self.backend))?;
+        }
+        self.mac.as_deref().map_or(Ok(()), |m| parse_mac(m).map(drop).map_err(|e| format!("mac: {e}")))
+    }
+
+    /// The entry for `mode`, with the interface or peer it takes.
+    pub fn of(mode: NetMode, arg: Option<&str>, mac: Option<String>) -> NetDevice {
+        let backend = match (mode, arg) {
+            (NetMode::Nat, _) => nat(),
+            (NetMode::Off, _) => "none".into(),
+            (NetMode::Pcap, Some(i)) if !i.is_empty() => format!("pcap:{i}"),
+            (NetMode::Pcap, _) => "pcap".into(),
+            (NetMode::Stream, peer) => format!("stream:{}", peer.unwrap_or_default()),
+        };
+        NetDevice { backend, mac }
+    }
 }
 
 /// Where VINO's video-in capture should come from.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum VinoSource {
-    /// Live host camera capture (built in; selected through `[vino] source`).
+    /// Live host camera capture (`webcam:N`).
     /// First run on macOS triggers the camera permission dialog.
     Camera,
     /// SMPTE-style colour bars + animated luma ramp.  No host capture needed.
@@ -498,16 +530,12 @@ pub enum VinoSource {
     /// Solid black field.  Useful when you want IRIX video drivers to attach
     /// but don't want any host camera permission prompt or test pattern.
     Black,
-    /// Video-In disabled: VINO stays memory-mapped (IRIX can still probe it)
-    /// but no video source is installed and the DMA pump thread is never
-    /// started.  Use this to skip Video-In entirely.
+    /// No `camera` entry: VINO stays memory-mapped (IRIX can still probe it)
+    /// but no video source is installed and the DMA pump thread is never started.
     Off,
 }
 
 impl Default for VinoSource {
-    // Off by default: most users don't need IndyCam, and this avoids a host
-    // camera permission prompt, the test-pattern source, and VINO's DMA pump
-    // thread. Set a source explicitly (`[vino] source = "..."`) to enable it.
     fn default() -> Self { VinoSource::Off }
 }
 
@@ -525,24 +553,36 @@ impl Default for VinoStandard {
     fn default() -> Self { VinoStandard::Ntsc }
 }
 
-/// N64 development board (Ultra64) configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct Ultra64Config {
-    /// Enable the N64 development board GIO device and POSIX shm IPC bridge.
+/// A `camera` entry: the picture at a video input.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CameraDevice {
+    /// `webcam:N` (host camera N), `test_pattern` or `black`.
+    #[serde(default = "webcam")]
+    pub backend: String,
+    /// Field rate (60 or 50 Hz) and field size.
     #[serde(default)]
-    pub enabled: bool,
+    pub standard: VinoStandard,
 }
 
-/// Which GIO expansion slot a virtio device sits in (machines without PCI).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum VirtioGioSlot {
-    /// 0x1F400000; shared with `--test-device`, the Ultra64 board and the
-    /// second Newport head (`graphics.heads = 2`).
-    Exp0,
-    /// 0x1F600000.
-    #[default]
-    Exp1,
+fn webcam() -> String { "webcam:0".into() }
+
+impl Default for CameraDevice {
+    fn default() -> Self { CameraDevice { backend: webcam(), standard: VinoStandard::default() } }
+}
+
+impl CameraDevice {
+    /// The source `backend` names, and the host camera's number.
+    pub fn end(&self) -> Result<(VinoSource, u32), String> {
+        match self.backend.as_str() {
+            "test_pattern" => Ok((VinoSource::TestPattern, 0)),
+            "black" => Ok((VinoSource::Black, 0)),
+            b => match crate::backend::split(b)? {
+                ("webcam", n) => n.parse().map(|n| (VinoSource::Camera, n)).map_err(|_| format!("backend {b}: the camera number is not a number")),
+                (kind, _) => Err(format!("backend \"{b}\": no source {kind}; the sources are webcam:N, test_pattern and black")),
+            },
+        }
+    }
 }
 
 /// One virtio-serial port and the host end it is connected to.
@@ -569,16 +609,13 @@ pub struct VirtioSerialPort {
 /// virtio-serial (virtio-console) device for the guest, `[virtio_serial]`.
 /// See `src/dev/virtio` and `docs/dev/virtio-serial.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct VirtioSerialConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// GIO expansion slot, on the Indy and Indigo2 (IP24/IP22/IP28). The
-    /// machines with PCI (O2, Octane) put it on the PCI bus and ignore this.
-    #[serde(default)]
-    pub slot: VirtioGioSlot,
-    /// The Octane's onboard Bridge slot, 4 to 7. Unset: 4.
+    /// The older GIO slot key, read by `legacy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bridge_slot: Option<u8>,
+    pub slot: Option<legacy::VirtioGioSlot>,
     /// The ports, in order; port 0 is the first. Empty means one console
     /// port on TCP 127.0.0.1:8890.
     #[serde(default, rename = "port", skip_serializing_if = "Vec::is_empty")]
@@ -589,48 +626,37 @@ impl VirtioSerialConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The ports it lists.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        // Two queues per port and the control pair, in a 64-bit notify mask.
+        if self.ports.len() > 31 {
+            return Err(format!("[virtio_serial] has {} ports (at most 31)", self.ports.len()));
+        }
+        for (i, p) in self.ports.iter().enumerate() {
+            if p.tcp_port.is_some() && p.socket.is_some() {
+                return Err(format!("[virtio_serial] port {i}: tcp_port and socket are exclusive"));
+            }
+            if p.name.as_deref().is_some_and(|n| n.is_empty() || n.len() > 200) {
+                return Err(format!("[virtio_serial] port {i}: name must be 1 to 200 bytes"));
+            }
+            if self.ports[..i].iter().any(|q| q.name.is_some() && q.name == p.name) {
+                return Err(format!("[virtio_serial] port {i}: name {:?} is used twice", p.name.as_deref().unwrap_or("")));
+            }
+        }
+        Ok(())
+    }
 }
 
-/// `[[xio_board]]`: an option board in one of the Octane's XIO slots. See
-/// `docs/pci.md`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct XioBoardConfig {
-    pub kind: crate::dev::xio_pci::Kind,
-    /// The XIO slot: a Crossbow port from 9 to 12 for a shoehorn, 13 for the
-    /// PCI module. Unset: the module is in 13 and a shoehorn in the first of
-    /// 10, 12, 9 and 11 that nothing else holds (10 is where real Octanes have
-    /// one).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub widget: Option<u8>,
-}
-
-/// The Octane's four XIO slots, Crossbow ports 9 to 12, in the order a
-/// shoehorn with no slot named takes them. Port 13 is the PCI module's own.
-pub const OCTANE_XIO_SLOTS: [u8; 4] = [10, 12, 9, 11];
-
-/// `[nvme]`: an NVM Express card in the O2's PCI option slot or in a slot of
-/// an Octane's `[[xio_board]]`. See `docs/nvme.md`.
+/// An `nvme` device's options: an NVM Express card. See `docs/nvme.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NvmeConfig {
     /// The namespace's disk image (raw or CHD). Empty: no card.
     #[serde(default)]
     pub path: String,
-    /// Copy-on-write: writes go to `{path}.overlay`, as `[scsi.N] overlay`.
+    /// Copy-on-write: writes go to `{path}.overlay`, as an `hdd`'s `overlay`.
     #[serde(default)]
     pub overlay: bool,
-    /// Put the card behind a PCI-to-PCI bridge in the slot, as a card on an
-    /// expansion cage sits, instead of in the slot itself.
-    #[serde(default)]
-    pub bridge: bool,
-    /// Octane: which `[[xio_board]]` holds the card, counting from 0. Unset:
-    /// the first. The O2 has one slot and takes neither this nor `slot`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub board: Option<usize>,
-    /// Octane: the slot on that board, its PCI device number. Unset: the
-    /// first free one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u8>,
     /// The namespace's volatile write cache, as `[scsi.N] write_cache`: `true`
     /// (the default) reports one, so a plain write completes once the host
     /// has it, Flush and a write with FUA store what came before them, and a
@@ -644,41 +670,8 @@ pub struct NvmeConfig {
 
 impl Default for NvmeConfig {
     fn default() -> Self {
-        Self { path: String::new(), overlay: false, bridge: false, board: None, slot: None, write_cache: true }
+        Self { path: String::new(), overlay: false, write_cache: true }
     }
-}
-
-impl NvmeConfig {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// `[fibre_channel]`: a QLogic ISP2200 Fibre Channel adapter in a slot of an
-/// Octane's `[[xio_board]]`, with the disks on its private loop. See
-/// `docs/fibre-channel.md`.
-///
-/// An unknown key is an error: a misspelt `slot` would otherwise put the card
-/// in a different slot without a word. The disk tables are `[scsi.N]` tables
-/// and drop unknown keys as those do.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct FibreChannelConfig {
-    /// The loop's disks, `[fibre_channel.disk.N]`, N the disk's loop ID (0 to
-    /// 125). Each is a `[scsi.N]` disk table in every respect (image,
-    /// overlay, write cache). The adapter takes the lowest loop ID no disk
-    /// has, unless the guest asks for a hard address.
-    #[serde(default, rename = "disk")]
-    pub disks: std::collections::BTreeMap<u8, ScsiDeviceConfig>,
-    /// Put the card behind a PCI-to-PCI bridge in the slot, as `[nvme] bridge`.
-    #[serde(default)]
-    pub bridge: bool,
-    /// Which `[[xio_board]]` holds the card, counting from 0. Unset: the first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub board: Option<usize>,
-    /// The slot on that board, its PCI device number. Unset: the first free one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u8>,
 }
 
 /// Whose files the guest sees in a `[virtio_9p]` share.
@@ -697,16 +690,13 @@ pub enum Virtio9pOwners {
 /// virtio-9p: a host directory the guest mounts, `[virtio_9p]`. See
 /// `src/dev/virtio/p9.rs` and `docs/dev/virtio-9p.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Virtio9pConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// GIO expansion slot, on the Indy and Indigo2 (IP24/IP22/IP28). The
-    /// Octane puts it on the PCI bus and ignores this.
-    #[serde(default)]
-    pub slot: VirtioGioSlot,
-    /// The Octane's onboard Bridge slot, 4 to 7. Unset: 5.
+    /// The older GIO slot key, read by `legacy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bridge_slot: Option<u8>,
+    pub slot: Option<legacy::VirtioGioSlot>,
     /// Host directory to share.
     #[serde(default)]
     pub path: String,
@@ -743,8 +733,7 @@ impl Default for Virtio9pConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            slot: VirtioGioSlot::default(),
-            bridge_slot: None,
+            slot: None,
             path: String::new(),
             tag: default_9p_tag(),
             readonly: false,
@@ -760,6 +749,29 @@ impl Default for Virtio9pConfig {
 impl Virtio9pConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// What it shares.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if cfg!(not(unix)) {
+            return Err("[virtio_9p] needs a Unix host".into());
+        }
+        if self.path.is_empty() {
+            return Err("[virtio_9p] needs a path to share".into());
+        }
+        if self.tag.is_empty() || self.tag.len() > 64 {
+            return Err("[virtio_9p] tag must be 1 to 64 bytes".into());
+        }
+        if self.owners == Virtio9pOwners::Squash && !(self.uid_map.is_empty() && self.gid_map.is_empty()) {
+            return Err("[virtio_9p] uid_map and gid_map need owners = \"passthrough\"".into());
+        }
+        // The id maps are parsed by the Unix-only device; a non-Unix host was refused above.
+        #[cfg(unix)]
+        {
+            crate::dev::virtio::p9::IdMap::parse(&self.uid_map).map_err(|e| format!("[virtio_9p] uid_map: {e}"))?;
+            crate::dev::virtio::p9::IdMap::parse(&self.gid_map).map_err(|e| format!("[virtio_9p] gid_map: {e}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -894,6 +906,20 @@ impl MachineProfile {
         matches!(self, Self::Origin3200Ip35 | Self::Onyx3000Ip35)
     }
 
+    /// Refuse an NVMe card on a machine with nowhere to report its disk yet: the Fuel, the Tezro
+    /// and the Origin 3200 and Onyx 3000. Config validation and the constructors both ask.
+    pub fn refuse_nvme(self) -> Result<(), String> {
+        match matches!(self, Self::FuelIp34 | Self::TezroIp53) || self.is_ip35_bricks() {
+            true => Err(format!("[[devices]] nvme: the {} takes no NVMe card yet", self.product_name().unwrap_or_default())),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether a DaynaPort goes on the machine's SCSI bus: not where Ethernet is built in.
+    pub fn takes_daynaport(self) -> bool {
+        !(matches!(self, Self::O2Ip32 | Self::FuelIp34 | Self::TezroIp53) || self.is_ip27())
+    }
+
     /// The name `[machine] profile` and `--machine` give this profile.
     pub fn name(self) -> &'static str {
         match self {
@@ -1023,22 +1049,6 @@ impl MachineProfile {
         }
     }
 
-    /// The number of SCSI controllers accepted by configuration validation.
-    /// Indy has one; IP22, O2, Octane, SN0, Fuel and Tezro accept two.
-    /// IP35 brick machines use their Fibre Channel disk tables instead.
-    pub fn scsi_controllers(self) -> u8 {
-        if self.is_ip27() || matches!(self, Self::Indigo2Ip22 | Self::O2Ip32 | Self::OctaneIp30 | Self::FuelIp34 | Self::TezroIp53) { 2 } else { 1 }
-    }
-
-    /// The highest SCSI id a `[scsi.N]` table can name. The Octane's ISP1040
-    /// buses are wide, with ids 0 to 15 and the controller on 0. The Indy's
-    /// and Indigo2's WD33C93A chips are narrow, with ids 0 to 7. The O2's
-    /// Adaptec buses are wide too, but stay at 7 until they are widened on
-    /// purpose. The Fuel's and the Tezro's ISP12160 buses are wide.
-    pub fn max_scsi_id(self) -> u8 {
-        if self.is_ip27() || matches!(self, Self::OctaneIp30 | Self::FuelIp34 | Self::TezroIp53) { 15 } else { 7 }
-    }
-
     /// How many memory banks the machine has: four on the MC, HEART and O2
     /// (the O2's four DIMM pairs), two on Fuel, eight on Tezro. `banks` has
     /// room for more; unused entries must be zero.
@@ -1052,6 +1062,15 @@ impl MachineProfile {
 
     pub fn guinness(self) -> bool {
         matches!(self, Self::IndyIp24)
+    }
+
+    /// Whether a second Newport goes in GIO slot 1 beside `board`: any board on an Indigo2, a Newport on an Indy.
+    pub fn second_newport_beside(self, board: Option<GraphicsBoard>) -> bool {
+        match self {
+            Self::Indigo2Ip22 | Self::Indigo2Ip28 => true,
+            Self::IndyIp24 => board == Some(GraphicsBoard::Newport),
+            _ => false,
+        }
     }
 
     /// The processors this machine shipped with, the default first. Single
@@ -1076,75 +1095,39 @@ impl MachineProfile {
     }
 }
 
-/// Graphics board selected for a machine; `supports` describes compatibility.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// A graphics board model; its family is the device type that places it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GraphicsBoard {
-    /// Newport (REX3) — fully emulated. Default.
     #[default]
-    #[clap(name = "newport", alias = "xl")]
     Newport,
     /// GR2 XZ (`src/dev/gr2`): 2 GE7 on Indigo2; on Indy the XZ has 4 GE7
     /// (the Elan's), so `xz` there is the 4-GE board. In bring-up.
-    #[clap(name = "xz", alias = "gr2", alias = "gr2_xz", alias = "gr2-xz")]
     Xz,
-    /// GR2 Elan (4 GE7) — Indigo2 only; hinv says GR3-Elan. An Indy's XZ is
-    /// already this board.
-    #[clap(name = "elan", alias = "gr2_elan", alias = "gr2-elan")]
+    /// GR2 Elan (4 GE7): the late Indigo2 XZ, which SGI sold as XZ and hinv names GR3-Elan. An Indy's XZ
+    /// is already this board.
     Elan,
-    /// GR2 Extreme (8 GE7) — Indigo2 only (`src/dev/gr2`). In bring-up.
-    #[clap(name = "extreme", alias = "gr2_extreme", alias = "gr2-extreme")]
+    /// GR2 Extreme (8 GE7) (`src/dev/gr2`). In bring-up.
     Extreme,
     /// Solid IMPACT (1 GE11, 1 RE4).
-    #[clap(name = "solidimpact", alias = "impact:solid", alias = "solid_impact")]
     SolidImpact,
     /// High IMPACT (2 GE11, 1 RE4).
-    #[clap(name = "highimpact", alias = "impact:high", alias = "high_impact")]
     HighImpact,
     /// Maximum IMPACT (2 GE11, 2 RE4).
-    #[clap(name = "maximpact", alias = "impact:max", alias = "max_impact")]
     MaxImpact,
-    /// VPro V6: BUZZ A, 32 MB. Octane only (`src/dev/odyssey`).
-    #[clap(name = "v6", alias = "vpro:v6", alias = "vpro_v6")]
     V6,
-    /// VPro V8: BUZZ A, 128 MB. Octane only.
-    #[clap(name = "v8", alias = "vpro:v8", alias = "vpro_v8")]
     V8,
-    /// VPro V10: BUZZ B, 32 MB. Octane and Fuel. On the Octane it shipped
-    /// only in the Octane2 and needs Crossbow 1.4, so the machine takes the
-    /// Octane2's Crossbow and Bridge revisions.
-    #[clap(name = "v10", alias = "vpro:v10", alias = "vpro_v10")]
+    /// VPro V10 (BUZZ B, 32 MB): on the Octane it gives the machine the Octane2's Crossbow and Bridge.
     V10,
-    /// VPro V12: BUZZ B, 128 MB. Octane, Fuel, Tezro and Onyx 3000. On the Octane it
-    /// shipped only in the Octane2 and needs Crossbow 1.4, so the machine
-    /// takes the Octane2's Crossbow and Bridge revisions.
-    #[clap(name = "v12", alias = "vpro:v12", alias = "vpro_v12")]
+    /// VPro V12 (BUZZ B, 128 MB), as the V10.
     V12,
-    /// InfiniteReality2 with one raster manager (`src/dev/kona`). Onyx2 only.
-    #[clap(name = "ir2", alias = "ir2:1rm", alias = "ir2_1rm", alias = "infinitereality2")]
     Ir2,
-    /// InfiniteReality2 with two raster managers. Onyx2 only.
-    #[clap(name = "ir2:2rm", alias = "ir2_2rm", alias = "ir2x2")]
-    Ir2x2,
-    /// InfiniteReality2E (GE16-4, RM9, 64 MB texture) with one raster manager.
-    /// Onyx2 only.
-    #[clap(name = "ir2e")]
+    /// InfiniteReality2E: GE16-4, RM9, 64 MB texture.
     Ir2e,
-    /// InfiniteReality2E with two raster managers. Onyx2 only.
-    #[clap(name = "ir2e:2rm")]
-    Ir2ex2,
-    /// InfiniteReality3 with one raster manager (`src/dev/kona`). Onyx 3000
-    /// only.
-    #[clap(name = "ir3", alias = "infinitereality3")]
     Ir3,
-    /// No graphics board: the machine runs on its serial console. Octane
-    /// Fuel and the IP27 machines.
-    #[clap(name = "none")]
-    None,
 }
 
 impl GraphicsBoard {
-    /// Every board, in the order menus list them, `None` last.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 14] = [
         Self::Newport,
         Self::Xz,
         Self::Elan,
@@ -1153,8 +1136,7 @@ impl GraphicsBoard {
         Self::HighImpact,
         Self::MaxImpact,
         Self::V6, Self::V8, Self::V10, Self::V12,
-        Self::Ir2, Self::Ir2x2, Self::Ir2e, Self::Ir2ex2, Self::Ir3,
-        Self::None,
+        Self::Ir2, Self::Ir2e, Self::Ir3,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1170,12 +1152,9 @@ impl GraphicsBoard {
             Self::V8 => "VPro V8",
             Self::V10 => "VPro V10",
             Self::V12 => "VPro V12",
-            Self::Ir2 => "InfiniteReality2 (1 RM)",
-            Self::Ir2x2 => "InfiniteReality2 (2 RM)",
-            Self::Ir2e => "InfiniteReality2E (1 RM)",
-            Self::Ir2ex2 => "InfiniteReality2E (2 RM)",
-            Self::Ir3 => "InfiniteReality3 (1 RM)",
-            Self::None => "None",
+            Self::Ir2 => "InfiniteReality2",
+            Self::Ir2e => "InfiniteReality2E",
+            Self::Ir3 => "InfiniteReality3",
         }
     }
 
@@ -1185,19 +1164,26 @@ impl GraphicsBoard {
             Self::Xz => "xz",
             Self::Elan => "elan",
             Self::Extreme => "extreme",
-            Self::SolidImpact => "solidimpact",
-            Self::HighImpact => "highimpact",
-            Self::MaxImpact => "maximpact",
+            Self::SolidImpact => "solid",
+            Self::HighImpact => "high",
+            Self::MaxImpact => "max",
             Self::V6 => "v6",
             Self::V8 => "v8",
             Self::V10 => "v10",
             Self::V12 => "v12",
             Self::Ir2 => "ir2",
-            Self::Ir2x2 => "ir2:2rm",
             Self::Ir2e => "ir2e",
-            Self::Ir2ex2 => "ir2e:2rm",
             Self::Ir3 => "ir3",
-            Self::None => "none",
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::Newport => "newport",
+            Self::Xz | Self::Elan | Self::Extreme => "express",
+            Self::SolidImpact | Self::HighImpact | Self::MaxImpact => "impact",
+            Self::V6 | Self::V8 | Self::V10 | Self::V12 => "vpro",
+            Self::Ir2 | Self::Ir2e | Self::Ir3 => "kona",
         }
     }
 
@@ -1210,59 +1196,12 @@ impl GraphicsBoard {
         matches!(self, Self::V6 | Self::V8 | Self::V10 | Self::V12)
     }
 
-    /// The InfiniteReality boards (`src/dev/kona`).
-    pub fn is_kona(self) -> bool {
-        self.kona().is_some()
-    }
-
-    /// The product and raster manager count of an InfiniteReality board.
-    pub fn kona(self) -> Option<(KonaProduct, u32)> {
+    pub fn kona(self) -> Option<KonaProduct> {
         match self {
-            Self::Ir2 => Some((KonaProduct::Ir2, 1)),
-            Self::Ir2x2 => Some((KonaProduct::Ir2, 2)),
-            Self::Ir2e => Some((KonaProduct::Ir2e, 1)),
-            Self::Ir2ex2 => Some((KonaProduct::Ir2e, 2)),
-            Self::Ir3 => Some((KonaProduct::Ir3, 1)),
+            Self::Ir2 => Some(KonaProduct::Ir2),
+            Self::Ir2e => Some(KonaProduct::Ir2e),
+            Self::Ir3 => Some(KonaProduct::Ir3),
             _ => None,
-        }
-    }
-
-    /// The raster managers an InfiniteReality board carries.
-    pub fn rm_count(self) -> Option<u32> {
-        self.kona().map(|(_, rms)| rms)
-    }
-
-    /// Whether `validate()` accepts this board on `profile`. The Octane
-    /// models only IMPACT (High as the SI with texture option, Maximum as
-    /// the MXI), VPro or no board. The Onyx2 takes an InfiniteReality2 or
-    /// none.
-    pub fn supports(self, profile: MachineProfile) -> bool {
-        match profile {
-            MachineProfile::OctaneIp30 => self.is_impact() || self.is_vpro() || self == Self::None,
-            MachineProfile::Onyx2Ip27 => self.is_kona() || self == Self::None,
-            p if p.is_ip27() => self == Self::None,
-            MachineProfile::FuelIp34 => matches!(self, Self::V10 | Self::V12 | Self::None),
-            MachineProfile::TezroIp53 => matches!(self, Self::None | Self::V12),
-            MachineProfile::Origin3200Ip35 => self == Self::None,
-            // One InfiniteReality pipe on a G-brick, of a product the table
-            // ships in an Onyx 3000 (`KonaProduct::check_host`), or a V12 on
-            // a V-brick.
-            MachineProfile::Onyx3000Ip35 => matches!(self, Self::Ir3 | Self::V12),
-            MachineProfile::Indigo2Ip22 => !self.is_vpro() && !self.is_kona() && self != Self::None,
-            _ => !self.is_vpro() && !self.is_kona() && !matches!(self, Self::Extreme | Self::Elan | Self::None),
-        }
-    }
-
-    /// The board a machine gets when `[graphics] board` is not set.
-    pub fn default_for(profile: MachineProfile) -> Self {
-        match profile {
-            MachineProfile::OctaneIp30 => Self::SolidImpact,
-            p if p.is_ip27() => Self::None,
-            MachineProfile::FuelIp34 | MachineProfile::TezroIp53 | MachineProfile::Origin3200Ip35 => Self::None,
-            // The Onyx 3000 is the Origin 3200 with graphics: no graphics
-            // board is the other profile.
-            MachineProfile::Onyx3000Ip35 => Self::Ir3,
-            _ => Self::Newport,
         }
     }
 }
@@ -1272,28 +1211,13 @@ impl std::str::FromStr for GraphicsBoard {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let lower = s.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "newport" | "xl" => Ok(Self::Newport),
-            "xz" | "gr2" | "gr2_xz" | "gr2-xz" => Ok(Self::Xz),
-            "elan" | "gr2_elan" | "gr2-elan" => Ok(Self::Elan),
-            "extreme" | "gr2_extreme" | "gr2-extreme" => Ok(Self::Extreme),
-            "solidimpact" | "impact:solid" | "solid_impact" | "solid-impact" | "solid" => Ok(Self::SolidImpact),
-            "highimpact" | "impact:high" | "high_impact" | "high-impact" | "high" => Ok(Self::HighImpact),
-            "maximpact" | "impact:max" | "max_impact" | "max-impact" | "maximumimpact" | "maximum_impact" | "maximum-impact" | "max" => Ok(Self::MaxImpact),
-            "v6" | "vpro:v6" | "vpro_v6" | "vpro-v6" => Ok(Self::V6),
-            "v8" | "vpro:v8" | "vpro_v8" | "vpro-v8" => Ok(Self::V8),
-            "v10" | "vpro:v10" | "vpro_v10" | "vpro-v10" => Ok(Self::V10),
-            "v12" | "vpro:v12" | "vpro_v12" | "vpro-v12" => Ok(Self::V12),
-            "ir2" | "ir2:1rm" | "ir2_1rm" | "ir2-1rm" | "infinitereality2" => Ok(Self::Ir2),
-            "ir2:2rm" | "ir2_2rm" | "ir2-2rm" | "ir2x2" => Ok(Self::Ir2x2),
-            "ir2e" => Ok(Self::Ir2e),
-            "ir2e:2rm" => Ok(Self::Ir2ex2),
-            "ir3" | "infinitereality3" => Ok(Self::Ir3),
-            "none" => Ok(Self::None),
-            _ => Err(format!(
-                "invalid graphics board \"{s}\" (valid: newport, xz, extreme, solidimpact, highimpact, maximpact, impact:solid, impact:high, impact:max, v6, v8, v10, v12, vpro:v6, vpro:v8, vpro:v10, vpro:v12, ir2, ir2:2rm, ir2e, ir2e:2rm, ir3, none)"
-            )),
-        }
+        let key = match lower.as_str() {
+            "solidimpact" => "solid",
+            "highimpact" => "high",
+            "maximpact" => "max",
+            k => k,
+        };
+        Self::ALL.into_iter().find(|b| b.as_str() == key).ok_or_else(|| format!("unknown graphics model \"{s}\""))
     }
 }
 
@@ -1323,57 +1247,42 @@ impl std::fmt::Display for GraphicsBoard {
 }
 
 /// Deprecated `[impact]` section: the IMPACT slot population of the Indigo2
-/// preview, replaced by `[graphics] board = "solidimpact"` (or `highimpact`,
-/// `maximpact`). Kept so configs written before the change still load;
+/// preview, replaced by an `impact` device entry. Kept so configs written before the change still load;
 /// [`MachineConfig::fold_deprecated`] moves `gfx` over and it is never written
 /// back. Slots held `none`, `solid`, `high` or `max`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct LegacyImpactSection {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gfx: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exp0: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exp1: Option<String>,
 }
 
-/// `[graphics]` section — Newport head count and display options.
+/// `[graphics]` section: how the host draws and rasterizes the board, which is a `[[devices]]` entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicsSection {
-    /// Graphics board: Newport, GR2 XZ/Extreme, IMPACT Solid/High/Maximum,
-    /// VPro V6/V8/V10/V12, InfiniteReality (IR2, IR2E, IR3) or none, as each
-    /// machine takes them (see `validate`). Unset: the machine's default
-    /// ([`GraphicsBoard::default_for`]); read it with
-    /// [`MachineConfig::graphics_board`]. Extreme is restricted to IP22;
-    /// non-Newport boards require one head
-    /// and Guest resolution. See [`MachineConfig::validate`].
+    /// Moved to `[[devices]]` entries: read only so `legacy` can turn them into entries.
+    #[serde(default, skip_serializing)]
+    pub board: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub heads: Option<u8>,
+    #[serde(default, skip_serializing)]
+    pub resolution: Option<crate::dev::ng1::vc2_timings::NewportResolution>,
+    #[serde(default, skip_serializing)]
+    pub flash: Option<String>,
+    /// Threads the board's fragment pipeline draws on, at least 1; unset,
+    /// the board's default ([`Self::threads`]). VPro: the screen tiles'
+    /// owners, besides its front-end and raster threads (default 2). O2
+    /// (CRIME): the threads the engine draws on in all, its own included
+    /// (default 3); 1 draws everything on the engine's thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub board: Option<GraphicsBoard>,
-    /// Where the board plugs in, for a machine with a choice: the node board
-    /// (C-brick, from 0) whose XIO link reaches it. Unset: the machine's
-    /// own placement. Onyx 3000 only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node: Option<u8>,
-    /// The Crosstalk widget (port) the board answers at. Unset: the
-    /// machine's own. Onyx 3000 and Tezro.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub widget: Option<u8>,
-    /// Newport heads to emulate (1 or 2). Dual-head maps a second REX3 in GIO
-    /// expansion slot 0, which the Ultra64 board then cannot have.
-    #[serde(default = "default_graphics_heads")]
-    pub heads: u8,
-    /// Host-forced Newport video mode at VM start (`guest` = IRIX/setmon controls VC2).
-    #[serde(default)]
-    pub resolution: crate::dev::ng1::vc2_timings::NewportResolution,
-    /// Worker threads the board's fragment pipeline draws on, at least 1.
-    /// VPro: the screen tiles' owners, besides its front-end and raster
-    /// threads.
-    #[serde(default = "default_graphics_threads")]
-    pub threads: usize,
-    /// VPro: the fragment pipeline's screen tile size in pixels, a power of
-    /// two from 8 to 256.
+    pub threads: Option<usize>,
+    /// The fragment pipeline's screen tile size in pixels, a power of two:
+    /// VPro 8 to 256, O2 (CRIME's bins) 32 to 128.
     #[serde(default = "default_graphics_tile")]
     pub tile: u32,
     /// Where the raster unit runs: `cpu` (the threads above; IMPACT's raster
@@ -1396,11 +1305,6 @@ pub struct GraphicsSection {
     /// window code has them.
     #[serde(default, skip_serializing_if = "ScreenWindows::is_default")]
     pub windows: ScreenWindows,
-    /// InfiniteReality2: the file that keeps the pipe's flash EEPROM between
-    /// runs, exactly the flash's size; created blank when absent. Unset
-    /// means volatile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flash: Option<String>,
 }
 
 /// What draws the host window (`renderer`, `--renderer`).
@@ -1431,11 +1335,9 @@ pub enum NewportWgpuMode {
 }
 
 impl GraphicsSection {
-    /// Pixel size for host window layout when a preset is selected.
-    pub fn host_display_size(&self) -> (u32, u32) {
-        self.resolution
-            .visible_size()
-            .unwrap_or((1280, 1024))
+    /// `threads`, or the board's `default` when unset.
+    pub fn threads(&self, default: usize) -> usize {
+        self.threads.unwrap_or(default).max(1)
     }
 
     pub fn newport_wgpu_mode(&self) -> NewportWgpuMode {
@@ -1443,8 +1345,10 @@ impl GraphicsSection {
     }
 }
 
-fn default_graphics_heads() -> u8 { 1 }
-fn default_graphics_threads() -> usize { 2 }
+/// VPro's worker threads unless `[graphics] threads` says otherwise.
+pub const VPRO_GRAPHICS_THREADS: usize = 2;
+/// The O2 engine's threads in all unless `[graphics] threads` says otherwise.
+pub const O2_GRAPHICS_THREADS: usize = 3;
 fn default_graphics_tile() -> u32 { 32 }
 fn default_gpu_backend() -> String { "auto".into() }
 
@@ -1452,17 +1356,15 @@ impl Default for GraphicsSection {
     fn default() -> Self {
         Self {
             board: None,
-            heads: default_graphics_heads(),
-            resolution: crate::dev::ng1::vc2_timings::NewportResolution::default(),
-            threads: default_graphics_threads(),
+            heads: None,
+            resolution: None,
+            flash: None,
+            threads: None,
             tile: default_graphics_tile(),
             raster: RasterUnit::Cpu,
             newport_mode: None,
             gpu_backend: default_gpu_backend(),
             windows: ScreenWindows::default(),
-            flash: None,
-            node: None,
-            widget: None,
         }
     }
 }
@@ -1594,6 +1496,23 @@ pub struct MachineSection {
     /// [`crate::identity`].
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub emu_id: u32,
+    /// The CP0 PRId the guest reads, in place of the part's (`prid = 0x0440`). For trying a guest's
+    /// handling of a revision iris does not ship as a part; the processor itself is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prid: Option<u32>,
+    /// The FPU's implementation register (FIR, CP1 register 0), in place of the part's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fpu_prid: Option<u32>,
+    /// The processor clock over the system clock, as CP0 Config.EC reports it: 2 (the default), 3, 4, 6
+    /// or 8 on an R4400, 2 to 8 on an R5000. Only what the guest reads; the R10000 family takes its
+    /// divisor from the board's mode word and refuses the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_multiplier: Option<u8>,
+    /// Quirk for the Indy, Indigo2 and IP28 memory controller: `false` keeps a GIO bus timeout
+    /// from aborting the read with a bus error, whatever the PROM writes to CPUCTRL1.ABORT_EN.
+    /// IRIX 4.0.5H reads the second graphics slot unprotected and panics on the bus error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gio_timeout_aborts: Option<bool>,
 
     // The keys below are how a file spells what a machine has beyond the
     // shared keys. In memory they live in the machine's own section
@@ -1609,8 +1528,8 @@ pub struct MachineSection {
     /// The file that keeps the boot flash between runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<String>,
-    /// The console connection: `l1`, `ioc3_a`, `ioc3_b`, or on the Tezro
-    /// `ioc4_a` to `ioc4_d`.
+    /// The port that serves CI and `serial_log`: `serial1`, `serial2` or, where the machine has an L1, `l1`. Unset:
+    /// the machine's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1621,14 +1540,6 @@ pub struct MachineSection {
     pub l1_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brick_serial: Option<String>,
-    /// Tezro: host TCP ports of IOC4 ports 2 and 3.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_port_c: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_port_d: Option<u16>,
-    /// Tezro, Fuel, Origin 3200, Onyx 3000: fit the ICE1724 audio card.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_card: Option<bool>,
     /// Fuel: which keyboard and mouse the host's reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ps2_input: Option<bool>,
@@ -1643,9 +1554,6 @@ pub struct MachineSection {
     /// O2: a PS/2 mouse on the second port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse: Option<bool>,
-    /// O2: the scripting control port.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control_port: Option<u16>,
     /// O2 test aid: lend a kernel the FPU inside the PROM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arcs_fpu: Option<bool>,
@@ -1670,7 +1578,7 @@ impl MachineSection {
 /// What only an O2 has (`[o2]` section). The rest of an O2 is the shared
 /// keys: `prom` (an override of its built-in PROM image), `nvram` (the PROM's flash,
 /// which holds its environment), `banks` (the kit in each DIMM pair),
-/// `serial_port_a`/`serial_port_b`/`serial_log`, `headless` (a serial
+/// `serial_log`, `headless` (no keyboard, so a serial
 /// console instead of the graphics console), `[clock] fixed_mhz` (CP0 Count,
 /// half the CPU clock), `[network]`, `[[port_forward]]` and `[scsi.N]`. The
 /// deprecated keys below are the old O2-only spellings of those:
@@ -1682,10 +1590,6 @@ pub struct O2Section {
     /// A PS/2 mouse on the second port (with the graphics console).
     #[serde(default = "o2_on")]
     pub mouse: bool,
-    /// A TCP port on 127.0.0.1 for driving the machine from a script: screen
-    /// shots, keys, the mouse (see `src/ip32_machine.rs`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control_port: Option<u16>,
     /// Test aid, not hardware behaviour: lend a kernel the FPU while it is
     /// inside the PROM (NetBSD prints through the PROM's graphics console
     /// with CU1 clear, and the PROM scrolls with FPU loads).
@@ -1707,7 +1611,7 @@ pub struct O2Section {
     /// Deprecated: `[scsi.N]` with `controller` = bus.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<O2Disk>,
-    /// Deprecated: `serial_port_a`.
+    /// Deprecated: a `serial` device's `tcp:` end at the first port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_port: Option<u16>,
     /// Deprecated: `serial_log`.
@@ -1719,7 +1623,7 @@ pub struct O2Section {
     /// Deprecated: `[clock] fixed_mhz`, which is half of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_mhz: Option<u32>,
-    /// Deprecated: `[network] mode = "off"` when false.
+    /// Deprecated: `none` at the Ethernet port when false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<bool>,
     /// Deprecated: `[[port_forward]]`.
@@ -1731,7 +1635,6 @@ impl O2Section {
     /// Left out of a written config when nothing in it was set.
     fn is_default(&self) -> bool {
         self.mouse
-            && self.control_port.is_none()
             && !self.arcs_fpu
             && self.prom.is_none()
             && self.flash.is_none()
@@ -1756,7 +1659,7 @@ fn is_false(b: &bool) -> bool {
 /// (the 1 MB flash image; IRIX's `IP30prom.bin` is tried when it is left
 /// unset), `nvram` (the DS1685's RAM), `banks` (MB in each HEART bank),
 /// `[scsi.N]` (`controller` 0 internal, 1 external), `[network]`,
-/// `serial_port_a`/`serial_port_b`/`serial_log` and `[clock] fixed_mhz`.
+/// `serial_log` and `[clock] fixed_mhz`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OctaneSection {
@@ -1766,8 +1669,8 @@ pub struct OctaneSection {
     /// flash lives in memory only and every start is from `prom`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<String>,
-    /// Retired: the board is `[graphics] board` on every machine. Kept
-    /// only so an old config gets an error naming the new key.
+    /// Retired: the board is a `[[devices]]` entry. Kept only so an old
+    /// config gets an error naming it.
     #[serde(default, skip_serializing)]
     pub graphics: Option<String>,
 }
@@ -1793,17 +1696,17 @@ pub struct Ip27Section {
     /// Persistent 1 MiB node boot flash (of the first node on a deskside; the
     /// second keeps its own beside it, at the name with `.1` added). Absent
     /// means volatile.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<String>,
     /// Persistent 2048-byte store for the module controller. Absent means
     /// volatile.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_store: Option<String>,
     /// The BaseIO card's I/O PROM image (`io6prom.img`, beside the node PROM
     /// on the IRIX 6.5.30 media), loaded into the Bridge's boot flash;
     /// `(embedded)`, or leaving it unset, loads the PROM built into iris. A
     /// deskside key; the Origin 200 has no BaseIO card.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_prom: Option<String>,
 }
 
@@ -1848,7 +1751,6 @@ impl Default for O2Section {
     fn default() -> Self {
         Self {
             mouse: true,
-            control_port: None,
             arcs_fpu: false,
             prom: None,
             flash: None,
@@ -1868,8 +1770,8 @@ impl Default for O2Section {
 /// Misc debug/capture runtime tuning (`[debug]` section). Applied to process
 /// env at Start. These knobs are independent of any particular JIT engine —
 /// gui_gl_capture picks iris-gui's framebuffer capture renderer, no_idle
-/// disables the interpreter's idle-park path, and debug_log seeds the devlog
-/// module spec — see their respective `IRIS_*` env var readers.
+/// disables the interpreter's idle-park path, and `log` turns trace points on
+/// from startup (see `devlog`) — see their respective `IRIS_*` env var readers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DebugConfig {
@@ -1878,8 +1780,12 @@ pub struct DebugConfig {
     pub gui_gl_capture: bool,
     #[serde(default)]
     pub no_idle: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub debug_log: String,
+    /// Trace points to turn on at startup, as for the monitor's `log`.
+    #[serde(default, skip_serializing_if = "String::is_empty", alias = "debug_log")]
+    pub log: String,
+    /// Monitor commands to run once the machine is built, before the CPU starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup: Vec<String>,
 }
 
 impl Default for DebugConfig {
@@ -1887,7 +1793,8 @@ impl Default for DebugConfig {
         Self {
             gui_gl_capture: false,
             no_idle: false,
-            debug_log: String::new(),
+            log: String::new(),
+            startup: Vec::new(),
         }
     }
 }
@@ -1898,19 +1805,11 @@ impl DebugConfig {
     /// Default false/blank values preserve variables the caller already set;
     /// explicit nonempty values overwrite the corresponding variable.
     ///
-    /// The caller's comment has always promised "env vars still override if
-    /// set externally" and the code did the opposite: a config with no
-    /// `debug_log` key called `remove_var`, so `IRIS_DEBUG_LOG=l2c ./iris
-    /// --config foo.toml` silently deleted its own setting and produced no
-    /// logging at all — devlog looked dead when only its bootstrap was.
-    ///
-    /// This governs all three `[debug]` keys, not just `debug_log`: a caller
-    /// who sets `IRIS_NO_IDLE` or `IRIS_GUI_GL` keeps it when the corresponding
-    /// config value is false; an enabled setting publishes `1`.
+    /// A caller who sets `IRIS_NO_IDLE` or `IRIS_GUI_GL` keeps it when the
+    /// corresponding config value is false; an enabled setting publishes `1`.
     pub fn apply_env(&self) {
         set_or_remove_env("IRIS_NO_IDLE", if self.no_idle { "1" } else { "" });
         set_or_remove_env("IRIS_GUI_GL", if self.gui_gl_capture { "1" } else { "" });
-        set_or_remove_env("IRIS_DEBUG_LOG", &self.debug_log);
     }
 }
 
@@ -2083,136 +1982,14 @@ impl Default for ClockConfig {
     }
 }
 
-/// Earliest time the DS1386 can hold: 1970-01-01 00:00:00 UTC. The emulated
-/// chip counts centiseconds since the Unix epoch, so it cannot go below this.
-pub const RTC_MIN_UNIX: i64 = 0;
-/// Latest time the DS1386 can hold: 2039-12-31 23:59:59 UTC. The year register
-/// is two BCD digits read as 1940 + n, and years before 1970 are unusable
-/// (see `RTC_MIN_UNIX`), so 2039 is the last year that round-trips.
-pub const RTC_MAX_UNIX: i64 = 2_208_988_799;
-
-fn is_zero_i64(v: &i64) -> bool { *v == 0 }
-
-/// `[rtc_offset]` section — where the guest's real-time clock starts,
-/// relative to the host's current time. Every field is a signed amount, so
-/// `years = -18` alone sets the clock back 18 years to the day.
-///
-/// Applied once, when the RTC is seeded from the host clock at startup; the
-/// clock then runs forward normally. Once the guest sets the clock it is
-/// kept beside the NVRAM file and seeds later runs instead (see
-/// `dev::battery_clock`), so this is where a clock the guest has not set
-/// starts. Snapshots keep the time they were saved with, and IRIX setting
-/// the time itself still works as usual.
-///
-/// Years and months are calendar steps (applied first, day clamped to the
-/// target month, so Mar 31 − 1 month is Feb 28/29). Days, hours, minutes and
-/// seconds are then added as a plain duration.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct RtcOffset {
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub years: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub months: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub days: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub hours: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub minutes: i64,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub seconds: i64,
-}
-
-impl RtcOffset {
-    pub fn is_zero(&self) -> bool { *self == Self::default() }
-
-    /// Shift a host Unix time (seconds, UTC) by this offset. Not clamped to
-    /// what the RTC can hold; see [`RtcOffset::apply_clamped`].
-    pub fn apply(&self, unix_secs: i64) -> i64 {
-        let days = unix_secs.div_euclid(86_400);
-        let secs_of_day = unix_secs.rem_euclid(86_400);
-        let (y, m, d) = civil_from_days(days);
-
-        // Calendar step. Clamp the year to something the day arithmetic can't
-        // overflow on; anything that far out is clamped to the RTC range anyway.
-        let total_months = (y * 12 + (m - 1))
-            .saturating_add(self.years.saturating_mul(12))
-            .saturating_add(self.months)
-            .clamp(0, 10_000 * 12);
-        let (y, m) = (total_months / 12, total_months % 12 + 1);
-        let d = d.min(days_in_month(y, m));
-
-        (days_from_civil(y, m, d) * 86_400 + secs_of_day)
-            .saturating_add(self.days.saturating_mul(86_400))
-            .saturating_add(self.hours.saturating_mul(3_600))
-            .saturating_add(self.minutes.saturating_mul(60))
-            .saturating_add(self.seconds)
-    }
-
-    /// [`RtcOffset::apply`], clamped to what the DS1386 can represent. The
-    /// bool is true when clamping changed the result.
-    pub fn apply_clamped(&self, unix_secs: i64) -> (i64, bool) {
-        let t = self.apply(unix_secs);
-        let c = t.clamp(RTC_MIN_UNIX, RTC_MAX_UNIX);
-        (c, c != t)
-    }
-
-    /// Compact form for logs, e.g. `-3y -4mo -2d -13h -4m -27s`; `+0` if zero.
-    pub fn describe(&self) -> String {
-        let parts: Vec<String> = [
-            (self.years, "y"), (self.months, "mo"), (self.days, "d"),
-            (self.hours, "h"), (self.minutes, "m"), (self.seconds, "s"),
-        ]
-        .iter()
-        .filter(|(v, _)| *v != 0)
-        .map(|(v, unit)| format!("{:+}{}", v, unit))
-        .collect();
-        if parts.is_empty() { "+0".to_string() } else { parts.join(" ") }
-    }
-}
-
-/// `YYYY-MM-DD HH:MM:SS` for a Unix time in seconds (UTC).
-pub fn format_unix_utc(unix_secs: i64) -> String {
-    let (y, m, d) = civil_from_days(unix_secs.div_euclid(86_400));
-    let s = unix_secs.rem_euclid(86_400);
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, s / 3600, s / 60 % 60, s % 60)
-}
-
-fn is_leap_year(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
-
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        2 if is_leap_year(y) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-// Proleptic Gregorian date <-> days since 1970-01-01 (Howard Hinnant's
-// `days_from_civil` / `civil_from_days`).
-pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, d)
-}
+// The real-time clocks' calendar arithmetic lives in `iris-time`: it needs
+// no bus, no device and no thread, so it is testable on its own. It is
+// re-exported here because `[rtc_offset]` is part of this file's
+// configuration and every caller already reaches for `crate::config`.
+pub use iris_time::{
+    civil_from_days, days_from_civil, days_in_month, format_unix_utc, is_leap_year, parse_unix_utc, step_months, RtcOffset,
+    RTC_MAX_UNIX, RTC_MIN_UNIX,
+};
 
 /// Host-side performance tuning (`[perf]` section).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2262,8 +2039,8 @@ pub enum AudioHost {
     Null,
 }
 
-/// Host audio output, for every sound device.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Host audio output of one sound device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioConfig {
     /// Host audio system to play through. Default: the platform's usual one.
     #[serde(default)]
@@ -2285,6 +2062,77 @@ pub struct AudioConfig {
     /// written as the host stream would play it, in real time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<std::path::PathBuf>,
+
+    /// The older `cpal_buffer_frames`: the host buffer as a count of stereo
+    /// frames, before it was said in milliseconds. `legacy` turns it into
+    /// `latency_ms`. This table is not `deny_unknown_fields`, so an older
+    /// file's key was read and silently thrown away rather than refused;
+    /// keeping the field is what makes the setting survive.
+    #[serde(default, rename = "cpal_buffer_frames", skip_serializing)]
+    pub legacy_cpal_buffer_frames: Option<u32>,
+}
+
+impl AudioConfig {
+    /// The older fixed host buffer, in stereo frames, as the milliseconds the
+    /// host device should buffer. The stream is 48 kHz, so a frame is 1/48 ms,
+    /// rounded up so the buffer is never asked to be smaller than it was. An
+    /// explicit `latency_ms` is the current spelling and wins.
+    pub fn fold_buffer_frames(&mut self) {
+        let Some(frames) = self.legacy_cpal_buffer_frames.take() else { return };
+        if self.latency_ms.is_none() {
+            self.latency_ms = Some(u64::from(frames).div_ceil(48).max(1));
+        }
+    }
+}
+
+/// An `audio` entry: the host output of a sound chip.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AudioDevice {
+    /// A host audio system (`default`, `pulse`, `wasapi`, `coreaudio` or `null`), or `file:PATH`: a 48 kHz 16-bit WAV file.
+    #[serde(default = "default_audio_backend")]
+    pub backend: String,
+    #[serde(default = "default_audio_prebuf_ms")]
+    pub prebuf_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default = "default_audio_channels")]
+    pub channels: usize,
+}
+
+fn default_audio_backend() -> String { "default".into() }
+
+impl Default for AudioDevice {
+    fn default() -> Self { AudioConfig::default().into() }
+}
+
+impl From<AudioConfig> for AudioDevice {
+    fn from(a: AudioConfig) -> Self {
+        let backend = a.file.map_or_else(|| a.host.to_possible_value().map_or_else(default_audio_backend, |v| v.get_name().into()), |f| format!("file:{}", f.display()));
+        AudioDevice { backend, prebuf_ms: a.prebuf_ms, latency_ms: a.latency_ms, channels: a.channels }
+    }
+}
+
+impl AudioDevice {
+    pub fn config(&self) -> Result<AudioConfig, String> {
+        let (host, file) = match self.backend.split_once(':') {
+            Some(("file", path)) if !path.is_empty() => (AudioHost::Default, Some(path.into())),
+            Some(_) => return Err(format!("backend \"{}\" is not a host audio system or file:PATH", self.backend)),
+            None => (AudioHost::from_str(&self.backend, true).map_err(|_| format!("backend \"{}\" is not default, pulse, wasapi, coreaudio, null or file:PATH", self.backend))?, None),
+        };
+        Ok(AudioConfig { host, file, prebuf_ms: self.prebuf_ms, latency_ms: self.latency_ms, channels: self.channels, ..Default::default() })
+    }
+}
+
+impl AudioConfig {
+    /// What the entry at a sound port asks for: no entry plays to the host, `none` keeps the chip and discards its sound.
+    pub fn at_port(entry: Option<&DeviceModel>) -> AudioConfig {
+        match entry {
+            Some(DeviceModel::Audio(a)) => a.config().expect("audio backend: validate() should have caught this"),
+            Some(DeviceModel::Empty) => AudioConfig { host: AudioHost::Null, ..Default::default() },
+            _ => AudioConfig::default(),
+        }
+    }
 }
 
 fn default_audio_prebuf_ms() -> u64 { 20 }
@@ -2293,7 +2141,7 @@ fn is_default_audio_channels(n: &usize) -> bool { *n == 2 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        Self { host: AudioHost::Default, prebuf_ms: default_audio_prebuf_ms(), latency_ms: None, channels: default_audio_channels(), file: None }
+        Self { host: AudioHost::Default, prebuf_ms: default_audio_prebuf_ms(), latency_ms: None, channels: default_audio_channels(), file: None, legacy_cpal_buffer_frames: None }
     }
 }
 
@@ -2315,65 +2163,27 @@ pub struct VncConfig {
     pub password_file: Option<String>,
 }
 
-/// VINO video-in configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// VINO video-in as the machine reads it: the `camera` entry at its video input. Also the older `[vino]` table.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct VinoConfig {
-    /// Where the IndyCam feed comes from.
-    #[serde(default)]
     pub source: VinoSource,
-    /// Broadcast standard.  Affects field rate (60 vs 50 Hz) and field size.
-    #[serde(default)]
     pub standard: VinoStandard,
-    /// Index of the host camera to open (0 = default).  Only meaningful when
-    /// `source = "camera"`.
-    #[serde(default)]
+    /// The host camera to open, for `VinoSource::Camera`.
     pub camera_index: u32,
-}
-
-/// (De)serialize the `scsi` map through string keys. TOML (and the `toml`
-/// crate's serializer) requires map keys to be strings, but the map is keyed
-/// by `u8`, so `toml::to_string` would fail with "map key was not a string".
-/// JSON is unaffected (it already stringifies map keys); this just makes the
-/// representation explicit and symmetric so iris.toml export round-trips.
-mod scsi_keys {
-    use super::ScsiDeviceConfig;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::collections::{BTreeMap, HashMap};
-
-    pub fn serialize<S: Serializer>(
-        map: &HashMap<u8, ScsiDeviceConfig>,
-        ser: S,
-    ) -> Result<S::Ok, S::Error> {
-        // BTreeMap → stable, ID-sorted output.
-        map.iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect::<BTreeMap<String, &ScsiDeviceConfig>>()
-            .serialize(ser)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        de: D,
-    ) -> Result<HashMap<u8, ScsiDeviceConfig>, D::Error> {
-        HashMap::<String, ScsiDeviceConfig>::deserialize(de)?
-            .into_iter()
-            .map(|(k, v)| k.parse::<u8>().map(|id| (id, v)).map_err(serde::de::Error::custom))
-            .collect()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FuelSection {
     /// Persistent 16 MiB boot flash store; absent means volatile flash.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<String>,
-    #[serde(default)]
-    pub console: Ip35Console,
-    /// L1 host console TCP port; IOC3 keeps serial_port_a and serial_port_b.
-    #[serde(default)]
+    /// L1 host console TCP port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_port: Option<u16>,
-    /// Separate L1 log when an IOC3 port is selected as console.
-    #[serde(default)]
+    /// L1 log, when the L1 is not the console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_log: Option<String>,
     /// Attach the PS/2 keyboard and mouse controller in the onboard IOC3 and
     /// feed it the host's keyboard and mouse.
@@ -2387,15 +2197,12 @@ pub struct FuelSection {
     pub usb_input: bool,
     /// L1 firmware revision as "major.minor.patch", reported to request
     /// 0x0005. Unset: 1.48.1.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_revision: Option<String>,
     /// Brick serial reported to L1 request 0x0004, at most 37 bytes. Unset:
     /// the marked synthetic `EMUN00`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brick_serial: Option<String>,
-    /// Fit the audio card (IC Ensemble ICE1724) in a PCI slot. Off by default.
-    #[serde(default)]
-    pub audio: bool,
 }
 
 fn default_fuel_input() -> bool { true }
@@ -2404,14 +2211,12 @@ impl Default for FuelSection {
     fn default() -> Self {
         Self {
             flash: None,
-            console: Ip35Console::default(),
             l1_port: None,
             l1_log: None,
             ps2_input: true,
             usb_input: false,
             l1_revision: None,
             brick_serial: None,
-            audio: false,
         }
     }
 }
@@ -2420,32 +2225,12 @@ impl FuelSection {
     /// Left out of a written config when nothing in it was set.
     fn is_default(&self) -> bool {
         self.flash.is_none()
-            && self.console == Ip35Console::default()
             && self.l1_port.is_none()
             && self.l1_log.is_none()
             && self.ps2_input
             && !self.usb_input
             && self.l1_revision.is_none()
             && self.brick_serial.is_none()
-            && !self.audio
-    }
-}
-
-/// The L1 and IOC3 serial connections of the Fuel, Origin 3200 and Onyx 3000: the
-/// first brick's L1, then the IOC3 ports. The selected console serves CI and serial_log.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Ip35Console {
-    #[default]
-    L1,
-    Ioc3A,
-    Ioc3B,
-}
-
-impl Ip35Console {
-    /// The connection's index: 0 for the L1, then the IOC3's ports.
-    pub fn index(self) -> usize {
-        self as usize
     }
 }
 
@@ -2461,29 +2246,22 @@ pub struct Ip35Section {
     pub c_bricks: Option<u8>,
     /// Persistent 16 MiB boot flash of the first C-brick (the second keeps its
     /// own beside it, at the name with `.1` added). Absent means volatile.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<String>,
-    #[serde(default)]
-    pub console: Ip35Console,
-    /// The first C-brick's L1 host console TCP port; the IOC3 keeps
-    /// serial_port_a and serial_port_b.
-    #[serde(default)]
+    /// The first C-brick's L1 host console TCP port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_port: Option<u16>,
-    /// Separate L1 log when an IOC3 port is selected as console.
-    #[serde(default)]
+    /// L1 log, when the L1 is not the console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_log: Option<String>,
     /// L1 firmware revision as "major.minor.patch", reported to request
     /// 0x0005. Unset: 1.48.1.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_revision: Option<String>,
     /// Brick serial the first C-brick reports to L1 request 0x0004, at most 37
     /// bytes. Unset: the marked synthetic `EMUN00`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brick_serial: Option<String>,
-    /// Fit the audio card (IC Ensemble ICE1724) in an I-brick PCI slot. Off
-    /// by default.
-    #[serde(default)]
-    pub audio: bool,
 }
 
 impl Default for Ip35Section {
@@ -2491,12 +2269,10 @@ impl Default for Ip35Section {
         Self {
             c_bricks: None,
             flash: None,
-            console: Ip35Console::default(),
             l1_port: None,
             l1_log: None,
             l1_revision: None,
             brick_serial: None,
-            audio: false,
         }
     }
 }
@@ -2506,32 +2282,10 @@ impl Ip35Section {
     fn is_default(&self) -> bool {
         self.c_bricks.is_none()
             && self.flash.is_none()
-            && self.console == Ip35Console::default()
             && self.l1_port.is_none()
             && self.l1_log.is_none()
             && self.l1_revision.is_none()
             && self.brick_serial.is_none()
-            && !self.audio
-    }
-}
-
-/// The Tezro's serial connections: the L1 and the IOC4's four ports. The
-/// selected console serves CI and serial_log.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TezroConsole {
-    #[default]
-    L1,
-    Ioc4A,
-    Ioc4B,
-    Ioc4C,
-    Ioc4D,
-}
-
-impl TezroConsole {
-    /// The connection's index: 0 for the L1, then the IOC4's ports.
-    pub fn index(self) -> usize {
-        self as usize
     }
 }
 
@@ -2542,39 +2296,20 @@ pub const TEZRO_CPUS: [u8; 3] = [1, 2, 4];
 #[serde(deny_unknown_fields)]
 pub struct TezroSection {
     /// Persistent 16 MiB boot flash store; absent means volatile flash.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<String>,
-    #[serde(default)]
-    pub console: TezroConsole,
-    /// L1 host console TCP port; IOC4 ports 0 and 1 keep serial_port_a and
-    /// serial_port_b.
-    #[serde(default)]
+    /// L1 host console TCP port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_port: Option<u16>,
-    /// Separate L1 log when an IOC4 port is selected as console.
-    #[serde(default)]
+    /// L1 log, when the L1 is not the console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l1_log: Option<String>,
-    /// Host TCP ports of IOC4 ports 2 and 3.
-    #[serde(default)]
-    pub serial_port_c: Option<u16>,
-    #[serde(default)]
-    pub serial_port_d: Option<u16>,
-    /// Add the audio controller (IC Ensemble ICE1724) behind the IO9's PCI
-    /// bridge. Off by default: the bridge's bus is then empty. `no_audio`
-    /// keeps the controller but gives it no host output.
-    #[serde(default)]
-    pub audio: bool,
 }
 
 impl TezroSection {
     /// Left out of a written config when nothing in it was set.
     fn is_default(&self) -> bool {
-        self.flash.is_none()
-            && self.console == TezroConsole::default()
-            && self.l1_port.is_none()
-            && self.l1_log.is_none()
-            && self.serial_port_c.is_none()
-            && self.serial_port_d.is_none()
-            && !self.audio
+        self.flash.is_none() && self.l1_port.is_none() && self.l1_log.is_none()
     }
 }
 
@@ -2583,7 +2318,7 @@ impl TezroSection {
 /// Field order matters for TOML export: the `toml` serializer requires every
 /// scalar/inline-value field to be emitted before any table or array-of-table
 /// field, so all scalars are declared first and the table-valued fields
-/// (`scsi`, `nfs`, `port_forward`, `vino`) come last.
+/// (`scsi`, `nfs`, `port_forward`) come last.
 ///
 /// `deny_unknown_fields` makes typos and misplaced keys a hard parse error
 /// instead of silently ignoring them. This catches a common footgun: writing
@@ -2593,6 +2328,13 @@ impl TezroSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
+    /// The file's schema version, [`SCHEMA`]. Accepted and ignored: a stamp
+    /// no older build knows would be refused by it, so this build reads one
+    /// and writes none. A file stamped newer than this build is refused with
+    /// what to do about it (see `parse_toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<u32>,
+
     /// Path to the PROM ROM image.
     #[serde(default = "default_prom")]
     pub prom: String,
@@ -2647,9 +2389,10 @@ pub struct MachineConfig {
     #[serde(default = "default_scale")]
     pub scale: u32,
 
-    /// Suppress the standalone window. Newport is not fitted in this mode;
-    /// O2 selects a serial console. Other graphics boards can remain fitted.
-    /// Use `no_audio` independently to suppress host audio output.
+    /// Suppress the standalone window and unplug the keyboard, so a PROM that
+    /// finds none uses its serial console. Every graphics board stays fitted;
+    /// leave graphics out with a `none` entry at `graphics`. Use `no_audio`
+    /// independently to suppress host audio output.
     #[serde(default)]
     pub headless: bool,
 
@@ -2668,24 +2411,6 @@ pub struct MachineConfig {
     /// then has no monitor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_port: Option<u16>,
-
-    /// TCP ports of the serial channels on 127.0.0.1: A (tty2) and B (tty1,
-    /// the console). None means 8880 and 8881
-    /// (`crate::dev::z85c30::DEFAULT_PORTS`); like the monitor's, they have to
-    /// differ between iris processes running at once.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_port_a: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_port_b: Option<u16>,
-
-    /// Unix socket paths that serve serial channels A and B as well as their
-    /// TCP ports: raw bytes, one client at a time. Where the machine has a CI
-    /// socket, a console on a socket is also still readable through
-    /// `serial-read`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_socket_a: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_socket_b: Option<String>,
 
     /// Physical host keyboard: `ansi` (default), `iso` or `jis`. Set `jis`
     /// with a Japanese keyboard and the PROM's `keybd` set to Japanese. See
@@ -2708,19 +2433,12 @@ pub struct MachineConfig {
     #[serde(skip)]
     pub perfetto_clock: Option<String>,
 
-    /// Map the bare-metal test device (guest console, machine-state dump, exit
-    /// code) into GIO expansion slot 0. Off by default; see src/dev/testdev.rs.
+    /// The older test-device keys and `--test-device`, read by `legacy`; see
+    /// src/dev/testdev.rs for the device.
     #[serde(default)]
     pub test_device: bool,
-
-    /// Where the test device's DUMP register writes its JSON. Defaults to
-    /// `iris-testdev-dump.json` in the working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_device_dump: Option<String>,
-
-    /// What the test device publishes at its run-configuration register, as
-    /// `time_pct=10,repeats=3` (see `RunConfig`). Unset publishes 0, which the
-    /// bare-metal benchmark suite reads as "every kernel, full length".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_device_run_config: Option<String>,
 
@@ -2796,21 +2514,45 @@ pub struct MachineConfig {
     #[serde(default)]
     pub serial_log_timestamps: crate::dev::serial_log::SerialLogTimestamps,
 
-    /// Files that receive what the guest sends on serial channel A or B when
-    /// that channel is not the console (`serial_log` is the console's):
-    /// channel B on the Octane and O2, channel A on the Indy and Indigo2.
-    /// Appended to on every machine, like `serial_log`, unless
-    /// `serial_log_overwrite` is set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_log_a: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_log_b: Option<String>,
-
     // --- table / array-of-table fields: must be emitted after all scalars ---
 
-    /// SCSI devices keyed by ID 1–7 (1–15 on the Octane). Missing IDs are not attached.
-    #[serde(default = "default_scsi", with = "scsi_keys")]
-    pub scsi: std::collections::HashMap<u8, ScsiDeviceConfig>,
+    /// The placed devices, `[[devices]]`. Written even when empty, so a
+    /// machine with no disks reads back without the default ones.
+    #[serde(default)]
+    pub devices: Vec<ConfiguredDevice>,
+
+    /// The older `[scsi.N]` tables, until `legacy` turns them into devices.
+    #[serde(default, rename = "scsi", skip_serializing)]
+    pub legacy_scsi: Option<toml::Table>,
+    /// The older `[vino]` table, until `legacy` turns it into a `camera` entry.
+    #[serde(default, rename = "vino", skip_serializing)]
+    pub legacy_vino: Option<VinoConfig>,
+    /// The older `[audio]` table, until `legacy` turns it into an `audio` entry.
+    #[serde(default, rename = "audio", skip_serializing)]
+    pub legacy_audio: Option<AudioConfig>,
+    /// `--scsiN` and `--cdromN`, until `legacy` merges them into the devices.
+    #[serde(skip)]
+    pub legacy_shorthands: Vec<ConfiguredDevice>,
+    /// Which machine of this process the config built, set when it is built (0 before); never written back.
+    #[serde(skip)]
+    pub machine_id: u64,
+    /// The older keys the config had and translated, which `old_keys_warning` names; never written back.
+    #[serde(skip)]
+    pub old_keys: Vec<&'static str>,
+    /// The older per-channel serial keys, until `legacy` makes each an end of a `serial` device; never written back. A is
+    /// `serial1` on the Octane and O2, `serial2` on the Indy and Indigo2.
+    #[serde(default, skip_serializing)]
+    pub serial_port_a: Option<u16>,
+    #[serde(default, skip_serializing)]
+    pub serial_port_b: Option<u16>,
+    #[serde(default, skip_serializing)]
+    pub serial_socket_a: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub serial_socket_b: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub serial_log_a: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub serial_log_b: Option<String>,
 
     /// NFS share configuration. If present, the NAT's in-process NFS server
     /// (`src/net/nfsudp.rs`) exports `shared_dir` to the guest.
@@ -2821,15 +2563,11 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_forward: Vec<PortForwardConfig>,
 
-    /// VINO video-in configuration (IndyCam emulation source).
-    #[serde(default)]
-    pub vino: VinoConfig,
-
     /// Built-in VNC server (`[vnc]` section).
     #[serde(default)]
     pub vnc: VncConfig,
 
-    /// Networking backend selection (`[network]` section). Defaults to NAT.
+    /// The NAT gateway's services (`[network]` section).
     #[serde(default)]
     pub network: NetworkSection,
 
@@ -2837,10 +2575,6 @@ pub struct MachineConfig {
     /// Required for OpenBSD/NetBSD; disable if observing spurious SCSI timeouts.
     #[serde(default = "default_scsi_deferred_int")]
     pub scsi_deferred_int: bool,
-
-    /// Host audio output tuning (`[audio]` section).
-    #[serde(default)]
-    pub audio: AudioConfig,
 
     /// Machine platform profile (`[machine]` section).
     #[serde(default)]
@@ -2908,25 +2642,14 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "RtcOffset::is_zero")]
     pub rtc_offset: RtcOffset,
 
-    /// N64 development board (Ultra64) — GIO slot 0 + shm IPC.
+    /// The older `[ultra64]` section, read by `legacy`.
     #[serde(default)]
-    pub ultra64: Ultra64Config,
+    pub ultra64: legacy::Ultra64Config,
 
     /// virtio-serial guest device (`[virtio_serial]`, `[[virtio_serial.port]]`).
     #[serde(default, skip_serializing_if = "VirtioSerialConfig::is_default")]
     pub virtio_serial: VirtioSerialConfig,
 
-    /// Option boards in the Octane's XIO slots (`[[xio_board]]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub xio_board: Vec<XioBoardConfig>,
-
-    /// NVM Express card (`[nvme]`).
-    #[serde(default, skip_serializing_if = "NvmeConfig::is_default")]
-    pub nvme: NvmeConfig,
-
-    /// Fibre Channel adapter and its loop (`[fibre_channel]`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fibre_channel: Option<FibreChannelConfig>,
     /// virtio-9p shared directory (`[virtio_9p]`).
     #[serde(default, skip_serializing_if = "Virtio9pConfig::is_default")]
     pub virtio_9p: Virtio9pConfig,
@@ -3011,6 +2734,16 @@ fn default_nveeprom() -> String {
     "nveeprom.bin".to_string()
 }
 
+/// The configuration schema this build reads, for the `schema` key.
+///
+/// Nothing writes the stamp yet, deliberately. A key an older build does not
+/// know is a hard error under `deny_unknown_fields`, so `schema` has to be
+/// accepted for a release before anything may write it; otherwise the stamp
+/// meant to explain a newer file would itself be the thing that broke it.
+/// Raise this when a change makes a file an older build cannot read, and only
+/// then start writing it.
+pub const SCHEMA: u32 = 1;
+
 /// Maximum number of configurable banks, including Tezro and IP35 bricks.
 pub const MAX_BANKS: usize = 8;
 
@@ -3023,14 +2756,6 @@ pub fn banks_from4(four: [u32; 4]) -> [u32; MAX_BANKS] {
     let mut banks = [0u32; MAX_BANKS];
     banks[..4].copy_from_slice(&four);
     banks
-}
-
-/// The first four banks of a full `banks` array, for legacy four-bank callers.
-/// This discards banks 4 through 7; profile-aware front ends use the full array.
-pub fn banks_to4(banks: [u32; MAX_BANKS]) -> [u32; 4] {
-    let mut four = [0u32; 4];
-    four.copy_from_slice(&banks[..4]);
-    four
 }
 
 /// `banks` as TOML: any length from 1 to [`MAX_BANKS`] is read and padded
@@ -3060,23 +2785,30 @@ mod banks_serde {
 
 fn default_scale() -> u32 { 1 }
 
-fn default_scsi() -> std::collections::HashMap<u8, ScsiDeviceConfig> {
-    let mut map = std::collections::HashMap::new();
-    map.insert(1, ScsiDeviceConfig {
-        path: "scsi1.raw".to_string(),
-        ..Default::default()
-    });
-    map.insert(4, ScsiDeviceConfig {
-        path: "cdrom4.iso".to_string(),
-        cdrom: true,
-        ..Default::default()
-    });
-    map
+/// The disks of a config that names none: `scsi1.raw` and `cdrom4.iso`.
+fn default_disks() -> Vec<ConfiguredDevice> {
+    let disk = ScsiDeviceConfig { path: "scsi1.raw".to_string(), ..Default::default() };
+    let cd = ScsiDeviceConfig { path: "cdrom4.iso".to_string(), cdrom: true, kind_field: ScsiKind::Cdrom, ..Default::default() };
+    [("scsi0/t1", disk), ("scsi0/t4", cd)].map(|(at, d)| ConfiguredDevice { default: true, ..ConfiguredDevice::new(at, DeviceModel::Scsi(d)) }).into()
+}
+
+/// Refuse a configuration stamped by a newer build, naming what to do, rather
+/// than letting it fail on whatever key that build added.
+fn check_schema(table: &toml::Table) -> Result<(), String> {
+    let Some(stamp) = table.get("schema") else { return Ok(()) };
+    match stamp.as_integer() {
+        Some(found) if (0..=i64::from(SCHEMA)).contains(&found) => Ok(()),
+        Some(found) => Err(format!(
+            "schema = {found}: this machine was written by a newer IRIS, which reads up to schema {SCHEMA}. Update IRIS to open it."
+        )),
+        None => Err(format!("schema = {stamp} is not a version number")),
+    }
 }
 
 impl Default for MachineConfig {
     fn default() -> Self {
         Self {
+            schema: None,
             prom: default_prom(),
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),
@@ -3084,7 +2816,19 @@ impl Default for MachineConfig {
             banks_set: false,
             jitv2_threads_set: false,
             jitv2_threads_reason: String::new(),
-            scsi: default_scsi(),
+            devices: default_disks(),
+            legacy_scsi: None,
+            legacy_vino: None,
+            legacy_audio: None,
+            legacy_shorthands: Vec::new(),
+            machine_id: 0,
+            old_keys: Vec::new(),
+            serial_port_a: None,
+            serial_port_b: None,
+            serial_socket_a: None,
+            serial_socket_b: None,
+            serial_log_a: None,
+            serial_log_b: None,
             scale: default_scale(),
             nfs: None,
             port_forward: vec![],
@@ -3092,10 +2836,6 @@ impl Default for MachineConfig {
             no_audio: false,
             gdb_port: None,
             monitor_port: None,
-            serial_port_a: None,
-            serial_port_b: None,
-            serial_socket_a: None,
-            serial_socket_b: None,
             keyboard: KeyboardLayout::default(),
             load_elf: None,
             perfetto: None,
@@ -3112,9 +2852,6 @@ impl Default for MachineConfig {
             serial_log: None,
             serial_log_overwrite: false,
             serial_log_timestamps: Default::default(),
-            serial_log_a: None,
-            serial_log_b: None,
-            vino: VinoConfig::default(),
             vnc: VncConfig::default(),
             network: NetworkSection::default(),
             mouse_scroll_pixels_per_line: default_scroll_pixels_per_line(),
@@ -3122,7 +2859,6 @@ impl Default for MachineConfig {
             renderer: UiRenderer::default(),
             vsync: false,
             scsi_deferred_int: default_scsi_deferred_int(),
-            audio: AudioConfig::default(),
             machine: MachineSection::default(),
             graphics: GraphicsSection::default(),
             debug: DebugConfig::default(),
@@ -3140,11 +2876,8 @@ impl Default for MachineConfig {
             perf: PerfConfig::default(),
             clock: ClockConfig::default(),
             rtc_offset: RtcOffset::default(),
-            ultra64: Ultra64Config::default(),
+            ultra64: Default::default(),
             virtio_serial: VirtioSerialConfig::default(),
-            xio_board: Vec::new(),
-            nvme: NvmeConfig::default(),
-            fibre_channel: None,
             virtio_9p: Virtio9pConfig::default(),
         }
     }
@@ -3154,259 +2887,9 @@ impl Default for MachineConfig {
 fn is_default_keyboard(k: &KeyboardLayout) -> bool { *k == KeyboardLayout::default() }
 
 impl MachineConfig {
-    /// `[[xio_board]]`: the Octane's XIO slots, each holding at most one board,
-    /// and not the one the graphics board is in. Returns each board's slot.
-    pub fn xio_widgets(&self) -> Result<Vec<u8>, String> {
-        use crate::dev::xio_pci::{Kind, CAGE_WIDGET};
-        if self.xio_board.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.machine.profile != MachineProfile::OctaneIp30 {
-            return Err("[[xio_board]] needs an Octane: it is the machine with XIO slots".into());
-        }
-        let graphics = (self.graphics_board() != GraphicsBoard::None).then_some(crate::ip30_machine::WIDGET_GFX);
-        let mut taken: Vec<u8> = Vec::new();
-        let mut out = vec![0u8; self.xio_board.len()];
-        // Named slots first, so a board with no slot takes one nothing names.
-        let named = |b: &XioBoardConfig| b.widget.or((b.kind == Kind::Cage).then_some(CAGE_WIDGET));
-        for (i, w) in self.xio_board.iter().enumerate().filter_map(|(i, b)| named(b).map(|w| (i, w))) {
-            if self.xio_board[i].kind == Kind::Cage && w != CAGE_WIDGET {
-                return Err(format!("[[xio_board]] the PCI module goes in port {CAGE_WIDGET}, not {w}"));
-            }
-            if self.xio_board[i].kind == Kind::Shoehorn && !OCTANE_XIO_SLOTS.contains(&w) {
-                return Err(format!("[[xio_board]] widget {w} is not an Octane XIO slot (9 to 12)"));
-            }
-            if graphics == Some(w) {
-                return Err(format!("[[xio_board]] widget {w} holds the graphics board"));
-            }
-            if taken.contains(&w) {
-                return Err(format!("[[xio_board]] widget {w} is named twice"));
-            }
-            taken.push(w);
-            out[i] = w;
-        }
-        for (i, b) in self.xio_board.iter().enumerate().filter(|(_, b)| named(b).is_none()) {
-            let w = OCTANE_XIO_SLOTS.into_iter().find(|w| !taken.contains(w) && graphics != Some(*w))
-                .ok_or_else(|| format!("[[xio_board]] a {} has no free XIO slot", b.kind.label()))?;
-            taken.push(w);
-            out[i] = w;
-        }
-        Ok(out)
-    }
-
-    /// `[virtio_serial]`: the ports it lists, and whether this machine has
-    /// somewhere to put it.
-    fn validate_virtio_serial(&self) -> Result<(), String> {
-        let v = &self.virtio_serial;
-        if !v.enabled {
-            return Ok(());
-        }
-        // Two queues per port and the control pair, in a 64-bit notify mask.
-        if v.ports.len() > 31 {
-            return Err(format!("[virtio_serial] has {} ports (at most 31)", v.ports.len()));
-        }
-        for (i, p) in v.ports.iter().enumerate() {
-            if p.tcp_port.is_some() && p.socket.is_some() {
-                return Err(format!("[virtio_serial] port {i}: tcp_port and socket are exclusive"));
-            }
-            if p.name.as_deref().is_some_and(|n| n.is_empty() || n.len() > 200) {
-                return Err(format!("[virtio_serial] port {i}: name must be 1 to 200 bytes"));
-            }
-            if v.ports[..i].iter().any(|q| q.name.is_some() && q.name == p.name) {
-                return Err(format!("[virtio_serial] port {i}: name {:?} is used twice", p.name.as_deref().unwrap_or("")));
-            }
-        }
-        match self.machine.profile {
-            MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28 => {
-                match v.slot {
-                    VirtioGioSlot::Exp0 if self.ultra64.enabled || self.test_device
-                        || (self.graphics.heads == 2 && !self.headless) => Err(
-                        "[virtio_serial] slot = \"exp0\" is taken by the ultra64 board, test_device or the second graphics head; use \"exp1\"".into(),
-                    ),
-                    _ => Ok(()),
-                }
-            }
-            // The Octane has a PCI bridge with free slots.
-            MachineProfile::OctaneIp30 => self.octane_virtio_slots().map(|_| ()),
-            p @ (MachineProfile::Origin200Ip29 | MachineProfile::Origin2000Ip27 | MachineProfile::Onyx2Ip27) => {
-                Err(format!("[virtio_serial] is not wired on the {}", p.product_name().expect("an IP27 product")))
-            }
-            MachineProfile::FuelIp34 => Err(
-                "[virtio_serial] is not wired on the Fuel: its XBridge has no virtio-pci attachment".into(),
-            ),
-            // The Tezro's IO9 PIC has an empty bus.
-            MachineProfile::TezroIp53 => Ok(()),
-            MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35 => Err(
-                "[virtio_serial] is not wired on the Origin 3200 or the Onyx 3000: their XBridge has no virtio-pci attachment".into(),
-            ),
-            MachineProfile::O2Ip32 => Err(
-                "[virtio_serial] is not wired on the O2 yet: the virtio-pci transport exists, but the \
-                 MACE PCI bridge has no interrupt route for a third slot (see docs/dev/virtio-serial.md)"
-                    .into(),
-            ),
-        }
-    }
-
-    /// `[nvme]`: only machines with PCI slots have somewhere to put it.
-    fn validate_nvme(&self) -> Result<(), String> {
-        if self.nvme.is_default() {
-            return Ok(());
-        }
-        if self.nvme.path.is_empty() {
-            return Err("[nvme] needs a path".into());
-        }
-        match self.machine.profile {
-            MachineProfile::O2Ip32 if self.nvme.board.is_some() || self.nvme.slot.is_some() => {
-                Err("[nvme] board and slot place a card on an Octane's [[xio_board]]; the O2 has one slot".into())
-            }
-            MachineProfile::O2Ip32 => Ok(()),
-            // The Octane's own Bridge keeps its built-in devices; a card
-            // goes on an option board.
-            MachineProfile::OctaneIp30 => {
-                let board = self.nvme.board.unwrap_or(0);
-                let Some(b) = self.xio_board.get(board) else {
-                    return Err(if self.xio_board.is_empty() {
-                        "[nvme] on the Octane needs a [[xio_board]] to sit in: a pci-cage or a pci-shoehorn".into()
-                    } else {
-                        format!("[nvme] board {board}: there are {} [[xio_board]] tables", self.xio_board.len())
-                    });
-                };
-                match self.nvme.slot {
-                    Some(s) if !b.kind.slots().contains(&s) => {
-                        Err(format!("[nvme] slot {s}: the {} has slots {:?}", b.kind.label(), b.kind.slots()))
-                    }
-                    _ => Ok(()),
-                }
-            }
-            _ => Err("[nvme] needs a machine with PCI slots: the O2 or the Octane".into()),
-        }
-    }
-
-    /// `[fibre_channel]`: the Octane's option boards are the only slots for
-    /// the card, and each disk must be a plain disk on a loop ID.
-    fn validate_fibre_channel(&self) -> Result<(), String> {
-        let Some(fc) = &self.fibre_channel else { return Ok(()) };
-        let on_board = self.machine.profile.is_ip35_bricks();
-        if self.machine.profile != MachineProfile::OctaneIp30 && !on_board {
-            return Err("[fibre_channel] needs an Octane or an Origin 3200: the machines with a slot or an I-brick for it".into());
-        }
-        if on_board {
-            // The I-brick's adapter is on its base I/O board, at a place the
-            // row fixes.
-            if fc.board.is_some() || fc.slot.is_some() || fc.bridge {
-                return Err("[fibre_channel] board, slot and bridge name an Octane's option board: the Origin 3200's adapter is on the I-brick".into());
-            }
-        }
-        if !on_board {
-            let board = fc.board.unwrap_or(0);
-            let Some(b) = self.xio_board.get(board) else {
-                return Err(if self.xio_board.is_empty() {
-                    "[fibre_channel] needs a [[xio_board]] to sit in: a pci-cage or a pci-shoehorn".into()
-                } else {
-                    format!("[fibre_channel] board {board}: there are {} [[xio_board]] tables", self.xio_board.len())
-                });
-            };
-            if let Some(s) = fc.slot.filter(|s| !b.kind.slots().contains(s)) {
-                return Err(format!("[fibre_channel] slot {s}: the {} has slots {:?}", b.kind.label(), b.kind.slots()));
-            }
-        }
-        for (&id, d) in &fc.disks {
-            let at = format!("[fibre_channel.disk.{id}]");
-            if id > crate::dev::isp2200::LOOP_ID_MAX {
-                return Err(format!("{at}: loop ID {id} is out of range (0 to {})", crate::dev::isp2200::LOOP_ID_MAX));
-            }
-            if d.path.is_empty() {
-                return Err(format!("{at} needs a path"));
-            }
-            if d.kind() != ScsiKind::Disk || d.scratch {
-                return Err(format!("{at}: only a plain disk goes on the loop"));
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validate_virtio_9p_for_test(&self) -> Result<(), String> {
-        self.validate_virtio_9p()
-    }
-
-    /// `[virtio_9p]`: what it shares, and whether this machine has somewhere
-    /// to put it.
-    fn validate_virtio_9p(&self) -> Result<(), String> {
-        let v = &self.virtio_9p;
-        if !v.enabled {
-            return Ok(());
-        }
-        if cfg!(not(unix)) {
-            return Err("[virtio_9p] needs a Unix host".into());
-        }
-        if v.path.is_empty() {
-            return Err("[virtio_9p] needs a path to share".into());
-        }
-        if v.tag.is_empty() || v.tag.len() > 64 {
-            return Err("[virtio_9p] tag must be 1 to 64 bytes".into());
-        }
-        if v.owners == Virtio9pOwners::Squash && !(v.uid_map.is_empty() && v.gid_map.is_empty()) {
-            return Err("[virtio_9p] uid_map and gid_map need owners = \"passthrough\"".into());
-        }
-        // The id maps are parsed by the Unix-only device; a non-Unix host was refused above.
-        #[cfg(unix)]
-        {
-            crate::dev::virtio::p9::IdMap::parse(&v.uid_map).map_err(|e| format!("[virtio_9p] uid_map: {e}"))?;
-            crate::dev::virtio::p9::IdMap::parse(&v.gid_map).map_err(|e| format!("[virtio_9p] gid_map: {e}"))?;
-        }
-        match self.machine.profile {
-            MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28 => {
-                if self.virtio_serial.enabled && self.virtio_serial.slot == v.slot {
-                    return Err(format!(
-                        "[virtio_9p] and [virtio_serial] are both in slot {:?}; a GIO slot holds one device",
-                        v.slot
-                    ));
-                }
-                match v.slot {
-                    VirtioGioSlot::Exp0 if self.ultra64.enabled || self.test_device
-                        || (self.graphics.heads == 2 && !self.headless) => Err(
-                        "[virtio_9p] slot = \"exp0\" is taken by the ultra64 board, test_device or the second graphics head; use \"exp1\"".into(),
-                    ),
-                    _ => Ok(()),
-                }
-            }
-            MachineProfile::OctaneIp30 => self.octane_virtio_slots().map(|_| ()),
-            MachineProfile::O2Ip32 => Err(
-                "[virtio_9p] is not wired on the O2: the MACE PCI bridge has no interrupt route for a third slot".into(),
-            ),
-            MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35 => Err("[virtio_9p] is not wired on the Origin 3200 or the Onyx 3000".into()),
-            MachineProfile::Origin200Ip29 => Err("[virtio_9p] is not wired on the Origin 200".into()),
-            MachineProfile::Origin2000Ip27 => Err("[virtio_9p] is not wired on the Origin 2000".into()),
-            MachineProfile::Onyx2Ip27 => Err("[virtio_9p] is not wired on the Onyx2".into()),
-            MachineProfile::FuelIp34 => Err(
-                "[virtio_9p] is not wired on the Fuel: its XBridge has no virtio-pci attachment".into(),
-            ),
-            MachineProfile::TezroIp53 => Ok(()),
-        }
-    }
-
-    /// The Octane's onboard Bridge slots for virtio-serial and virtio-9p, as
-    /// `bridge_slot` names them or by default 4 and 5. Slots 0 to 3 hold the
-    /// board's own devices; two enabled devices cannot share a slot.
-    pub fn octane_virtio_slots(&self) -> Result<(u8, u8), String> {
-        let serial = self.virtio_serial.bridge_slot.unwrap_or(7);
-        let p9 = self.virtio_9p.bridge_slot.unwrap_or(5);
-        for (name, slot, enabled) in [("virtio_serial", serial, self.virtio_serial.enabled), ("virtio_9p", p9, self.virtio_9p.enabled)] {
-            if enabled && !(4..=7).contains(&slot) {
-                return Err(format!("[{name}] bridge_slot = {slot}: the Octane's Bridge has slots 4 to 7 free"));
-            }
-        }
-        if self.virtio_serial.enabled && self.virtio_9p.enabled && serial == p9 {
-            return Err(format!("[virtio_serial] and [virtio_9p] are both in Bridge slot {serial}"));
-        }
-        Ok((serial, p9))
-    }
-
-    /// The serial channels' TCP ports (A, B), defaults filled in.
-    pub fn serial_ports(&self) -> [u16; 2] {
-        let [a, b] = crate::dev::z85c30::DEFAULT_PORTS;
-        [self.serial_port_a.unwrap_or(a), self.serial_port_b.unwrap_or(b)]
+    /// The TCP port of the serial console on 127.0.0.1, for a front end to connect to.
+    pub fn console_port(&self) -> Option<u16> {
+        crate::dev::serial_dev::console_port(self)
     }
 
     /// Parse a config file's text as [`try_load`](Self::try_load) does, for
@@ -3414,17 +2897,30 @@ impl MachineConfig {
     /// `banks` and `[jitv2] threads`, folds in older spellings and settles
     /// an unset thread count.
     pub fn from_toml_str(text: &str) -> Result<Self, toml::de::Error> {
-        Self::parse_toml(text)
+        let mut cfg = Self::parse_toml(text)?;
+        legacy::fold_all(&mut cfg, legacy::When::Chosen).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+        Ok(cfg)
     }
 
     /// Parse a config file's text, remembering whether it listed `banks`, and
     /// folding in the spellings older versions wrote.
     fn parse_toml(text: &str) -> Result<Self, toml::de::Error> {
-        let mut cfg = toml::from_str::<Self>(text)?;
+        // Before any key: a file a newer build wrote should say so, not fail
+        // on the first field this one never had. A text that is not even TOML
+        // falls through to the parse below, which reports it as it always did.
+        if let Ok(table) = toml::from_str::<toml::Table>(text) {
+            check_schema(&table).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+        }
+        let mut cfg = toml::from_str::<Self>(text).map_err(|e| legacy::name_replacement(e, text))?;
         let table = toml::from_str::<toml::Table>(text)?;
         cfg.banks_set = table.contains_key("banks");
         cfg.jitv2_threads_set = table.get("jitv2").and_then(|j| j.get("threads")).is_some();
-        cfg.fold_deprecated();
+        legacy::fold_all(&mut cfg, legacy::When::Load).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+        // A written `devices = []` is a machine with no disks.
+        let none = matches!(table.get("devices"), Some(toml::Value::Array(a)) if a.is_empty());
+        if !table.contains_key("scsi") && !none && cfg.devices.is_empty() {
+            cfg.devices.splice(0..0, default_disks());
+        }
         cfg.fold_machine_keys().map_err(<toml::de::Error as serde::de::Error>::custom)?;
         cfg.settle_jitv2_threads();
         Ok(cfg)
@@ -3437,7 +2933,6 @@ impl MachineConfig {
         use MachineProfile as P;
         let p = self.machine.profile;
         let not_here = |key: &str| format!("machine.{key} is not a key of machine.profile {}", p.name());
-        let console = |text: &str| format!("machine.console \"{text}\" is not a console of machine.profile {}", p.name());
         if let Some(nodes) = self.machine.nodes.take() {
             match p {
                 P::Origin3200Ip35 => self.origin3200.c_bricks = Some(nodes),
@@ -3461,16 +2956,6 @@ impl MachineConfig {
                 _ => return Err(not_here("flash")),
             };
             *slot = Some(flash);
-        }
-        if let Some(text) = self.machine.console.take() {
-            let value = toml::Value::String(text.clone());
-            match p {
-                P::FuelIp34 => self.fuel.console = value.try_into().map_err(|_| console(&text))?,
-                P::Origin3200Ip35 => self.origin3200.console = value.try_into().map_err(|_| console(&text))?,
-                P::Onyx3000Ip35 => self.onyx3000.console = value.try_into().map_err(|_| console(&text))?,
-                P::TezroIp53 => self.tezro.console = value.try_into().map_err(|_| console(&text))?,
-                _ => return Err(not_here("console")),
-            }
         }
         if let Some(port) = self.machine.l1_port.take() {
             let slot = match p {
@@ -3510,25 +2995,6 @@ impl MachineConfig {
             };
             *slot = Some(serial);
         }
-        let tezro = p == P::TezroIp53;
-        if let Some(port) = self.machine.serial_port_c.take() {
-            if !tezro { return Err(not_here("serial_port_c")); }
-            self.tezro.serial_port_c = Some(port);
-        }
-        if let Some(port) = self.machine.serial_port_d.take() {
-            if !tezro { return Err(not_here("serial_port_d")); }
-            self.tezro.serial_port_d = Some(port);
-        }
-        if let Some(card) = self.machine.audio_card.take() {
-            let slot = match p {
-                P::TezroIp53 => &mut self.tezro.audio,
-                P::FuelIp34 => &mut self.fuel.audio,
-                P::Origin3200Ip35 => &mut self.origin3200.audio,
-                P::Onyx3000Ip35 => &mut self.onyx3000.audio,
-                _ => return Err(not_here("audio_card")),
-            };
-            *slot = card;
-        }
         let fuel = p == P::FuelIp34;
         if let Some(on) = self.machine.ps2_input.take() {
             if !fuel { return Err(not_here("ps2_input")); }
@@ -3561,10 +3027,6 @@ impl MachineConfig {
             if !o2 { return Err(not_here("mouse")); }
             self.o2.mouse = mouse;
         }
-        if let Some(port) = self.machine.control_port.take() {
-            if !o2 { return Err(not_here("control_port")); }
-            self.o2.control_port = Some(port);
-        }
         if let Some(on) = self.machine.arcs_fpu.take() {
             if !o2 { return Err(not_here("arcs_fpu")); }
             self.o2.arcs_fpu = on;
@@ -3576,16 +3038,12 @@ impl MachineConfig {
     /// and that section left out. The inverse of [`Self::fold_machine_keys`]; serialize the result.
     pub fn for_writing(&self) -> Self {
         use MachineProfile as P;
-        fn name<T: Serialize>(value: &T) -> Option<String> {
-            toml::Value::try_from(value).ok().and_then(|v| v.as_str().map(str::to_owned))
-        }
         let mut out = self.clone();
         let m = &mut out.machine;
         match self.machine.profile {
             P::O2Ip32 => {
                 let o2 = std::mem::take(&mut out.o2);
                 m.mouse = (!o2.mouse).then_some(false);
-                m.control_port = o2.control_port;
                 m.arcs_fpu = o2.arcs_fpu.then_some(true);
             }
             P::OctaneIp30 => m.flash = std::mem::take(&mut out.octane).flash,
@@ -3603,35 +3061,27 @@ impl MachineConfig {
             P::FuelIp34 => {
                 let fuel = std::mem::take(&mut out.fuel);
                 m.flash = fuel.flash;
-                m.console = (fuel.console != Ip35Console::default()).then(|| name(&fuel.console)).flatten();
                 m.l1_port = fuel.l1_port;
                 m.l1_log = fuel.l1_log;
                 m.ps2_input = (!fuel.ps2_input).then_some(false);
                 m.usb_input = fuel.usb_input.then_some(true);
                 m.l1_revision = fuel.l1_revision;
                 m.brick_serial = fuel.brick_serial;
-                m.audio_card = fuel.audio.then_some(true);
             }
             P::TezroIp53 => {
                 let tezro = std::mem::take(&mut out.tezro);
                 m.flash = tezro.flash;
-                m.console = (tezro.console != TezroConsole::default()).then(|| name(&tezro.console)).flatten();
                 m.l1_port = tezro.l1_port;
                 m.l1_log = tezro.l1_log;
-                m.serial_port_c = tezro.serial_port_c;
-                m.serial_port_d = tezro.serial_port_d;
-                m.audio_card = tezro.audio.then_some(true);
             }
             P::Origin3200Ip35 | P::Onyx3000Ip35 => {
                 let section = std::mem::take(if self.machine.profile == P::Onyx3000Ip35 { &mut out.onyx3000 } else { &mut out.origin3200 });
                 m.nodes = section.c_bricks;
                 m.flash = section.flash;
-                m.console = (section.console != Ip35Console::default()).then(|| name(&section.console)).flatten();
                 m.l1_port = section.l1_port;
                 m.l1_log = section.l1_log;
                 m.l1_revision = section.l1_revision;
                 m.brick_serial = section.brick_serial;
-                m.audio_card = section.audio.then_some(true);
             }
             _ => {}
         }
@@ -3672,7 +3122,7 @@ impl MachineConfig {
     /// section. Unset, one, except an Onyx 3000 with a V12: two, the V-brick
     /// on the second.
     pub fn c_bricks(&self) -> usize {
-        let vbrick = self.machine.profile == MachineProfile::Onyx3000Ip35 && self.graphics_board().is_vpro();
+        let vbrick = self.machine.profile == MachineProfile::Onyx3000Ip35 && self.graphics_board().is_some_and(GraphicsBoard::is_vpro);
         self.ip35_section().c_bricks.map_or(if vbrick { 2 } else { 1 }, usize::from)
     }
 
@@ -3695,7 +3145,7 @@ impl MachineConfig {
     ///
     /// A *missing* file is fine (defaults are used). A file that exists but
     /// fails to parse is **fatal**: previously we silently fell back to
-    /// defaults, which hid config mistakes — e.g. a Windows `pcap_interface`
+    /// defaults, which hid config mistakes — e.g. a Windows pcap interface
     /// with unescaped backslashes would discard the entire config, so the
     /// emulator would quietly auto-pick a different interface and run with NAT
     /// instead of the settings the user wrote.
@@ -3724,9 +3174,9 @@ impl MachineConfig {
                     msg.push_str(
                         "\n\nhint: backslashes are escape characters inside a \"double-quoted\" TOML string.\n\
                          For a Windows pcap interface, either use the numeric index from\n\
-                         `iris --list-net-interfaces` (e.g. pcap_interface = \"1\") or a TOML\n\
+                         `iris --list-net-interfaces` (e.g. backend = \"pcap:1\") or a TOML\n\
                          'single-quoted' literal string:\n\
-                         \n    pcap_interface = '\\Device\\NPF_{...}'\n"
+                         \n    backend = 'pcap:\\Device\\NPF_{...}'\n"
                     );
                 }
                 Err(msg)
@@ -3734,96 +3184,10 @@ impl MachineConfig {
         }
     }
 
-    /// Translate keys an older iris wrote into their current form, saying so
-    /// once. The old `[o2]` spellings move to the shared keys they stand for
-    /// when those are still at their defaults (a shared key that is set wins);
-    /// `o2.disks` becomes `[scsi.N]` entries with `controller` = bus and
-    /// replaces the `scsi` map, since a config that has it never meant the
-    /// Indy's default disks.
-    pub fn fold_deprecated(&mut self) {
-        let mut moved: Vec<&str> = Vec::new();
-        if let Some(prom) = self.o2.prom.take() {
-            if self.prom == DEFAULT_PROM { self.prom = prom; }
-            moved.push("o2.prom -> prom");
-        }
-        if let Some(flash) = self.o2.flash.take() {
-            if self.nvram == DEFAULT_NVRAM { self.nvram = flash; }
-            moved.push("o2.flash -> nvram");
-        }
-        if let Some(mb) = self.o2.ram_mb.take() {
-            match crate::dev::crime_mem::kits_for(mb) {
-                Ok(kits) if self.banks == default_banks() => {
-                    self.banks = [0; MAX_BANKS];
-                    self.banks[..kits.len()].copy_from_slice(&kits);
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!("iris: o2.ram_mb = {mb}: {e}; ignored"),
-            }
-            moved.push("o2.ram_mb -> banks");
-        }
-        if let Some(kits) = self.o2.dimms.take() {
-            if self.banks == default_banks() && !kits.is_empty() && kits.len() <= MAX_BANKS {
-                self.banks = [0; MAX_BANKS];
-                self.banks[..kits.len()].copy_from_slice(&kits);
-            }
-            moved.push("o2.dimms -> banks");
-        }
-        if !self.o2.disks.is_empty() {
-            self.scsi.clear();
-            for d in std::mem::take(&mut self.o2.disks) {
-                self.scsi.insert(d.id, ScsiDeviceConfig {
-                    path: d.path,
-                    cdrom: d.cdrom,
-                    overlay: d.overlay,
-                    controller: d.bus,
-                    ..Default::default()
-                });
-            }
-            moved.push("o2.disks -> [scsi.N] (controller = bus)");
-        }
-        if let Some(port) = self.o2.serial_port.take() {
-            if self.serial_port_a.is_none() { self.serial_port_a = Some(port); }
-            moved.push("o2.serial_port -> serial_port_a");
-        }
-        if let Some(log) = self.o2.serial_log.take() {
-            if self.serial_log.is_none() { self.serial_log = Some(log); }
-            moved.push("o2.serial_log -> serial_log");
-        }
-        if let Some(graphics) = self.o2.graphics.take() {
-            if !graphics { self.headless = true; }
-            moved.push("o2.graphics -> headless (inverted)");
-        }
-        if let Some(mhz) = self.o2.cpu_mhz.take() {
-            if self.clock.fixed_mhz.is_none() { self.clock.fixed_mhz = Some(mhz as f64 / 2.0); }
-            moved.push("o2.cpu_mhz -> [clock] fixed_mhz (half: CP0 Count)");
-        }
-        if let Some(net) = self.o2.net.take() {
-            if !net { self.network.mode = NetMode::Off; }
-            moved.push("o2.net -> [network] mode = \"off\"");
-        }
-        if !self.o2.forwards.is_empty() {
-            let forwards = std::mem::take(&mut self.o2.forwards);
-            self.port_forward.extend(forwards);
-            moved.push("o2.forwards -> [[port_forward]]");
-        }
-        if let Some(impact) = self.impact.take() {
-            let board = match impact.gfx.as_deref().map(str::to_ascii_lowercase).as_deref() {
-                Some("solid") => Some(GraphicsBoard::SolidImpact),
-                Some("high") => Some(GraphicsBoard::HighImpact),
-                Some("max") => Some(GraphicsBoard::MaxImpact),
-                _ => None,
-            };
-            if let Some(board) = board {
-                if self.graphics.board.is_none() { self.graphics.board = Some(board); }
-                eprintln!("iris: deprecated [impact] gfx folded into [graphics] board = \"{}\"; move it in the config to silence this", board.as_str());
-            }
-        }
-        if !moved.is_empty() {
-            eprintln!(
-                "iris: deprecated [o2] keys folded into the shared settings ({}); move them in the config to silence this",
-                moved.join(", ")
-            );
-        }
+    /// Read the keys an older iris wrote, saying so (see `legacy`).
+    pub fn fold_deprecated(&mut self) -> Result<(), String> {
+        legacy::fold_all(self, legacy::When::Load)?;
+        legacy::fold_all(self, legacy::When::Chosen)
     }
 
     /// The O2's memory as the kit in each DIMM pair from pair A: `banks` with
@@ -3850,17 +3214,6 @@ impl MachineConfig {
     }
 
     /// The section that configures an IP35 brick machine: `[origin3200]` or `[onyx3000]`.
-    /// Whether the ICE1724 audio card is fitted (`[machine] audio_card`), on
-    /// the machines that take one.
-    pub fn audio_card(&self) -> bool {
-        match self.machine.profile {
-            MachineProfile::TezroIp53 => self.tezro.audio,
-            MachineProfile::FuelIp34 => self.fuel.audio,
-            MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35 => self.ip35_section().audio,
-            _ => false,
-        }
-    }
-
     pub fn ip35_section(&self) -> &Ip35Section {
         if self.machine.profile == MachineProfile::Onyx3000Ip35 { &self.onyx3000 } else { &self.origin3200 }
     }
@@ -3885,20 +3238,75 @@ impl MachineConfig {
         Ok(banks.to_vec())
     }
 
-    /// The configured graphics board, or `GraphicsBoard::default_for` this profile.
-    pub fn graphics_board(&self) -> GraphicsBoard {
-        self.graphics.board.unwrap_or_else(|| GraphicsBoard::default_for(self.machine.profile))
+    /// The machine's board: the config's own entry, else the graphics slot's default, none if the config says `none`.
+    /// Reads the entries without placing them, so a front end may ask every frame.
+    pub fn graphics_entry(&self) -> Option<BoardConfig> {
+        let mut main = self.devices.iter().filter(|d| (matches!(d.device, DeviceModel::Board(_)) || d.names_graphics(self.machine.profile)) && !Self::is_head(d)).map(|d| &d.device);
+        match main.clone().find(|d| matches!(d, DeviceModel::Board(_))).or(main.next()) {
+            Some(DeviceModel::Board(b)) => Some(b.clone()),
+            Some(_) => None,
+            None => self.machine.profile.default_board().map(BoardConfig::new),
+        }
+    }
+
+    /// `[graphics] threads` for this machine's board: the O2's engine draws
+    /// on 3 in all unless told otherwise, VPro on 2 workers.
+    pub fn graphics_threads(&self) -> usize {
+        self.graphics.threads(if self.machine.profile == MachineProfile::O2Ip32 { O2_GRAPHICS_THREADS } else { VPRO_GRAPHICS_THREADS })
+    }
+
+    pub fn graphics_board(&self) -> Option<GraphicsBoard> {
+        self.graphics_entry().map(|b| b.model)
+    }
+
+    pub fn host_display_size(&self) -> (u32, u32) {
+        let main = self.devices.iter().find(|d| d.names_graphics(self.machine.profile));
+        main.and_then(|d| match &d.device {
+            DeviceModel::Board(b) => b.resolution.visible_size(),
+            _ => None,
+        }).unwrap_or((1280, 1024))
+    }
+
+    /// Make `board` (none: no board) the machine's graphics board.
+    pub fn set_graphics(&mut self, board: Option<BoardConfig>) {
+        self.devices.retain(|d| !d.names_graphics(self.machine.profile));
+        self.devices.push(match board {
+            Some(b) => ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::Board(b)) },
+            None => ConfiguredDevice::new("graphics", DeviceModel::Empty),
+        });
+    }
+
+    /// Whether the machine has a second graphics head: a second Newport or a board beside the machine's own.
+    pub fn has_second_head(&self) -> bool {
+        let boards = || self.devices.iter().filter(|d| matches!(d.device, DeviceModel::Board(_)) && !Self::is_head(d));
+        self.dual_head() || boards().any(|d| !d.names_graphics(self.machine.profile)) || boards().count() > 1
+    }
+
+    fn is_head(d: &ConfiguredDevice) -> bool {
+        matches!(d.device, DeviceModel::Board(_)) && d.at.as_deref().is_some_and(|at| at.starts_with("gio"))
+    }
+
+    pub fn dual_head(&self) -> bool {
+        self.devices.iter().any(Self::is_head)
+    }
+
+    pub fn set_dual_head(&mut self, on: bool) {
+        if !on {
+            self.devices.retain(|d| !Self::is_head(d));
+        } else if !self.dual_head() {
+            self.devices.push(ConfiguredDevice::new("gio0", DeviceModel::Board(BoardConfig::default())));
+        }
     }
 
     /// Validate Newport's authoritative GPU mode independently so checked
     /// machine construction enforces it even without full config validation.
     pub(crate) fn validate_newport_raster_gate(&self) -> Result<(), String> {
-        let newport = self.graphics_board() == GraphicsBoard::Newport;
+        let newport = self.graphics_board() == Some(GraphicsBoard::Newport);
         if self.graphics.newport_mode.is_some()
             && (!newport || self.graphics.raster != RasterUnit::Wgpu)
         {
             return Err(
-                "graphics.newport_mode applies only to graphics.board = \"newport\" \
+                "graphics.newport_mode applies only to a newport board \
                  with graphics.raster = \"wgpu\""
                     .into(),
             );
@@ -3936,7 +3344,7 @@ impl MachineConfig {
     pub fn cpu_part(&self) -> Result<&'static Part, String> {
         let named = self.machine.cpu.as_deref();
         match self.machine.profile.part(named) {
-            Err(_) if self.test_device => named.and_then(|n| parts::find(parts::ALL, n))
+            Err(_) if self.test_device || self.has_device("test_device") => named.and_then(|n| parts::find(parts::ALL, n))
                 .ok_or_else(|| format!("unknown cpu {:?}", named.unwrap_or_default())),
             part => part,
         }
@@ -3946,6 +3354,25 @@ impl MachineConfig {
     /// does not take, for front-ends that show a config `validate` will refuse.
     pub fn cpu(&self) -> &'static Part {
         self.cpu_part().unwrap_or(self.machine.profile.cpus()[0])
+    }
+
+    /// The Config.EC field `[machine] clock_multiplier` sets, or `None` to leave the part's (EC 0, divide by 2).
+    pub fn clock_ec(&self) -> Result<Option<u32>, String> {
+        let Some(m) = self.machine.clock_multiplier else { return Ok(None) };
+        let (ratios, names): (&[u8], &str) = match self.cpu().family {
+            parts::Family::R4400 => (&[2, 3, 4, 6, 8], "2, 3, 4, 6 or 8"),
+            parts::Family::R5000 => (&[2, 3, 4, 5, 6, 7, 8], "2 to 8"),
+            _ => return Err(format!("[machine] clock_multiplier: the {} takes its clock divisor from the board", self.cpu().label())),
+        };
+        match ratios.iter().position(|r| *r == m) {
+            Some(ec) => Ok(Some(ec as u32)),
+            None => Err(format!("[machine] clock_multiplier = {m}: the {} runs at {names} times its system clock", self.cpu().label())),
+        }
+    }
+
+    /// The PRId the guest reads: `[machine] prid`, else the part's.
+    pub fn prid(&self) -> u32 {
+        self.machine.prid.unwrap_or_else(|| self.cpu().prid())
     }
 
     pub fn set_cpu(&mut self, part: &Part) {
@@ -3990,42 +3417,120 @@ impl MachineConfig {
         Ok(())
     }
 
-    /// `[graphics] node` and `widget` only where the machine has a choice of where the board
-    /// plugs in: the Onyx 3000 (both) and the Tezro (the widget). Each checks its own values.
-    fn validate_graphics_placement(&self) -> Result<(), String> {
-        let p = self.machine.profile;
-        if self.graphics.node.is_some_and(|node| node != 0) && p != MachineProfile::Onyx3000Ip35 {
-            return Err(format!("graphics.node: machine.profile {} has one place for its graphics board", p.name()));
+    /// The SCSI devices this machine has a slot for, as (`scsi_slot(controller, id)`, index into `devices`); the first at a slot wins.
+    pub fn disks(&self) -> Vec<(u8, usize)> {
+        let placement = DevicePlacement::lenient(self, &self.devices);
+        let mut out: Vec<(u8, usize)> = Vec::new();
+        for (i, d) in self.devices.iter().enumerate() {
+            let slot = placement.at(i).and_then(|at| scsi_target(&placement.slots, at)).map(|(c, id)| scsi_slot(c, id));
+            if let Some(slot) = slot.filter(|s| d.device.scsi().is_some() && !out.iter().any(|o| o.0 == *s)) {
+                out.push((slot, i));
+            }
         }
-        if self.graphics.widget.is_some() && !matches!(p, MachineProfile::Onyx3000Ip35 | MachineProfile::TezroIp53) {
-            return Err(format!("graphics.widget: machine.profile {} has one place for its graphics board", p.name()));
+        out.sort_unstable();
+        out
+    }
+
+    /// The disks on Fibre Channel loops: each one's loop ID and its entry in `devices`.
+    pub fn loop_disks(&self) -> Vec<(u8, usize)> {
+        DevicePlacement::lenient(self, &self.devices).loop_disks(None)
+    }
+
+    /// Every NVMe card's options.
+    pub fn nvmes(&self) -> impl Iterator<Item = &NvmeConfig> {
+        self.devices.iter().filter_map(|d| match &d.device {
+            DeviceModel::Nvme(n) => Some(n),
+            _ => None,
+        })
+    }
+
+    pub fn disk(&self, slot: u8) -> Option<&ScsiDeviceConfig> {
+        let i = self.disks().into_iter().find(|d| d.0 == slot)?.1;
+        self.devices[i].device.scsi()
+    }
+
+    pub fn disk_mut(&mut self, slot: u8) -> Option<&mut ScsiDeviceConfig> {
+        let i = self.disks().into_iter().find(|d| d.0 == slot)?.1;
+        self.devices[i].device.scsi_mut()
+    }
+
+    /// Whether a device of type `ty` is configured.
+    pub fn has_device(&self, ty: &str) -> bool {
+        self.devices.iter().any(|d| d.device.spec().name == ty)
+    }
+
+    /// Add an unplaced device of type `ty` with default options, or remove
+    /// every one.
+    pub fn set_device(&mut self, ty: &str, on: bool) {
+        self.devices.retain(|d| d.device.spec().name != ty);
+        if on {
+            let table = toml::Table::from_iter([("type".to_string(), ty.into())]);
+            self.devices.push(ConfiguredDevice::from_table(table).expect("a device type with no required options"));
         }
-        Ok(())
+    }
+
+    /// Put `dev` at `slot`, replacing what is there.
+    pub fn set_disk(&mut self, slot: u8, dev: ScsiDeviceConfig) {
+        self.remove_disk(slot);
+        self.devices.push(ConfiguredDevice::new(&format!("scsi{}/t{}", slot / 16, slot % 16), DeviceModel::Scsi(dev)));
+    }
+
+    pub fn remove_disk(&mut self, slot: u8) {
+        if let Some((_, i)) = self.disks().into_iter().find(|d| d.0 == slot) {
+            self.devices.remove(i);
+        }
+    }
+
+    /// Settle where each device goes once the command line has picked the machine; `--scsiN` and `--cdromN` images replace
+    /// what is at their slot.
+    pub fn resolve_slots(&mut self) -> Result<(), String> {
+        self.fold_cards()?;
+        legacy::merge_shorthands(self);
+        DevicePlacement::new(self).map(drop).map_err(|e| match self.graphics_board() {
+            Some(GraphicsBoard::V12) if self.machine.profile == MachineProfile::Onyx3000Ip35 && e.contains("no free slot for a graphics board") => {
+                format!("{e}: a V12 goes in a V-brick on a C-brick of its own, so the Onyx 3000 needs machine.nodes = 2")
+            }
+            _ => e,
+        })
+    }
+
+    /// Turn the older card flags (`[ultra64]`, `test_device`, `[virtio_*]`) into `[[devices]]`
+    /// entries. A front end that reads a file itself calls this, so it sees what a run builds; a second fold adds nothing.
+    pub fn fold_cards(&mut self) -> Result<(), String> {
+        legacy::fold_all(self, legacy::When::Placed)
+    }
+
+    /// The config with every slot settled, as the command line settles it: what a front end
+    /// that never ran `load_config` builds from.
+    pub fn resolved(mut self) -> Result<MachineConfig, String> {
+        self.resolve_slots()?;
+        Ok(self)
     }
 
     /// How many screens the machine presents: the Newport heads, else one.
     pub fn screen_count(&self) -> usize {
-        if self.graphics_board() == GraphicsBoard::Newport && !self.headless {
-            self.graphics.heads as usize
+        if self.graphics_board() == Some(GraphicsBoard::Newport) && !self.headless && self.dual_head() {
+            2
         } else {
             1
         }
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_virtio_serial()?;
         self.validate_ip27_sections()?;
-        self.xio_widgets()?;
-        self.validate_graphics_placement()?;
-        self.validate_nvme()?;
-        self.validate_fibre_channel()?;
         self.cpu_part()?;
         self.machine.profile.accepts_cpus(self.machine.cpus())?;
-        self.validate_virtio_9p()?;
+        self.clock_ec()?;
+        if self.machine.gio_timeout_aborts.is_some()
+            && !matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28)
+        {
+            return Err(format!("[machine] gio_timeout_aborts: only the Indy and Indigo2 have the memory controller it changes, not {}",
+                self.machine.profile.label()));
+        }
         if self.graphics.windows != ScreenWindows::default() {
             if self.screen_count() < 2 {
                 return Err(format!(
-                    "graphics.windows = \"{}\" needs a machine with several screens (graphics.heads = 2); \
+                    "graphics.windows = \"{}\" needs a machine with several screens (a second Newport head); \
                      a single screen has one window",
                     self.graphics.windows.as_str()
                 ));
@@ -4035,117 +3540,31 @@ impl MachineConfig {
                 self.graphics.windows.as_str()
             ));
         }
-        if self.graphics.heads != 1 && self.graphics.heads != 2 {
-            return Err(format!(
-                "graphics.heads {} is invalid (valid: 1, 2)",
-                self.graphics.heads
-            ));
-        }
+        crate::dev::serial_dev::validate(self)?;
         let board = self.graphics_board();
-        if board != GraphicsBoard::Newport {
-            let name = board.as_str();
-            if matches!(board, GraphicsBoard::Extreme | GraphicsBoard::Elan)
-                && self.machine.profile != MachineProfile::Indigo2Ip22
-            {
-                return Err(format!(
-                    "graphics.board \"{name}\" is only valid on Indigo2 (machine.profile = indigo2_ip22)"
-                ));
-            }
-            if !board.supports(self.machine.profile) {
-                return Err(if self.machine.profile == MachineProfile::OctaneIp30 {
-                    format!("graphics.board \"{name}\" is not modelled on the Octane (valid: solidimpact, highimpact, maximpact, v6, v8, v10, v12, none)")
-                } else if self.machine.profile == MachineProfile::Origin3200Ip35 {
-                    format!("graphics.board \"{name}\" is not a board of the Origin 3200 (valid: none)")
-                } else if self.machine.profile == MachineProfile::Onyx3000Ip35 {
-                    format!("graphics.board \"{name}\" is not modelled on the Onyx 3000 (valid: ir3, v12)")
-                } else if self.machine.profile == MachineProfile::Onyx2Ip27 {
-                    format!("graphics.board \"{name}\" is not modelled on the Onyx2 (valid: ir2, ir2:2rm, ir2e, ir2e:2rm, none)")
-                } else if self.machine.profile.is_ip27() {
-                    format!("graphics.board \"{name}\" is not modelled on the {} (valid: none)", self.machine.profile.product_name().unwrap_or_default())
-                } else if self.machine.profile == MachineProfile::FuelIp34 {
-                    format!("graphics.board \"{name}\" is not a Fuel board (valid: v12, v10, none)")
-                } else {
-                    format!("graphics.board \"{name}\" is only valid on the Octane")
-                });
-            }
-            if self.graphics.heads != 1 {
-                return Err(format!("graphics.board \"{name}\" does not support dual-head (graphics.heads must be 1)"));
-            }
-            if !self.graphics.resolution.is_guest() {
-                return Err("graphics.resolution presets require Newport (graphics.board = newport)".into());
-            }
-        }
-        // The Origin 3200's disks hang off the I-brick's Fibre Channel adapter
-        // (`[fibre_channel.disk.N]`): the default tables the other machines
-        // attach are left alone, and any table a config adds is refused.
-        if self.machine.profile.is_ip35_bricks() {
-            let defaults = default_scsi();
-            let own = |(key, dev): (&u8, &ScsiDeviceConfig)| defaults.get(key).is_some_and(|d| d.path == dev.path && d.cdrom == dev.cdrom);
-            if self.scsi.len() != defaults.len() || !self.scsi.iter().all(own) {
-                return Err("scsi: the Origin 3200's disks hang off the I-brick's Fibre Channel adapter: use [fibre_channel.disk.N]".into());
-            }
-        }
-        let mut placed: std::collections::HashMap<(u8, u8), u8> = std::collections::HashMap::new();
-        let mut keys: Vec<u8> = self.scsi.keys().copied().collect();
-        keys.sort();
-        for key in keys {
-            let dev = &self.scsi[&key];
-            let (controller, id) = dev.placement(key);
-            let max_id = self.machine.profile.max_scsi_id();
-            if id == 0 || id > max_id {
-                return Err(format!("scsi.{}: SCSI ID {} is out of range (1–{}; the controller itself is 0)", key, id, max_id));
-            }
-            if key >= 16 && dev.controller != 0 && dev.controller != controller {
-                return Err(format!(
-                    "scsi.{}: the key already puts the target on controller {}; controller = {} contradicts it",
-                    key, controller, dev.controller
-                ));
-            }
-            if controller > 1 {
-                return Err(format!("scsi.{}: controller {} is invalid (valid: 0, 1)", key, controller));
-            }
-            if controller != 0 && self.machine.profile.scsi_controllers() < 2 {
-                let two: Vec<_> = MachineProfile::EVERY.iter().filter(|p| p.scsi_controllers() > 1).map(|p| p.name()).collect();
-                return Err(format!(
-                    "scsi.{}: controller {} is only valid on the machines with two SCSI controllers (machine.profile = {}) — this machine has one (0)",
-                    key, controller, two.join(", ")
-                ));
-            }
-            if let Some(other) = placed.insert((controller, id), key) {
-                return Err(format!(
-                    "scsi.{} and scsi.{} both name {}", other, key, scsi_label(controller, id)
-                ));
-            }
-            if dev.is_daynaport() && (matches!(self.machine.profile, MachineProfile::O2Ip32 | MachineProfile::FuelIp34 | MachineProfile::TezroIp53) || self.machine.profile.is_ip27()) {
-                let on = match self.machine.profile.product_name().filter(|_| self.machine.profile.is_ip27()) {
+        let p = self.machine.profile;
+        for d in self.devices.iter().filter(|d| d.device.scsi().is_some_and(ScsiDeviceConfig::is_daynaport)) {
+            let at = d.at.as_deref().unwrap_or_default();
+            if !p.takes_daynaport() {
+                let on = match p.product_name().filter(|_| p.is_ip27()) {
                     Some(p) => format!("the {p}"),
-                    None => self.machine.profile.label().to_string(),
+                    None => p.label().to_string(),
                 };
-                return Err(format!(
-                    "scsi.{}: kind = \"daynaport\" is not available on {on} (its Ethernet is built in)", key
-                ));
+                return Err(format!("[[devices]] daynaport at \"{at}\": not available on {on} (its Ethernet is built in)"));
             }
-            if dev.is_daynaport() && self.network.mode == NetMode::Stream {
-                return Err(format!(
-                    "scsi.{}: kind = \"daynaport\" cannot join a stream segment: [network] stream names the onboard Ethernet's peer", key
-                ));
+            if self.net_end().end()?.0 == NetMode::Stream {
+                return Err(format!("[[devices]] daynaport at \"{at}\": cannot join a stream segment: the onboard Ethernet's backend names its peer"));
             }
         }
-        self.validate_serial_sockets()?;
-        // The test device decodes GIO expansion slot 0, as do the Ultra64 board and the second Newport head.
-        if self.test_device && matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) {
-            if self.ultra64.enabled {
-                return Err("test_device and [ultra64] both claim GIO expansion slot 0; enable one".into());
+        for d in &self.devices {
+            match &d.device {
+                DeviceModel::TestDevice(t) => t.run().map(|_| ())?,
+                DeviceModel::VirtioSerial(v) => v.check()?,
+                DeviceModel::Virtio9p(v) => v.check()?,
+                DeviceModel::Net(n) => n.check().map_err(|e| format!("[[devices]] net: {e}"))?,
+                DeviceModel::Audio(a) => drop(a.config().map_err(|e| format!("[[devices]] audio: {e}"))?),
+                _ => {}
             }
-            if self.graphics.heads == 2 && !self.headless {
-                return Err("test_device and the second graphics head (graphics.heads = 2) both claim GIO expansion slot 0".into());
-            }
-        }
-        if self.test_device_run_config.is_some() {
-            if !self.test_device {
-                return Err("test_device_run_config needs test_device".into());
-            }
-            self.test_device_run_config()?;
         }
         if self.scale < 1 || self.scale > 4 {
             return Err(format!("scale {} is invalid (valid: 1, 2, 3, 4)", self.scale));
@@ -4199,9 +3618,6 @@ impl MachineConfig {
             if self.banks[..2] != [256, 256] {
                 return Err("Fuel currently requires banks = [256, 256] (512 MiB)".into());
             }
-            if !board.supports(MachineProfile::FuelIp34) {
-                return Err(format!("graphics.board \"{}\" is not a Fuel board (valid: v12, v10, none)", board.as_str()));
-            }
             if let Some(text) = &self.fuel.l1_revision {
                 crate::dev::l1::parse_revision(text).map_err(|e| format!("machine.l1_revision: {e}"))?;
             }
@@ -4216,19 +3632,15 @@ impl MachineConfig {
                 return Err(format!("machine.nodes {count} is invalid (valid: 1, 2)"));
             }
             if onyx {
-                crate::ip35_machine::check_placement(self)?;
-                if let Some((product, _)) = board.kona() {
+                crate::ip35_machine::graphics_port(self)?;
+                if board.is_none() {
+                    return Err("the Onyx 3000 needs a graphics board: the Origin 3200 is the machine without one".into());
+                }
+                if let Some(product) = board.and_then(GraphicsBoard::kona) {
                     product.spec().check_host(crate::dev::kona::KonaHost::Onyx3000)?;
                 }
             }
             self.ip35_banks()?;
-            if !board.supports(self.machine.profile) {
-                return Err(if onyx {
-                    format!("graphics.board \"{}\" is not modelled on the Onyx 3000 (valid: ir3, v12)", board.as_str())
-                } else {
-                    format!("graphics.board \"{}\" is not a board of the Origin 3200 (valid: none)", board.as_str())
-                });
-            }
             if let Some(text) = &section.l1_revision {
                 crate::dev::l1::parse_revision(text).map_err(|e| format!("machine.l1_revision: {e}"))?;
             }
@@ -4241,12 +3653,6 @@ impl MachineConfig {
             }
             crate::ip53_machine::chip(self.cpu()).accepts_cpus(self.machine.cpus())?;
             crate::ip53_machine::check_banks_for_cpus(&self.tezro_memory()?, usize::from(self.machine.cpus())).map_err(|e| format!("banks: {e}"))?;
-            if !board.supports(MachineProfile::TezroIp53) {
-                return Err(format!("graphics.board \"{}\" is not a Tezro board (valid: v12, none)", board.as_str()));
-            }
-            if let Some(widget) = self.graphics.widget {
-                crate::ip53_machine::check_vpro_widget(widget)?;
-            }
         } else if self.machine.profile == MachineProfile::OctaneIp30 {
             // A HEART bank is a matched DIMM pair: 64 MB to 2 GB, filled from
             // bank 0 without a gap, 8 GB at most (SGI's memory upgrade guide).
@@ -4263,15 +3669,6 @@ impl MachineConfig {
                 if !MachineProfile::OctaneIp30.bank_sizes().contains(&sz) {
                     return Err(format!("bank{i} size {sz} MB is invalid for an Octane (valid: 64, 128, 256, 512, 1024, 2048)"));
                 }
-            }
-            if let Some(old) = &self.octane.graphics {
-                return Err(format!(
-                    "octane.graphics has moved: set the board in [graphics] as board = \"{}\"",
-                    old.trim()
-                ));
-            }
-            if self.graphics.board == Some(GraphicsBoard::Newport) {
-                return Err("graphics.board \"newport\" is not modelled on the Octane (valid: solidimpact, highimpact, maximpact, none)".into());
             }
         } else {
             for (i, &sz) in self.banks.iter().enumerate().take(bank_count) {
@@ -4291,24 +3688,13 @@ impl MachineConfig {
                 }
             }
         }
-        match (self.network.mode, self.machine.profile) {
-            (NetMode::Off, p) if !matches!(p, MachineProfile::O2Ip32 | MachineProfile::OctaneIp30 | MachineProfile::FuelIp34 | MachineProfile::TezroIp53) && !p.is_ip35_bricks() && !p.is_ip27() => {
-                return Err("network.mode = \"off\" is only available on the O2, the Octane, the Fuel, the Tezro, the Origin 3200, the Origin 200, the Origin 2000 and the Onyx2 for now; the Indy and Indigo2 always have their Ethernet".into());
-            }
-            (NetMode::Stream, _) => {
-                let ep = self.network.stream.as_deref()
-                    .ok_or_else(|| "network.mode = \"stream\" needs [network] stream = \"tcp:IP:PORT\" or \"unix:PATH\"".to_string())?;
-                crate::net::stream::StreamEndpoint::parse(ep).map_err(|e| format!("network.stream: {e}"))?;
-            }
-            _ => {}
+        if self.net_end().end()?.0 == NetMode::Off && matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) {
+            return Err("the Indy and Indigo2 always have their Ethernet: an empty ethernet slot is not available on them".into());
         }
         if let Some(ref s) = self.nat_subnet {
             if let Err(e) = parse_nat_subnet(s) {
                 return Err(format!("nat_subnet \"{}\": {}", s, e));
             }
-        }
-        if let Some(ref mac) = self.network.mac {
-            parse_mac(mac).map_err(|e| format!("network.mac: {}", e))?;
         }
         let emu_id = self.machine.emu_id;
         if emu_id > crate::identity::EMU_ID_MAX {
@@ -4317,7 +3703,30 @@ impl MachineConfig {
         if emu_id != 0 && !matches!(self.machine.profile, MachineProfile::FuelIp34 | MachineProfile::TezroIp53) {
             return Err(format!("machine identity: emu_id = {emu_id} is not taken by this machine; only the Fuel and Tezro take it"));
         }
-        for (id, dev) in &self.scsi {
+        let placement = DevicePlacement::new(self)?;
+        if self.machine.profile == MachineProfile::TezroIp53 && self.machine.cpus() == 1 && placement.boards(false).any(|(_, at)| at.last_number() == Some(crate::ip53_machine::OPTION_WIDGET)) {
+            return Err(format!("graphics board at xio{}: a one-processor Tezro has one XIO slot, the VPro's; the optional slot is on the two- and four-processor board (007-4564-001 p. 38)", crate::ip53_machine::OPTION_WIDGET));
+        }
+        if !matches!(self.machine.profile, MachineProfile::OctaneIp30 | MachineProfile::TezroIp53) && placement.boards(false).count() > 1 {
+            // Onyx2 and Onyx 3000 pipes are real; iris builds one board.
+            return Err(format!("iris builds one graphics board on the {}; `none` at graphics drops its default", placement.machine()));
+        }
+        if placement.heads().count() > 0 && !self.machine.profile.second_newport_beside(board) {
+            return Err("an Indy's second Newport head needs a Newport board in the graphics slot".into());
+        }
+        if self.has_device("nvme") {
+            self.machine.profile.refuse_nvme()?;
+            let mut images = std::collections::HashSet::new();
+            if let Some(n) = self.nvmes().filter(|n| !n.path.is_empty()).find(|n| !images.insert(n.path.as_str())) {
+                return Err(format!("[[devices]] nvme: two cards use the image {}", n.path));
+            }
+        }
+        if self.has_device("qla2200") && matches!(self.machine.profile, MachineProfile::O2Ip32 | MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35) {
+            return Err(format!("[[devices]] qla2200: the {} cannot take a Fibre Channel adapter", placement.machine()));
+        }
+        let slots = (0..self.devices.len()).map(|i| placement.at(i).and_then(|p| scsi_target(&placement.slots, p)).map(|(c, id)| scsi_slot(c, id)));
+        for (dev, id) in self.devices.iter().zip(slots).filter_map(|(d, s)| Some((d.device.scsi()?, s?))) {
+            let id = &id;
             // A CD-ROM may legitimately start with an empty tray (no path, no
             // discs) and have media loaded at runtime; any discs list is valid
             // as a changer queue. So there is nothing CD-ROM-specific to check.
@@ -4357,7 +3766,7 @@ impl MachineConfig {
                 return Err(format!("clock.fixed_mhz {} is invalid (must be a positive number)", mhz));
             }
         }
-        if self.graphics.threads == 0 {
+        if self.graphics.threads == Some(0) {
             return Err("graphics.threads must be at least 1".into());
         }
         if self.renderer == UiRenderer::Wgpu && !cfg!(feature = "wgpu") {
@@ -4389,31 +3798,7 @@ impl MachineConfig {
         Ok(())
     }
 
-    /// The Unix serial sockets and per-line logs: each path names one line,
-    /// and the console line's log is `serial_log`, not a per-line key.
-    fn validate_serial_sockets(&self) -> Result<(), String> {
-        let sockets = [("serial_socket_a", self.serial_socket_a.as_deref()), ("serial_socket_b", self.serial_socket_b.as_deref())];
-        for (i, (setting, path)) in sockets.iter().enumerate() {
-            let Some(path) = path else { continue };
-            if path.is_empty() {
-                return Err(format!("{setting}: the socket path is empty"));
-            }
-            if let Some((other, _)) = sockets[..i].iter().find(|(_, p)| *p == Some(*path)) {
-                return Err(format!("{setting} and {other} both name {path}"));
-            }
-        }
-        match self.machine.profile {
-            MachineProfile::OctaneIp30 | MachineProfile::O2Ip32 if self.serial_log_a.is_some() => {
-                Err("serial_log_a: channel A is the console here; its log is serial_log".into())
-            }
-            MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28 if self.serial_log_b.is_some() => {
-                Err("serial_log_b: channel B is the console here; its log is serial_log".into())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// The station address when `[network] mac` is unset: the address
+    /// The station address when the `net` entry has no `mac`: the address
     /// `[machine] emu_id` gives on a machine that takes it, else
     /// [`DEFAULT_MAC`], which is also what emu_id 0 keeps.
     fn default_station_mac(&self) -> [u8; 6] {
@@ -4433,13 +3818,6 @@ impl MachineConfig {
     }
 
     /// Extract network-related settings into a `NetworkConfig`.
-    /// The test device's run configuration; all zero when unset.
-    pub fn test_device_run_config(&self) -> Result<crate::dev::testdev::RunConfig, String> {
-        self.test_device_run_config.as_deref().map_or(Ok(crate::dev::testdev::RunConfig::ALL), |s| {
-            s.parse().map_err(|e| format!("test_device_run_config {s:?}: {e}"))
-        })
-    }
-
     /// Parses `nat_subnet` from CIDR — safe to unwrap because `validate()` already accepted it.
     pub fn network(&self) -> NetworkConfig {
         let nat_subnet = self.nat_subnet.as_deref().map(|cidr| {
@@ -4447,28 +3825,115 @@ impl MachineConfig {
                 .expect("nat_subnet: validate() should have caught this");
             NatSubnet { gateway_ip, client_ip, netmask }
         });
-        let mac = self.network.mac.as_deref()
-            .map(|s| parse_mac(s).expect("network.mac: validate() should have caught this"))
+        let net = self.net_end();
+        let (mode, arg) = net.end().expect("net backend: validate() should have caught this");
+        let mac = net.mac.as_deref()
+            .map(|s| parse_mac(s).expect("net mac: validate() should have caught this"))
             .unwrap_or_else(|| self.default_station_mac());
         NetworkConfig {
             nfs:          self.nfs.clone(),
             port_forward: self.port_forward.clone(),
             nat_subnet,
-            mode:         self.network.mode,
-            pcap_interface: self.network.pcap_interface.clone(),
+            mode,
+            pcap_interface: arg.filter(|_| mode == NetMode::Pcap).map(String::from),
             nfs_pcap_ip:  self.network.nfs_pcap_ip,
             mac,
             tftp_dir:     self.network.tftp_dir.as_ref().map(std::path::PathBuf::from),
             rsh_dir:      self.network.rsh_dir.as_ref().map(std::path::PathBuf::from),
             rx_hold:      self.network.rx_hold.unwrap_or(true),
-            stream:       self.network.stream.clone(),
+            stream:       arg.filter(|_| mode == NetMode::Stream).map(String::from),
         }
     }
 
-    /// Return the active disc path for a CD-ROM device (first of `discs` list,
-    /// falling back to `path`).
-    pub fn active_disc(dev: &ScsiDeviceConfig) -> &str {
-        dev.discs.first().map(|s| s.as_str()).unwrap_or(&dev.path)
+    /// The device a file or the command line placed at port `alias`, not the port's default.
+    fn port_device(&self, alias: &str) -> Option<DeviceModel> {
+        DevicePlacement::lenient(self, &self.devices).port(alias).filter(|(_, d)| !d.default).map(|(_, d)| d.device.clone())
+    }
+
+    /// Put `device` at port `alias` in place of the entry there; none removes it.
+    fn set_port_device(&mut self, alias: &str, device: Option<DeviceModel>) {
+        let at = DevicePlacement::lenient(self, &self.devices).port(alias).filter(|(_, d)| !d.default).map(|(i, _)| i);
+        match (at, device) {
+            (Some(i), Some(d)) => self.devices[i].device = d,
+            (Some(i), None) => { self.devices.remove(i); }
+            (None, Some(d)) => self.devices.push(ConfiguredDevice::new(alias, d)),
+            (None, None) => {}
+        }
+    }
+
+    /// The `camera` entry at the video input, as VINO reads it: no entry, no source.
+    pub fn vino(&self) -> VinoConfig {
+        match self.port_device("video") {
+            Some(DeviceModel::Camera(c)) => {
+                let (source, camera_index) = c.end().expect("camera: parse and set_vino build a valid backend");
+                VinoConfig { source, standard: c.standard, camera_index }
+            }
+            _ => VinoConfig::default(),
+        }
+    }
+
+    /// Plug `vino`'s source into the video input; `Off` unplugs it.
+    pub fn set_vino(&mut self, vino: VinoConfig) {
+        let backend = match vino.source {
+            VinoSource::Camera => format!("webcam:{}", vino.camera_index),
+            VinoSource::TestPattern => "test_pattern".into(),
+            VinoSource::Black => "black".into(),
+            VinoSource::Off => return self.set_port_device("video", None),
+        };
+        self.set_port_device("video", Some(DeviceModel::Camera(CameraDevice { backend, standard: vino.standard, ..Default::default() })));
+    }
+
+    /// The sound port the machine's host output is set at: its sound chip's `audio`, else its first ICE1724 card's.
+    fn audio_port(&self) -> Option<String> {
+        Self::audio_port_in(&DevicePlacement::lenient(self, &self.devices))
+    }
+
+    fn audio_port_in(p: &DevicePlacement) -> Option<String> {
+        let card = || p.placed().find(|(d, _)| matches!(d.device, DeviceModel::Ice1724)).map(|(_, at)| format!("{at}/audio"));
+        p.slots.iter().any(|s| s.aliases.iter().any(|a| a == "audio")).then(|| "audio".into()).or_else(card)
+    }
+
+    /// The host output the entry at the machine's sound port asks for; none where the machine has no sound port.
+    pub fn audio_output(&self) -> Option<AudioConfig> {
+        let p = DevicePlacement::lenient(self, &self.devices);
+        let at = Self::audio_port_in(&p)?;
+        Some(AudioConfig::at_port(p.port(&at).filter(|(_, d)| !d.default).map(|(_, d)| &d.device)))
+    }
+
+    /// [`Self::audio_output`], the default where there is no sound port.
+    pub fn audio(&self) -> AudioConfig {
+        self.audio_output().unwrap_or_default()
+    }
+
+    /// Put `audio` on the machine's sound port; the default is an entry that says nothing.
+    pub fn set_audio(&mut self, audio: AudioConfig) {
+        let audio = AudioDevice::from(audio);
+        if let Some(at) = self.audio_port() {
+            self.set_port_device(&at, (audio != AudioDevice::default()).then_some(DeviceModel::Audio(audio)));
+        }
+    }
+
+    /// The `net` entry at the Ethernet port: the one a file places there, else the default.
+    pub fn net_end(&self) -> NetDevice {
+        match self.port_device("ethernet") {
+            Some(DeviceModel::Net(n)) => n,
+            Some(DeviceModel::Empty) => NetDevice::of(NetMode::Off, None, None),
+            _ => NetDevice::default(),
+        }
+    }
+
+    /// Plug the Ethernet port into `mode`, with the interface or peer it takes; the port's MAC stays.
+    pub fn set_net(&mut self, mode: NetMode, arg: Option<&str>) {
+        self.set_net_end(NetDevice::of(mode, arg, self.net_end().mac));
+    }
+
+    /// Put `net` on the Ethernet port. An entry that says nothing is dropped, and `none` empties the port, MAC and all.
+    pub fn set_net_end(&mut self, net: NetDevice) {
+        let device = match net.end() {
+            Ok((NetMode::Off, _)) => Some(DeviceModel::Empty),
+            _ => (net != NetDevice::default()).then_some(DeviceModel::Net(net)),
+        };
+        self.set_port_device("ethernet", device);
     }
 }
 
@@ -4564,12 +4029,34 @@ pub struct Cli {
     pub scsi7: Option<String>,
 
     /// Report every hard disk's write cache off (`write_cache = false` in each
-    /// `[scsi.N]` and in `[nvme]`): every write is stored on the host's disk before the guest
+    /// `hdd` and `nvme` device): every write is stored on the host's disk before the guest
     /// is told it is done, as on the drives SGI shipped. Slower. The default
     /// is a write cache, which can lose about 5 s of writes in a host crash
     /// (see STORAGE.md)
     #[arg(long, default_value_t = false)]
     pub no_write_cache: bool,
+
+    /// Place a device: `[NAME:]TYPE[@SLOT][,KEY=VALUE]...`, as a
+    /// `[[devices]]` entry. A named one replaces the file's device of that name
+    #[arg(long = "device", value_name = "SPEC")]
+    pub device: Vec<String>,
+
+    /// Print the machine's slots as a tree, what is in each and where it came from, then exit
+    #[arg(long = "list-slots", default_value_t = false)]
+    pub list_slots: bool,
+
+    /// Print the config as an iris.toml with only what differs from the machine's defaults, then exit; it is not validated
+    #[arg(long = "config-show", default_value_t = false)]
+    pub config_show: bool,
+
+    /// Write that iris.toml to FILE, which must not exist, then exit; the config is not validated
+    #[arg(long = "config-dump", value_name = "FILE")]
+    pub config_dump: Option<String>,
+
+    /// Build the configuration in a terminal UI (open, convert, edit and save iris.toml files), then run it; the other
+    /// options change the first file it opens
+    #[arg(long, default_value_t = false)]
+    pub tui: bool,
 
     /// Additional ISO images for CD-ROM ID 4 (can be specified multiple times)
     #[arg(long = "cdrom4-extra", value_name = "ISO")]
@@ -4595,10 +4082,6 @@ pub struct Cli {
     #[arg(long = "noaudio", default_value_t = false)]
     pub no_audio: bool,
 
-    /// Host audio system: default, pulse, wasapi, coreaudio or null (overrides `[audio] host`)
-    #[arg(long = "audio-host", value_enum, value_name = "HOST")]
-    pub audio_host: Option<AudioHost>,
-
     /// Enable NFS share: path to the directory to export (enables NFS)
     #[arg(long = "nfs-dir", value_name = "DIR")]
     pub nfs_dir: Option<String>,
@@ -4607,17 +4090,6 @@ pub struct Cli {
     /// Gateway gets .1, guest (IRIX) gets .2. Default: 192.168.0.0/24.
     #[arg(long = "nat-subnet", value_name = "CIDR")]
     pub nat_subnet: Option<String>,
-
-    /// Networking backend: "nat" (default, software gateway), "pcap"
-    /// (bridge onto a real host interface; requires --features pcap),
-    /// "stream" (a private segment; needs `[network] stream`) or "off".
-    #[arg(long = "net-mode", value_name = "MODE")]
-    pub net_mode: Option<NetMode>,
-
-    /// Host interface to bridge onto in PCAP mode (e.g. eth0, en0).
-    /// Implies --net-mode pcap. List candidates with --list-net-interfaces.
-    #[arg(long = "pcap-interface", value_name = "IFACE")]
-    pub pcap_interface: Option<String>,
 
     /// Check the configuration (`--config`, with any other options applied)
     /// without starting the machine: that it parses, that its settings agree,
@@ -4654,9 +4126,9 @@ pub struct Cli {
     #[arg(long = "cache", value_name = "MODEL")]
     pub cache: Option<CacheModel>,
 
-    /// Graphics board: `newport`, `xz`, `extreme`, `solidimpact`, `highimpact`, `maximpact` (or `impact:solid`, `impact:high`, `impact:max`), `v6`, `v8`, `v10`, `v12`, `ir2`, `ir2:2rm`, `ir2e`, `ir2e:2rm`, `ir3` or `none`; default: the machine's own.
-    #[arg(long = "graphics", visible_alias = "board", visible_alias = "graphics-board", value_name = "BOARD")]
-    pub graphics: Option<GraphicsBoard>,
+    /// Moved to `--device`; read only so `legacy` can turn it into an entry.
+    #[arg(long = "graphics", alias = "board", alias = "graphics-board", value_name = "BOARD", hide = true)]
+    pub graphics: Option<String>,
 
     /// Where the raster unit runs: `cpu` (default) or `wgpu` (the host GPU through wgpu compute; needs a build with the `wgpu` feature).
     #[arg(long = "raster", value_name = "UNIT")]
@@ -4692,21 +4164,27 @@ pub struct Cli {
     #[arg(long = "vnc-password-file", value_name = "FILE")]
     pub vnc_password_file: Option<String>,
 
-    /// Serial channel A (tty2) port on 127.0.0.1 (default 8880).
-    #[arg(long = "serial-port-a", value_name = "PORT")]
+    /// The older serial options, each an end of a `serial` device (see `legacy`).
+    #[arg(long = "serial-port-a", value_name = "PORT", hide = true)]
     pub serial_port_a: Option<u16>,
-
-    /// Serial channel B (tty1, the console) port on 127.0.0.1 (default 8881).
-    #[arg(long = "serial-port-b", value_name = "PORT")]
+    #[arg(long = "serial-port-b", value_name = "PORT", hide = true)]
     pub serial_port_b: Option<u16>,
-
-    /// Also serve serial channel A on this Unix socket.
-    #[arg(long = "serial-socket-a", value_name = "PATH")]
+    #[arg(long = "serial-socket-a", value_name = "PATH", hide = true)]
     pub serial_socket_a: Option<String>,
-
-    /// Also serve serial channel B on this Unix socket.
-    #[arg(long = "serial-socket-b", value_name = "PATH")]
+    #[arg(long = "serial-socket-b", value_name = "PATH", hide = true)]
     pub serial_socket_b: Option<String>,
+    #[arg(long = "serial-log-a", value_name = "FILE", hide = true)]
+    pub serial_log_a: Option<String>,
+    #[arg(long = "serial-log-b", value_name = "FILE", hide = true)]
+    pub serial_log_b: Option<String>,
+
+    /// The older network and audio options, which become the `net` entry at the Ethernet port (see `legacy`).
+    #[arg(long = "net-mode", value_name = "MODE", hide = true)]
+    pub net_mode: Option<NetMode>,
+    #[arg(long = "pcap-interface", value_name = "IFACE", hide = true)]
+    pub pcap_interface: Option<String>,
+    #[arg(long = "audio-host", value_enum, value_name = "HOST", hide = true)]
+    pub audio_host: Option<AudioHost>,
 
     /// Physical host keyboard: `ansi` (default), `iso` or `jis`. Use `jis`
     /// for a Japanese keyboard with the PROM's `keybd` set to JP.
@@ -4756,6 +4234,16 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub perfetto: Option<String>,
 
+    /// Trace points to turn on from startup, e.g. `heart,l1d.*,-l1d.hit`; output goes to stderr.
+    /// Same patterns as the monitor's `log`.
+    #[arg(long = "log", value_name = "POINTS")]
+    pub log: Option<String>,
+
+    /// A monitor command to run once the machine is built, before the CPU starts, e.g.
+    /// `--startup "rex trace /tmp/rex.txt"`. May be repeated.
+    #[arg(long = "startup", value_name = "COMMAND")]
+    pub startup: Vec<String>,
+
     /// Perfetto categories, e.g. `irq,gfx` or `all,-jit` [default: all]
     #[arg(long = "perfetto-cats", value_name = "LIST")]
     pub perfetto_cats: Option<String>,
@@ -4766,7 +4254,7 @@ pub struct Cli {
 
     /// CI mode: enable the control socket and apply speed-favoring fidelity
     /// shortcuts. Hides the window unless --ci-display is set; offscreen
-    /// graphics remain active unless --headless is explicitly set.
+    /// graphics remain active.
     #[arg(long, default_value_t = false)]
     pub ci: bool,
 
@@ -4792,16 +4280,6 @@ pub struct Cli {
     /// with a UTC ISO-8601 timestamp) or `ecs` (one JSON document a line).
     #[arg(long = "serial-log-timestamps", value_name = "MODE")]
     pub serial_log_timestamps: Option<crate::dev::serial_log::SerialLogTimestamps>,
-
-    /// Write what the guest sends on serial channel A to this file when A is
-    /// not the console (Indy, Indigo2).
-    #[arg(long = "serial-log-a", value_name = "FILE")]
-    pub serial_log_a: Option<String>,
-
-    /// Write what the guest sends on serial channel B to this file when B is
-    /// not the console (Octane, O2).
-    #[arg(long = "serial-log-b", value_name = "FILE")]
-    pub serial_log_b: Option<String>,
 
     /// Override CP0 Count MHz (default: half the CPU's clock, e.g. 75 on a 150 MHz R4400).
     /// IRIX reports twice this rate as CPU MHz, e.g. --clock-fixed-mhz 50.
@@ -4832,46 +4310,53 @@ impl Cli {
         cfg.settle_jitv2_threads();
         if let Some(m) = self.jitv2_compile { cfg.jitv2.compile = m; }
 
-        // Helper: insert or update a SCSI device entry.
-        let apply_scsi = |map: &mut std::collections::HashMap<u8, ScsiDeviceConfig>,
-                          id: u8, path: String, cdrom: bool, extra: Vec<String>| {
-            let entry = map.entry(id).or_insert_with(|| ScsiDeviceConfig {
-                cdrom,
-                ..Default::default()
-            });
-            entry.path = path;
-            entry.cdrom = cdrom;
-            if !extra.is_empty() {
-                entry.discs = extra;
+        for (id, p, cdrom, discs) in [
+            (1, &self.scsi1, false, &vec![]), (2, &self.scsi2, false, &vec![]), (3, &self.scsi3, false, &vec![]),
+            (4, &self.cdrom4, true, &self.cdrom4_extra), (5, &self.cdrom5, true, &self.cdrom5_extra),
+            (6, &self.cdrom6, true, &self.cdrom6_extra), (7, &self.scsi7, false, &vec![]),
+        ] {
+            if let Some(p) = p {
+                legacy::shorthand(&mut cfg, id, p.clone(), cdrom, discs.clone());
             }
+        }
+        let bad = |e: String| -> ! {
+            eprintln!("iris: {e}");
+            std::process::exit(1);
         };
-
-        if let Some(p) = self.scsi1.clone()  { apply_scsi(&mut cfg.scsi, 1, p, false, vec![]); }
-        if let Some(p) = self.scsi2.clone()  { apply_scsi(&mut cfg.scsi, 2, p, false, vec![]); }
-        if let Some(p) = self.scsi3.clone()  { apply_scsi(&mut cfg.scsi, 3, p, false, vec![]); }
-        if let Some(p) = self.cdrom4.clone() { apply_scsi(&mut cfg.scsi, 4, p, true, self.cdrom4_extra.clone()); }
-        if let Some(p) = self.cdrom5.clone() { apply_scsi(&mut cfg.scsi, 5, p, true, self.cdrom5_extra.clone()); }
-        if let Some(p) = self.cdrom6.clone() { apply_scsi(&mut cfg.scsi, 6, p, true, self.cdrom6_extra.clone()); }
-        if let Some(p) = self.scsi7.clone()  { apply_scsi(&mut cfg.scsi, 7, p, false, vec![]); }
+        // The file's older graphics keys, read against the machine the command line settled on.
+        legacy::fold_all(&mut cfg, legacy::When::Chosen).unwrap_or_else(|e| bad(e));
+        let board = self.graphics.as_deref().map(|b| legacy::graphics_flag(&mut cfg, b).unwrap_or_else(|e| bad(e)));
+        for e in board.into_iter().chain(self.device.iter().map(|arg| ConfiguredDevice::from_arg(arg).unwrap_or_else(|e| bad(e)))) {
+            // A device replaces the file's of its name or its slot; a board with no slot is for the graphics slot.
+            let same = |d: &ConfiguredDevice| match (&d.name, &e.name) {
+                (Some(a), Some(b)) => a == b,
+                _ => d.at.is_some() && d.at == e.at || d.names_graphics(cfg.machine.profile) && e.names_graphics(cfg.machine.profile),
+            };
+            match cfg.devices.iter().position(same) {
+                Some(i) => cfg.devices[i] = e,
+                None => cfg.devices.push(e),
+            }
+        }
+        // A flag beats the file, whether the file wrote an older key or an entry at the port.
+        legacy::net_flags(&mut cfg, self.net_mode, self.pcap_interface.as_deref());
+        legacy::audio_flag(&mut cfg, self.audio_host);
 
         if self.no_write_cache {
-            for dev in cfg.scsi.values_mut().filter(|d| !d.cdrom && d.kind() == ScsiKind::Disk) {
+            for dev in cfg.devices.iter_mut().filter_map(|d| d.device.scsi_mut()).filter(|d| d.kind() == ScsiKind::Disk) {
                 dev.write_cache = false;
             }
-            cfg.nvme.write_cache = false;
+            cfg.devices.iter_mut().filter_map(|d| d.device.nvme_mut()).for_each(|n| n.write_cache = false);
         }
 
-        // Resolved by `MachineConfig::cpu_part` once the profile is final.
+        // DevicePlacement by `MachineConfig::cpu_part` once the profile is final.
         if let Some(cpu) = &self.cpu { cfg.machine.cpu = Some(cpu.clone()); }
         if let Some(cache) = self.cache { cfg.machine.cache = cache; }
-        if let Some(b) = self.graphics { cfg.graphics.board = Some(b); }
         if let Some(r) = self.raster { cfg.graphics.raster = r; }
         if let Some(m) = self.newport_mode { cfg.graphics.newport_mode = Some(m); }
         if let Some(r) = self.renderer { cfg.renderer = r; }
         if self.scale2x { cfg.scale = 2; }
         if self.headless  { cfg.headless  = true; }
         if self.no_audio  { cfg.no_audio  = true; }
-        if let Some(h) = self.audio_host { cfg.audio.host = h; }
 
         if self.no_scsi_deferred_int { cfg.scsi_deferred_int = false; }
         if self.ci         { cfg.ci         = true; }
@@ -4880,11 +4365,9 @@ impl Cli {
         if let Some(p) = &self.serial_log { cfg.serial_log = Some(p.clone()); }
         if self.serial_log_overwrite { cfg.serial_log_overwrite = true; }
         if let Some(mode) = self.serial_log_timestamps { cfg.serial_log_timestamps = mode; }
-        if let Some(p) = &self.serial_log_a { cfg.serial_log_a = Some(p.clone()); }
-        if let Some(p) = &self.serial_log_b { cfg.serial_log_b = Some(p.clone()); }
         if let Some(mhz) = self.clock_fixed_mhz { cfg.clock.fixed_mhz = Some(mhz); }
-        // NB: --ci does NOT imply --headless. REX3 stays alive so screenshots
-        // work; main.rs simply skips the host window when ci && !ci_display.
+        // NB: --ci does NOT imply --headless: the keyboard stays plugged in, and
+        // main.rs simply skips the host window when ci && !ci_display.
 
         // NFS: --nfs-dir enables the in-core NFS export.
         if let Some(dir) = &self.nfs_dir {
@@ -4899,13 +4382,17 @@ impl Cli {
         if let Some(p) = self.monitor_port { cfg.monitor_port = Some(p); }
         if let Some(a) = &self.vnc { cfg.vnc.listen = Some(a.clone()); }
         if let Some(f) = &self.vnc_password_file { cfg.vnc.password_file = Some(f.clone()); }
-        if let Some(p) = self.serial_port_a { cfg.serial_port_a = Some(p); }
-        if let Some(p) = self.serial_port_b { cfg.serial_port_b = Some(p); }
-        if let Some(p) = &self.serial_socket_a { cfg.serial_socket_a = Some(p.clone()); }
-        if let Some(p) = &self.serial_socket_b { cfg.serial_socket_b = Some(p.clone()); }
+        cfg.serial_port_a = self.serial_port_a.or(cfg.serial_port_a);
+        cfg.serial_port_b = self.serial_port_b.or(cfg.serial_port_b);
+        cfg.serial_socket_a = self.serial_socket_a.clone().or(cfg.serial_socket_a.take());
+        cfg.serial_socket_b = self.serial_socket_b.clone().or(cfg.serial_socket_b.take());
+        cfg.serial_log_a = self.serial_log_a.clone().or(cfg.serial_log_a.take());
+        cfg.serial_log_b = self.serial_log_b.clone().or(cfg.serial_log_b.take());
         if let Some(k) = self.keyboard { cfg.keyboard = k; }
         if let Some(ref p) = self.load_elf { cfg.load_elf = Some(p.clone()); }
         if let Some(ref p) = self.perfetto { cfg.perfetto = Some(p.clone()); }
+        if let Some(ref p) = self.log { cfg.debug.log = p.clone(); }
+        if !self.startup.is_empty() { cfg.debug.startup = self.startup.clone(); }
         if let Some(ref p) = self.perfetto_cats { cfg.perfetto_cats = Some(p.clone()); }
         if let Some(ref p) = self.perfetto_clock { cfg.perfetto_clock = Some(p.clone()); }
         if let Some(ref d) = self.tftp_dir { cfg.network.tftp_dir = Some(d.clone()); }
@@ -4915,16 +4402,6 @@ impl Cli {
         if let Some(ref s) = self.test_device_run_config { cfg.test_device_run_config = Some(s.clone()); }
         if self.cheritest_dump_hook { cfg.cheritest_dump_hook = true; }
         if let Some(ref s) = self.nat_subnet { cfg.nat_subnet = Some(s.clone()); }
-
-        if let Some(m) = self.net_mode { cfg.network.mode = m; }
-        if let Some(ref iface) = self.pcap_interface {
-            cfg.network.pcap_interface = Some(iface.clone());
-            // Specifying an interface implies PCAP mode unless the user also
-            // explicitly asked for NAT.
-            if self.net_mode.is_none() {
-                cfg.network.mode = NetMode::Pcap;
-            }
-        }
 
         cfg
     }
@@ -4965,7 +4442,7 @@ pub fn load_config() -> (MachineConfig, u32) {
     // against the wrong cwd, and silently booting a default machine instead
     // (different disks, no DaynaPort, whatever they configured) wastes a run
     // before anyone notices.
-    if cli.config != DEFAULT_CONFIG && !std::path::Path::new(&cli.config).exists() {
+    if !cli.tui && cli.config != DEFAULT_CONFIG && !std::path::Path::new(&cli.config).exists() {
         eprintln!("Configuration error: --config {} does not exist", cli.config);
         std::process::exit(1);
     }
@@ -4980,18 +4457,66 @@ pub fn load_config() -> (MachineConfig, u32) {
             eprintln!("Configuration error: {e}");
             std::process::exit(1);
         });
-        let cfg = cli.apply(toml_cfg);
+        let mut cfg = cli.apply(toml_cfg);
+        // A placement error is reported by the check below.
+        let _ = cfg.resolve_slots();
+        if let Some(line) = cfg.old_keys_warning() {
+            eprintln!("{line}");
+        }
         std::process::exit(crate::validate_config::report(&cli.config, &cfg));
     }
 
-    let toml_cfg = MachineConfig::load_toml(&cli.config);
-    let cfg = cli.apply(toml_cfg);
+    let mut cfg = match cli.tui {
+        // The builder applies the command line to the file it opens; a quit ends the process here.
+        true => tui_config(&cli),
+        false => cli.apply(MachineConfig::load_toml(&cli.config)),
+    };
+    if let Err(e) = cfg.resolve_slots() {
+        eprintln!("Configuration error: {e}");
+        std::process::exit(1);
+    }
+    if let Some(line) = cfg.old_keys_warning().filter(|_| !cli.config_show && cli.config_dump.is_none()) {
+        eprintln!("{line}");
+    }
+    if cli.list_slots {
+        anstream::print!("{}", crate::tree::render(&cfg, crate::tree::Look::stdout(), false).expect("resolve_slots checked every slot"));
+        std::process::exit(0);
+    }
+    if cli.config_show || cli.config_dump.is_some() {
+        let done = match &cli.config_dump {
+            Some(path) => cfg.dump_to(path),
+            None => cfg.to_toml(Dump::Minimal).map(|text| print!("{text}")),
+        };
+        if let Err(e) = &done {
+            eprintln!("iris: {e}");
+        }
+        std::process::exit(i32::from(done.is_err()));
+    }
     let scale = cfg.scale;
     if let Err(e) = cfg.validate() {
         eprintln!("Configuration error: {}", e);
         std::process::exit(1);
     }
     (cfg, scale)
+}
+
+/// The config `iris --tui` builds, or the process ends: on a quit, or when the build has no builder.
+fn tui_config(cli: &Cli) -> MachineConfig {
+    #[cfg(feature = "tui")]
+    match crate::tui::run(cli) {
+        Ok(Some(cfg)) => return cfg,
+        Ok(None) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("iris: --tui: {e}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = cli;
+        eprintln!("iris: --tui needs a build with the tui feature");
+        std::process::exit(1);
+    }
 }
 
 /// Parse a CIDR string like "192.168.5.0/24" and return
@@ -5026,14 +4551,14 @@ mod export_tests {
     #[test]
     fn toml_export_roundtrips() {
         let mut cfg = MachineConfig::default();
-        cfg.scsi.insert(4, ScsiDeviceConfig {
+        cfg.set_disk(4, ScsiDeviceConfig {
             path: "/abs/cd.chd".into(), cdrom: true, ..Default::default()
         });
         let s = toml::to_string_pretty(&cfg).expect("serialize");
         let back: MachineConfig = toml::from_str(&s).expect("deserialize");
-        assert_eq!(back.scsi.len(), cfg.scsi.len());
-        assert_eq!(back.scsi[&1].path, cfg.scsi[&1].path);
-        assert_eq!(back.scsi[&4].cdrom, true);
+        assert_eq!(back.devices.len(), cfg.devices.len());
+        assert_eq!(back.disk(1).unwrap().path, cfg.disk(1).unwrap().path);
+        assert_eq!(back.disk(4).unwrap().cdrom, true);
         println!("--- exported toml ---\n{s}");
     }
 
@@ -5086,7 +4611,7 @@ mod export_tests {
         let error = cfg.validate().unwrap_err();
         assert!(error.contains("applies only"), "{error}");
         cfg.graphics.raster = RasterUnit::Wgpu;
-        cfg.graphics.board = Some(GraphicsBoard::SolidImpact);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::SolidImpact)));
         assert!(cfg.validate().unwrap_err().contains("applies only"));
     }
 
@@ -5096,11 +4621,11 @@ mod export_tests {
         assert_eq!(cfg.graphics.raster, RasterUnit::Cpu);
         assert!(cfg.validate_newport_raster_gate().is_ok());
         cfg.graphics.raster = RasterUnit::Wgpu;
-        cfg.graphics.board = Some(GraphicsBoard::SolidImpact);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::SolidImpact)));
         assert!(cfg.validate_newport_raster_gate().is_ok());
-        cfg.graphics.board = Some(GraphicsBoard::V10);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V10)));
         assert!(cfg.validate_newport_raster_gate().is_ok());
-        cfg.graphics.board = Some(GraphicsBoard::Newport);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
         cfg.renderer = UiRenderer::Wgpu;
         assert_eq!(
             cfg.validate_newport_raster_gate().is_ok(),
@@ -5128,14 +4653,14 @@ mod export_tests {
 
     #[test]
     fn windows_key_picks_how_several_screens_are_shown() {
-        let cfg = |t: &str| toml::from_str::<MachineConfig>(t).unwrap();
+        let cfg = |t: &str| MachineConfig::from_toml_str(t).unwrap();
         assert_eq!(cfg("").graphics.windows, ScreenWindows::PerScreen);
         for (name, mode) in [("cycle", ScreenWindows::Cycle), ("side-by-side", ScreenWindows::SideBySide), ("per-screen", ScreenWindows::PerScreen)] {
             let c = cfg(&format!("[graphics]\nheads = 2\nwindows = \"{name}\"\n"));
             assert_eq!(c.graphics.windows, mode);
             assert_eq!(mode.as_str(), name);
         }
-        assert!(toml::from_str::<MachineConfig>("[graphics]\nwindows = \"tabs\"\n").is_err());
+        assert!(MachineConfig::from_toml_str("[graphics]\nwindows = \"tabs\"\n").is_err());
         // Only a window of its own for each screen exists so far.
         assert!(cfg("[graphics]\nheads = 2\nwindows = \"per-screen\"\n").validate().is_ok());
         let err = cfg("[graphics]\nheads = 2\nwindows = \"cycle\"\n").validate().unwrap_err();
@@ -5144,151 +4669,36 @@ mod export_tests {
 
     #[test]
     fn windows_key_other_than_the_default_needs_several_screens() {
-        let one = toml::from_str::<MachineConfig>("[graphics]\nwindows = \"side-by-side\"\n").unwrap();
+        let one = MachineConfig::from_toml_str("[graphics]\nwindows = \"side-by-side\"\n").unwrap();
         assert_eq!(one.screen_count(), 1);
         let err = one.validate().unwrap_err();
         assert!(err.contains("graphics.windows") && err.contains("several screens"), "{err}");
-        assert!(toml::from_str::<MachineConfig>("[graphics]\nheads = 2\n").unwrap().validate().is_ok());
-        assert_eq!(toml::from_str::<MachineConfig>("[graphics]\nheads = 2\n").unwrap().screen_count(), 2);
+        assert!(MachineConfig::from_toml_str("[graphics]\nheads = 2\n").unwrap().validate().is_ok());
+        assert_eq!(MachineConfig::from_toml_str("[graphics]\nheads = 2\n").unwrap().screen_count(), 2);
         // The default leaves a config's text alone.
         let plain = MachineConfig::default();
         assert!(plain.validate().is_ok());
         assert!(!toml::to_string(&plain).unwrap().contains("windows"));
         let mut two = plain.clone();
-        two.graphics.heads = 2;
+        two.set_dual_head(true);
         two.graphics.windows = ScreenWindows::Cycle;
         assert!(toml::to_string(&two).unwrap().contains("windows = \"cycle\""));
     }
 
-    /// IDs 1 to 15 are valid on the Octane's wide buses, and 1 to 7 on the
-    /// narrow Indy; the controller's own ID 0 is refused everywhere.
+    /// IDs 1 to 15 are slots on the Octane's wide buses, and 1 to 7 on the
+    /// narrow Indy; the controller's own ID 0 is no slot anywhere.
     #[test]
     fn scsi_id_limit_is_15_on_the_octane_and_7_elsewhere() {
-        let octane = |key: u8| -> MachineConfig {
-            toml::from_str(&format!(
-                "banks = [128, 0, 0, 0]\n[machine]\nprofile = \"octane_ip30\"\ncpu = \"r10000\"\n[scsi.{key}]\npath = \"wide.raw\"\n"
+        let disk = |profile: &str, at: &str| -> MachineConfig {
+            MachineConfig::from_toml_str(&format!(
+                "banks = [128, 0, 0, 0]\n[machine]\nprofile = \"{profile}\"\n[[devices]]\ntype = \"hdd\"\nat = \"{at}\"\npath = \"d.raw\"\n"
             )).expect("parse")
         };
-        octane(15).validate().expect("id 15 on controller 0");
-        octane(31).validate().expect("id 15 on controller 1");
-        let err = octane(16).validate().unwrap_err();
-        assert!(err.contains("SCSI ID 0"), "key 16 names controller 1's ID 0: {err}");
-        let indy = |key: u8| -> MachineConfig {
-            toml::from_str(&format!("[scsi.{key}]\npath = \"narrow.raw\"\n")).expect("parse")
-        };
-        indy(7).validate().expect("id 7 on the Indy");
-        let err = indy(8).validate().unwrap_err();
-        assert!(err.contains("SCSI ID 8") && err.contains("1–7"), "{err}");
-        assert!(indy(0).validate().is_err(), "the controller is ID 0");
-    }
-
-    #[test]
-    fn xio_boards_take_distinct_octane_slots() {
-        let octane = |t: &str| -> MachineConfig {
-            let mut c: MachineConfig =
-                toml::from_str(&format!("banks = [128, 0, 0, 0]\n[machine]\nprofile = \"octane_ip30\"\ncpu = \"r10000\"\n[graphics]\nboard = \"none\"\n{t}"))
-                    .expect("parse");
-            c.scsi.clear();
-            c
-        };
-        let shoehorn = "[[xio_board]]\nkind = \"pci-shoehorn\"\n";
-        let cage = "[[xio_board]]\nkind = \"pci-cage\"\n";
-        assert_eq!(octane("").xio_widgets().unwrap(), Vec::<u8>::new());
-        assert_eq!(octane(cage).xio_widgets().unwrap(), [13], "the module is in port 13");
-        assert_eq!(octane(&format!("{shoehorn}{cage}{shoehorn}")).xio_widgets().unwrap(), [10, 13, 12]);
-        assert!(octane(&format!("{cage}widget = 12\n")).validate().unwrap_err().contains("goes in port 13"));
-        assert!(octane(&cage.repeat(2)).validate().unwrap_err().contains("named twice"));
-        assert_eq!(octane(&shoehorn.repeat(5)).validate().unwrap_err(), "[[xio_board]] a PCI shoehorn has no free XIO slot");
-        assert_eq!(octane(&shoehorn.repeat(4)).xio_widgets().unwrap(), [10, 12, 9, 11]);
-        assert_eq!(octane(&format!("{shoehorn}{shoehorn}widget = 10\n")).xio_widgets().unwrap(), [12, 10]);
-        assert!(octane(&format!("{shoehorn}widget = 13\n")).validate().unwrap_err().contains("not an Octane XIO slot"), "13 is the module's");
-        assert!(octane(&format!("{shoehorn}widget = 9\n{shoehorn}widget = 9\n")).validate().unwrap_err().contains("named twice"));
-        // The graphics board's slot is its own; with none attached it is free.
-        let mut with_graphics = octane(&format!("{shoehorn}widget = 11\n"));
-        with_graphics.validate().expect("no graphics board in 11");
-        with_graphics.graphics.board = Some(GraphicsBoard::SolidImpact);
-        assert!(with_graphics.validate().unwrap_err().contains("holds the graphics board"));
-        // Only the Octane has XIO slots.
-        let mut o2 = octane(shoehorn);
-        o2.machine.profile = MachineProfile::O2Ip32;
-        assert!(o2.xio_widgets().unwrap_err().contains("needs an Octane"));
-    }
-
-    #[test]
-    fn a_fibre_channel_card_needs_a_board_and_disks_on_loop_ids() {
-        let octane = |t: &str| -> MachineConfig {
-            let mut c: MachineConfig =
-                toml::from_str(&format!("banks = [128, 0, 0, 0]\n[machine]\nprofile = \"octane_ip30\"\ncpu = \"r10000\"\n[graphics]\nboard = \"none\"\n{t}"))
-                    .expect("parse");
-            c.scsi.clear();
-            c
-        };
-        let cage = "[[xio_board]]\nkind = \"pci-cage\"\n";
-        let shoehorn = "[[xio_board]]\nkind = \"pci-shoehorn\"\n";
-        let fc = |extra: &str| format!("[fibre_channel]\n{extra}");
-        let err = octane(&fc("")).validate().unwrap_err();
-        assert!(err.contains("needs a [[xio_board]]"), "{err}");
-        octane(&format!("{cage}{}", fc(""))).validate().expect("a card with no disks");
-        octane(&format!("{cage}{}", fc("slot = 3\nbridge = true"))).validate().expect("the module's third slot");
-        let err = octane(&format!("{cage}{}", fc("slot = 4"))).validate().unwrap_err();
-        assert!(err.contains("slot 4") && err.contains("PCI module"), "{err}");
-        let err = octane(&format!("{shoehorn}{}", fc("board = 1"))).validate().unwrap_err();
-        assert!(err.contains("board 1"), "{err}");
-        let mut o2 = octane(&format!("{shoehorn}{}", fc("")));
-        o2.machine.profile = MachineProfile::O2Ip32;
-        assert!(o2.validate_fibre_channel().unwrap_err().contains("needs an Octane"));
-
-        let disk = |id: u32, extra: &str| format!("[fibre_channel.disk.{id}]\npath = \"d.img\"\n{extra}");
-        let ok = octane(&format!("{cage}{}{}", disk(5, "overlay = true\n"), disk(125, "")));
-        ok.validate().expect("loop IDs 5 and 125");
-        let fcc = ok.fibre_channel.as_ref().unwrap();
-        assert!(fcc.disks[&5].overlay && fcc.disks.keys().copied().collect::<Vec<_>>() == [5, 125]);
-        let err = octane(&format!("{cage}{}", disk(126, ""))).validate().unwrap_err();
-        assert!(err.contains("loop ID 126"), "{err}");
-        let err = octane(&format!("{cage}[fibre_channel.disk.5]\n")).validate().unwrap_err();
-        assert!(err.contains("needs a path"), "{err}");
-        let err = octane(&format!("{cage}{}", disk(5, "cdrom = true\n"))).validate().unwrap_err();
-        assert!(err.contains("plain disk"), "{err}");
-    }
-
-    #[test]
-    fn a_misspelt_fibre_channel_key_is_an_error() {
-        for key in ["slott = 3", "bridg = true", "borad = 0"] {
-            let err = toml::from_str::<MachineConfig>(&format!("[fibre_channel]\n{key}\n")).unwrap_err().to_string();
-            assert!(err.contains("unknown field"), "{key}: {err}");
-        }
-    }
-
-    #[test]
-    fn an_octane_nvme_card_needs_a_board_and_one_of_its_slots() {
-        let octane = |t: &str| -> MachineConfig {
-            let mut c: MachineConfig =
-                toml::from_str(&format!("banks = [128, 0, 0, 0]\n[machine]\nprofile = \"octane_ip30\"\ncpu = \"r10000\"\n[graphics]\nboard = \"none\"\n{t}"))
-                    .expect("parse");
-            c.scsi.clear();
-            c
-        };
-        let nvme = |extra: &str| format!("[nvme]\npath = \"d.img\"\n{extra}");
-        let err = octane(&nvme("")).validate().unwrap_err();
-        assert!(err.contains("needs a [[xio_board]]"), "the onboard Bridge has no slot for it: {err}");
-        let cage = "[[xio_board]]\nkind = \"pci-cage\"\n";
-        let shoehorn = "[[xio_board]]\nkind = \"pci-shoehorn\"\n";
-        // [nvme] is a table, so the arrays go first.
-        octane(&format!("{cage}{}", nvme(""))).validate().expect("the first board, its first free slot");
-        octane(&format!("{cage}{}", nvme("slot = 3\nbridge = true"))).validate().expect("the module's third slot");
-        let err = octane(&format!("{cage}{}", nvme("slot = 4"))).validate().unwrap_err();
-        assert!(err.contains("slot 4") && err.contains("[1, 2, 3]"), "{err}");
-        let err = octane(&format!("{shoehorn}{}", nvme("slot = 2"))).validate().unwrap_err();
-        assert!(err.contains("slot 2") && err.contains("[1]"), "{err}");
-        octane(&format!("{cage}{shoehorn}{}", nvme("board = 1"))).validate().expect("the shoehorn");
-        let err = octane(&format!("{cage}{}", nvme("board = 1"))).validate().unwrap_err();
-        assert!(err.contains("board 1") && err.contains("1 [[xio_board]]"), "{err}");
-        // The O2 has the one slot.
-        let mut o2 = octane(&nvme("slot = 1"));
-        o2.machine.profile = MachineProfile::O2Ip32;
-        assert!(o2.validate_nvme().unwrap_err().contains("the O2 has one slot"));
-        o2.nvme.slot = None;
-        o2.validate_nvme().expect("the O2's option slot");
+        disk("octane_ip30", "scsi0/t15").validate().expect("id 15 on controller 0");
+        disk("octane_ip30", "scsi1/t15").validate().expect("id 15 on controller 1");
+        assert!(disk("octane_ip30", "scsi1/t0").validate().unwrap_err().contains("no slot scsi1/t0"));
+        disk("indy_ip24", "scsi0/t7").validate().expect("id 7 on the Indy");
+        assert!(disk("indy_ip24", "scsi0/t8").validate().unwrap_err().contains("no slot scsi0/t8"));
     }
 
     #[test]
@@ -5297,72 +4707,68 @@ mod export_tests {
             let mut c: MachineConfig =
                 toml::from_str(&format!("banks = [128, 0, 0, 0]\n[machine]\nprofile = \"octane_ip30\"\ncpu = \"r10000\"\n{t}"))
                     .expect("parse");
-            c.scsi.clear();
+            c.devices.retain(|d| matches!(d.device, DeviceModel::Board(_) | DeviceModel::Empty));
             c
         };
         let cfg = octane("");
-        assert_eq!(cfg.graphics_board(), GraphicsBoard::SolidImpact);
+        assert_eq!(cfg.graphics_board(), Some(GraphicsBoard::SolidImpact));
         cfg.validate().expect("default Octane");
-        for (t, b) in [("none", GraphicsBoard::None), ("impact:solid", GraphicsBoard::SolidImpact),
-                       ("maximpact", GraphicsBoard::MaxImpact), ("highimpact", GraphicsBoard::HighImpact),
-                       ("v6", GraphicsBoard::V6), ("vpro:v8", GraphicsBoard::V8), ("v10", GraphicsBoard::V10),
-                       ("v12", GraphicsBoard::V12), ("vpro:v12", GraphicsBoard::V12)] {
-            let cfg = octane(&format!("[graphics]\nboard = \"{t}\""));
-            assert_eq!(cfg.graphics_board(), b, "{t}");
+        let entry = |t: &str, m: &str| format!("[[devices]]\ntype = \"{t}\"\n{}", if m.is_empty() { String::new() } else { format!("model = \"{m}\"\n") });
+        for (t, m, b) in [("impact", "solid", Some(GraphicsBoard::SolidImpact)),
+                          ("impact", "maximpact", Some(GraphicsBoard::MaxImpact)), ("impact", "high", Some(GraphicsBoard::HighImpact)),
+                          ("vpro", "v6", Some(GraphicsBoard::V6)), ("vpro", "v8", Some(GraphicsBoard::V8)),
+                          ("vpro", "v10", Some(GraphicsBoard::V10)), ("vpro", "v12", Some(GraphicsBoard::V12))] {
+            let cfg = octane(&entry(t, m));
+            assert_eq!(cfg.graphics_board(), b, "{t} {m}");
             cfg.validate().expect(t);
         }
-        for t in ["xz", "extreme", "newport"] {
-            assert!(octane(&format!("[graphics]\nboard = \"{t}\"")).validate().is_err(), "{t} is not modelled on the Octane");
+        let none = octane("[[devices]]\ntype = \"none\"\nat = \"graphics\"\n");
+        assert_eq!(none.graphics_board(), None);
+        none.validate().expect("no board");
+        for (t, m) in [("express", "xz"), ("express", "extreme"), ("newport", "")] {
+            assert!(octane(&entry(t, m)).validate().is_err(), "{t} {m} is not modelled on the Octane");
         }
-        let err = octane("[octane]\ngraphics = \"maximpact\"").validate().unwrap_err();
-        assert!(err.contains("[graphics]"), "the retired key names its replacement: {err}");
+        let err = MachineConfig::from_toml_str("[octane]\ngraphics = \"maximpact\"").unwrap_err().to_string();
+        assert!(err.contains("[[devices]]"), "the retired key names its replacement: {err}");
         // Elsewhere the default stays Newport, and none is the Octane's alone.
-        let cfg: MachineConfig = toml::from_str("").expect("parse");
-        assert_eq!(cfg.graphics_board(), GraphicsBoard::Newport);
-        assert!(!GraphicsBoard::None.supports(MachineProfile::IndyIp24));
-        assert!(!GraphicsBoard::V12.supports(MachineProfile::IndyIp24));
-        assert!(!GraphicsBoard::V12.supports(MachineProfile::Indigo2Ip22));
+        let mut cfg: MachineConfig = toml::from_str("").expect("parse");
+        assert_eq!(cfg.graphics_board(), Some(GraphicsBoard::Newport));
+        cfg.set_graphics(Some(BoardConfig::new(GraphicsBoard::V12)));
+        assert!(cfg.validate().unwrap_err().contains("no free slot"), "no VPro in an Indy");
     }
 
     #[test]
-    fn audio_host_parses_and_defaults() {
-        let cfg: MachineConfig = toml::from_str("").expect("parse");
-        assert_eq!(cfg.audio.host, AudioHost::Default);
-        let cfg: MachineConfig = toml::from_str(r#"
-            [audio]
-            host = "pulseaudio"
-            latency_ms = 15
-            cpal_buffer_frames = 256
-        "#).expect("an older configuration still parses");
-        assert_eq!(cfg.audio.host, AudioHost::Pulse);
-        assert_eq!(cfg.audio.latency_ms, Some(15));
-        assert_eq!(cfg.audio.channels, 2);
-        let old: MachineConfig = toml::from_str("[audio]\nhost = \"alsa\"").expect("parse");
-        assert_eq!(old.audio.host, AudioHost::Default);
-        let back: MachineConfig = toml::from_str(&toml::to_string_pretty(&cfg).expect("serialize")).expect("deserialize");
-        assert_eq!(back.audio.host, AudioHost::Pulse);
-        assert!(toml::from_str::<MachineConfig>("[audio]\nhost = \"oss\"").is_err());
-        assert_eq!(cfg.audio.file, None);
-        let cfg: MachineConfig = toml::from_str("[audio]\nfile = \"out.wav\"").expect("parse");
-        assert_eq!(cfg.audio.file.as_deref(), Some(std::path::Path::new("out.wav")));
+    fn a_none_away_from_the_graphics_slot_leaves_the_board() {
+        let cfg = MachineConfig::from_toml_str("[machine]\nprofile = \"onyx3000_ip35\"\n[[devices]]\ntype = \"none\"\nat = \"xio15/pci0/2\"\n").unwrap();
+        assert_eq!(cfg.graphics_board(), Some(GraphicsBoard::Ir3));
     }
 
     #[test]
     fn write_cache_defaults_on_and_round_trips() {
-        let cfg: MachineConfig = toml::from_str(r#"
+        let cfg = MachineConfig::from_toml_str(r#"
             [scsi.1]
             path = "a.raw"
             [scsi.2]
             path = "b.raw"
             write_cache = false
         "#).expect("parse");
-        assert!(cfg.scsi[&1].write_cache, "the default");
-        assert!(!cfg.scsi[&2].write_cache);
+        assert!(cfg.disk(1).unwrap().write_cache, "the default");
+        assert!(!cfg.disk(2).unwrap().write_cache);
         assert!(ScsiDeviceConfig::default().write_cache, "the default in code");
         let s = toml::to_string_pretty(&cfg).expect("serialize");
         let back: MachineConfig = toml::from_str(&s).expect("deserialize");
-        assert!(back.scsi[&1].write_cache && !back.scsi[&2].write_cache, "survives export:\n{s}");
-        assert!(toml::from_str::<MachineConfig>("[scsi.1]\nwrite_cache = \"fast\"\n").is_err());
+        assert!(back.disk(1).unwrap().write_cache && !back.disk(2).unwrap().write_cache, "survives export:\n{s}");
+        assert!(MachineConfig::from_toml_str("[scsi.1]\nwrite_cache = \"fast\"\n").is_err());
+    }
+
+    /// `--device` adds a device, or replaces the file's device of its name.
+    #[test]
+    fn a_named_command_line_device_replaces_the_files() {
+        use clap::Parser;
+        let file = MachineConfig::from_toml_str("[[devices]]\ntype = \"hdd\"\nname = \"boot\"\nat = \"scsi0/t1\"\npath = \"a.raw\"\n").unwrap();
+        let cfg = Cli::parse_from(["iris", "--device", "boot:hdd@scsi0/t2,path=b.raw", "--device", "cdrom@scsi0/t4"]).apply(file);
+        let got: Vec<_> = cfg.devices.iter().filter_map(|d| Some((d.at.clone()?, d.device.scsi()?.path.clone()))).collect();
+        assert_eq!(got, [("scsi0/t2".to_string(), "b.raw".to_string()), ("scsi0/t4".to_string(), String::new())]);
     }
 
     /// `--no-write-cache` turns the cache off for every disk, whatever the file says.
@@ -5370,38 +4776,51 @@ mod export_tests {
     fn no_write_cache_flag_turns_the_cache_off_for_every_disk() {
         use clap::Parser;
         let mut cfg = MachineConfig::default();
-        cfg.scsi.insert(1, ScsiDeviceConfig { path: "a.raw".into(), ..Default::default() });
-        cfg.scsi.insert(2, ScsiDeviceConfig { path: "b.raw".into(), write_cache: true, ..Default::default() });
+        cfg.set_disk(1, ScsiDeviceConfig { path: "a.raw".into(), ..Default::default() });
+        cfg.set_disk(2, ScsiDeviceConfig { path: "b.raw".into(), write_cache: true, ..Default::default() });
+        cfg.devices.push(ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::Nvme(NvmeConfig { path: "n.raw".into(), ..Default::default() })) });
         let on = Cli::parse_from(["iris"]).apply(cfg.clone());
-        assert!(on.scsi[&1].write_cache && on.scsi[&2].write_cache, "no flag, no change");
+        assert!(on.disk(1).unwrap().write_cache && on.disk(2).unwrap().write_cache, "no flag, no change");
         let off = Cli::parse_from(["iris", "--no-write-cache"]).apply(cfg);
-        assert!(!off.scsi[&1].write_cache && !off.scsi[&2].write_cache);
-        assert!(on.nvme.write_cache, "the NVMe default");
-        assert!(!off.nvme.write_cache, "NVMe too");
+        assert!(!off.disk(1).unwrap().write_cache && !off.disk(2).unwrap().write_cache);
+        assert!(on.nvmes().next().unwrap().write_cache, "the NVMe default");
+        assert!(!off.nvmes().next().unwrap().write_cache, "NVMe too");
     }
 
     #[test]
     fn nvme_write_cache_defaults_on_and_round_trips() {
-        let cfg: MachineConfig = toml::from_str("[nvme]\npath = \"a.raw\"\n").expect("parse");
-        assert!(cfg.nvme.write_cache, "the default");
+        let nvme = |extra: &str| MachineConfig::from_toml_str(&format!("[[devices]]\ntype = \"nvme\"\npath = \"a.raw\"\n{extra}")).expect("parse");
+        assert!(nvme("").nvmes().next().unwrap().write_cache, "the default");
         assert!(NvmeConfig::default().write_cache, "the default in code");
-        let off: MachineConfig = toml::from_str("[nvme]\npath = \"a.raw\"\nwrite_cache = false\n").expect("parse");
-        assert!(!off.nvme.write_cache);
+        let off = nvme("write_cache = false\n");
+        assert!(!off.nvmes().next().unwrap().write_cache);
         let s = toml::to_string_pretty(&off).expect("serialize");
-        let back: MachineConfig = toml::from_str(&s).expect("deserialize");
-        assert!(!back.nvme.write_cache, "survives export:\n{s}");
-        assert!(NvmeConfig::default().is_default());
+        let back = MachineConfig::from_toml_str(&s).expect("deserialize");
+        assert!(!back.nvmes().next().unwrap().write_cache, "survives export:\n{s}");
+    }
+
+    /// Two NVMe cards over one image would write over each other.
+    #[test]
+    fn two_nvme_cards_cannot_share_an_image() {
+        let cards = |a: &str, b: &str| MachineConfig::from_toml_str(&format!(
+            "[machine]\nprofile = \"octane_ip30\"\n[[devices]]\ntype = \"pci_cage\"\nname = \"cage\"\nat = \"pci_module\"\n\
+             [[devices]]\ntype = \"nvme\"\nat = \"cage/pci0/1\"\npath = \"{a}\"\n\
+             [[devices]]\ntype = \"nvme\"\nat = \"cage/pci0/2\"\npath = \"{b}\"\n"
+        )).unwrap().validate();
+        cards("a.raw", "b.raw").expect("two images");
+        let e = cards("a.raw", "a.raw").unwrap_err();
+        assert!(e.contains("nvme") && e.contains("a.raw"), "{e}");
     }
 
     #[test]
     fn scsi_kind_daynaport_parses_and_round_trips() {
-        let cfg: MachineConfig = toml::from_str(r#"
+        let cfg = MachineConfig::from_toml_str(r#"
             [scsi.3]
             kind = "daynaport"
             mac = "00:80:19:aa:bb:cc"
             subnet = "192.168.7.0/24"
         "#).expect("parse");
-        let dev = &cfg.scsi[&3];
+        let dev = &cfg.disk(3).unwrap();
         assert!(dev.is_daynaport());
         assert!(!dev.is_cdrom());
         cfg.validate().expect("validate");
@@ -5413,31 +4832,31 @@ mod export_tests {
 
         let s = toml::to_string_pretty(&cfg).expect("serialize");
         let back: MachineConfig = toml::from_str(&s).expect("deserialize");
-        assert!(back.scsi[&3].is_daynaport(), "kind must survive export:\n{s}");
+        assert!(back.disk(3).unwrap().is_daynaport(), "kind must survive export:\n{s}");
     }
 
     /// `cdrom = true` predates `kind`; it must keep working, and a plain disk
     /// must not start serializing a redundant `kind = "disk"`.
     #[test]
     fn cdrom_bool_still_selects_a_cdrom() {
-        let cfg: MachineConfig = toml::from_str(r#"
+        let cfg = MachineConfig::from_toml_str(r#"
             [scsi.4]
             path = "cd.iso"
             cdrom = true
             [scsi.1]
             path = "disk.raw"
         "#).expect("parse");
-        assert!(cfg.scsi[&4].is_cdrom());
-        assert_eq!(cfg.scsi[&1].kind(), ScsiKind::Disk);
+        assert!(cfg.disk(4).unwrap().is_cdrom());
+        assert_eq!(cfg.disk(1).unwrap().kind(), ScsiKind::Disk);
         let s = toml::to_string_pretty(&cfg).expect("serialize");
         assert!(!s.contains("kind"), "default kind should not be emitted:\n{s}");
     }
 
     #[test]
     fn daynaport_defaults_to_its_own_subnet_and_a_derived_mac() {
-        let cfg: MachineConfig = toml::from_str("[scsi.5]\nkind = \"daynaport\"\n").expect("parse");
+        let cfg = MachineConfig::from_toml_str("[scsi.5]\nkind = \"daynaport\"\n").expect("parse");
         cfg.validate().expect("validate");
-        let p = cfg.scsi[&5].daynaport_params(5).expect("params");
+        let p = cfg.disk(5).unwrap().daynaport_params(5).expect("params");
         assert_eq!(p.mac, [0x00, 0x80, 0x19, 0x44, 0x50, 5]);
         // Not the driver's own 00:80:19:00:00:NN placeholder, or the acceptance
         // test can't tell a real MAC read from a made-up one.
@@ -5448,7 +4867,7 @@ mod export_tests {
 
     #[test]
     fn daynaport_rejects_a_subnet_that_collides_with_ec0() {
-        let cfg: MachineConfig = toml::from_str(r#"
+        let cfg = MachineConfig::from_toml_str(r#"
             nat_subnet = "192.168.10.0/24"
             [scsi.3]
             kind = "daynaport"
@@ -5459,7 +4878,7 @@ mod export_tests {
 
     #[test]
     fn daynaport_rejects_disk_only_options() {
-        let cfg: MachineConfig = toml::from_str(
+        let cfg = MachineConfig::from_toml_str(
             "[scsi.3]\nkind = \"daynaport\"\noverlay = true\n").expect("parse");
         assert!(cfg.validate().is_err());
     }
@@ -5467,26 +4886,22 @@ mod export_tests {
     #[test]
     fn the_test_device_run_config_comes_from_the_command_line_and_is_checked() {
         use crate::dev::testdev::RunConfig;
-        let cli = |a: &[&str]| Cli::parse_from(["iris"].iter().chain(a)).apply(MachineConfig::default());
-        let cfg = cli(&["--test-device", "--test-device-run-config", "time_pct=10,repeats=3"]);
+        let cli = |a: &[&str]| {
+            let mut cfg = Cli::parse_from(["iris"].iter().chain(a)).apply(MachineConfig::default());
+            cfg.resolve_slots().map(|_| cfg)
+        };
+        let run = |cfg: &MachineConfig| match &cfg.devices.iter().find(|d| d.device.spec().name == "test_device").unwrap().device {
+            DeviceModel::TestDevice(t) => t.run(),
+            _ => unreachable!(),
+        };
+        let cfg = cli(&["--test-device", "--test-device-run-config", "time_pct=10,repeats=3"]).unwrap();
         cfg.validate().expect("a valid run config");
-        assert_eq!(cfg.test_device_run_config(), Ok(RunConfig { groups: 0, time_pct: 10, repeats: 3 }));
-        assert_eq!(cli(&["--test-device"]).test_device_run_config(), Ok(RunConfig::ALL));
-        let bad = cli(&["--test-device", "--test-device-run-config", "repeats=16"]).validate().unwrap_err();
-        assert!(bad.contains("test_device_run_config"), "{bad}");
-        let alone = cli(&["--test-device-run-config", "time_pct=10"]).validate().unwrap_err();
+        assert_eq!(run(&cfg), Ok(RunConfig { groups: 0, time_pct: 10, repeats: 3 }));
+        assert_eq!(run(&cli(&["--test-device"]).unwrap()), Ok(RunConfig::ALL));
+        let bad = cli(&["--test-device", "--test-device-run-config", "repeats=16"]).unwrap_err();
+        assert!(bad.contains("run_config"), "{bad}");
+        let alone = cli(&["--test-device-run-config", "time_pct=10"]).unwrap_err();
         assert!(alone.contains("needs test_device"), "{alone}");
-    }
-
-    #[test]
-    fn the_test_device_refuses_another_card_in_gio_slot_0() {
-        let cli = |a: &[&str]| Cli::parse_from(["iris"].iter().chain(a)).apply(MachineConfig::default());
-        let mut cfg = cli(&["--test-device"]);
-        cfg.ultra64.enabled = true;
-        assert!(cfg.validate().unwrap_err().contains("[ultra64]"));
-        let mut cfg = cli(&["--test-device"]);
-        cfg.graphics.heads = 2;
-        assert!(cfg.validate().unwrap_err().contains("second graphics head"));
     }
 
     #[test]
@@ -5567,7 +4982,7 @@ mod export_tests {
         // An explicit 0 is not silently clamped away: `validate` still
         // refuses it.
         let mut zero = MachineConfig::default();
-        zero.scsi.clear();
+        zero.devices.clear();
         zero.jitv2.threads = 0;
         zero.jitv2_threads_set = true;
         assert_eq!(zero.jitv2_pool_size().0, 0, "an explicit 0 must not be clamped");
@@ -5644,45 +5059,44 @@ mod export_tests {
         }
     }
 
-    /// The O2 reads the same `[scsi.N]` tables as the other machines, with
-    /// `controller` as the bus; like the Indigo2 it has two. Its Ethernet is
-    /// built in, so a DaynaPort target is refused.
+    /// The O2 has two SCSI controllers like the Indigo2, scsi0 internal and
+    /// scsi1 external. Its Ethernet is built in, so a DaynaPort is refused.
     #[test]
-    fn o2_takes_scsi_tables_with_controller_as_bus() {
+    fn o2_has_two_scsi_controllers_and_no_daynaport() {
         let mut cfg = MachineConfig::default();
         cfg.machine.profile = MachineProfile::O2Ip32;
         cfg.machine.cpu = Some("r10000".into());
-        cfg.scsi.insert(2, ScsiDeviceConfig { path: "external.raw".into(), controller: 1, ..Default::default() });
+        cfg.set_disk(scsi_slot(1, 2), ScsiDeviceConfig { path: "external.raw".into(), ..Default::default() });
         cfg.validate().expect("the O2 has two SCSI controllers");
         cfg.machine.profile = MachineProfile::IndyIp24;
         cfg.machine.cpu = None;
-        assert!(cfg.validate().unwrap_err().contains("controller 1"), "the Indy has one");
+        assert!(cfg.validate().unwrap_err().contains("has no slot scsi1/t2"), "the Indy has one");
         cfg.machine.profile = MachineProfile::O2Ip32;
         cfg.machine.cpu = Some("r10000".into());
-        cfg.scsi.insert(3, ScsiDeviceConfig { kind_field: ScsiKind::Daynaport, ..Default::default() });
+        cfg.set_disk(3, ScsiDeviceConfig { kind_field: ScsiKind::Daynaport, ..Default::default() });
         assert!(cfg.validate().unwrap_err().contains("daynaport"));
     }
 
-    /// `mode = "stream"` needs a parseable `stream` peer, on every machine.
+    /// A `stream:` backend needs a parseable peer, on every machine.
     #[test]
     fn stream_mode_needs_a_peer() {
         for profile in [MachineProfile::default(), MachineProfile::O2Ip32, MachineProfile::OctaneIp30] {
             let mut cfg = MachineConfig::default();
             cfg.machine.profile = profile;
             if profile != MachineProfile::default() { cfg.set_cpu(profile.cpus()[0]); }
-            cfg.network.mode = NetMode::Stream;
-            assert!(cfg.validate().unwrap_err().contains("needs [network] stream"), "{profile:?}");
-            cfg.network.stream = Some("tcp:nope".into());
-            assert!(cfg.validate().unwrap_err().contains("network.stream"), "{profile:?}");
-            cfg.network.stream = Some("udp:127.0.0.1:7000".into());
-            assert!(cfg.validate().unwrap_err().contains("network.stream"), "{profile:?}");
-            cfg.network.stream = Some("tcp:127.0.0.1:7000".into());
+            cfg.set_net(NetMode::Stream, None);
+            assert!(cfg.validate().unwrap_err().contains("backend stream:"), "{profile:?}");
+            for bad in ["tcp:nope", "udp:127.0.0.1:7000"] {
+                cfg.set_net(NetMode::Stream, Some(bad));
+                assert!(cfg.validate().unwrap_err().contains("backend stream:"), "{profile:?}");
+            }
+            cfg.set_net(NetMode::Stream, Some("tcp:127.0.0.1:7000"));
             cfg.validate().unwrap_or_else(|e| panic!("{profile:?}: {e}"));
         }
-        let mut cfg: MachineConfig = toml::from_str("[network]\nmode = \"stream\"\nstream = \"unix:/run/x\"\n[scsi.4]\nkind = \"daynaport\"").unwrap();
+        let mut cfg = MachineConfig::from_toml_str("[[devices]]\ntype = \"net\"\nat = \"ethernet\"\nbackend = \"stream:tcp:127.0.0.1:7000\"\n[scsi.4]\nkind = \"daynaport\"").unwrap();
         assert!(cfg.validate().unwrap_err().contains("cannot join a stream segment"));
-        cfg.scsi.clear();
-        assert_eq!(cfg.network().stream.as_deref(), Some("unix:/run/x"));
+        cfg.devices.retain(|d| d.device.scsi().is_none());
+        assert_eq!(cfg.network().stream.as_deref(), Some("tcp:127.0.0.1:7000"));
     }
 
     /// `banks` reads one to eight entries and pads; it writes four or more
@@ -5714,13 +5128,13 @@ mod export_tests {
         o2.banks = banks_from4([64, 128, 0, 0]);
         assert!(o2.validate().unwrap_err().contains("largest kit goes in pair A"));
         o2.banks = default_banks();
-        o2.network.mode = NetMode::Pcap;
+        o2.set_net(NetMode::Pcap, None);
         o2.validate().expect("a bridged O2");
-        o2.network.mode = NetMode::Off;
+        o2.set_net(NetMode::Off, None);
         o2.validate().expect("an unplugged O2");
         let mut indy = MachineConfig::default();
-        indy.network.mode = NetMode::Off;
-        assert!(indy.validate().unwrap_err().contains("only available on the O2"));
+        indy.set_net(NetMode::Off, None);
+        assert!(indy.validate().unwrap_err().contains("always have their Ethernet"));
     }
 
     /// `try_load` returns a parse error, with the Windows backslash hint where
@@ -5777,7 +5191,7 @@ mod export_tests {
     }
 
     fn ip27_config(profile: &str, tables: &str) -> MachineConfig {
-        toml::from_str(&format!("[machine]\nprofile = \"{profile}\"\n{tables}")).unwrap()
+        MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"{profile}\"\n{tables}")).unwrap()
     }
 
     /// `[machine]` holds what a machine has beyond the shared keys; `c_bricks` is `nodes`. A file
@@ -5785,36 +5199,24 @@ mod export_tests {
     #[test]
     fn the_machine_section_holds_each_machines_own_keys() {
         let load = |text: &str| MachineConfig::from_toml_str(text).map_err(|e| e.to_string());
-        let onyx = load("[machine]\nprofile = \"onyx3000_ip35\"\nc_bricks = 2\nflash = \"f\"\nconsole = \"ioc3_a\"\nl1_port = 9000\nbrick_serial = \"S\"\n").unwrap();
+        let onyx = load("[machine]\nprofile = \"onyx3000_ip35\"\nc_bricks = 2\nflash = \"f\"\nconsole = \"serial2\"\nbrick_serial = \"S\"\n").unwrap();
         assert_eq!((onyx.c_bricks(), onyx.node_boards()), (2, 2));
-        assert_eq!((onyx.onyx3000.flash.as_deref(), onyx.onyx3000.console, onyx.onyx3000.l1_port), (Some("f"), Ip35Console::Ioc3A, Some(9000)));
+        assert_eq!(onyx.onyx3000.flash.as_deref(), Some("f"));
+        assert_eq!(onyx.machine.console.as_deref(), Some("serial2"), "a port name, kept in [machine]");
         assert_eq!(onyx.machine.nodes, None, "moved to the machine's section");
         let text = toml::to_string_pretty(&onyx.for_writing()).unwrap();
-        assert!(text.contains("nodes = 2") && text.contains("console = \"ioc3_a\"") && !text.contains("[onyx3000]"), "{text}");
+        assert!(text.contains("nodes = 2") && text.contains("console = \"serial2\"") && !text.contains("[onyx3000]"), "{text}");
         let back = load(&text).unwrap();
         assert_eq!((back.c_bricks(), back.onyx3000.brick_serial.as_deref()), (2, Some("S")));
-
-        let tezro = load("[machine]\nprofile = \"tezro_ip53\"\nconsole = \"ioc4_c\"\nserial_port_c = 9003\naudio_card = true\n").unwrap();
-        assert_eq!((tezro.tezro.console, tezro.tezro.serial_port_c, tezro.tezro.audio), (TezroConsole::Ioc4C, Some(9003), true));
-        let text = toml::to_string_pretty(&tezro.for_writing()).unwrap();
-        assert!(text.contains("audio_card = true") && !text.contains("[tezro]"), "{text}");
-        // The Fuel, Origin 3200 and Onyx 3000 take the same card; no other machine does.
-        for (profile, cpu) in [("fuel_ip34", "r14000"), ("origin3200_ip35", "r12000"), ("onyx3000_ip35", "r12000")] {
-            let cfg = load(&format!("[machine]\nprofile = \"{profile}\"\ncpu = \"{cpu}\"\naudio_card = true\n")).unwrap();
-            assert!(cfg.audio_card(), "{profile}");
-            let text = toml::to_string_pretty(&cfg.for_writing()).unwrap();
-            assert!(text.contains("audio_card = true"), "{profile}: {text}");
-            assert!(MachineConfig::parse_toml(&text).unwrap().audio_card(), "{profile}");
-        }
-        assert!(load("[machine]\nprofile = \"octane_ip30\"\naudio_card = true\n").unwrap_err().contains("machine.audio_card is not a key"));
 
         let onyx2 = load("[machine]\nprofile = \"onyx2_ip27\"\nnodes = 2\nio_prom = \"io6prom.img\"\n").unwrap();
         assert_eq!((onyx2.node_boards(), onyx2.onyx2.io_prom.as_deref()), (2, Some("io6prom.img")));
         let fuel = load("[machine]\nprofile = \"fuel_ip34\"\nps2_input = false\nusb_input = true\n").unwrap();
         assert!(!fuel.fuel.ps2_input && fuel.fuel.usb_input);
-        let o2 = load("[machine]\nprofile = \"o2_ip32\"\nmouse = false\ncontrol_port = 7000\n").unwrap();
-        assert_eq!((o2.o2.mouse, o2.o2.control_port), (false, Some(7000)));
-        assert!(toml::to_string_pretty(&o2.for_writing()).unwrap().contains("control_port = 7000"));
+        let o2 = load("[machine]\nprofile = \"o2_ip32\"\nmouse = false\n").unwrap();
+        assert!(!o2.o2.mouse);
+        assert!(load("[machine]\nprofile = \"o2_ip32\"\ncontrol_port = 7000\n").unwrap_err().contains("control_port"));
+        assert!(load("[o2]\ncontrol_port = 7000\n").unwrap_err().contains("control_port"));
 
         // The machine's older table still loads, and a `[machine]` key wins over it.
         let old = load("[machine]\nprofile = \"origin3200_ip35\"\n[origin3200]\nc_bricks = 2\nflash = \"old\"\n").unwrap();
@@ -5822,30 +5224,122 @@ mod export_tests {
         let both = load("[machine]\nprofile = \"origin3200_ip35\"\nnodes = 1\n[origin3200]\nc_bricks = 2\n").unwrap();
         assert_eq!(both.c_bricks(), 1);
 
-        // A key the machine does not have, a second node board on a machine of one, a console of
-        // another machine.
+        // A key the machine does not have, a second node board on a machine of one.
         assert!(load("[machine]\nprofile = \"indy_ip24\"\nflash = \"f\"\n").unwrap_err().contains("machine.flash is not a key"));
         assert!(load("[machine]\nprofile = \"tezro_ip53\"\nnodes = 2\n").unwrap_err().contains("one node board"));
         load("[machine]\nprofile = \"tezro_ip53\"\nnodes = 1\n").unwrap();
-        assert!(load("[machine]\nprofile = \"fuel_ip34\"\nconsole = \"ioc4_a\"\n").unwrap_err().contains("is not a console"));
     }
 
-    /// `[graphics] node` and `widget` say where the board plugs in, on the machines with a choice.
     #[test]
-    fn the_graphics_section_places_the_board() {
-        let onyx = |keys: &str| MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"onyx3000_ip35\"\n{keys}")).unwrap().validate();
-        onyx("nodes = 2\n[graphics]\nboard = \"v12\"\nnode = 0\n").unwrap();
-        onyx("nodes = 2\n[graphics]\nboard = \"v12\"\nnode = 1\nwidget = 12\n").unwrap();
-        onyx("nodes = 2\n[graphics]\nboard = \"ir3\"\nnode = 1\n").unwrap();
-        assert!(onyx("nodes = 1\n[graphics]\nboard = \"ir3\"\nnode = 1\n").unwrap_err().contains("graphics.node 1"));
-        assert!(onyx("nodes = 1\n[graphics]\nboard = \"v12\"\nwidget = 8\n").unwrap_err().contains("port B"));
-        assert!(onyx("nodes = 2\n[graphics]\nboard = \"v12\"\nwidget = 10\n").unwrap_err().contains("graphics.widget 10"));
-        let tezro = |keys: &str| MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"tezro_ip53\"\n[graphics]\nboard = \"v12\"\n{keys}")).unwrap().validate();
-        tezro("widget = 13\n").unwrap();
-        assert!(tezro("widget = 11\n").unwrap_err().contains("graphics.widget 11"));
-        assert!(tezro("node = 1\n").unwrap_err().contains("graphics.node"));
-        let octane = MachineConfig::from_toml_str("banks = [128, 0, 0, 0]\n[machine]\nprofile = \"octane_ip30\"\n[graphics]\nwidget = 9\n").unwrap();
-        assert!(octane.validate().unwrap_err().contains("graphics.widget"));
+    fn a_second_newport_goes_beside_any_board_on_an_indigo2_only() {
+        use MachineProfile::*;
+        let xz = Some(GraphicsBoard::Xz);
+        assert!(Indigo2Ip22.second_newport_beside(xz) && Indigo2Ip28.second_newport_beside(Some(GraphicsBoard::SolidImpact)));
+        assert!(IndyIp24.second_newport_beside(Some(GraphicsBoard::Newport)) && !IndyIp24.second_newport_beside(xz));
+        assert!(!OctaneIp30.second_newport_beside(Some(GraphicsBoard::Newport)));
+    }
+
+    #[test]
+    fn a_boards_at_places_it() {
+        let load = |profile: &str, machine: &str, rest: &str| {
+            let mut cfg = MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"{profile}\"\n{machine}\n{rest}")).unwrap();
+            cfg.resolve_slots().and_then(|_| cfg.validate()).map(|_| cfg)
+        };
+        let board = |ty: &str, model: &str, at: &str| format!("[[devices]]\ntype = \"{ty}\"\nmodel = \"{model}\"\nat = \"{at}\"\n");
+        let none = "[[devices]]\ntype = \"none\"\nat = \"graphics\"\n";
+        let onyx = |nodes: u8, rest: String| load("onyx3000_ip35", &format!("nodes = {nodes}"), &rest);
+        onyx(2, board("vpro", "v12", "node1/xio12") + none).unwrap();
+        assert!(onyx(2, board("vpro", "v12", "xio11")).unwrap_err().contains("xio11 does not take the vpro v12"), "the I-brick's port B takes a pipe");
+        let one = onyx(1, "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n".into()).unwrap_err();
+        assert!(one.contains("no free slot for a graphics board") && one.contains("machine.nodes = 2"), "{one}");
+        onyx(2, board("kona", "ir3", "node1/xio8") + none).unwrap();
+        assert!(onyx(1, board("kona", "ir3", "node1/xio11") + none).unwrap_err().contains("has no slot node1/xio11"), "the second C-brick is not there");
+        assert!(onyx(1, board("vpro", "v12", "xio8")).unwrap_err().contains("has no slot xio8"), "the I-brick's pipe port is B");
+        assert!(onyx(2, board("vpro", "v12", "node1/xio10")).unwrap_err().contains("has no slot node1/xio10"), "10 is the host");
+        assert!(onyx(2, board("vpro", "v12", "node1/xio12")).unwrap_err().contains("builds one graphics board"), "beside the default pipe");
+        let v12 = onyx(2, "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n".into()).unwrap();
+        assert_eq!(DevicePlacement::new(&v12).unwrap().graphics().unwrap().to_string(), "node1/xio8", "a V12 with no slot takes the V-brick");
+        let tezro = |rest: String| load("tezro_ip53", "", &rest);
+        tezro(board("vpro", "v12", "xio13")).unwrap();
+        assert!(tezro(board("vpro", "v12", "xio11")).unwrap_err().contains("has no slot xio11"), "11 is the second PIC");
+        assert_eq!(DevicePlacement::new(&tezro(board("vpro", "v12", "xio13")).unwrap()).unwrap().graphics().unwrap().to_string(), "xio13");
+        assert_eq!(DevicePlacement::new(&tezro("[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n".into()).unwrap()).unwrap().graphics().unwrap().to_string(), "xio12");
+        let two = board("vpro", "v12", "xio13") + "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n";
+        tezro(two).unwrap();
+        let one = |rest: String| load("tezro_ip53", "cpus = 1", &rest);
+        one(board("vpro", "v12", "xio12")).unwrap();
+        assert!(one(board("vpro", "v12", "xio13")).unwrap_err().contains("one-processor Tezro has one XIO slot"), "refused by validate, not at Start");
+        assert!(tezro(board("vpro", "v12", "xio8")).unwrap_err().contains("has no slot xio8"), "the interface board has two XIO slots");
+        tezro(none.into()).unwrap();
+        let o2 = |rest: &str| load("o2_ip32", "", rest).unwrap_err();
+        assert!(o2("[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n").contains("no free slot for a graphics board"));
+        assert!(o2(&board("vpro", "v12", "graphics")).contains("no free slot for a graphics board on gbe"), "the built-in display takes nothing");
+    }
+
+    /// The graphics board is a placed device, so it holds its port: an Octane's default
+    /// board is at xio12 and a machine with no board, or no slot for one, lists none.
+    /// `workstation::build` settles the legacy card flags, as the GUI never runs `load_config`: two flags for
+    /// one GIO slot clash only if the build resolved them.
+    #[test]
+    fn a_built_machine_resolves_the_legacy_card_flags() {
+        let cfg = MachineConfig::from_toml_str("test_device = true\n[machine]\nprofile = \"indy_ip24\"\n[ultra64]\nenabled = true\n").unwrap();
+        let e = crate::workstation::build(cfg).err().expect("the flags clash in gio0");
+        assert!(e.contains("gio0 is taken by the ultra64"), "{e}");
+    }
+
+    /// The machines that cannot build a Fibre Channel adapter refuse one in `validate`.
+    #[test]
+    fn a_fibre_channel_card_is_refused_where_the_machine_cannot_build_it() {
+        for profile in ["o2_ip32", "origin3200_ip35", "onyx3000_ip35"] {
+            let mut cfg = MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"{profile}\"\n[[devices]]\ntype = \"qla2200\"\n")).unwrap();
+            let e = cfg.resolve_slots().and_then(|_| cfg.validate()).err().unwrap_or_default();
+            assert!(e.contains("Fibre Channel"), "{profile}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_second_head_is_a_second_newport_or_a_board_beside_the_main_one() {
+        let octane = |extra: &str| MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"octane_ip30\"\n{extra}")).unwrap();
+        let vpro = |at: &str| format!("[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n{at}");
+        assert!(!octane("").has_second_head());
+        assert!(!octane(&vpro("")).has_second_head(), "the main board, named without a slot");
+        assert!(!octane(&vpro("at = \"slot_ab\"\n")).has_second_head(), "the main board, named by its slot");
+        assert!(octane(&vpro("at = \"slot_cd\"\n")).has_second_head());
+        let impact = |at: &str| format!("[[devices]]\ntype = \"impact\"\nmodel = \"solid\"\nat = \"{at}\"\n");
+        assert!(!octane(&impact("slot_a")).has_second_head(), "an IMPACT in slot A is the main board");
+        assert!(octane(&impact("slot_b")).has_second_head(), "a Solid IMPACT in slot B is a second");
+        assert!(!octane(&vpro("at = \"slot_a\"\n")).has_second_head(), "a VPro in slot A takes the IMPACT's place");
+        assert!(octane(&format!("{}{}", impact("slot_a"), vpro("at = \"slot_ab\"\n"))).has_second_head(), "an IMPACT with a VPro");
+        let mut indy = MachineConfig::default();
+        assert!(!indy.has_second_head());
+        indy.set_dual_head(true);
+        assert!(indy.has_second_head());
+    }
+
+    #[test]
+    fn the_graphics_board_is_a_placed_device() {
+        let at = |profile: &str, rest: &str| -> Vec<String> {
+            let mut cfg = MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"{profile}\"\n{rest}")).unwrap();
+            cfg.devices.retain(|d| matches!(d.device, DeviceModel::Board(_) | DeviceModel::Empty));
+            DevicePlacement::new(&cfg).unwrap().graphics().map(|at| at.to_string()).into_iter().collect()
+        };
+        assert_eq!(at("octane_ip30", ""), ["xio12"]);
+        assert_eq!(at("indy_ip24", ""), ["gfx"]);
+        assert_eq!(at("onyx2_ip27", "[[devices]]\ntype = \"kona\"\nmodel = \"ir2\"\n"), ["xio8"]);
+        assert_eq!(at("fuel_ip34", "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n"), ["xio13"]);
+        for none in [at("octane_ip30", "[[devices]]\ntype = \"none\"\nat = \"graphics\"\n"), at("fuel_ip34", ""), at("o2_ip32", "")] {
+            assert!(none.is_empty());
+        }
+        let mut cfg = MachineConfig::from_toml_str("[machine]\nprofile = \"octane_ip30\"\n").unwrap();
+        cfg.devices.clear();
+        let listing = crate::tree::render(&cfg, crate::tree::Look::PLAIN, false).unwrap();
+        assert!(listing.lines().any(|l| l.contains("xio12 ") && l.contains("impact solid") && l.contains("default")), "{listing}");
+        let mut none = cfg.clone();
+        none.set_graphics(None);
+        let listing = crate::tree::render(&none, crate::tree::Look::PLAIN, false).unwrap();
+        assert!(listing.lines().any(|l| l.contains("xio12 ") && l.contains(" none ")), "{listing}");
+        let indy = crate::tree::render(&MachineConfig::from_toml_str("").unwrap(), crate::tree::Look::PLAIN, false).unwrap();
+        assert!(indy.contains("newport") && indy.contains("a graphics board (newport)"), "{indy}");
     }
 
     /// Each IP27 product reads the table named for it, and only that one.
@@ -5909,24 +5403,22 @@ mod export_tests {
         for (profile, product) in [("origin200_ip29", "Origin 200"), ("origin2000_ip27", "Origin 2000"), ("onyx2_ip27", "Onyx2")] {
             let e = ip27_config(profile, "[scsi.4]\nkind = \"daynaport\"\n").validate().unwrap_err();
             assert!(e.contains(&format!("not available on the {product} ")), "{e}");
-            let e = ip27_config(profile, "[graphics]\nboard = \"v12\"\n").validate().unwrap_err();
-            assert!(e.contains(&format!("not modelled on the {product} ")), "{e}");
-            let e = ip27_config(profile, "[virtio_serial]\nenabled = true\n").validate().unwrap_err();
-            assert!(e.contains(&format!("not wired on the {product}")), "{e}");
+            let e = ip27_config(profile, "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n").validate().unwrap_err();
+            assert!(e.contains(&format!("graphics board on the {product}")), "{e}");
+            let e = ip27_config(profile, "[virtio_serial]\nenabled = true\n").resolve_slots().unwrap_err();
+            assert!(e.contains(&format!("no free slot for virtio devices on the {product}")), "{e}");
         }
     }
 
     #[test]
-    fn network_off_and_a_second_scsi_controller_name_the_machines_that_take_them() {
+    fn network_off_names_the_machines_that_take_it_and_a_second_controller_the_machine() {
         let mut cfg = ip27_config("indy_ip24", "");
-        cfg.network.mode = NetMode::Off;
+        cfg.set_net(NetMode::Off, None);
         let e = cfg.validate().unwrap_err();
-        assert!(e.contains("the Origin 200, the Origin 2000 and the Onyx2"), "{e}");
-        ip27_config("onyx2_ip27", "[network]\nmode = \"off\"\n").validate().unwrap();
+        assert!(e.contains("always have their Ethernet"), "{e}");
+        ip27_config("onyx2_ip27", "[[devices]]\ntype = \"none\"\nat = \"ethernet\"\n").validate().unwrap();
         let e = ip27_config("indy_ip24", "[scsi.17]\npath = \"d.raw\"\n").validate().unwrap_err();
-        for p in MachineProfile::EVERY.into_iter().filter(|p| p.scsi_controllers() > 1) {
-            assert!(e.contains(p.name()), "{e}");
-        }
+        assert!(e.contains("has no slot scsi1/t1"), "{e}");
     }
 
     #[test]
@@ -6013,38 +5505,82 @@ mod export_tests {
         assert!(!help.contains("SGI Indy"));
     }
 
-    /// The serial sockets come from the file and the command line, must
-    /// differ, and a log key for the console line is refused.
+    /// The Ethernet's host end and MAC are a `net` entry at `ethernet` on every machine. It is read from a file, set by
+    /// `--device`, written back only when it says something.
     #[test]
-    fn serial_sockets_and_line_logs_are_read_and_checked() {
-        let mut octane: MachineConfig = toml::from_str(r#"
-            serial_socket_a = "/run/a.sock"
-            serial_socket_b = "/run/b.sock"
-            serial_log_b = "b.log"
-            banks = [128, 0, 0, 0]
-            [machine]
-            profile = "octane_ip30"
-            cpu = "r10000"
-        "#).expect("parse");
-        assert_eq!(octane.serial_socket_a.as_deref(), Some("/run/a.sock"));
-        assert_eq!(octane.serial_log_b.as_deref(), Some("b.log"));
-        octane.validate().expect("an Octane serves sockets");
-        octane.serial_socket_b = octane.serial_socket_a.clone();
-        assert!(octane.validate().unwrap_err().contains("both name /run/a.sock"));
-        octane.serial_socket_b = Some("/run/b.sock".into());
-        octane.serial_log_a = Some("a.log".into());
-        assert!(octane.validate().unwrap_err().contains("channel A is the console"));
+    fn the_ethernet_is_a_net_entry_at_its_port() {
+        let slot = |p: MachineProfile| DevicePlacement::lenient(&MachineConfig { machine: MachineSection { profile: p, ..Default::default() }, ..Default::default() }, &[]).port("ethernet").map(|d| d.1.default);
+        for p in MachineProfile::EVERY {
+            assert_eq!(slot(p), Some(true), "{p:?} has a default entry at its ethernet");
+        }
+        let mut cfg = MachineConfig::from_toml_str("[[devices]]\ntype = \"net\"\nat = \"hpc3/ethernet\"\nbackend = \"pcap:eth0\"\nmac = \"08:00:69:aa:bb:cc\"\n").unwrap();
+        let net = cfg.network();
+        assert_eq!((net.mode, net.pcap_interface.as_deref(), net.mac), (NetMode::Pcap, Some("eth0"), [0x08, 0x00, 0x69, 0xaa, 0xbb, 0xcc]));
+        cfg.set_net(NetMode::Nat, None);
+        assert_eq!(cfg.net_end().mac.as_deref(), Some("08:00:69:aa:bb:cc"), "the MAC stays with the port");
+        cfg.set_net_end(NetDevice::default());
+        assert!(!toml::to_string_pretty(&cfg.for_writing()).unwrap().contains("\"net\""), "an entry that says nothing is not written");
+        let cli = Cli::parse_from(["iris", "--machine", "o2_ip32", "--device", "none@ethernet"]);
+        assert_eq!(cli.apply(MachineConfig::default()).network().mode, NetMode::Off);
+        let e = MachineConfig::from_toml_str("[[devices]]\ntype = \"net\"\nbackend = \"none\"\n").unwrap_err().to_string();
+        assert!(e.contains("type = \"none\""), "{e}");
+        let mut unplugged = MachineConfig::default();
+        unplugged.set_net_end(NetDevice { backend: "pcap".into(), mac: Some("08:00:69:aa:bb:cc".into()) });
+        unplugged.set_net(NetMode::Off, None);
+        assert_eq!(unplugged.net_end(), NetDevice::of(NetMode::Off, None, None), "an unplugged port has no entry's MAC");
+        assert_eq!(unplugged.network().mac, unplugged.default_station_mac());
+        let none = MachineConfig::from_toml_str("[machine]\nprofile = \"octane_ip30\"\n[[devices]]\ntype = \"none\"\nat = \"ethernet\"\n").unwrap();
+        assert_eq!(none.network().mode, NetMode::Off);
+        let e = MachineConfig::from_toml_str("[[devices]]\ntype = \"net\"\nat = \"scsi0/t4\"\n").unwrap().resolved().unwrap_err();
+        assert!(e.contains("does not take a net"), "{e}");
+        assert!(MachineConfig::from_toml_str("[[devices]]\ntype = \"net\"\nbackend = \"tap:x\"\n").is_err());
+    }
 
-        let cli = Cli::parse_from(["iris", "--serial-socket-a", "/run/x.sock", "--serial-log-a", "y.log"]);
-        let cfg = cli.apply(MachineConfig::default());
-        assert_eq!(cfg.serial_socket_a.as_deref(), Some("/run/x.sock"));
-        assert_eq!(cfg.serial_log_a.as_deref(), Some("y.log"));
-        cfg.validate().expect("the Indy serves sockets and logs channel A");
-        let mut indy = cfg.clone();
-        indy.serial_log_b = Some("y.log".into());
-        assert!(indy.validate().unwrap_err().contains("channel B is the console"));
-        let back: MachineConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(back.serial_socket_a.as_deref(), Some("/run/x.sock"));
+    /// The Indy's camera is a `camera` entry at its `video` input.
+    #[test]
+    fn the_indys_camera_is_a_camera_entry_at_its_video_input() {
+        let indy = MachineConfig::from_toml_str("[[devices]]\ntype = \"camera\"\nat = \"video\"\nbackend = \"webcam:2\"\nstandard = \"pal\"\n").unwrap();
+        let v = indy.vino();
+        assert_eq!((v.source, v.camera_index, v.standard), (VinoSource::Camera, 2, VinoStandard::Pal));
+        assert_eq!(MachineConfig::default().vino().source, VinoSource::Off, "no entry, no camera");
+        let mut cfg = MachineConfig::default();
+        cfg.set_vino(VinoConfig { source: VinoSource::TestPattern, ..Default::default() });
+        assert_eq!(cfg.vino().source, VinoSource::TestPattern);
+        cfg.set_vino(VinoConfig::default());
+        assert!(cfg.devices.iter().all(|d| d.device.spec().name != "camera"), "Off removes the entry");
+        let cli = Cli::parse_from(["iris", "--device", "camera@video,backend=black"]);
+        assert_eq!(cli.apply(MachineConfig::default()).vino().source, VinoSource::Black);
+        let at = |profile: &str, text: &str| MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"{profile}\"\n{text}")).unwrap().resolved();
+        let cam = "[[devices]]\ntype = \"camera\"\nat = \"video\"\n";
+        assert!(at("o2_ip32", cam).unwrap_err().contains("has no slot video"), "the O2 models no video input");
+        assert!(at("indigo2_ip22", cam).unwrap_err().contains("has no slot video"), "nor does the Indigo2");
+        assert!(MachineConfig::from_toml_str("[[devices]]\ntype = \"camera\"\nbackend = \"webcam:x\"\n").is_err());
+    }
+
+    /// A sound chip's host output is an `audio` entry at its `audio` port; an ICE1724 card brings a port of its own.
+    #[test]
+    fn a_sound_chips_host_output_is_an_audio_entry_at_its_port() {
+        let text = "[[devices]]\ntype = \"audio\"\nat = \"audio\"\nbackend = \"file:out.wav\"\nchannels = 4\nlatency_ms = 15\n";
+        for profile in ["indy_ip24", "indigo2_ip22", "o2_ip32", "octane_ip30", "onyx2_ip27"] {
+            let cfg = MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"{profile}\"\n{text}")).unwrap();
+            let a = cfg.audio();
+            assert_eq!((a.file.as_deref(), a.channels, a.latency_ms), (Some(std::path::Path::new("out.wav")), 4, Some(15)), "{profile}");
+        }
+        assert!(MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"fuel_ip34\"\n{text}")).unwrap().resolved().unwrap_err().contains("has no slot audio"));
+        let host = |b: &str| MachineConfig::from_toml_str(&format!("[[devices]]\ntype = \"audio\"\nbackend = \"{b}\"\n")).map(|c| c.audio().host);
+        assert_eq!(host("pulseaudio").unwrap(), AudioHost::Pulse);
+        assert!(host("oss").is_err() && host("tcp:1").is_err());
+        let mut cfg = MachineConfig::default();
+        assert_eq!(cfg.audio().host, AudioHost::Default);
+        cfg.set_audio(AudioConfig { host: AudioHost::Pulse, ..Default::default() });
+        assert_eq!(MachineConfig::from_toml_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap().audio().host, AudioHost::Pulse);
+        cfg.set_audio(AudioConfig::default());
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("\"audio\""), "the default says nothing");
+        let none = MachineConfig::from_toml_str("[[devices]]\ntype = \"none\"\nat = \"audio\"\n").unwrap();
+        assert_eq!(none.audio().host, AudioHost::Null, "an empty port keeps the chip and drops its sound");
+        let card = "[machine]\nprofile = \"tezro_ip53\"\n[[devices]]\ntype = \"ice1724\"\nname = \"snd\"\nat = \"xio15/pci0/2/pci0/2\"\n";
+        let card = MachineConfig::from_toml_str(&format!("{card}[[devices]]\ntype = \"audio\"\nat = \"snd/audio\"\nbackend = \"null\"\n")).unwrap();
+        assert_eq!(card.audio().host, AudioHost::Null, "the card's own port takes an audio entry: {:?}", card.clone().resolved().err());
     }
 
     /// Every old `[o2]` key lands on the shared key it stood for, and the
@@ -6059,31 +5595,27 @@ mod export_tests {
             prom = "o2prom.bin"
             flash = "o2flash.bin"
             ram_mb = 384
-            serial_port = 2291
             serial_log = "o2.log"
             graphics = false
             cpu_mhz = 195
             net = false
             mouse = false
-            control_port = 2293
             forwards = [ { proto = "tcp", host_port = 2292, guest_port = 22 } ]
         "#).expect("parse");
-        cfg.fold_deprecated();
+        cfg.fold_deprecated().unwrap();
         assert_eq!(cfg.prom, "o2prom.bin");
         assert_eq!(cfg.nvram, "o2flash.bin");
         assert_eq!(cfg.banks, banks_from4([256, 128, 0, 0]), "384 MB, largest kits first");
-        assert_eq!(cfg.serial_port_a, Some(2291));
         assert_eq!(cfg.serial_log.as_deref(), Some("o2.log"));
         assert!(cfg.headless);
         assert_eq!(cfg.clock.fixed_mhz, Some(97.5));
-        assert_eq!(cfg.network.mode, NetMode::Off);
+        assert_eq!(cfg.network().mode, NetMode::Off);
         assert_eq!(cfg.port_forward.len(), 1);
         assert_eq!(cfg.port_forward[0].host_port, 2292);
         assert!(!cfg.o2.mouse);
-        assert_eq!(cfg.o2.control_port, Some(2293));
         cfg.validate().expect("the folded config is a valid O2");
         let s = toml::to_string_pretty(&cfg).expect("serialize");
-        for gone in ["ram_mb =", "cpu_mhz =", "flash =", "forwards =", "graphics =", "serial_port =", "net ="] {
+        for gone in ["ram_mb =", "cpu_mhz =", "flash =", "forwards =", "graphics =", "net ="] {
             assert!(!s.contains(gone), "{gone} must not be written back:\n{s}");
         }
 
@@ -6095,109 +5627,26 @@ mod export_tests {
             [o2]
             prom = "old.bin"
         "#).expect("parse");
-        cfg.fold_deprecated();
+        cfg.fold_deprecated().unwrap();
         assert_eq!(cfg.prom, "mine.bin");
     }
 
-    /// Configs written before `[impact]` became `[graphics] board` still
-    /// load; an empty one is dropped, a populated gfx slot becomes the board,
-    /// and the section is never written back.
+    /// `[impact]` is dropped when empty; a populated gfx slot becomes the board.
     #[test]
     fn legacy_impact_section_loads_and_folds() {
-        let mut cfg: MachineConfig = toml::from_str(r#"
-            [impact]
-            gfx = "none"
-            exp0 = "none"
-            exp1 = "none"
-        "#).expect("parse");
-        cfg.fold_deprecated();
+        let cfg = MachineConfig::from_toml_str("[impact]\ngfx = \"none\"\nexp0 = \"none\"\nexp1 = \"none\"\n").unwrap();
         assert!(cfg.impact.is_none());
-        assert_eq!(cfg.graphics.board, None);
+        assert_eq!(cfg.graphics_board(), Some(GraphicsBoard::Newport), "the Indy's own board");
 
-        let mut cfg: MachineConfig = toml::from_str(r#"
-            [machine]
-            profile = "indigo2_ip22"
-            [impact]
-            gfx = "high"
-        "#).expect("parse");
-        cfg.fold_deprecated();
-        assert_eq!(cfg.graphics.board, Some(GraphicsBoard::HighImpact));
+        let text = "[machine]\nprofile = \"indigo2_ip22\"\n[impact]\ngfx = \"high\"\n";
+        let cfg = MachineConfig::from_toml_str(text).unwrap();
+        assert_eq!(cfg.graphics_board(), Some(GraphicsBoard::HighImpact));
         assert!(!toml::to_string(&cfg).unwrap().contains("[impact]"));
+        assert_eq!(Cli::parse_from(["iris"]).apply(MachineConfig::parse_toml(text).unwrap()).graphics_board(), Some(GraphicsBoard::HighImpact), "a run reads it");
 
         // The GUI's settings file holds the same struct as JSON.
         let json = r#"{"impact":{"gfx":"none","exp0":"none","exp1":"none"}}"#;
         assert!(serde_json::from_str::<MachineConfig>(json).is_ok());
-    }
-
-    /// `[scsi.17]` is id 1 on controller 1, so one id can be on both
-    /// controllers; `controller = 1` on a low key still works; a key that
-    /// names a controller cannot be contradicted, two tables cannot name the
-    /// same target, and id 0 and controller 2 do not exist.
-    #[test]
-    fn slot_keys_place_targets_on_either_controller() {
-        let mut cfg: MachineConfig = toml::from_str(r#"
-            [machine]
-            profile = "indigo2_ip22"
-            [scsi.1]
-            path = "internal.raw"
-            [scsi.17]
-            path = "external.raw"
-            [scsi.4]
-            path = "cd.iso"
-            cdrom = true
-            controller = 1
-        "#).expect("parse");
-        cfg.validate().expect("two controllers, no collision");
-        assert_eq!(cfg.scsi[&1].placement(1), (0, 1));
-        assert_eq!(cfg.scsi[&17].placement(17), (1, 1));
-        assert_eq!(cfg.scsi[&4].placement(4), (1, 4));
-        assert_eq!(scsi_slot(1, 1), 17);
-        assert_eq!(scsi_label(0, 1), "SCSI ID 1");
-        assert_eq!(scsi_label(1, 1), "SCSI 1:1");
-
-        cfg.scsi.insert(20, ScsiDeviceConfig { path: "twice.iso".into(), cdrom: true, ..Default::default() });
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("scsi.4 and scsi.20 both name SCSI 1:4"), "{err}");
-        cfg.scsi.remove(&20);
-
-        cfg.scsi.insert(18, ScsiDeviceConfig { path: "x.raw".into(), controller: 0, ..Default::default() });
-        cfg.validate().expect("controller 0 on a slot key is just the default");
-        cfg.scsi.get_mut(&18).unwrap().controller = 2;
-        assert!(cfg.validate().unwrap_err().contains("contradicts"));
-        cfg.scsi.remove(&18);
-
-        cfg.scsi.insert(16, ScsiDeviceConfig { path: "x.raw".into(), ..Default::default() });
-        assert!(cfg.validate().unwrap_err().contains("out of range"));
-        cfg.scsi.remove(&16);
-        cfg.scsi.insert(33, ScsiDeviceConfig { path: "x.raw".into(), ..Default::default() });
-        assert!(cfg.validate().unwrap_err().contains("controller 2 is invalid"));
-        cfg.scsi.remove(&33);
-
-        cfg.machine.profile = MachineProfile::IndyIp24;
-        assert!(cfg.validate().unwrap_err().contains("this machine has one"));
-    }
-
-    /// An older O2 config's `o2.disks` becomes `[scsi.N]` entries, replacing
-    /// the default disks, and is gone from the section afterwards.
-    #[test]
-    fn deprecated_o2_disks_fold_into_scsi() {
-        let mut cfg: MachineConfig = toml::from_str(r#"
-            [machine]
-            profile = "o2_ip32"
-            [o2]
-            disks = [ { id = 1, path = "sys.raw", overlay = true },
-                      { id = 4, path = "cd.iso", cdrom = true, bus = 1 } ]
-        "#).expect("parse");
-        cfg.fold_deprecated();
-        assert!(cfg.o2.disks.is_empty());
-        assert_eq!(cfg.scsi.len(), 2, "the list replaces the default map");
-        assert_eq!(cfg.scsi[&1].path, "sys.raw");
-        assert!(cfg.scsi[&1].overlay);
-        assert_eq!(cfg.scsi[&1].controller, 0);
-        assert!(cfg.scsi[&4].is_cdrom());
-        assert_eq!(cfg.scsi[&4].controller, 1);
-        let s = toml::to_string_pretty(&cfg).expect("serialize");
-        assert!(!s.contains("disks"), "the deprecated key is never written back:\n{s}");
     }
 }
 
@@ -6205,76 +5654,8 @@ mod export_tests {
 mod rtc_offset_tests {
     use super::*;
 
-    /// Unix time for a UTC date, via the same helper the offset uses.
-    fn t(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
-        days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s
-    }
-
-    #[test]
-    fn civil_round_trip_and_known_epochs() {
-        assert_eq!(t(1970, 1, 1, 0, 0, 0), 0);
-        assert_eq!(t(2000, 3, 1, 0, 0, 0), 951_868_800);
-        assert_eq!(t(2039, 12, 31, 23, 59, 59), RTC_MAX_UNIX);
-        for days in [-1_000_000i64, -1, 0, 59, 60, 11_016, 25_567, 1_000_000] {
-            let (y, m, d) = civil_from_days(days);
-            assert_eq!(days_from_civil(y, m, d), days);
-        }
-    }
-
-    #[test]
-    fn zero_offset_is_identity() {
-        let now = t(2026, 9, 19, 14, 22, 5);
-        assert_eq!(RtcOffset::default().apply(now), now);
-        assert!(RtcOffset::default().is_zero());
-    }
-
-    #[test]
-    fn years_back_keeps_date_and_time() {
-        let off = RtcOffset { years: -18, ..Default::default() };
-        assert_eq!(off.apply(t(2026, 9, 19, 14, 22, 5)), t(2008, 9, 19, 14, 22, 5));
-    }
-
-    #[test]
-    fn mixed_offset() {
-        let off = RtcOffset { years: -3, months: -4, days: -2, hours: -13, minutes: -4, seconds: -27 };
-        // 2026-09-19 14:22:05 → 2023-05-19 14:22:05 → minus 2d 13:04:27
-        assert_eq!(off.apply(t(2026, 9, 19, 14, 22, 5)), t(2023, 5, 17, 1, 17, 38));
-        assert_eq!(off.describe(), "-3y -4mo -2d -13h -4m -27s");
-    }
-
-    #[test]
-    fn month_step_clamps_day() {
-        let back1 = RtcOffset { months: -1, ..Default::default() };
-        assert_eq!(back1.apply(t(2024, 3, 31, 12, 0, 0)), t(2024, 2, 29, 12, 0, 0));
-        assert_eq!(back1.apply(t(2023, 3, 31, 12, 0, 0)), t(2023, 2, 28, 12, 0, 0));
-        let fwd1y = RtcOffset { years: 1, ..Default::default() };
-        assert_eq!(fwd1y.apply(t(2024, 2, 29, 0, 0, 0)), t(2025, 2, 28, 0, 0, 0));
-        // Months roll the year in both directions.
-        let m = RtcOffset { months: 5, ..Default::default() };
-        assert_eq!(m.apply(t(2026, 9, 19, 0, 0, 0)), t(2027, 2, 19, 0, 0, 0));
-        let m = RtcOffset { months: -10, ..Default::default() };
-        assert_eq!(m.apply(t(2026, 9, 19, 0, 0, 0)), t(2025, 11, 19, 0, 0, 0));
-    }
-
-    #[test]
-    fn positive_small_units_carry() {
-        let off = RtcOffset { hours: 30, minutes: 90, seconds: 3_700, ..Default::default() };
-        assert_eq!(off.apply(t(2026, 12, 31, 20, 0, 0)), t(2027, 1, 2, 4, 31, 40));
-    }
-
-    #[test]
-    fn clamped_to_rtc_range() {
-        let now = t(2026, 9, 19, 0, 0, 0);
-        let (v, c) = RtcOffset { years: 20, ..Default::default() }.apply_clamped(now);
-        assert_eq!((v, c), (RTC_MAX_UNIX, true));
-        let (v, c) = RtcOffset { years: -60, ..Default::default() }.apply_clamped(now);
-        assert_eq!((v, c), (RTC_MIN_UNIX, true));
-        // Absurd values saturate instead of overflowing.
-        let (v, c) = RtcOffset { years: i64::MAX, seconds: i64::MIN, ..Default::default() }.apply_clamped(now);
-        assert!(c && (RTC_MIN_UNIX..=RTC_MAX_UNIX).contains(&v));
-        let (_, c) = RtcOffset { years: -18, ..Default::default() }.apply_clamped(now);
-        assert!(!c);
-    }
+    // The offset's own arithmetic is tested in `iris-time`; what belongs
+    // here is the section inside a whole configuration.
 
     #[test]
     fn toml_section_parses_and_omits_when_zero() {
@@ -6372,7 +5753,7 @@ mod apply_env_tests {
             std::env::var(EXTERNAL).ok().as_deref(),
             Some("l2c"),
             "a config that does not mention the key must leave the caller's value alone: \
-             `IRIS_DEBUG_LOG=l2c iris --config foo.toml` used to silently delete itself",
+             `IRIS_NO_IDLE=1 iris --config foo.toml` used to silently delete itself",
         );
         std::env::remove_var(EXTERNAL);
     }
@@ -6439,19 +5820,13 @@ mod fuel_input_tests {
         let saved = toml::to_string(&other).unwrap();
         assert!(!saved.contains("[fuel]"), "{saved}");
         let mut fuel = MachineConfig::default();
-        fuel.fuel.console = Ip35Console::Ioc3B;
         fuel.fuel.flash = Some("flash.bin".into());
-        fuel.fuel.l1_port = Some(18882);
-        fuel.fuel.l1_log = Some("l1.log".into());
         fuel.fuel.ps2_input = false;
         fuel.fuel.usb_input = true;
         let saved = toml::to_string(&fuel).unwrap();
         assert!(saved.contains("[fuel]"), "{saved}");
         let loaded: MachineConfig = toml::from_str(&saved).unwrap();
-        assert_eq!(loaded.fuel.console, Ip35Console::Ioc3B);
         assert_eq!(loaded.fuel.flash.as_deref(), Some("flash.bin"));
-        assert_eq!(loaded.fuel.l1_port, Some(18882));
-        assert_eq!(loaded.fuel.l1_log.as_deref(), Some("l1.log"));
         assert!(!loaded.fuel.ps2_input && loaded.fuel.usb_input);
         assert!(MachineProfile::ALL.contains(&MachineProfile::FuelIp34));
     }
@@ -6479,7 +5854,7 @@ mod fuel_input_tests {
 
     /// The Tezro's id is the fold of the system serial its L1 answers with,
     /// LEMU, the kind, the emu_id and 0; the station address follows the
-    /// emu_id unless `[network] mac` names one, and is never the id.
+    /// emu_id unless the `net` entry's `mac` names one, and is never the id.
     #[test]
     fn the_tezro_takes_its_id_from_the_l1_system_serial() {
         use crate::identity::hostid_from_text;
@@ -6494,7 +5869,7 @@ mod fuel_input_tests {
         assert_eq!(hostid_from_text(&cfg.tezro_system_serial()), 0xd520_0420);
         assert_eq!(cfg.network().mac, [0x08, 0x00, 0x69, 0xe2, 0x02, 0xa0]);
         let mut cfg = identity_cfg("tezro_ip53", "emu_id = 42\n");
-        cfg.network.mac = Some("08:00:69:aa:bb:cc".into());
+        cfg.devices.push(ConfiguredDevice::new("ethernet", DeviceModel::Net(NetDevice { mac: Some("08:00:69:aa:bb:cc".into()), ..Default::default() })));
         assert_eq!(hostid_from_text(&cfg.tezro_system_serial()), 0xd520_0420);
         assert_eq!(cfg.network().mac, [0x08, 0x00, 0x69, 0xaa, 0xbb, 0xcc]);
         identity_cfg("tezro_ip53", "emu_id = 4095\n").validate().unwrap();
@@ -6519,7 +5894,7 @@ mod fuel_input_tests {
         assert_eq!(cfg.network().mac, [0x08, 0x00, 0x69, 0xe2, 0x00, 0x70]);
         assert_eq!(hostid_from_mac(&cfg.network().mac), 0x69e2_0070);
         let mut cfg = cfg;
-        cfg.network.mac = Some("08:00:69:aa:bb:cc".into());
+        cfg.devices.push(ConfiguredDevice::new("ethernet", DeviceModel::Net(NetDevice { mac: Some("08:00:69:aa:bb:cc".into()), ..Default::default() })));
         assert_eq!(cfg.network().mac, [0x08, 0x00, 0x69, 0xaa, 0xbb, 0xcc]);
     }
 
@@ -6573,7 +5948,7 @@ mod fuel_input_tests {
         cfg.banks.fill(0);
         cfg.banks[0] = 256;
         cfg.banks[1] = 256;
-        cfg.scsi.clear();
+        cfg.devices.clear();
         // Leaving `cpu` out takes the Fuel's own part.
         cfg.machine.cpu = None;
         cfg.validate().unwrap();
@@ -6596,21 +5971,21 @@ mod fuel_input_tests {
         cfg.banks.fill(0);
         cfg.banks[0] = 256;
         cfg.banks[1] = 256;
-        cfg.scsi.clear();
-        assert_eq!(cfg.graphics_board(), GraphicsBoard::None);
-        cfg.network.mode = NetMode::Off;
+        cfg.devices.clear();
+        assert_eq!(cfg.graphics_board(), None);
+        cfg.set_net(NetMode::Off, None);
         cfg.validate().unwrap();
-        cfg.network.mode = NetMode::Pcap;
+        cfg.set_net(NetMode::Pcap, None);
         cfg.validate().unwrap();
-        cfg.graphics.board = Some(GraphicsBoard::Newport);
-        assert!(cfg.validate().unwrap_err().contains("none"));
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
+        assert!(cfg.validate().unwrap_err().contains("no free slot for a graphics board"));
         for board in [GraphicsBoard::V12, GraphicsBoard::V10] {
-            cfg.graphics.board = Some(board);
+            cfg.set_graphics(Some(crate::devices::BoardConfig::new(board)));
             cfg.validate().unwrap();
         }
-        cfg.graphics.board = Some(GraphicsBoard::V6);
-        assert!(cfg.validate().unwrap_err().contains("not a Fuel board"));
-        cfg.graphics.board = None;
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V6)));
+        assert!(cfg.validate().unwrap_err().contains("no free slot for a graphics board"));
+        cfg.set_graphics(None);
         cfg.banks[1] = 0;
         assert!(cfg.validate().unwrap_err().contains("256, 256"));
     }
@@ -6618,12 +5993,14 @@ mod fuel_input_tests {
     #[test]
     fn fuel_accepts_wide_scsi_ids_on_both_channels_without_changing_narrow_profiles() {
         let text = "banks = [256, 256]\n[machine]\nprofile = \"fuel_ip34\"\ncpu = \"r14000\"\n[scsi.15]\npath = \"disk.raw\"\n[scsi.31]\npath = \"disk1.raw\"\n";
-        let mut cfg: MachineConfig = toml::from_str(text).unwrap();
+        let mut cfg = MachineConfig::from_toml_str(text).unwrap();
         cfg.validate().unwrap();
         // The Octane's buses are wide as well; the Indy's WD33C93A is narrow.
         cfg.machine.profile = MachineProfile::IndyIp24;
         cfg.machine.cpu = Some("r4400".into());
-        assert!(cfg.validate().unwrap_err().contains("out of range"));
+        cfg.banks = default_banks();
+        let e = cfg.validate().unwrap_err();
+        assert!(e.contains("has no slot scsi0/t15"), "{e}");
     }
 }
 
@@ -6635,20 +6012,18 @@ mod tezro_config_tests {
         let mut cfg = MachineConfig::default();
         cfg.machine.profile = MachineProfile::TezroIp53;
         cfg.set_cpu(&parts::R16000_700_EARLY);
-        cfg.scsi.clear();
+        cfg.devices.clear();
         cfg
     }
 
-    /// The audio controller is off unless `[tezro] audio` adds it, and a
-    /// config that adds it is written back.
+    /// The audio controller is off unless an `ice1724` entry adds it, and survives a save.
     #[test]
     fn tezro_audio_is_opt_in_and_survives_a_save() {
-        assert!(!tezro().tezro.audio);
-        let on = MachineConfig::parse_toml("[machine]\nprofile = \"tezro_ip53\"\n[tezro]\naudio = true\n").unwrap();
-        assert!(on.tezro.audio && !on.tezro.is_default());
-        assert!(TezroSection::default().is_default());
+        assert!(!tezro().has_device("ice1724"));
+        let mut on = tezro();
+        on.set_device("ice1724", true);
         let text = toml::to_string(&on).unwrap();
-        assert!(MachineConfig::parse_toml(&text).unwrap().tezro.audio, "{text}");
+        assert!(MachineConfig::parse_toml(&text).unwrap().has_device("ice1724"), "{text}");
     }
 
     /// Left at the generic default, `banks` gives the Tezro its 4 GiB layout;
@@ -6758,18 +6133,18 @@ mod tezro_config_tests {
         }
         assert_eq!(MachineProfile::TezroIp53.cpus(), [&parts::R16000_700_EARLY, &parts::R16000_800, &parts::R16000_900, &parts::R16000_1000]);
         let mut cfg = tezro();
-        assert_eq!(cfg.graphics_board(), GraphicsBoard::None);
-        cfg.graphics.board = Some(GraphicsBoard::Newport);
+        assert_eq!(cfg.graphics_board(), None);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
         assert!(cfg.validate().is_err());
-        cfg.graphics.board = Some(GraphicsBoard::V10);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V10)));
         assert!(cfg.validate().is_err(), "the V10 is not a Tezro board");
         for cpus in [1, 4] {
-            cfg.graphics.board = Some(GraphicsBoard::V12);
+            cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
             cfg.machine.cpus = Some(cpus);
             cfg.validate().unwrap();
         }
         let mut cfg = tezro();
-        cfg.network.mode = NetMode::Off;
+        cfg.set_net(NetMode::Off, None);
         cfg.validate().unwrap();
     }
 
@@ -6848,14 +6223,11 @@ mod tezro_config_tests {
     fn only_a_configured_tezro_section_is_saved_and_it_round_trips() {
         let saved = toml::to_string(&MachineConfig::default()).unwrap();
         assert!(!saved.contains("[tezro]"), "{saved}");
-        let text = "[machine]\nprofile = \"tezro_ip53\"\ncpu = \"r16000\"\n[tezro]\nconsole = \"ioc4_b\"\nflash = \"flash.bin\"\nl1_port = 18882\nserial_port_c = 18883\n";
+        let text = "[machine]\nprofile = \"tezro_ip53\"\ncpu = \"r16000\"\n[tezro]\nflash = \"flash.bin\"\n";
         let loaded: MachineConfig = toml::from_str(text).unwrap();
         assert_eq!(loaded.machine.profile, MachineProfile::TezroIp53);
-        assert_eq!(loaded.tezro.console, TezroConsole::Ioc4B);
-        assert_eq!(loaded.tezro.console.index(), 2);
         let again: MachineConfig = toml::from_str(&toml::to_string(&loaded).unwrap()).unwrap();
         assert_eq!(again.tezro.flash.as_deref(), Some("flash.bin"));
-        assert_eq!((again.tezro.l1_port, again.tezro.serial_port_c), (Some(18882), Some(18883)));
         assert!(MachineProfile::ALL.contains(&MachineProfile::TezroIp53));
     }
 }

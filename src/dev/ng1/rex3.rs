@@ -15,8 +15,6 @@ use crate::dev::ng1::bt445::Bt445;
 use crate::dev::ng1::rex3_dirty::{DamagePlane, DamageRect};
 #[cfg(feature = "rex-dirty-upload")]
 use crate::dev::ng1::rex3_dirty::DamageTracker;
-#[cfg(feature = "rex-gpu")]
-use crate::dev::ng1::rex3_gpu::FlushReason;
 use bitfield::bitfield;
 use crate::disp::Rex3Screen;
 use std::io::Write;
@@ -271,6 +269,12 @@ pub(crate) fn decode_dm1(v: u32) -> String {
     if dm.prefetch()    { flags.push_str(" PREFETCH"); }
     if dm.blendalpha()  { flags.push_str(" BLENDALPHA"); }
     format!("{} {} host:{} cmp:{} logicop:{}{}", planes, depth, hdepth, dm.compare(), logicop, flags)
+}
+
+/// Say what an access nothing handles, per register and access kind, so a polled one cannot flood
+/// stderr or hide a later one.
+fn unhandled(kind: &'static str, offset: u32, what: std::fmt::Arguments) {
+    crate::notice!((kind, offset), "REX3: unhandled {what}");
 }
 
 pub(crate) fn rex3_reg_name(offset: u32) -> &'static str {
@@ -835,16 +839,6 @@ fn to_slope(val: i32) -> u32 {
     (val as u32) & 0xFFFFF
 }
 
-/// Write an 8-bit grayscale PNG (used by `rex fbdump`'s ci.png).
-fn write_png_gray(path: &std::path::Path, rows: &[u8], width: usize, height: usize) -> std::io::Result<()> {
-    crate::disp::write_png(path, width as u32, height as u32, png::ColorType::Grayscale, rows)
-}
-
-/// Write a 24-bit RGB PNG (used by `rex fbdump`'s rgb.png).
-fn write_png_rgb(path: &std::path::Path, rows: &[u8], width: usize, height: usize) -> std::io::Result<()> {
-    crate::disp::write_png(path, width as u32, height as u32, png::ColorType::Rgb, rows)
-}
-
 /// Compact snapshot of one block/span draw for the draw-debug overlay.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DrawRecord {
@@ -1328,73 +1322,36 @@ struct GoDamage {
     rect: DamageRect,
 }
 
-#[cfg(any(feature = "rex-gpu", feature = "wgpu"))]
+#[cfg(feature = "wgpu")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RasterModeKind {
     Cpu,
-    #[cfg(feature = "rex-gpu")]
-    LegacyReplay,
-    #[cfg(feature = "wgpu")]
     Resident,
 }
 
-#[cfg(any(feature = "rex-gpu", feature = "wgpu"))]
+#[cfg(feature = "wgpu")]
 impl RasterModeKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Cpu => "CPU raster",
-            #[cfg(feature = "rex-gpu")]
-            Self::LegacyReplay => "GPU replay",
-            #[cfg(feature = "wgpu")]
-            Self::Resident => "resident raster",
-        }
-    }
-
-    fn ensure_available(self, requested: Self) -> Result<(), String> {
+    fn ensure_available(self) -> Result<(), String> {
         if self == Self::Cpu {
             Ok(())
-        } else if self == requested {
-            Err(format!("REX3 {} is already enabled", self.name()))
         } else {
-            Err(format!("REX3 {} and {} are mutually exclusive", self.name(), requested.name()))
+            Err("REX3 resident raster is already enabled".into())
         }
     }
 }
 
-#[cfg(any(feature = "rex-gpu", feature = "wgpu"))]
+#[cfg(feature = "wgpu")]
 enum RasterMode {
     Cpu,
-    #[cfg(feature = "rex-gpu")]
-    LegacyReplay(crate::dev::ng1::rex3_gpu::Rex3Gpu),
-    #[cfg(feature = "wgpu")]
     Resident(crate::dev::ng1::wgpu::resident::ResidentRaster),
 }
 
-#[cfg(any(feature = "rex-gpu", feature = "wgpu"))]
+#[cfg(feature = "wgpu")]
 impl RasterMode {
     fn kind(&self) -> RasterModeKind {
         match self {
             Self::Cpu => RasterModeKind::Cpu,
-            #[cfg(feature = "rex-gpu")]
-            Self::LegacyReplay(_) => RasterModeKind::LegacyReplay,
-            #[cfg(feature = "wgpu")]
             Self::Resident(_) => RasterModeKind::Resident,
-        }
-    }
-
-    #[cfg(feature = "rex-gpu")]
-    fn legacy(&self) -> Option<&crate::dev::ng1::rex3_gpu::Rex3Gpu> {
-        match self {
-            Self::LegacyReplay(gpu) => Some(gpu),
-            _ => None,
-        }
-    }
-
-    #[cfg(feature = "rex-gpu")]
-    fn legacy_mut(&mut self) -> Option<&mut crate::dev::ng1::rex3_gpu::Rex3Gpu> {
-        match self {
-            Self::LegacyReplay(gpu) => Some(gpu),
-            _ => None,
         }
     }
 }
@@ -1410,7 +1367,7 @@ pub struct Rex3 {
     // Each bit of a pixel represents a plane.
     pub fb_rgb: UnsafeCell<CpuPlane>,
     pub fb_aux: UnsafeCell<CpuPlane>,
-    #[cfg(any(feature = "rex-gpu", feature = "wgpu"))]
+    #[cfg(feature = "wgpu")]
     raster: Mutex<RasterMode>,
     fatal_sender: Mutex<Option<std::sync::mpsc::Sender<crate::traits::MachineFatal>>>,
     #[cfg(feature = "wgpu")]
@@ -1439,7 +1396,6 @@ pub struct Rex3 {
     pub cmap0: Mutex<Cmap>,
     pub cmap1: Mutex<Cmap>,
     pub bt445: Mutex<Bt445>,
-    clock: AtomicU64,
     /// Which head of a dual-head machine this board is: 1 names its thread,
     /// locks and monitor commands apart from the first board's.
     head_index: std::sync::atomic::AtomicU8,
@@ -1451,6 +1407,8 @@ pub struct Rex3 {
     /// producer (`gfifo_push`) checks this and unparks the consumer so a fresh
     /// command is picked up immediately instead of after the park timeout.
     processor_parked: AtomicBool,
+    /// How many times in a row the guest found the engine busy (`guest_waits`).
+    guest_waits: AtomicU32,
     /// Handle to the REX3-Processor thread, set once when it starts, used by
     /// `gfifo_push` to unpark it. OnceLock gives lock-free reads on the hot path.
     processor_unparker: std::sync::OnceLock<thread::Thread>,
@@ -1496,11 +1454,6 @@ pub struct Rex3 {
     pub gfifo_fence: AtomicU32,
     #[cfg(all(test, feature = "gputrace"))]
     fence_observer: Mutex<Option<Box<dyn Fn(&Rex3, u32) + Send>>>,
-    #[cfg(all(test, feature = "rex-gpu"))]
-    test_signal_fence_early: AtomicBool,
-    pub debug: Arc<AtomicBool>,
-    #[cfg(feature = "developer")]
-    pub block_debug: Arc<AtomicBool>,
     #[cfg(feature = "developer")]
     pub draw_debug: Arc<AtomicBool>,
     #[cfg(feature = "developer")]
@@ -1558,9 +1511,6 @@ pub struct Rex3 {
     /// The machine's status-bar inputs (heartbeat, cycle counter, ...), shared
     /// with every other board on it.
     pub status: Arc<crate::status::MachineStatus>,
-    /// Optional log file for block/span draws (set when block_debug is enabled).
-    #[cfg(feature = "developer")]
-    block_log: Mutex<Option<std::fs::File>>,
     /// What the bus and processor paths must report: `rec::TAP_REC` while a
     /// recording runs, `trace::TRACE_*` categories while a trace does. One
     /// relaxed load of zero is all either costs when off.
@@ -1640,7 +1590,7 @@ impl Rex3 {
             context: UnsafeCell::new(Rex3Context::power_on_default()),
             fb_rgb: UnsafeCell::new(fb_rgb),
             fb_aux: UnsafeCell::new(fb_aux),
-            #[cfg(any(feature = "rex-gpu", feature = "wgpu"))]
+            #[cfg(feature = "wgpu")]
             raster: Mutex::new(RasterMode::Cpu),
             fatal_sender: Mutex::new(None),
             #[cfg(feature = "wgpu")]
@@ -1664,13 +1614,13 @@ impl Rex3 {
             cmap0: Mutex::new(Cmap::new(0)),
             cmap1: Mutex::new(Cmap::new(1)),
             bt445: Mutex::new(Bt445::new()),
-            clock: AtomicU64::new(0),
             head_index: std::sync::atomic::AtomicU8::new(0),
             running: AtomicBool::new(false),
             gfxbusy: Arc::new(AtomicBool::new(false)),
             processor_thread: Mutex::new(None),
             refresh_thread: Mutex::new(None),
             processor_parked: AtomicBool::new(false),
+            guest_waits: AtomicU32::new(0),
             processor_unparker: std::sync::OnceLock::new(),
             #[cfg(feature = "wgpu")]
             resident_unparker: Mutex::new(None),
@@ -1694,11 +1644,6 @@ impl Rex3 {
             gfifo_fence: AtomicU32::new(0),
             #[cfg(all(test, feature = "gputrace"))]
             fence_observer: Mutex::new(None),
-            #[cfg(all(test, feature = "rex-gpu"))]
-            test_signal_fence_early: AtomicBool::new(false),
-            debug: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "developer")]
-            block_debug: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "developer")]
             draw_debug: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "developer")]
@@ -1744,63 +1689,15 @@ impl Rex3 {
             #[cfg(feature = "rex-jit")]
             jit_last: std::cell::Cell::new((0, 0, 0, None)),
             status,
-            #[cfg(feature = "developer")]
-            block_log: Mutex::new(None),
             #[cfg(feature = "gputrace")]
             tap: AtomicU32::new(0),
             #[cfg(feature = "gputrace")]
             rec: Mutex::new(None),
             #[cfg(feature = "gputrace")]
-            trace: Mutex::new(trace::Rex3Trace::new()),
+            trace: Mutex::new(trace::Rex3Trace::new(["gfifo", "cpu"], 1)),
             show_cmap: AtomicBool::new(false),
             show_disp_debug: AtomicBool::new(false),
         }
-    }
-
-    #[cfg(feature = "rex-gpu")]
-    pub(crate) fn enable_gpu_replay(
-        &self,
-        backend: &str,
-    ) -> Result<crate::dev::ng1::rex3_gpu::AdapterDiagnostics, String> {
-        self.enable_gpu_replay_using(|| crate::dev::ng1::rex3_gpu::Rex3Gpu::new(backend))
-    }
-
-    #[cfg(feature = "rex-gpu")]
-    pub(crate) fn gpu_replay_report(&self) -> Option<crate::dev::ng1::rex3_gpu::ReplayReport> {
-        self.raster.lock().legacy().map(|gpu| gpu.report())
-    }
-
-    #[cfg(feature = "rex-gpu")]
-    fn enable_gpu_replay_using(
-        &self,
-        create: impl FnOnce() -> Result<crate::dev::ng1::rex3_gpu::Rex3Gpu, String>,
-    ) -> Result<crate::dev::ng1::rex3_gpu::AdapterDiagnostics, String> {
-        let mut mode = self.raster.lock();
-        mode.kind().ensure_available(RasterModeKind::LegacyReplay)?;
-        let gpu = create()?;
-        let diagnostics = gpu.diagnostics().clone();
-        *mode = RasterMode::LegacyReplay(gpu);
-        Ok(diagnostics)
-    }
-
-    #[cfg(all(feature = "rex-gpu", test))]
-    fn enable_gpu_replay_with_options(
-        &self,
-        backend: &str,
-        options: crate::dev::ng1::rex3_gpu::ProfilingOptions,
-    ) -> Result<crate::dev::ng1::rex3_gpu::AdapterDiagnostics, String> {
-        self.enable_gpu_replay_using(|| {
-            crate::dev::ng1::rex3_gpu::Rex3Gpu::new_with_options(backend, options)
-        })
-    }
-
-    #[cfg(all(feature = "rex-gpu", test))]
-    fn set_gpu_telemetry_enabled(&self, enabled: bool) -> Result<(), String> {
-        self.raster
-            .lock()
-            .legacy_mut()
-            .ok_or_else(|| "REX3 GPU replay is not enabled".to_owned())?
-            .set_telemetry_enabled(enabled)
     }
 
     /// The caller serializes producers and lifecycle transitions. A stopped
@@ -1830,7 +1727,7 @@ impl Rex3 {
         #[cfg(feature = "gputrace")]
         if self.tap.load(Ordering::Acquire) != 0
             || self.rec.lock().is_some()
-            || self.trace.lock().is_active()
+            || self.trace.lock().is_open()
         {
             return Err(ResidentError::InvalidState("REX3 cannot attach while recording or tracing"));
         }
@@ -1848,7 +1745,7 @@ impl Rex3 {
         &mut self,
         backend: impl crate::dev::ng1::wgpu::resident::ResidentBackend + 'static,
     ) -> Result<(), String> {
-        self.raster.get_mut().kind().ensure_available(RasterModeKind::Resident)?;
+        self.raster.get_mut().kind().ensure_available()?;
         self.check_resident_quiescent().map_err(|error| error.to_string())?;
         if self.head.renderer_slot().lock().is_some() {
             return Err("REX3 live resident scanout is not implemented".into());
@@ -1877,12 +1774,6 @@ impl Rex3 {
         gpu: Arc<crate::wgpu::Gpu>,
         mode: frame::ResidentDisplayMode,
     ) -> Result<(), crate::dev::ng1::wgpu::resident::ResidentError> {
-        use crate::dev::ng1::wgpu::resident::ResidentError;
-        if std::env::var_os("IRIS_REX3_GPU").is_some() {
-            return Err(ResidentError::InvalidState(
-                "IRIS_REX3_GPU and production Newport wgpu raster are mutually exclusive",
-            ));
-        }
         self.activate_resident_gpu(gpu)?;
         *self.resident_display_mode.get_mut() = Some(mode);
         Ok(())
@@ -1895,7 +1786,7 @@ impl Rex3 {
         profiling: bool,
     ) -> Result<(), crate::dev::ng1::wgpu::resident::ResidentError> {
         use crate::dev::ng1::wgpu::resident::{ResidentError, ResidentGpu, ResidentRaster};
-        self.raster.get_mut().kind().ensure_available(RasterModeKind::Resident)
+        self.raster.get_mut().kind().ensure_available()
             .map_err(ResidentError::Failed)?;
         self.check_resident_quiescent()?;
         if self.head.renderer_slot().lock().is_some() {
@@ -2070,7 +1961,7 @@ impl Rex3 {
     }
 
     #[cfg(feature = "wgpu")]
-    fn resident_fault(&self) -> Option<crate::dev::ng1::wgpu::resident::ResidentError> {
+    pub(crate) fn resident_fault(&self) -> Option<crate::dev::ng1::wgpu::resident::ResidentError> {
         match &*self.raster.lock() {
             RasterMode::Resident(raster) => raster.fault().cloned(),
             _ => None,
@@ -2161,106 +2052,11 @@ impl Rex3 {
         }
     }
 
-    #[cfg(feature = "rex-gpu")]
-    fn flush_gpu_replay(&self, reason: FlushReason) {
-        let mut mode = self.raster.lock();
-        if let Some(gpu) = mode.legacy_mut() {
-            self.flush_gpu_replay_locked(gpu, reason);
-        }
-    }
-
-    /// Bring the CPU plane up to date with every accepted GPU draw. Returns
-    /// false if the GPU failed; the CPU plane is then recovered from the
-    /// journal and the engine stays disabled.
-    #[cfg(feature = "rex-gpu")]
-    fn flush_gpu_replay_locked(
-        &self,
-        gpu: &mut crate::dev::ng1::rex3_gpu::Rex3Gpu,
-        reason: FlushReason,
-    ) -> bool {
-        if gpu.is_disabled() {
-            return false;
-        }
-        let rgb = unsafe { &mut *self.fb_rgb.get() };
-        match gpu.flush(rgb, reason) {
-            Ok(damage) => {
-                self.fb_damage.publish(&damage);
-                true
-            }
-            Err(error) => {
-                self.recover_gpu_replay(gpu, error);
-                false
-            }
-        }
-    }
-
-    #[cfg(feature = "rex-gpu")]
-    fn recover_gpu_replay(&self, gpu: &mut crate::dev::ng1::rex3_gpu::Rex3Gpu, error: String) {
-        log::error!("REX3 GPU failed; continuing on the CPU renderer: {error}");
-        eprintln!("REX3: live GPU renderer failed; continuing on the CPU: {error}");
-        let rgb = unsafe { &mut *self.fb_rgb.get() };
-        let damage = gpu.recover(rgb, error);
-        self.fb_damage.publish(&damage);
-    }
-
-    /// Run `write` on the CPU RGB plane outside the draw path. Outstanding
-    /// GPU work is synchronized first, and the next GPU draw re-uploads the
-    /// plane, so neither copy can overwrite the other.
+    /// Run `write` on the CPU RGB plane outside the draw path.
     fn with_cpu_rgb_write(&self, write: impl FnOnce(&mut [u32])) {
         #[cfg(feature = "wgpu")]
         self.reject_resident_operation("CPU framebuffer writes").unwrap();
-        #[cfg(feature = "rex-gpu")]
-        let mut mode = self.raster.lock();
-        #[cfg(feature = "rex-gpu")]
-        if let Some(gpu) = mode.legacy_mut() {
-            self.flush_gpu_replay_locked(gpu, FlushReason::Explicit);
-        }
         write(unsafe { &mut *self.fb_rgb.get() });
-        #[cfg(feature = "rex-gpu")]
-        if let Some(gpu) = mode.legacy_mut() {
-            gpu.cpu_framebuffer_changed();
-        }
-    }
-
-    #[cfg(feature = "rex-gpu")]
-    fn try_gpu_replay_draw(&self, context: &mut Rex3Context) -> bool {
-        let mut mode = self.raster.lock();
-        let Some(gpu) = mode.legacy_mut() else {
-            return false;
-        };
-        if gpu.is_disabled() {
-            return false;
-        }
-        loop {
-            let result = {
-                let rgb = unsafe { &*self.fb_rgb.get() };
-                gpu.try_enqueue(context, rgb)
-            };
-            match result {
-                Ok(crate::dev::ng1::rex3_gpu::EnqueueResult::Enqueued) => return true,
-                Ok(crate::dev::ng1::rex3_gpu::EnqueueResult::FlushRequired) => {
-                    if gpu.checkpoint_required() {
-                        if !self.flush_gpu_replay_locked(gpu, FlushReason::Explicit) {
-                            return false;
-                        }
-                    } else if let Err(error) = gpu.submit(FlushReason::BatchFull) {
-                        self.recover_gpu_replay(gpu, error);
-                        return false;
-                    }
-                }
-                Ok(crate::dev::ng1::rex3_gpu::EnqueueResult::Unsupported(reason)) => {
-                    gpu.note_fallback(reason);
-                    if self.flush_gpu_replay_locked(gpu, FlushReason::CpuFallback) {
-                        gpu.cpu_framebuffer_changed();
-                    }
-                    return false;
-                }
-                Err(error) => {
-                    self.recover_gpu_replay(gpu, error);
-                    return false;
-                }
-            }
-        }
     }
 
     // diag atomic bit assignments — set while holding a lock or inside a loop section.
@@ -2325,7 +2121,7 @@ impl Rex3 {
         self.fb_dirty.store(true, Ordering::Release);
     }
 
-    /// Program VC2 with a host-side Newport timing preset (see `[graphics] resolution`).
+    /// Program VC2 with a host-side Newport timing preset (see a `newport` entry's `resolution`).
     pub fn apply_display_resolution(&self, mode: crate::dev::ng1::vc2_timings::NewportResolution) {
         #[cfg(feature = "wgpu")]
         if self.resident_active() {
@@ -2590,7 +2386,7 @@ impl Rex3 {
 
     #[cfg(feature = "developer")]
     pub(crate) fn log_block(&self, ctx: &Rex3Context, opcode: u32) {
-        let need_block_log = self.block_log.lock().is_some();
+        let need_block_log = devlog_is_active(LogModule::Rex3);
         let need_draw_ring = self.draw_debug_active();
         if ctx.mid_primitive || (!need_block_log && !need_draw_ring) { return; }
 
@@ -2627,73 +2423,71 @@ impl Rex3 {
         } else { (0, 0, 0, 0) };
 
         if need_block_log {
-            if let Some(f) = self.block_log.lock().as_mut() {
-                let planes_str = match ctx.drawmode1.planes() {
-                    DRAWMODE1_PLANES_RGB  => "RGB",  DRAWMODE1_PLANES_RGBA => "RGBA",
-                    DRAWMODE1_PLANES_OLAY => "OLAY", DRAWMODE1_PLANES_PUP  => "PUP",
-                    DRAWMODE1_PLANES_CID  => "CID",  _ => "?"
-                };
-                let bpp = match ctx.drawmode1.drawdepth() {
-                    DRAWMODE1_DRAWDEPTH_4 => 4,
-                    DRAWMODE1_DRAWDEPTH_8 => 8,
-                    DRAWMODE1_DRAWDEPTH_12 => 12,
-                    DRAWMODE1_DRAWDEPTH_24 => 24,
-                    _ => 0,
-                };
-                let opcode_str = match opcode {
-                    DRAWMODE0_OPCODE_READ    => "READ",
-                    DRAWMODE0_OPCODE_DRAW    => "DRAW",
-                    DRAWMODE0_OPCODE_SCR2SCR => "SCR2SCR",
-                    _                        => "NOOP",
-                };
-                let adrmode_str = match ctx.drawmode0.adrmode() {
-                    0=>"SPAN", 1=>"BLOCK", 2=>"I_LINE", 3=>"F_LINE", 4=>"A_LINE", _=>"?"
-                };
-                let logicop_str = match ctx.drawmode1.logicop() {
-                    0=>"ZERO", 1=>"AND",  2=>"ANDR", 3=>"SRC",
-                    4=>"ANDI", 5=>"DST",  6=>"XOR",  7=>"OR",
-                    8=>"NOR",  9=>"XNOR",10=>"NDST",11=>"ORR",
-                    12=>"NSRC",13=>"ORI",14=>"NAND",15=>"ONE", _=>"?"
-                };
-                let w = ((ctx.xend - ctx.xstart) >> 11).unsigned_abs() + 1;
-                let h = if is_span { 1 } else { ((ctx.yend - ctx.ystart) >> 11).unsigned_abs() + 1 };
-                let colorhost = ctx.drawmode0.colorhost();
-                let alphahost = ctx.drawmode0.alphahost();
-                let cidmatch = (ctx.clipmode >> CLIPMODE_CIDMATCH_SHIFT) & 0xF;
-                let fastclear_active = ctx.drawmode1.fastclear() && cidmatch == 0xF;
-                let op_label = if fastclear_active { "FASTCLEAR" } else { opcode_str };
-                let src_info = if is_scr2scr {
-                    format!(" src=({},{})-({},{})", src_x0, src_y0, src_x1, src_y1)
-                } else { String::new() };
-                let (log_x1, log_y1) = if is_span { (dst_x1, dst_y0) } else { (dst_x1, dst_y1) };
-                let _ = writeln!(f, "{}: planes={} {} {}bpp logicop={} wrmask={:06x} colorhost={} alphahost={} dst=({},{})-({},{}) size={}x{}{}",
-                    op_label, planes_str, adrmode_str, bpp, logicop_str,
-                    ctx.wrmask, colorhost as u8, alphahost as u8,
-                    dst_x0, dst_y0, log_x1, log_y1, w, h, src_info);
-                let _ = writeln!(f, "  DM0={:08x} DM1={:08x}", ctx.drawmode0.0, ctx.drawmode1.0);
-                if fastclear_active {
-                    let _ = writeln!(f, "  colorvram={:08x} colorback={:08x}", ctx.colorvram, ctx.colorback);
-                } else {
-                    let _ = writeln!(f, "  color=(r:{:06x},g:{:05x},b:{:05x}) colori={:08x} colorback={:08x}",
-                        ctx.colorred, ctx.colorgrn, ctx.colorblue,
-                        ctx.get_colori(), ctx.colorback);
-                }
-                let _ = writeln!(f, "  enzpat={} zpat={:08x} zpopaque={} enlspat={} lspat={:08x} lsopaque={} dblsrc={}",
-                    ctx.drawmode0.enzpattern() as u8, ctx.zpattern, ctx.drawmode0.zpopaque() as u8,
-                    ctx.drawmode0.enlspattern() as u8, ctx.lspattern, ctx.drawmode0.lsopaque() as u8,
-                    ctx.drawmode1.dblsrc() as u8);
-                if colorhost || alphahost {
-                    let hdepth = ctx.drawmode1.hostdepth();
-                    let double = ctx.drawmode1.rwdouble();
-                    let packed = ctx.drawmode1.rwpacked();
-                    let hbpp = match hdepth { 0=>4, 1=>8, 2=>12, 3=>32, _=>0 };
-                    let ppw = if packed { match hdepth { 0=>8, 1=>4, 2=>2, 3=>1, _=>1 } } else { 1 };
-                    let row_align = if double { ppw * 2 } else { ppw };
-                    let words_per_row = w.div_ceil(row_align) * (if double { 2 } else { 1 });
-                    let total_32b = words_per_row * h;
-                    let _ = writeln!(f, "  HOSTW: hbpp={} packed={} double={} ppw={} words_per_row={} expected_32b={} expected_64b={}",
-                        hbpp, packed as u8, double as u8, ppw, words_per_row, total_32b, total_32b.div_ceil(2));
-                }
+            let planes_str = match ctx.drawmode1.planes() {
+                DRAWMODE1_PLANES_RGB  => "RGB",  DRAWMODE1_PLANES_RGBA => "RGBA",
+                DRAWMODE1_PLANES_OLAY => "OLAY", DRAWMODE1_PLANES_PUP  => "PUP",
+                DRAWMODE1_PLANES_CID  => "CID",  _ => "?"
+            };
+            let bpp = match ctx.drawmode1.drawdepth() {
+                DRAWMODE1_DRAWDEPTH_4 => 4,
+                DRAWMODE1_DRAWDEPTH_8 => 8,
+                DRAWMODE1_DRAWDEPTH_12 => 12,
+                DRAWMODE1_DRAWDEPTH_24 => 24,
+                _ => 0,
+            };
+            let opcode_str = match opcode {
+                DRAWMODE0_OPCODE_READ    => "READ",
+                DRAWMODE0_OPCODE_DRAW    => "DRAW",
+                DRAWMODE0_OPCODE_SCR2SCR => "SCR2SCR",
+                _                        => "NOOP",
+            };
+            let adrmode_str = match ctx.drawmode0.adrmode() {
+                0=>"SPAN", 1=>"BLOCK", 2=>"I_LINE", 3=>"F_LINE", 4=>"A_LINE", _=>"?"
+            };
+            let logicop_str = match ctx.drawmode1.logicop() {
+                0=>"ZERO", 1=>"AND",  2=>"ANDR", 3=>"SRC",
+                4=>"ANDI", 5=>"DST",  6=>"XOR",  7=>"OR",
+                8=>"NOR",  9=>"XNOR",10=>"NDST",11=>"ORR",
+                12=>"NSRC",13=>"ORI",14=>"NAND",15=>"ONE", _=>"?"
+            };
+            let w = ((ctx.xend - ctx.xstart) >> 11).unsigned_abs() + 1;
+            let h = if is_span { 1 } else { ((ctx.yend - ctx.ystart) >> 11).unsigned_abs() + 1 };
+            let colorhost = ctx.drawmode0.colorhost();
+            let alphahost = ctx.drawmode0.alphahost();
+            let cidmatch = (ctx.clipmode >> CLIPMODE_CIDMATCH_SHIFT) & 0xF;
+            let fastclear_active = ctx.drawmode1.fastclear() && cidmatch == 0xF;
+            let op_label = if fastclear_active { "FASTCLEAR" } else { opcode_str };
+            let src_info = if is_scr2scr {
+                format!(" src=({},{})-({},{})", src_x0, src_y0, src_x1, src_y1)
+            } else { String::new() };
+            let (log_x1, log_y1) = if is_span { (dst_x1, dst_y0) } else { (dst_x1, dst_y1) };
+            dlog!(LogModule::Rex3, "{}: planes={} {} {}bpp logicop={} wrmask={:06x} colorhost={} alphahost={} dst=({},{})-({},{}) size={}x{}{}",
+                op_label, planes_str, adrmode_str, bpp, logicop_str,
+                ctx.wrmask, colorhost as u8, alphahost as u8,
+                dst_x0, dst_y0, log_x1, log_y1, w, h, src_info);
+            dlog!(LogModule::Rex3, "  DM0={:08x} DM1={:08x}", ctx.drawmode0.0, ctx.drawmode1.0);
+            if fastclear_active {
+                dlog!(LogModule::Rex3, "  colorvram={:08x} colorback={:08x}", ctx.colorvram, ctx.colorback);
+            } else {
+                dlog!(LogModule::Rex3, "  color=(r:{:06x},g:{:05x},b:{:05x}) colori={:08x} colorback={:08x}",
+                    ctx.colorred, ctx.colorgrn, ctx.colorblue,
+                    ctx.get_colori(), ctx.colorback);
+            }
+            dlog!(LogModule::Rex3, "  enzpat={} zpat={:08x} zpopaque={} enlspat={} lspat={:08x} lsopaque={} dblsrc={}",
+                ctx.drawmode0.enzpattern() as u8, ctx.zpattern, ctx.drawmode0.zpopaque() as u8,
+                ctx.drawmode0.enlspattern() as u8, ctx.lspattern, ctx.drawmode0.lsopaque() as u8,
+                ctx.drawmode1.dblsrc() as u8);
+            if colorhost || alphahost {
+                let hdepth = ctx.drawmode1.hostdepth();
+                let double = ctx.drawmode1.rwdouble();
+                let packed = ctx.drawmode1.rwpacked();
+                let hbpp = match hdepth { 0=>4, 1=>8, 2=>12, 3=>32, _=>0 };
+                let ppw = if packed { match hdepth { 0=>8, 1=>4, 2=>2, 3=>1, _=>1 } } else { 1 };
+                let row_align = if double { ppw * 2 } else { ppw };
+                let words_per_row = w.div_ceil(row_align) * (if double { 2 } else { 1 });
+                let total_32b = words_per_row * h;
+                dlog!(LogModule::Rex3, "  HOSTW: hbpp={} packed={} double={} ppw={} words_per_row={} expected_32b={} expected_64b={}",
+                    hbpp, packed as u8, double as u8, ppw, words_per_row, total_32b, total_32b.div_ceil(2));
             }
         }
 
@@ -3367,7 +3161,40 @@ impl Rex3 {
         }
     }
 
+    /// The guest found the engine busy: it is waiting for the processor
+    /// thread. With fewer free host cores than busy threads (a VM with two
+    /// cores, or one), that thread may be waiting for this very core, and a
+    /// guest spinning on STATUS holds the core until the scheduler takes it
+    /// away, 15 ms or more on Windows. Pinned to one core, the PROM took
+    /// over 30 s to draw its menu instead of one. So every 64th time in a
+    /// row, give the core to a thread that is ready for it; with none
+    /// ready this is one system call.
+    #[inline]
+    fn guest_waits(&self) {
+        let n = self.guest_waits.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if n % 64 == 0 {
+            thread::yield_now();
+        }
+    }
+
+    /// The guest found the engine idle: the next wait starts its count anew.
+    #[inline]
+    fn guest_waited(&self) {
+        if self.guest_waits.load(Ordering::Relaxed) != 0 {
+            self.guest_waits.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// A bus access that reports busy, for the CPU to retry.
+    #[inline]
+    fn bus_busy(&self) {
+        self.guest_waits();
+        #[cfg(feature = "wgpu")]
+        self.note_resident_bus_busy();
+    }
+
     fn wait_gfifo_idle(&self) {
+        let mut spins = 0u32;
         loop {
             // Publish before testing: unlike the bus read paths this one has no
             // retry escape — it spins here until the queue reports empty — so a
@@ -3378,7 +3205,13 @@ impl Rex3 {
             let busy = self.gfxbusy.load(Ordering::Acquire);
             if !busy && self.gfifo.is_empty() { break; }
             if !self.running.load(Ordering::Relaxed) { break; }
-            std::hint::spin_loop();
+            // See `guest_waits`: the thread being waited for may need this core.
+            spins = spins.wrapping_add(1);
+            if spins % 64 == 0 {
+                thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
     }
 
@@ -3415,8 +3248,6 @@ impl Rex3 {
             return;
         }
         self.wait_gfifo_idle();
-        #[cfg(feature = "rex-gpu")]
-        self.flush_gpu_replay(FlushReason::WaitIdle);
     }
 
     // A resident DMA read can return BUS_BUSY only before publishing its GO.
@@ -3537,8 +3368,6 @@ impl Rex3 {
                 if exit {
                     #[cfg(feature = "wgpu")]
                     let _ = self.submit_resident(crate::dev::ng1::wgpu::telemetry::FlushReason::Exit);
-                    #[cfg(feature = "rex-gpu")]
-                    self.flush_gpu_replay(FlushReason::Exit);
                     self.gfxbusy.store(false, Ordering::Release);
                     self.gfifo.flush_head();
                     break; 
@@ -3585,8 +3414,6 @@ impl Rex3 {
                     // idle) submits first.
                     #[cfg(feature = "wgpu")]
                     self.flush_resident_if_due();
-                    #[cfg(feature = "rex-gpu")]
-                    self.flush_gpu_replay(FlushReason::Idle);
                     self.gfxbusy.store(false, Ordering::Release);
                     is_busy = false;
                     //self.update_gfifo_irqs();
@@ -3731,14 +3558,6 @@ impl Rex3 {
             if let Err(error) = result {
                 log::error!("REX3 {error}");
             }
-            return;
-        }
-
-        #[cfg(feature = "rex-gpu")]
-        if self.try_gpu_replay_draw(ctx) {
-            #[cfg(feature = "rexdiag")]
-            self.diag
-                .fetch_and(!Self::DIAG_LOOP_EXECUTE_GO, Ordering::Relaxed);
             return;
         }
 
@@ -4111,7 +3930,7 @@ impl Rex3 {
         match reg_offset {
             // EXIT sentinel: signal the consumer loop to stop.
             GFIFO_EXIT => { exit = true; }
-            // DISP_SYNC: legacy/CPU draws are visible before this fence.
+            // DISP_SYNC: CPU draws are visible before this fence.
             // Resident tests submit the prefix here; actual GPU completion
             // is tracked separately from this ordered submission fence.
             GFIFO_DISP_SYNC => {
@@ -4120,26 +3939,9 @@ impl Rex3 {
                     // A failed prefix is not a completed display fence.
                     return false;
                 }
-                #[cfg(all(test, feature = "rex-gpu"))]
-                let early = self.test_signal_fence_early.load(Ordering::Relaxed);
-                #[cfg(all(test, feature = "rex-gpu"))]
-                if early {
-                    self.gfifo_fence.store(val64 as u32, Ordering::Release);
-                    self.observe_test_fence(val64 as u32);
-                }
-                #[cfg(feature = "rex-gpu")]
-                self.flush_gpu_replay(FlushReason::DisplayFence);
-                #[cfg(all(test, feature = "rex-gpu"))]
-                if !early {
-                    self.gfifo_fence.store(val64 as u32, Ordering::Release);
-                    self.observe_test_fence(val64 as u32);
-                }
-                #[cfg(not(all(test, feature = "rex-gpu")))]
-                {
-                    self.gfifo_fence.store(val64 as u32, Ordering::Release);
-                    #[cfg(all(test, feature = "gputrace"))]
-                    self.observe_test_fence(val64 as u32);
-                }
+                self.gfifo_fence.store(val64 as u32, Ordering::Release);
+                #[cfg(all(test, feature = "gputrace"))]
+                self.observe_test_fence(val64 as u32);
             }
             // PURE_GO sentinel (GO-only, no register write): no-op here; execute_go() is
             // triggered by the GO bit in the loop.
@@ -4171,10 +3973,7 @@ impl Rex3 {
                 // entirely (`pending == None`). That is why the overlay showed
                 // `0/4802` for a transfer that carried every word. The words
                 // are counted in `execute_go` instead, once the record exists.
-                #[cfg(feature = "developer")]
-                if let Some(f) = self.block_log.lock().as_mut() {
-                    let _ = writeln!(f, "  HOSTRW batch write: {} qwords (asked {})", got, count);
-                }
+                dlog_dev!(LogModule::Rex3, "  HOSTRW batch write: {} qwords (asked {})", got, count);
             }
             // Batched HOSTRW read: arm the cursor so the shader scatters its
             // output across host_buf instead of latching one word.
@@ -4184,10 +3983,7 @@ impl Rex3 {
                 ctx.host_cursor = 0;
                 ctx.host_len = (val64 as u32).min(HOSTRW_BUF_QWORDS as u32);
                 ctx.hostcnt = 0;
-                #[cfg(feature = "developer")]
-                if let Some(f) = self.block_log.lock().as_mut() {
-                    let _ = writeln!(f, "  HOSTRW batch read: {} qwords", ctx.host_len);
-                }
+                dlog_dev!(LogModule::Rex3, "  HOSTRW batch read: {} qwords", ctx.host_len);
             }
             // HOSTRW: store data port value; reset shift so the draw picks up pixels from MSB.
             // The actual draw/read is triggered by execute_go() when entry.go is set.
@@ -4197,10 +3993,7 @@ impl Rex3 {
                 ctx.hostrw_set(val64);
                 ctx.hostcnt = 0;
                 self.note_hostrw_write();
-                #[cfg(feature = "developer")]
-                if let Some(f) = self.block_log.lock().as_mut() {
-                    let _ = writeln!(f, "  HOSTRW64 {:016x}", val64);
-                }
+                dlog_dev!(LogModule::Rex3, "  HOSTRW64 {:016x}", val64);
             }
             REX3_HOSTRW0 => {
                 // 32-bit write to HOSTRW0: update high 32 bits [63:32].
@@ -4209,10 +4002,7 @@ impl Rex3 {
                 ctx.hostrw_set(new_val);
                 ctx.hostcnt = 0;
                 self.note_hostrw_write();
-                #[cfg(feature = "developer")]
-                if let Some(f) = self.block_log.lock().as_mut() {
-                    let _ = writeln!(f, "  HOSTRW0 {:08x} -> {:016x}", val64 as u32, new_val);
-                }
+                dlog_dev!(LogModule::Rex3, "  HOSTRW0 {:08x} -> {:016x}", val64 as u32, new_val);
             }
             REX3_HOSTRW1 => {
                 // 32-bit write to HOSTRW1: update low 32 bits [31:0].
@@ -4221,10 +4011,7 @@ impl Rex3 {
                 ctx.hostrw_set(new_val);
                 ctx.hostcnt = 0;
                 self.note_hostrw_write();
-                #[cfg(feature = "developer")]
-                if let Some(f) = self.block_log.lock().as_mut() {
-                    let _ = writeln!(f, "  HOSTRW1 {:08x} -> {:016x}", val64 as u32, new_val);
-                }
+                dlog_dev!(LogModule::Rex3, "  HOSTRW1 {:08x} -> {:016x}", val64 as u32, new_val);
             }
             REX3_DRAWMODE1 => ctx.drawmode1 = DrawMode1(val),
             REX3_DRAWMODE0 => ctx.drawmode0 = DrawMode0(val),
@@ -4305,14 +4092,7 @@ impl Rex3 {
             REX3_SLOPEALPHA => ctx.slopealpha = from_slope(val),
             REX3_SLOPEGRN => ctx.slopegrn = from_slope(val),
             REX3_SLOPEBLUE => ctx.slopeblue = from_slope(val),
-            REX3_WRMASK => {
-                //if val & 0xFFFFFF == 0x6db6db {
-                //    eprintln!("REX3 process_register WRMASK write: val={:08x} -> forcing 0xffffff", val);
-                //    ctx.wrmask = 0xFFFFFF;
-                //} else {
-                    ctx.wrmask = val;
-                //}
-            }
+            REX3_WRMASK => ctx.wrmask = val,
             REX3_COLORI => ctx.set_colori(val),
             REX3_COLORX => ctx.colorx = from_color_red(val, ctx.drawmode1),
             REX3_SLOPERED1 => ctx.slopered = from_slope_red(val),
@@ -4331,14 +4111,10 @@ impl Rex3 {
             REX3_CONFIG | REX3_STATUS | REX3_USER_STATUS |
             REX3_DCBMODE | REX3_DCBDATA0 | REX3_DCBDATA1 | REX3_DCBRESET => {}
             _ => {
-                eprintln!("REX3 Write: unhandled reg {:04x} ({}), val {:08x}", reg_offset, rex3_reg_name(reg_offset), val);
+                unhandled("write", reg_offset, format_args!("write reg {:04x} ({}), val {:08x}", reg_offset, rex3_reg_name(reg_offset), val));
             }
         }
         exit
-    }
-
-    pub fn save_framebuffers(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        self.save_framebuffers_named(dir, "rex3")
     }
 
     /// Save RGB/aux planes with a custom filename prefix (e.g. `rex3_head1`).
@@ -4401,10 +4177,6 @@ impl Rex3 {
         dst_rgb[..n].copy_from_slice(&rgb[..n]);
         if n != 0 {
             self.mark_framebuffer_full(DamagePlane::Rgb);
-            #[cfg(feature = "rex-gpu")]
-            if let Some(gpu) = self.raster.lock().legacy_mut() {
-                gpu.cpu_framebuffer_changed();
-            }
         }
 
         let dst_aux = unsafe { &mut *self.fb_aux.get() };
@@ -4419,10 +4191,6 @@ impl Rex3 {
     pub fn restore_framebuffers_inmem(&self, rgb: &[u32], aux: &[u32]) {
         self.try_restore_framebuffers_inmem(rgb, aux)
             .unwrap_or_else(|error| panic!("REX3 {error}"));
-    }
-
-    pub fn load_framebuffers(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        self.load_framebuffers_named(dir, "rex3")
     }
 
     /// Dump the full 2048x1024 VRAM for offline inspection: raw rgb/aux/did
@@ -4454,7 +4222,7 @@ impl Rex3 {
         for &word in rgb.iter() {
             ci_rows.push((word & 0xFF) as u8);
         }
-        write_png_gray(&dir.join("ci.png"), &ci_rows, W, H)?;
+        crate::disp::write_png(&dir.join("ci.png"), W as u32, H as u32, png::ColorType::Grayscale, &ci_rows)?;
 
         // rgb.png: full 24-bit rgb (word is 24-bit BGR: bits[7:0]=B [15:8]=G [23:16]=R).
         let mut rgb_rows = Vec::with_capacity(W * H * 3);
@@ -4463,7 +4231,7 @@ impl Rex3 {
             rgb_rows.push(((word >>  8) & 0xFF) as u8); // G
             rgb_rows.push(( word        & 0xFF) as u8); // B
         }
-        write_png_rgb(&dir.join("rgb.png"), &rgb_rows, W, H)?;
+        crate::disp::write_png(&dir.join("rgb.png"), W as u32, H as u32, png::ColorType::Rgb, &rgb_rows)?;
 
         Ok(())
     }
@@ -4474,7 +4242,6 @@ impl Rex3 {
             return self.load_resident_framebuffers(dir, prefix);
         }
         self.wait_idle();
-        let mut rgb_changed = false;
         let path_rgb = dir.join(format!("{prefix}_rgb.bin"));
         if path_rgb.exists() {
             let bytes = std::fs::read(path_rgb)?;
@@ -4487,7 +4254,6 @@ impl Rex3 {
             }
             if count != 0 {
                 self.mark_framebuffer_full(DamagePlane::Rgb);
-                rgb_changed = true;
             }
         }
 
@@ -4505,14 +4271,6 @@ impl Rex3 {
                 self.mark_framebuffer_full(DamagePlane::Aux);
             }
         }
-        #[cfg(feature = "rex-gpu")]
-        if rgb_changed {
-            if let Some(gpu) = self.raster.lock().legacy_mut() {
-                gpu.cpu_framebuffer_changed();
-            }
-        }
-        #[cfg(not(feature = "rex-gpu"))]
-        let _ = rgb_changed;
         Ok(())
     }
 
@@ -4548,9 +4306,7 @@ impl Rex3 {
 }
 
 impl Device for Rex3 {
-    fn step(&self, cycles: u64) {
-        self.clock.fetch_add(cycles, Ordering::Relaxed);
-    }
+    fn step(&self, _cycles: u64) {}
 
     fn stop(&self) {
         #[cfg(feature = "wgpu")]
@@ -4627,13 +4383,6 @@ impl Device for Rex3 {
             let _ = handle.join();
         }
 
-        #[cfg(feature = "rex-gpu")]
-        if std::env::var_os("IRIS_REX3_GPU").is_some() {
-            if let Some(report) = self.gpu_replay_report() {
-                eprintln!("REX3: live GPU report: {report:?}");
-            }
-        }
-
         // Save the corpus in every build. `seen_shapes` is device state, so this
         // works with or without `rex-jit` and with IRIS_NO_JIT set — the cases
         // where the old JIT-owned save wrote nothing at all.
@@ -4669,30 +4418,6 @@ impl Device for Rex3 {
         }
         if self.running.swap(true, Ordering::SeqCst) { return; }
 
-        #[cfg(feature = "rex-gpu")]
-        if let Ok(backend) = std::env::var("IRIS_REX3_GPU") {
-            let already_enabled = self.raster.lock().legacy().is_some();
-            if !already_enabled {
-                match self.enable_gpu_replay(&backend) {
-                    Ok(diagnostics) => {
-                        eprintln!("REX3: experimental live GPU renderer enabled: {diagnostics}")
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "REX3: cannot enable IRIS_REX3_GPU={backend}; using CPU renderer: {error}"
-                        )
-                    }
-                }
-            }
-        }
-        #[cfg(not(feature = "rex-gpu"))]
-        if let Some(backend) = std::env::var_os("IRIS_REX3_GPU") {
-            eprintln!(
-                "REX3: ignoring IRIS_REX3_GPU={}; rebuild with --features rex-gpu",
-                backend.to_string_lossy()
-            );
-        }
-
         let rex3 = unsafe { std::mem::transmute::<&Rex3, &'static Rex3>(self) };
 
         // Wire the context's back-pointer now that `self` is at its final
@@ -4710,50 +4435,24 @@ impl Device for Rex3 {
         let head: Arc<dyn crate::display::Head> = shim.clone();
         self.head.attach(Arc::downgrade(&head));
         self.head.start();
-
-        // Started here rather than at construction: the machine resets the
-        // board (power_on) in between, and a recording's start state must be
-        // the state its first record applies to.
-        #[cfg(feature = "gputrace")]
-        if let Some(path) = std::env::var_os("IRIS_REX3_REC") {
-            let path = path.to_string_lossy();
-            match self.set_recording(Some(&path), true) {
-                Ok(_) => eprintln!("REX3: recording to {path}"),
-                Err(e) => eprintln!("REX3: cannot record to {path}: {e}"),
-            }
-        }
-        #[cfg(feature = "gputrace")]
-        if let Some(path) = std::env::var_os("IRIS_REX3_TRACE") {
-            let path = path.to_string_lossy();
-            match self.start_trace(&path, trace::TRACE_ALL) {
-                Ok(()) => eprintln!("REX3: tracing to {path}"),
-                Err(e) => eprintln!("REX3: cannot trace to {path}: {e}"),
-            }
-        }
     }
 
     fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
-    fn get_clock(&self) -> u64 {
-        self.clock.load(Ordering::Relaxed)
-    }
-
     fn register_commands(&self) -> Vec<(String, String)> {
         #[allow(unused_mut)]
         let mut cmds = vec![
-            ("rex".to_string(), "REX3 commands: rex status | rex jit <on|off|status|list> | rex jit <disable|enable> <dm0> <dm1> | rex debug <on|off> [DEV] | rex cmap <on|off> | rex trace <file> [gfifo,cpu|all] | rex trace off|flush | rex rec <file>[.txt] | rex rec mark|off | rex fbdump [DIR]".to_string()),
-            ("dcb".to_string(), "DCB commands: dcb debug <on|off> [DEV]".to_string()),
-            ("vc2".to_string(), "VC2 commands: vc2 status | vc2 ramdump | vc2 debug <on|off> [DEV]".to_string()),
-            ("xmap".to_string(), "XMAP commands: xmap status | xmap debug <on|off> [DEV]".to_string()),
-            ("cmap".to_string(), "CMAP commands: cmap status | cmap debug <on|off> [DEV]".to_string()),
-            ("bt445".to_string(), "BT445 RAMDAC: bt445 status | bt445 identity (reset palette to linear ramp) | bt445 debug <on|off> [DEV]".to_string()),
+            ("rex".to_string(), "REX3 commands: rex status | rex jit <on|off|status|list> | rex jit <disable|enable> <dm0> <dm1> | rex cmap <on|off> | rex trace <file> [gfifo,cpu|all] | rex trace off|flush | rex rec <file>[.txt] | rex rec mark|off | rex fbdump [DIR]".to_string()),
+            ("vc2".to_string(), "VC2 commands: vc2 status | vc2 ramdump".to_string()),
+            ("xmap".to_string(), "XMAP commands: xmap status".to_string()),
+            ("cmap".to_string(), "CMAP commands: cmap status".to_string()),
+            ("bt445".to_string(), "BT445 RAMDAC: bt445 status | bt445 identity (reset palette to linear ramp)".to_string()),
             ("disp".to_string(), "Display debug: disp status | disp debug <on|off> | disp compositor <gl|sw>".to_string()),
         ];
         #[cfg(feature = "developer")]
         cmds.extend([
-            ("block".to_string(), "Block draw logging: block debug <on|off> [DEV]".to_string()),
             ("draw".to_string(), "Draw debug overlay: draw debug <on|off> [DEV]".to_string()),
         ]);
         cmds
@@ -4761,7 +4460,7 @@ impl Device for Rex3 {
 
     fn execute_command(&self, cmd: &str, args: &[&str], mut writer: Box<dyn Write + Send>) -> Result<(), String> {
         if args.is_empty() {
-            return Err(format!("Usage: {} debug <on|off> | {} status", cmd, cmd));
+            return Err(format!("Usage: {} status", cmd));
         }
 
         #[cfg(feature = "wgpu")]
@@ -5150,6 +4849,7 @@ impl Device for Rex3 {
             return Ok(());
         }
 
+        #[cfg(feature = "developer")]
         if args[0] == "debug" {
             let val = match args.get(1).map(|s| *s) {
                 Some("on") => true,
@@ -5158,31 +4858,6 @@ impl Device for Rex3 {
             };
 
             match cmd {
-                "rex" => {
-                    self.debug.store(val, Ordering::Relaxed);
-                    writeln!(writer, "REX3 debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
-                "dcb" => {
-                    if val { devlog().enable(LogModule::Dcb); } else { devlog().disable(LogModule::Dcb); }
-                    writeln!(writer, "DCB debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
-                #[cfg(feature = "developer")]
-                "block" => {
-                    self.block_debug.store(val, Ordering::Relaxed);
-                    let mut log = self.block_log.lock();
-                    if val {
-                        match std::fs::File::create("block.log") {
-                            Ok(f) => { *log = Some(f); writeln!(writer, "Block debug enabled, logging to block.log").unwrap(); }
-                            Err(e) => { writeln!(writer, "Block debug enabled but failed to open log: {}", e).unwrap(); }
-                        }
-                    } else {
-                        *log = None;
-                        writeln!(writer, "Block debug disabled").unwrap();
-                    }
-                    return Ok(());
-                }
                 #[cfg(feature = "developer")]
                 "draw" => {
                     self.ensure_cpu_overlay_available(val, "draw debug overlay")?;
@@ -5191,28 +4866,6 @@ impl Device for Rex3 {
                     writeln!(writer, "Draw debug overlay {}", if val { "enabled" } else { "disabled" }).unwrap();
                     return Ok(());
                 }
-                "vc2" => {
-                    if val { devlog().enable(LogModule::Vc2); } else { devlog().disable(LogModule::Vc2); }
-                    writeln!(writer, "VC2 debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
-                "xmap" => {
-                    if val { devlog().enable(LogModule::Xmap); } else { devlog().disable(LogModule::Xmap); }
-                    writeln!(writer, "XMAP debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
-                "cmap" => {
-                    if val { devlog().enable(LogModule::Cmap); } else { devlog().disable(LogModule::Cmap); }
-                    writeln!(writer, "CMAP debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
-                "bt445" => {
-                    self.bt445.lock().debug = val;
-                    if val { devlog().enable(LogModule::Bt445); } else { devlog().disable(LogModule::Bt445); }
-                    writeln!(writer, "BT445 debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                    return Ok(());
-                }
-
                 _ => {}
             }
         }
@@ -5247,13 +4900,11 @@ impl Rex3 {
                 // Contention here means a producer is mid-push, which is itself
                 // "not empty" — report busy and let the CPU retry.
                 if !self.gfifo.publish_tail() {
-                    #[cfg(feature = "wgpu")]
-                    self.note_resident_bus_busy();
+                    self.bus_busy();
                     return BusRead32::busy();
                 }
                 if self.gfxbusy.load(Ordering::Acquire) || !self.gfifo.is_empty() {
-                    #[cfg(feature = "wgpu")]
-                    self.note_resident_bus_busy();
+                    self.bus_busy();
                     return BusRead32::busy();
                 }
                 BusRead32::ok($val)
@@ -5274,8 +4925,10 @@ impl Rex3 {
                 let pending = self.gfifo.len();
                 if self.gfxbusy.load(Ordering::Acquire) || pending > 0 {
                     val |= STATUS_GFXBUSY;
+                    self.guest_waits();
                 } else {
                     val &= !STATUS_GFXBUSY;
+                    self.guest_waited();
                 }
                 let level: u32 = if pending == 0 {
                     0
@@ -5394,7 +5047,7 @@ impl Rex3 {
                     REX3_XYWIN        => busy_or_val!(ctx.xywin),
                     REX3_CLIPMODE     => busy_or_val!(ctx.clipmode & 0x1FFF),
                     _ => {
-                        eprintln!("REX3 Read32: unhandled reg {:04x} ({})", reg_offset, rex3_reg_name(reg_offset));
+                        unhandled("read32", reg_offset, format_args!("read32 reg {:04x} ({})", reg_offset, rex3_reg_name(reg_offset)));
                         BusRead32::ok(0)
                     }
                 }
@@ -5428,11 +5081,9 @@ impl Rex3 {
         if reg_offset == REX3_HOSTRW0 || reg_offset == REX3_HOSTRW1 {
             self.note_hostrw_read();
             #[cfg(feature = "developer")]
-            if let Some(f) = self.block_log.lock().as_mut() {
-                if result.is_ok() {
-                    let _ = writeln!(f, "  {} read -> {:08x}{}",
-                        rex3_reg_name(reg_offset), result.data, if is_go { " (GO)" } else { "" });
-                }
+            if result.is_ok() {
+                dlog_dev!(LogModule::Rex3, "  {} read -> {:08x}{}",
+                    rex3_reg_name(reg_offset), result.data, if is_go { " (GO)" } else { "" });
             }
         } else if is_go {
             // Any other register read with the GO bit also pushes a PURE_GO (see below),
@@ -5441,10 +5092,7 @@ impl Rex3 {
             // count that comes up short of expected_64b/expected_words can be traced to
             // a non-HOSTRW GO-read stealing one of the PURE_GO slots, instead of looking
             // like a dropped/missing pixel word.
-            #[cfg(feature = "developer")]
-            if let Some(f) = self.block_log.lock().as_mut() {
-                let _ = writeln!(f, "  {} read (GO, non-HOSTRW)", rex3_reg_name(reg_offset));
-            }
+            dlog_dev!(LogModule::Rex3, "  {} read (GO, non-HOSTRW)", rex3_reg_name(reg_offset));
         }
 
         // Blocking push, deliberately: `result` is already computed above and a
@@ -5464,7 +5112,7 @@ impl Rex3 {
             dlog_dev!(LogModule::Dcb, "DCB Read8: Offset {:04x} -> {:02x}", offset, val);
             BusRead8::ok(val)
         } else {
-            eprintln!("REX3 Read8: unhandled offset {:04x}", offset);
+            unhandled("read8", offset, format_args!("read8 offset {:04x}", offset));
             BusRead8::err()
         };
 
@@ -5486,7 +5134,7 @@ impl Rex3 {
             self.dcb_write((val as u32) << 24);
             return BUS_OK;
         }
-        eprintln!("REX3 Write8: unhandled offset {:04x} val {:02x}", offset, val);
+        unhandled("write8", offset, format_args!("write8 offset {:04x} val {:02x}", offset, val));
         BUS_ERR
     }
 
@@ -5498,7 +5146,7 @@ impl Rex3 {
             dlog_dev!(LogModule::Dcb, "DCB Read16: Offset {:04x} -> {:04x}", offset, val);
             BusRead16::ok(val)
         } else {
-            eprintln!("REX3 Read16: unhandled offset {:04x}", offset);
+            unhandled("read16", offset, format_args!("read16 offset {:04x}", offset));
             BusRead16::err()
         };
 
@@ -5520,7 +5168,7 @@ impl Rex3 {
             self.dcb_write((val as u32) << ((offset & 2) << 3));
             return BUS_OK;
         }
-        eprintln!("REX3 Write16: unhandled offset {:04x} val {:04x}", offset, val);
+        unhandled("write16", offset, format_args!("write16 offset {:04x} val {:04x}", offset, val));
         BUS_ERR
     }
 
@@ -5557,8 +5205,7 @@ impl Rex3 {
                 // as the queue stays full.
                 if !self.gfifo_try_push(offset, val as u64) {
                     crate::pf_level!(self.pf_fifo_full, crate::perfetto::events::REX3_FIFO_FULL, true);
-                    #[cfg(feature = "wgpu")]
-                    self.note_resident_bus_busy();
+                    self.bus_busy();
                     return BUS_BUSY;
                 }
                 crate::pf_level!(self.pf_fifo_full, crate::perfetto::events::REX3_FIFO_FULL, false);
@@ -5585,13 +5232,11 @@ impl Rex3 {
         if reg_offset64r == REX3_HOSTRW0 {
             // Same rule as busy_or_val! on the 32-bit path: publish, then test.
             if !self.gfifo.publish_tail() {
-                #[cfg(feature = "wgpu")]
-                self.note_resident_bus_busy();
+                self.bus_busy();
                 return BusRead64::busy();
             }
             if self.gfxbusy.load(Ordering::Acquire) || !self.gfifo.is_empty() {
-                #[cfg(feature = "wgpu")]
-                self.note_resident_bus_busy();
+                self.bus_busy();
                 return BusRead64::busy();
             }
             #[cfg(feature = "wgpu")]
@@ -5600,10 +5245,7 @@ impl Rex3 {
             }
             let val = unsafe { (*self.context.get()).hostrw_get() };
             self.note_hostrw_read();
-            #[cfg(feature = "developer")]
-            if let Some(f) = self.block_log.lock().as_mut() {
-                let _ = writeln!(f, "  HOSTRW0_64 read -> {:016x}{}", val, if is_go64r { " (GO)" } else { "" });
-            }
+            dlog_dev!(LogModule::Rex3, "  HOSTRW0_64 read -> {:016x}{}", val, if is_go64r { " (GO)" } else { "" });
             if is_go64r {
                 // Enqueue a pure-go entry: no register update, just trigger next pixel batch.
                 self.gfifo_push(GFIFO_PURE_GO, 0);
@@ -5652,10 +5294,7 @@ impl Rex3 {
 
         let val = unsafe { (*self.context.get()).hostrw_get() };
         self.note_hostrw_read();
-        #[cfg(feature = "developer")]
-        if let Some(f) = self.block_log.lock().as_mut() {
-            let _ = writeln!(f, "  HOSTRW0_64 dma_read: before={:016x} after={:016x} (primed)", before, val);
-        }
+        dlog_dev!(LogModule::Rex3, "  HOSTRW0_64 dma_read: before={:016x} after={:016x} (primed)", before, val);
         BusRead64::ok(val)
     }
 
@@ -5690,8 +5329,7 @@ impl Rex3 {
         // the transfer ordered correctly against concurrent CPU register writes
         // — the words arrive in the stream at the point the producer put them.
         if !self.gfifo_try_push_batch(REX3_DMA_BATCH_W, vals) {
-            #[cfg(feature = "wgpu")]
-            self.note_resident_bus_busy();
+            self.bus_busy();
             return BUS_BUSY;
         }
         BUS_OK
@@ -5759,8 +5397,7 @@ impl Rex3 {
             // Sole effect of this write, so a full queue reports BUS_BUSY and
             // the CPU retries the store (see write32's default arm).
             if !self.gfifo_try_push(REX3_HOSTRW64 | (offset & 0x0800), val) {
-                #[cfg(feature = "wgpu")]
-                self.note_resident_bus_busy();
+                self.bus_busy();
                 return BUS_BUSY;
             }
             return BUS_OK;
@@ -5791,8 +5428,7 @@ impl Rex3 {
         // `is_go` puts the GO bit on the low word, matching the two-write order.
         let go_lo = if is_go { off_lo | 0x0800 } else { off_lo };
         if !self.gfifo_try_push2(off_hi, high as u64, go_lo, low as u64) {
-            #[cfg(feature = "wgpu")]
-            self.note_resident_bus_busy();
+            self.bus_busy();
             return BUS_BUSY;
         }
         BUS_OK
@@ -6196,14 +5832,7 @@ impl crate::gfx_display::GfxDisplay for Rex3 {
         if let RasterMode::Resident(raster) = &*self.raster.lock() {
             return raster.gpu();
         }
-        #[cfg(feature = "rex-gpu")]
-        {
-            return self.raster.lock().legacy().and_then(|gpu| gpu.gpu());
-        }
-        #[cfg(not(feature = "rex-gpu"))]
-        {
-            None
-        }
+        None
     }
     #[cfg(feature = "wgpu")]
     fn requires_same_device_wgpu_presenter(&self) -> bool {
