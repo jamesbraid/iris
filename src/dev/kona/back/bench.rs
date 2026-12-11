@@ -71,6 +71,25 @@ fn x_scene(name: &str, setup: impl FnOnce(&mut XState), box_words: [u32; 2]) {
     println!("{name:<44} {mpix:>9.1} Mpix/s");
 }
 
+/// `x_scene` with the ID plane allocated and ID 5 a 12-bit window the box does not touch.
+fn x_scene_beside_wide(name: &str, box_words: [u32; 2]) {
+    let store = Store::new(W, H);
+    store.cpu().ensure(DID_PLANE);
+    let surface = Surface::new(&store, 1);
+    let mut x = XState::default();
+    x.command(0x129, &GC_COPY);
+    let mut t = Tables::default();
+    t.set_wide(5, true);
+    x.set_wide_ids(t.wide_ids());
+    let (w, h) = ((box_words[1] >> 16) as i64 - (box_words[0] >> 16) as i64, (box_words[1] as u16 as i64) - (box_words[0] as u16 as i64));
+    x.draw_command(&surface, 0x154, &box_words);
+    assert!(drawn(&store), "{name} drew nothing");
+    let mpix = rate((w * h) as u64, || {
+        x.draw_command(&surface, 0x154, &box_words);
+    });
+    println!("{name:<44} {mpix:>9.1} Mpix/s");
+}
+
 /// An 8-bit image `w` x `h` written at (0, 0) through the setup, the write and
 /// its rows, as the back end takes them.
 fn write_scene(name: &str, w: u32, h: u32) {
@@ -228,6 +247,8 @@ fn fill_rate() {
     let full = [pack(0, 0), pack(W as i32, H as i32)];
     x_scene("x box, solid, whole screen", |_| {}, full);
     x_scene("x box, solid, 64 x 64", |_| {}, [pack(100, 100), pack(164, 164)]);
+    x_scene_beside_wide("x box, solid, whole screen, a 12-bit ID elsewhere", full);
+    x_scene_beside_wide("x box, solid, 64 x 64, a 12-bit ID elsewhere", [pack(100, 100), pack(164, 164)]);
     x_scene(
         "x box, two clip rectangles",
         |x| {
@@ -288,4 +309,65 @@ fn fill_rate() {
     compose_scene("compose, X windows, runs of 150 to 700", Some(&tables_for_compose()), 0);
     frame_tables_scene("frame's tables, nothing loaded", &Tables::default());
     frame_tables_scene("frame's tables, loaded", &tables_for_compose());
+}
+
+/// A full-screen GL window drawn with a 1280 x 1024 RGBA image a frame and composed, at 8 and 12 bits a component,
+/// alternately in one process so host load falls on both. `BENCH_RUNS` frames each; prints min and median ms.
+#[test]
+#[ignore]
+fn playback_frames() {
+    use crate::dev::kona::back::{BackPort, KonaBackend};
+    use crate::dev::kona::defs::gl::{BACK, PROJECTION};
+    use crate::dev::kona::defs::pixel::*;
+    use crate::dev::kona::defs::*;
+    use crate::dev::kona::job::{Grammar, Job};
+    let runs = std::env::var("BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+    let (host, mut core) = crate::dev::kona::tests::bare(&crate::dev::kona::tests::TestHost::new(), crate::dev::kona::tests::test_cfg());
+    let hdr = [W, H, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0, 0, 0, 0];
+    let words: Vec<u32> = (0..W * H).map(|i| (i % W) << 24 | (i / W) << 16 | ((i % W) ^ (i / W)) << 8 | 0xff).collect();
+    let mut out = vec![0u32; (W * H) as usize];
+    let mut sets = Vec::new();
+    for colour in [8u32, 12] {
+        let mut b = KonaBackend::new(crate::dev::kona::ident::KonaConfig::default());
+        let mut send = |b: &mut KonaBackend, grammar, selector, args: &[u32]| b.job(&mut BackPort { core: &mut core, host: &host }, Job::Command { grammar, selector, args, packed: 0, handled: false });
+        send(&mut b, Grammar::Kernel, LOAD_ONE_ENTRY_OF_DISPLAY_ID_TABLE, &[13, 0x38]);
+        send(&mut b, Grammar::Kernel, DISPLAY_MODE_BYTE, &[0, 13, 4]);
+        send(&mut b, Grammar::Kernel, WINDOW_CLIP_SETUP, &[0, 0, W, H, 0, 0, W, H, 0, 13, 0]);
+        for y in 0..H {
+            for x in 0..W {
+                b.store.cpu().write(x, y, DID_PLANE, 13 << 2);
+            }
+        }
+        send(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, colour, 0, 1, 0, 0, 24, 0, 0, 0]);
+        send(&mut b, Grammar::Gl, SET_VIEWPORT, &[0, 0, W, H]);
+        send(&mut b, Grammar::Gl, SELECT_CURRENT_MATRIX_STACK, &[PROJECTION]);
+        send(&mut b, Grammar::Gl, LOAD_MATRIX_16_FLOATS, &crate::dev::gl::math::ortho(0.0, W as f32, 0.0, H as f32, -1.0, 1.0).map(f32::to_bits));
+        send(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[BACK]);
+        send(&mut b, Grammar::Gl, SET_RASTER_POSITION_2_COMPONENTS_32_BIT_INTEGER, &[0, 0]);
+        sets.push((colour, b, Vec::new(), Vec::new()));
+    }
+    for run in 0..runs + 1 {
+        for (_, b, draw, comp) in sets.iter_mut() {
+            let t = Instant::now();
+            b.job(&mut BackPort { core: &mut core, host: &host }, Job::Command { grammar: Grammar::Gl, selector: DRAW_PIXEL_RECTANGLE_FROM_HOST_DATA, args: &hdr, packed: 0, handled: false });
+            b.job(&mut BackPort { core: &mut core, host: &host }, Job::Data { grammar: Grammar::Gl, selector: DRAW_PIXEL_RECTANGLE_FROM_HOST_DATA, args: &hdr, words: &words });
+            b.drain();
+            let d = t.elapsed().as_secs_f64() * 1e3;
+            let (map, tables) = (b.map.lock().clone(), b.tables.lock().snapshot());
+            let t = Instant::now();
+            compose(b.store.cpu(), 1, &map, &tables, &mut out, W as usize);
+            std::hint::black_box(&out);
+            let c = t.elapsed().as_secs_f64() * 1e3;
+            if run > 0 {
+                (draw.push(d), comp.push(c));
+            }
+        }
+    }
+    let stat = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        format!("{:.2} min {:.2} median", v[0], v[v.len() / 2])
+    };
+    for (colour, b, draw, comp) in sets.iter_mut() {
+        println!("kona playback colour {colour:>2} (wide window {}): draw {} ms; compose {} ms a frame, {runs} paired frames", b.tables.lock().snapshot().is_wide_window(13), stat(draw), stat(comp));
+    }
 }

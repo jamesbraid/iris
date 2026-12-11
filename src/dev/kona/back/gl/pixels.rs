@@ -355,7 +355,7 @@ enum Miss {
     Data,
     Clip,
     Colour,
-    /// A 12-bit window: the fast path packs one 8-bit word a buffer.
+    /// A 12-bit window blended over what it holds: the fast path has no 12-bit blend.
     Wide,
 }
 
@@ -1498,6 +1498,12 @@ fn byte_colours() -> &'static [u32; 256] {
     T.get_or_init(|| std::array::from_fn(|b| to8(byte_colours13()[b])))
 }
 
+/// Each byte's 12-bit component in a 12-bit window, as the general path makes it.
+fn byte_colours12() -> &'static [u16; 256] {
+    static T: OnceLock<[u16; 256]> = OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|b| wide::from_fragment(byte_colours13()[b])))
+}
+
 /// Each byte's 13-bit fragment component, as the general path makes it.
 fn byte_colours13() -> &'static [u32; 256] {
     static T: OnceLock<[u32; 256]> = OnceLock::new();
@@ -1514,6 +1520,8 @@ struct Plain<'a> {
     x: (i64, i64),
     y: (i64, i64),
     colour: Vec<WordArray<'a>>,
+    /// A 12-bit window's colour words, and the buffer numbers drawn (`colour` is empty then).
+    wide: Option<(wide::Arrays<'a>, Vec<usize>)>,
     pitch: usize,
     window: [i32; 2],
     /// Blended over the stored pixel by source alpha (SRC_ALPHA, ONE_MINUS_SRC_ALPHA, add).
@@ -1537,7 +1545,7 @@ fn plain_plan<'a>(gl: &Gl, env: &Env<'a>, h: &Header, rec: &Record, bytes: &[u8]
     let over = b.enabled && (b.src, b.dst, b.eq) == (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendEq::Add);
     let fragment_ops = ds.ownership.is_some() || ds.samples.is_some() || ds.alpha.enabled || (ds.stencil.enabled && ds.stencil_bits != 0) || ds.depth_test || (b.enabled && !over) || ds.logic.is_some() || ds.colour_mask != [true; 4];
     let identity = p.suspended || (!p.map_colour && p.scale == [1.0; 4] && p.bias == [0.0; 4]);
-    let miss = [(ds.colour_wide, Miss::Wide), (fragment_ops, Miss::Fragment), (!identity, Miss::Transfer), (p.zoom != [1.0; 2], Miss::Zoom), (!p.pos.valid, Miss::Position)];
+    let miss = [(ds.colour_wide && over, Miss::Wide), (fragment_ops, Miss::Fragment), (!identity, Miss::Transfer), (p.zoom != [1.0; 2], Miss::Zoom), (!p.pos.valid, Miss::Position)];
     if let Some(&(_, m)) = miss.iter().find(|m| m.0) {
         return Err(m);
     }
@@ -1565,10 +1573,18 @@ fn plain_plan<'a>(gl: &Gl, env: &Env<'a>, h: &Header, rec: &Record, bytes: &[u8]
     if c.x0 < 0 || c.y0 < 0 || c.x1 as i64 > pitch as i64 || c.y1 as i64 > cpu.height() as i64 {
         return Err(Miss::Clip);
     }
-    let colour = ds.colour[..ds.colours as usize].iter().map(|&w| cpu.array(w as usize).filter(|a| a.len() >= pitch * cpu.height() as usize)).collect::<Option<Vec<_>>>().ok_or(Miss::Colour)?;
+    let big = |a: &WordArray<'_>| a.len() >= pitch * cpu.height() as usize;
+    let (colour, wide) = if ds.colour_wide {
+        let words = wide::resolve(cpu, ds.colour_base as usize);
+        let buffers: Vec<usize> = ds.colour[..ds.colours as usize].iter().map(|&b| b as usize).collect();
+        let whole = buffers.iter().all(|&b| wide::words(b).all(|k| words[k].as_ref().is_some_and(big)));
+        (Vec::new(), whole.then_some((words, buffers)).ok_or(Miss::Colour)?.into())
+    } else {
+        (ds.colour[..ds.colours as usize].iter().map(|&w| cpu.array(w as usize).filter(big)).collect::<Option<Vec<_>>>().ok_or(Miss::Colour)?, None)
+    };
     let x = (rx.max(c.x0 as i64 - o[0] as i64), (rx + w as i64).min(c.x1 as i64 - o[0] as i64));
     let y = (ry.max(c.y0 as i64 - o[1] as i64), (ry + ht as i64).min(c.y1 as i64 - o[1] as i64));
-    Ok(Plain { pixel, rows, origin: (rx, ry), x, y, colour, pitch, window: o, over })
+    Ok(Plain { pixel, rows, origin: (rx, ry), x, y, colour, wide, pitch, window: o, over })
 }
 
 /// The draw and state behind the first refusal for `m`, for the shell's trace: lines under the 96 bytes a note holds.
@@ -1598,10 +1614,22 @@ fn plain_store(plan: &Plain<'_>, bytes: &[u8]) -> u64 {
         return 0;
     }
     let lut = byte_colours();
+    let lut12 = byte_colours12();
     for y in plan.y.0..plan.y.1 {
         let from = plan.rows[(y - plan.origin.1) as usize] + (plan.x.0 - plan.origin.0) as usize * plan.pixel;
         let src = &bytes[from..from + n as usize * plan.pixel];
         let at = (plan.window[1] as i64 + y) as usize * plan.pitch + (plan.window[0] as i64 + plan.x.0) as usize;
+        if let Some((words, buffers)) = &plan.wide {
+            for &b in buffers {
+                let buffer = wide::Reader::new(words, b);
+                for (k, q) in src.chunks_exact(plan.pixel).enumerate() {
+                    let a = if plan.pixel == 4 { lut12[q[3] as usize] } else { lut12[255] };
+                    // SAFETY: the plan keeps the pixel inside the clip rectangle, and `whole` the words allocated.
+                    unsafe { buffer.put(at + k, [lut12[q[0] as usize], lut12[q[1] as usize], lut12[q[2] as usize], a]) };
+                }
+            }
+            continue;
+        }
         for a in &plan.colour {
             if plan.over {
                 over_row(a, at, src, plan.pixel);
@@ -2051,6 +2079,16 @@ mod tests {
     /// the general path without changing the result.
     #[test]
     fn plain_byte_draws_store_what_the_general_path_stores() {
+        plain_byte_draws_match_the_general_path(false);
+    }
+
+    /// The same in a 12-bit window; the blend, which the plain path has no 12-bit form of, takes the general path.
+    #[test]
+    fn plain_byte_draws_in_a_12_bit_window_store_what_the_general_path_stores() {
+        plain_byte_draws_match_the_general_path(true);
+    }
+
+    fn plain_byte_draws_match_the_general_path(wide: bool) {
         use crate::dev::kona::back::raster::multisample::Samples;
         use crate::dev::kona::back::raster::ops::{BlendFactor, Compare, LogicOp, Ownership};
         use crate::dev::kona::back::raster::Rect;
@@ -2065,7 +2103,7 @@ mod tests {
             let (w, ht) = (1 + rnd(40), 1 + rnd(24));
             let format = if rnd(2) == 0 { FORMAT_RGBA } else { FORMAT_RGB };
             let (x0, y0) = (rnd(40) as i32, rnd(30) as i32);
-            let mut ds = DrawState { origin: [rnd(12) as i32, rnd(12) as i32], colour: [2, 3], colours: rnd(3) as u8, ..DrawState::default() };
+            let mut ds = DrawState { origin: [rnd(12) as i32, rnd(12) as i32], colour: if wide { [0, 1] } else { [2, 3] }, colours: rnd(3) as u8, colour_wide: wide, colour_base: if wide { 2 } else { 0 }, ..DrawState::default() };
             ds.clip = Rect { x0, y0, x1: (x0 + 1 + rnd(40) as i32).min(64), y1: (y0 + 1 + rnd(30) as i32).min(48) };
             let ops = rnd(24);
             match ops {
@@ -2081,8 +2119,8 @@ mod tests {
                 9 => ds.samples = Some(Samples { count: 4, at: [[2, 2]; 8], cover: !0, alpha_to_mask: false, alpha_to_one: false, colour: (6, 3), depth: (0, 0), stencil: (0, 0) }),
                 _ => {}
             }
-            // Case 4 blends by source alpha, which the plain path takes.
-            let fragment_ops = matches!(ops, 1..=3 | 5..=7 | 9);
+            // Case 4 blends by source alpha, which the plain path takes in an 8-bit window.
+            let fragment_ops = matches!(ops, 1..=3 | 5..=7 | 9) || (wide && ops == 4);
             let mut gl = Gl::default();
             gl.pix.zoom = [[1.0, 1.0], [1.0, 1.0], [2.0, 1.0], [1.0, 0.5]][rnd(4) as usize];
             gl.pix.pos.valid = rnd(8) != 0;
