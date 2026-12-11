@@ -4,9 +4,9 @@
 //! count: level, colour size, index size, double buffer, stereo, sample
 //! count, depth bits, stencil bits, accumulation bits and auxiliary buffers.
 //! From them the planes follow one another in a pixel's record in this order:
-//! colour buffers, depth, 8-bit stencil, multisample colour, accumulation.
-//! Sizes are in words; `S` is the sample count. The layout is the same for 1,
-//! 2 and 4 raster managers.
+//! colour buffers, depth, 8-bit stencil, multisample colour, accumulation,
+//! auxiliary (inferred, below). Sizes are in words; `S` is the sample count.
+//! The layout is the same for 1, 2 and 4 raster managers.
 //!
 //! Grades. The order, the word counts per plane and the worked check below
 //! are established from the pipe's firmware as software expectation; that the
@@ -15,18 +15,20 @@
 //! start-up value are unknown; here it is a plain word count that moves every
 //! plane's base together.
 //!
-//! Two readings are the model's own, graded inferred. A sample count of 1
+//! Three readings are the model's own, graded inferred. A sample count of 1
 //! means multisampling is off, the same as 0 (the documents speak of "no
 //! multisampling" and of `S` samples, and 1, 4 or 8 are the published
 //! counts). A colour-index visual carries no colour size, so it reads as
-//! under 12 bits and takes one word per buffer.
+//! under 12 bits and takes one word per buffer. An auxiliary buffer takes a
+//! colour buffer's words after accumulation: the firmware lists the plane
+//! there and gives it no size.
 //!
 //! What the hardware documents do not cover is refused with a reason, not
 //! guessed: a depth width other than 16, 24 or 32 bits once rounded up to a
 //! multiple of 8, a sample count other than 0, 1, 4 or 8, a stencil width
 //! other than 0, 1 or 8, a colour size above 11 bits other than 12 or 16, a
-//! level below 0, an auxiliary buffer, and an accumulation buffer on a 16-bit
-//! colour size (its words depend on a firmware mode value nothing defines).
+//! level below 0, and an accumulation buffer on a 16-bit colour size (its
+//! words depend on a firmware mode value nothing defines).
 
 use crate::dev::kona::ident::Product;
 use std::ops::Range;
@@ -87,8 +89,6 @@ pub enum Refusal {
     DepthWidth,
     /// A stencil width other than 0, 1 or 8.
     StencilWidth,
-    /// An auxiliary buffer: the hardware documents give it no words.
-    Auxiliary,
     /// An accumulation buffer on a 16-bit colour size.
     Accumulation16,
     /// A colour size of 13 to 15 bits, or above 16.
@@ -98,12 +98,11 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 8] = [
+    pub const ALL: [Refusal; 7] = [
         Refusal::Underlay,
         Refusal::Samples,
         Refusal::DepthWidth,
         Refusal::StencilWidth,
-        Refusal::Auxiliary,
         Refusal::Accumulation16,
         Refusal::ColourWidth,
         Refusal::OverBudget,
@@ -257,9 +256,6 @@ impl Layout {
         if cfg.level < 0 {
             return Err(Refusal::Underlay);
         }
-        if cfg.aux != 0 {
-            return Err(Refusal::Auxiliary);
-        }
         if cfg.colour_bits >= 12 && !matches!(cfg.colour_bits, 12 | 16) {
             return Err(Refusal::ColourWidth);
         }
@@ -322,7 +318,10 @@ impl Layout {
         };
         let accumulation = multisample.end..multisample.end + accum_words;
 
-        let last = accumulation.end - 1;
+        // Auxiliary buffers follow accumulation, each a colour buffer's words (approximated: no size is
+        // known). They count against the budget; saturating, as the count is the guest's.
+        let aux_words = if wide { cfg.aux.saturating_mul(3).div_ceil(2) } else { cfg.aux };
+        let last = accumulation.end.saturating_add(aux_words) - 1;
         let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, last, wide: wide && cfg.level == 0 };
         if layout.words() > bound {
             return Err(Refusal::OverBudget);
@@ -545,10 +544,25 @@ mod tests {
         assert_eq!(r([0, 8, 0, 0, 0, 2, 0, 0, 0, 0]), Refusal::Samples);
         assert_eq!(r([0, 8, 0, 0, 0, 0, 8, 0, 0, 0]), Refusal::DepthWidth);
         assert_eq!(r([0, 8, 0, 0, 0, 0, 0, 4, 0, 0]), Refusal::StencilWidth);
-        assert_eq!(r([0, 8, 0, 0, 0, 0, 0, 0, 0, 1]), Refusal::Auxiliary);
         assert_eq!(r([0, 16, 0, 0, 0, 0, 0, 0, 25, 0]), Refusal::Accumulation16);
         for bits in [13, 15, 17, 32] {
             assert_eq!(r([0, bits, 0, 0, 0, 0, 0, 0, 0, 0]), Refusal::ColourWidth, "{bits}");
+        }
+    }
+
+    /// An auxiliary buffer takes the words of one more colour buffer after accumulation (an
+    /// approximation), so it counts against the budget but moves no other plane.
+    #[test]
+    fn an_auxiliary_buffer_reserves_colour_sized_words_after_accumulation() {
+        let plain = Layout::new(&cfg([0, 12, 0, 1, 0, 0, 32, 8, 32, 0]), 0, 16).unwrap();
+        let aux = Layout::new(&cfg([0, 12, 0, 1, 0, 0, 32, 8, 32, 1]), 0, 16).unwrap();
+        assert_eq!((aux.colour.clone(), aux.accumulation.clone()), (plain.colour.clone(), plain.accumulation.clone()));
+        assert_eq!((plain.words(), aux.words()), (10, 12), "one 12-bit buffer is a word and a half, rounded up");
+        let narrow = Layout::new(&cfg([0, 8, 0, 1, 0, 0, 24, 0, 0, 2]), 0, 16).unwrap();
+        assert_eq!(narrow.words(), 1 + 2 + 1 + 2);
+        assert_eq!(Layout::new(&cfg([0, 8, 0, 0, 0, 0, 0, 0, 0, 16]), 0, 16), Err(Refusal::OverBudget));
+        for (aux, colour) in [0x8000_0000, 0xffff_ffff, 1132192384].into_iter().flat_map(|a| [(a, 8), (a, 12)]) {
+            assert_eq!(Layout::new(&cfg([0, colour, 0, 1, 0, 0, 32, 8, 0, aux]), 0, 16), Err(Refusal::OverBudget), "{aux:#x} at {colour} bits");
         }
     }
 
