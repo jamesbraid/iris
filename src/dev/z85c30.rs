@@ -163,6 +163,7 @@ pub struct Channel {
     ext_pending: bool,
     /// The line state the backend was last told.
     line_sent: Option<(LineConfig, ModemOut)>,
+    auto_echo_reported: bool,
 }
 
 impl Channel {
@@ -184,6 +185,7 @@ impl Channel {
             modem_in: ModemIn::IDLE,
             ext_pending: false,
             line_sent: None,
+            auto_echo_reported: false,
         };
         c.update_tx_delay();
         c
@@ -286,6 +288,7 @@ impl Channel {
 
     pub fn reset(&mut self) {
         self.tx_shift = None;
+        self.auto_echo_reported = false;
         self.reg_ptr = 0;
         // The modem inputs are pins, not register state: a reset keeps showing them.
         self.status = rr0::TX_BUFFER_EMPTY | Self::modem_bits(self.modem_in);
@@ -344,6 +347,10 @@ impl Channel {
                 }
                 if idx == scc_regs::WR4 as usize || idx == scc_regs::WR12 as usize || idx == scc_regs::WR13 as usize {
                     self.update_tx_delay();
+                }
+                if idx == scc_regs::WR14 as usize && val & wr14::AUTO_ECHO != 0 && !self.auto_echo_reported {
+                    self.auto_echo_reported = true;
+                    crate::dlog_guest!(LogModule::Scc, "SCC({}): WR14 auto echo is not modelled and has no effect", self.name);
                 }
                 if idx == scc_regs::WR5 as usize {
                     crate::dlog_dev!(LogModule::Scc, "SCC({}): WR5 = {:02x} (TX_EN={})", self.name, val, (val & wr5::TX_ENABLE) != 0);
@@ -439,6 +446,16 @@ impl Channel {
         }
     }
 
+    /// Local loopback (WR14 bit 4): a finished character goes to the receiver, not the line.
+    fn loop_rx(&mut self, byte: u8) {
+        if self.regs[scc_regs::WR3 as usize] & wr3::RX_ENABLE == 0 || self.rx_queue.len() >= 8 {
+            return;
+        }
+        self.rx_queue.push_back(byte);
+        self.status |= rr0::RX_CHAR_AVAILABLE;
+        self.update_ip();
+    }
+
     pub fn write_data(&mut self, val: u8) {
         crate::dlog_dev!(LogModule::Scc, "SCC({}): Write Data {:02x} (Queue len {})", self.name, val, self.tx_queue.len());
         // Push to TX queue (capacity 4)
@@ -522,14 +539,24 @@ impl Tx {
 
     /// The character's time is up: send it, tell the driver, start the next.
     fn finish(&self) {
-        let Some(byte) = self.channel.lock().tx_shift.take() else { return };
-        crate::dlog_dev!(LogModule::Scc, "SCC: TX({}) '{}' ({:02x})", self.name, if byte.is_ascii_graphic() { byte as char } else { '.' }, byte);
-        if let Some(tap) = &self.tap {
-            let mut b = tap.lock();
-            while b.len() >= CONSOLE_TAP_CAP { b.pop_front(); }
-            b.push_back(byte);
+        let (byte, looped) = {
+            let mut ch = self.channel.lock();
+            let Some(byte) = ch.tx_shift.take() else { return };
+            let looped = ch.regs[scc_regs::WR14 as usize] & wr14::LOCAL_LOOPBACK != 0;
+            if looped {
+                ch.loop_rx(byte);
+            }
+            (byte, looped)
+        };
+        crate::dlog_dev!(LogModule::Scc, "SCC: TX({}) '{}' ({:02x}) looped={}", self.name, if byte.is_ascii_graphic() { byte as char } else { '.' }, byte, looped);
+        if !looped {
+            if let Some(tap) = &self.tap {
+                let mut b = tap.lock();
+                while b.len() >= CONSOLE_TAP_CAP { b.pop_front(); }
+                b.push_back(byte);
+            }
+            self.backend.lock().clone().send_byte(byte);
         }
-        self.backend.lock().clone().send_byte(byte);
         let mut ch = self.channel.lock();
         ch.notify_tx_empty();
         self.kick(&mut ch, true);
@@ -567,6 +594,11 @@ impl Rx {
         let before = st.held.len();
         while st.held.len() < RX_HOLD {
             let Ok(b) = backend.recv_byte() else { break };
+            // Local loopback ignores RxD except to echo it out TxD.
+            if self.channel.lock().regs[scc_regs::WR14 as usize] & wr14::LOCAL_LOOPBACK != 0 {
+                backend.send_byte(b);
+                continue;
+            }
             st.held.push_back(b);
         }
         self.deliver(&mut st) | (st.held.len() > before)
@@ -1517,6 +1549,107 @@ pub(crate) mod tests {
         assert_eq!(scc.tx[1].timer.due(), Some(first + char_ns),
             "the second character ends one character time after the first, not after the late fire");
         scc.stop();
+    }
+
+    const RX_ON: u8 = wr3::RX_ENABLE | wr3::RX_8BITS;
+
+    /// Channel B, 8-bit, transmitter on, with `wr3` and `wr14` programmed.
+    fn channel_b_with(clock: &crate::test_board::Stepped, wr3: u8, wr14: u8) -> (Z85c30, Arc<CiSerialBackend>) {
+        let scc = Z85c30::new(None, &clock.tm);
+        let out = Arc::new(CiSerialBackend::new());
+        scc.set_backend_b(out.clone());
+        for (reg, val) in [(1, wr1::RX_INT_FIRST), (3, wr3), (5, wr5::TX_ENABLE | wr5::TX_8BITS), (14, wr14)] {
+            scc.write_b_control(if reg < 8 { reg } else { 0x08 | (reg - 8) });
+            scc.write_b_control(val);
+        }
+        scc.start();
+        (scc, out)
+    }
+
+    /// WR14 bit 4 ties the transmitter to the receiver: each character
+    /// arrives when its time on the line is up, and never reaches TxD.
+    #[test]
+    fn local_loopback_feeds_the_transmitter_to_the_receiver() {
+        let clock = crate::test_board::Stepped::new();
+        let (scc, out) = channel_b_with(&clock, RX_ON, 0x10);
+        let char_ns = scc.channel_b.lock().tx_delay * 1000;
+        for byte in [0x55, 0xa5, b'z'] {
+            scc.write_b_data(byte);
+            assert_eq!(scc.read_b_control() & rr0::RX_CHAR_AVAILABLE, 0, "not before its time is up");
+            clock.step(char_ns);
+            let rr0 = scc.read_b_control();
+            assert_ne!(rr0 & rr0::RX_CHAR_AVAILABLE, 0);
+            assert_ne!(rr0 & rr0::TX_BUFFER_EMPTY, 0);
+            assert_ne!(scc.channel_b.lock().get_ip() & (1 << 2), 0, "the Rx interrupt is up");
+            assert_eq!(scc.read_b_data(), byte);
+            assert_eq!(scc.read_b_control() & rr0::RX_CHAR_AVAILABLE, 0);
+        }
+        assert!(out.drain_guest().is_empty(), "TxD does not carry the transmitter's data");
+        scc.stop();
+    }
+
+    /// With loopback off, or only auto echo set (bit 3, not modelled), the
+    /// character goes to the host and the receiver sees nothing.
+    #[test]
+    fn without_local_loopback_the_character_goes_to_the_host() {
+        for wr14 in [0x00, 0x08] {
+            let clock = crate::test_board::Stepped::new();
+            let (scc, out) = channel_b_with(&clock, RX_ON, wr14);
+            scc.write_b_data(b'q');
+            let char_ns = scc.channel_b.lock().tx_delay * 1000;
+            clock.step(char_ns);
+            assert_eq!(out.drain_guest(), b"q", "WR14 = {wr14:#x}");
+            assert_eq!(scc.read_b_control() & rr0::RX_CHAR_AVAILABLE, 0);
+            assert!(scc.channel_b.lock().rx_queue.is_empty());
+            scc.stop();
+        }
+    }
+
+    /// A character the receiver cannot take, because it is off or its queue
+    /// is full, is lost, not sent to TxD.
+    #[test]
+    fn local_loopback_drops_what_the_receiver_cannot_take() {
+        let clock = crate::test_board::Stepped::new();
+        let (scc, out) = channel_b_with(&clock, wr3::RX_8BITS, 0x10);
+        let char_ns = scc.channel_b.lock().tx_delay * 1000;
+        scc.write_b_data(b'x');
+        clock.step(char_ns);
+        assert!(scc.channel_b.lock().rx_queue.is_empty(), "receiver off");
+        assert_eq!(scc.read_b_control() & rr0::RX_CHAR_AVAILABLE, 0);
+        scc.stop();
+
+        let (scc, out_on) = channel_b_with(&clock, RX_ON, 0x10);
+        for byte in 0..9 {
+            scc.write_b_data(byte);
+            clock.step(char_ns);
+        }
+        assert_eq!(scc.channel_b.lock().rx_queue.iter().copied().collect::<Vec<_>>(), (0..8).collect::<Vec<_>>(), "ninth dropped");
+        assert!(out.drain_guest().is_empty() && out_on.drain_guest().is_empty());
+        scc.stop();
+    }
+
+    /// In local loopback RxD is ignored except to be echoed out through TxD.
+    #[test]
+    fn local_loopback_echoes_rxd_out_txd_and_ignores_it() {
+        let scc = Z85c30::new(None, &Arc::new(TimerManager::new()));
+        let backend = Arc::new(CiSerialBackend::new());
+        scc.set_backend_b(backend.clone());
+        {
+            let mut ch = scc.channel_b.lock();
+            ch.regs[scc_regs::WR3 as usize] |= wr3::RX_ENABLE;
+            ch.regs[scc_regs::WR14 as usize] |= wr14::LOCAL_LOOPBACK;
+        }
+        scc.start();
+        backend.push_host(b"hi");
+        let mut echoed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while echoed.len() < 2 && Instant::now() < deadline {
+            echoed.extend(backend.drain_guest());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        scc.stop();
+        assert_eq!(echoed, b"hi");
+        assert!(scc.channel_b.lock().rx_queue.is_empty(), "the receiver is fed from the transmitter alone");
     }
 
     struct Scc(Z85c30, #[allow(dead_code)] Arc<TimerManager>);

@@ -194,6 +194,8 @@ pub fn compose_rows(store: &PixelStore, word: usize, map: &ColourMap, tables: &B
     let pitch = store.width() as usize;
     // Decided once for the frame; with no 12-bit window the 8-bit direct loop below is all there is.
     let any_wide = tables.has_wide_windows();
+    // The 12-bit colour words, resolved once for the frame, not for each pixel.
+    let wide_words = any_wide.then(|| wide::resolve(store, MAIN_COLOUR_WORD as usize));
     let id_at = |at: usize| -> usize {
         // SAFETY: `at` is inside the managed area, which the array covers.
         did.as_ref().map_or(0, |d| ((unsafe { d.load(at) } >> 2) & 0x3f) as usize)
@@ -222,12 +224,11 @@ pub fn compose_rows(store: &PixelStore, word: usize, map: &ColourMap, tables: &B
                     let t = tables.index12(base);
                     (x..end).for_each(|i| row[i] = t[(word_at(i) >> 4) as usize & 0xfff]);
                 }
-                Window::Direct { bank } if any_wide && tables.is_wide_window(id) => {
+                Window::Direct { bank } if wide_words.is_some() && tables.is_wide_window(id) => {
                     // A 12-bit window: the shown buffer's 48 bits through the 12-bit gamma RAM.
-                    (x..end).for_each(|i| {
-                        // SAFETY: `src + i` is inside the managed area.
-                        row[i] = tables.direct12(unsafe { wide::load_at(store, MAIN_COLOUR_WORD as usize, bank as usize, src + i) });
-                    })
+                    let load = wide::Reader::new(wide_words.as_ref().unwrap(), bank as usize);
+                    // SAFETY: `src + x + i` is inside the managed area.
+                    tables.direct12_run(&mut row[x..end], |i| unsafe { load.at(src + x + i) })
                 }
                 Window::Direct { bank } => {
                     // The buffer the window's swaps last showed.
@@ -831,4 +832,38 @@ mod tests {
         assert_eq!(frame(&t), before, "no wide window: the 8-bit path again");
     }
 
+    /// A 12-bit window composes each channel through its own gamma table, from the shown buffer, in the 8-bit
+    /// and the ten-bit form.
+    #[test]
+    fn a_twelve_bit_window_composes_each_channel_through_its_own_gamma_from_the_shown_buffer() {
+        let s = Store::new(4, 1);
+        let mut t = Tables::default();
+        t.load_mode(5, 4);
+        t.load_bank(5, 1);
+        t.set_wide(5, true);
+        let mut g = vec![0u32; 3 * 4096];
+        for v in 0..4096u32 {
+            g[v as usize] = v;
+            g[4096 + v as usize] = 4095 - v;
+            g[2 * 4096 + v as usize] = v >> 1;
+        }
+        t.load_gamma(0, &g);
+        (0..3).for_each(|k| s.ensure(MAIN_COLOUR_WORD as usize + k));
+        for x in 0..4u32 {
+            s.write(x, 0, DID_PLANE, 5 << 2);
+            // SAFETY: inside the 4 x 1 area.
+            unsafe {
+                wide::store_at(&s, MAIN_COLOUR_WORD as usize, 0, x as usize, [1, 2, 3, 4]);
+                wide::store_at(&s, MAIN_COLOUR_WORD as usize, 1, x as usize, [0xabc + x as u16, 0x123, 0xf0f, 0]);
+            }
+        }
+        let (mut narrow, mut ten) = (vec![0u32; 4], vec![0u32; 4]);
+        compose(&s, 1, &ColourMap::default(), &t.snapshot(), &mut narrow, 4);
+        compose(&s, 1, &ColourMap::default(), &t.baked_wide(), &mut ten, 4);
+        for x in 0..4usize {
+            let (r, gg, b) = (0xabc + x as u32, 4095 - 0x123, 0xf0f >> 1);
+            assert_eq!(narrow[x], 0xff00_0000 | (b >> 4) << 16 | (gg >> 4) << 8 | r >> 4, "narrow {x}");
+            assert_eq!(ten[x], (b >> 2) << 20 | (gg >> 2) << 10 | r >> 2, "ten {x}");
+        }
+    }
 }

@@ -2842,3 +2842,118 @@ fn banded_pixel_draws_match_the_single_thread_back_end() {
     }
     assert!(boards[1..].iter_mut().all(|b| b.tiles().stats().bands > 100), "the rectangles ran in bands");
 }
+
+/// Inferno 6.2.5's tree at Medium: a desktop, an 8-bit PseudoColor window and two 24-bit TrueColor windows,
+/// IDs painted by X, the top one drawn by GL under `layout`. Returns a pixel inside it, one outside, and the status.
+fn inferno_tree_scanout(layout: [u32; 10]) -> (u32, u32, String) {
+    use crate::dev::kona::defs::gl::{COLOR_BUFFER_BIT, FRONT};
+    let mut b = backend();
+    let (desktop, did_a, did_b, did_c) = (0u32, 1u32, 12u32, 13u32);
+    // Entries and modes as the X server sent them: 8-bit index windows (mode 0x8), 24-bit RGB (entry 0x38, mode 0x4).
+    for (id, entry, mode) in [(desktop, 0x16003c, 8), (did_a, 0x16803c, 8), (did_b, 0x38, 4), (did_c, 0x38, 4)] {
+        command(&mut b, Grammar::Kernel, LOAD_ONE_ENTRY_OF_DISPLAY_ID_TABLE, &[id, entry]);
+        command(&mut b, Grammar::Kernel, DISPLAY_MODE_BYTE, &[0, id, mode]);
+    }
+    // The desktop's colour 0x10 is red; its pixels hold the index shifted left 8, and so does the stale
+    // content under the new windows.
+    send(&mut b, Job::Data { grammar: Grammar::Kernel, selector: LOAD_COLOUR_MAP_ENTRIES, args: &[11264 + 0x10, 1], words: &[0x3ff << 20] });
+    for y in 0..1024 {
+        for x in 0..1280 {
+            b.store.cpu().write(x, y, 1, 0x1000);
+        }
+    }
+    // Paint the windows' IDs bottom to top over the same 64 x 64 area, the bottom rows of the store.
+    for id in [did_a, did_b, did_c] {
+        let v = id << 2;
+        let gc = [0, (v & 0xf) << 9 | (v & 0xfff0) << 10, 0, 0, 0, 0xfc000, 8, 1, 0, 6, 0, 1, 1];
+        command(&mut b, Grammar::Kernel, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc);
+        command(&mut b, Grammar::Kernel, FILL_BOXES_TWO_CORNERS, &[960, 64 << 16 | 1024]);
+    }
+    command(&mut b, Grammar::Kernel, WINDOW_CLIP_SETUP, &[0, 0, 64, 64, 0, 0, 64, 64, 0, did_c, 0]);
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &layout);
+    command(&mut b, Grammar::Gl, SET_VIEWPORT, &[0, 0, 64, 64]);
+    command(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[FRONT]);
+    command(&mut b, Grammar::Gl, SET_COLOUR_CLEAR_VALUE, &[0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()]);
+    command(&mut b, Grammar::Gl, CLEAR_SELECTED_BUFFERS, &[COLOR_BUFFER_BIT]);
+    b.drain();
+    let (map, tables) = (b.map.lock().clone(), b.tables.lock().snapshot());
+    let mut out = vec![0u32; 1280 * 1024];
+    display::compose(b.store.cpu(), 1, &map, &tables, &mut out, 1280);
+    // Frame rows run top down: store row 10 is frame row 1013.
+    let status = run(&mut b, &["status"]).1;
+    (out[1013 * 1280 + 10], out[500 * 1280 + 100], status)
+}
+
+#[test]
+fn a_small_visual_in_the_inferno_window_tree_shows_what_gl_drew() {
+    let (inside, outside, status) = inferno_tree_scanout([0, 12, 0, 0, 0, 0, 24, 1, 0, 0]);
+    assert_eq!((inside, outside), (0xff00ff00, 0xff0000ff), "{status}");
+}
+
+#[test]
+fn a_medium_visual_with_an_auxiliary_buffer_in_the_inferno_window_tree_shows_what_gl_drew() {
+    let (inside, outside, status) = inferno_tree_scanout([0, 12, 0, 1, 0, 0, 32, 8, 32, 1]);
+    assert_eq!((inside, outside), (0xff00ff00, 0xff0000ff), "{status}");
+}
+
+/// A one-row GL window (display ID 13) of `colour` bits a component drawn with all 256 byte values, composed:
+/// its 256 frame pixels, and whether ID 13 is wide.
+fn byte_ramp_frame(colour: u32) -> (Vec<u32>, bool) {
+    use crate::dev::kona::defs::gl::{FRONT, PROJECTION};
+    use crate::dev::kona::defs::pixel::*;
+    let mut b = backend();
+    command(&mut b, Grammar::Kernel, LOAD_ONE_ENTRY_OF_DISPLAY_ID_TABLE, &[13, 0x38]);
+    command(&mut b, Grammar::Kernel, DISPLAY_MODE_BYTE, &[0, 13, 4]);
+    command(&mut b, Grammar::Kernel, WINDOW_CLIP_SETUP, &[0, 0, 256, 1, 0, 0, 256, 1, 0, 13, 0]);
+    (0..256).for_each(|x| assert!(b.store.cpu().write(x, 0, store::DID_PLANE, 13 << 2)));
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, colour, 0, 0, 0, 0, 24, 0, 0, 0]);
+    command(&mut b, Grammar::Gl, SET_VIEWPORT, &[0, 0, 256, 1]);
+    command(&mut b, Grammar::Gl, SELECT_CURRENT_MATRIX_STACK, &[PROJECTION]);
+    command(&mut b, Grammar::Gl, LOAD_MATRIX_16_FLOATS, &crate::dev::gl::math::ortho(0.0, 256.0, 0.0, 1.0, -1.0, 1.0).map(f32::to_bits));
+    command(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[FRONT]);
+    command(&mut b, Grammar::Gl, SET_RASTER_POSITION_2_COMPONENTS_32_BIT_INTEGER, &[0, 0]);
+    let hdr = [256, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0, 0, 0, 0];
+    let words: Vec<u32> = (0..256u32).map(|v| v << 24 | (255 - v) << 16 | ((v + 85) & 0xff) << 8 | 0xff).collect();
+    command(&mut b, Grammar::Gl, DRAW_PIXEL_RECTANGLE_FROM_HOST_DATA, &hdr);
+    send(&mut b, Job::Data { grammar: Grammar::Gl, selector: DRAW_PIXEL_RECTANGLE_FROM_HOST_DATA, args: &hdr, words: &words });
+    b.drain();
+    let (map, tables) = (b.map.lock().clone(), b.tables.lock().snapshot());
+    let mut out = vec![0u32; 1280 * 1024];
+    display::compose(b.store.cpu(), 1, &map, &tables, &mut out, 1280);
+    // Frame rows run top down: store row 0 is the last.
+    (out[1023 * 1280..1023 * 1280 + 256].to_vec(), tables.is_wide_window(13))
+}
+
+/// Only a 12-bit window is wide, and a byte image drawn into it shows the colours an 8-bit window shows:
+/// every byte survives the 12-bit store and the scan-out.
+#[test]
+fn a_twelve_bit_window_is_wide_and_shows_the_bytes_an_eight_bit_one_does() {
+    let (narrow, narrow_wide) = byte_ramp_frame(8);
+    let (wide, wide_wide) = byte_ramp_frame(12);
+    let (ten, ten_wide) = byte_ramp_frame(10);
+    assert_eq!((narrow_wide, wide_wide, ten_wide), (false, true, false));
+    assert!(narrow.iter().enumerate().all(|(v, &p)| p == 0xff00_0000 | ((v as u32 + 85) & 0xff) << 16 | (255 - v as u32) << 8 | v as u32), "the 8-bit frame is the image");
+    assert_eq!(wide, narrow);
+    assert_eq!(ten, narrow);
+}
+
+/// The wide flag follows the window's level-0 layout: 12 bits sets it, a later 8-bit layout clears it, an overlay
+/// layout leaves it, and a reset clears it.
+#[test]
+fn the_wide_flag_follows_the_windows_level_zero_layout() {
+    let mut b = backend();
+    let wide = |b: &KonaBackend| b.tables.lock().snapshot().is_wide_window(13);
+    command(&mut b, Grammar::Kernel, LOAD_ONE_ENTRY_OF_DISPLAY_ID_TABLE, &[13, 0x38]);
+    command(&mut b, Grammar::Kernel, DISPLAY_MODE_BYTE, &[0, 13, 4]);
+    command(&mut b, Grammar::Kernel, WINDOW_CLIP_SETUP, &[0, 0, 64, 64, 0, 0, 64, 64, 0, 13, 0]);
+    assert!(!wide(&b), "a window with no layout");
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, 12, 0, 1, 0, 0, 24, 0, 0, 0]);
+    assert!(wide(&b), "12 bits a component");
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[1, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(wide(&b), "an overlay layout leaves the window's flag");
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, 8, 0, 1, 0, 0, 24, 0, 0, 0]);
+    assert!(!wide(&b), "8 bits a component");
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, 12, 0, 1, 0, 0, 24, 0, 0, 0]);
+    b.reset();
+    assert!(!wide(&b), "a reset");
+}

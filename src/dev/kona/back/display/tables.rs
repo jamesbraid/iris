@@ -761,6 +761,25 @@ impl Baked {
         self.wide_ids.is_wide(id)
     }
 
+    /// `direct12` for a run, pixel `i` being `rgba(i)`; the gamma tables and output form are looked up once.
+    pub fn direct12_run(&self, out: &mut [u32], mut rgba: impl FnMut(usize) -> [u16; 4]) {
+        let Some(t) = &self.gamma12 else {
+            return out.iter_mut().enumerate().for_each(|(i, o)| *o = self.direct12(rgba(i)));
+        };
+        let (r, g, b) = (&t[0], &t[1], &t[2]);
+        if self.wide {
+            out.iter_mut().enumerate().for_each(|(i, o)| {
+                let c = rgba(i);
+                *o = (b[c[2] as usize & 0xfff] as u32 >> 2) << 20 | (g[c[1] as usize & 0xfff] as u32 >> 2) << 10 | r[c[0] as usize & 0xfff] as u32 >> 2;
+            });
+        } else {
+            out.iter_mut().enumerate().for_each(|(i, o)| {
+                let c = rgba(i);
+                *o = BLACK | narrow(b[c[2] as usize & 0xfff] as u32) << 16 | narrow(g[c[1] as usize & 0xfff] as u32) << 8 | narrow(r[c[0] as usize & 0xfff] as u32);
+            });
+        }
+    }
+
     /// A 12-bit direct-colour pixel (red, green, blue) through the 12-bit gamma RAM, as the frame shows
     /// it: the top byte of the gamma output, or in a wide set its top ten bits (`x2b10g10r10`).
     pub fn direct12(&self, rgba: [u16; 4]) -> u32 {

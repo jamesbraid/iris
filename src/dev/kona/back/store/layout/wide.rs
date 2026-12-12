@@ -32,15 +32,13 @@ fn window(colour: &[u32], buffer: usize) -> (usize, u64, u32) {
 /// Buffer `buffer`'s components, red first. The words must reach the buffer (`words(buffer).end`).
 pub fn load(colour: &[u32], buffer: usize) -> [u16; 4] {
     let (_, pair, shift) = window(colour, buffer);
-    let value = pair >> shift;
-    [36, 24, 12, 0].map(|at| (value >> at & MAX12 as u64) as u16)
+    unpack(pair >> shift)
 }
 
 /// Store `rgba` (12 bits each) as buffer `buffer`, leaving the other bits of its words alone.
 pub fn store(colour: &mut [u32], buffer: usize, rgba: [u16; 4]) {
     let (first, pair, shift) = window(colour, buffer);
-    let value = rgba.iter().fold(0u64, |v, &c| v << 12 | (c as u64 & MAX12 as u64));
-    let pair = pair & !(((1u64 << BITS) - 1) << shift) | value << shift;
+    let pair = pair & !(((1u64 << BITS) - 1) << shift) | pack(rgba) << shift;
     colour[first] = (pair >> 32) as u32;
     if let Some(next) = colour.get_mut(first + 1) {
         *next = pair as u32;
@@ -65,13 +63,67 @@ pub fn resolve(store: &PixelStore, base: usize) -> Arrays<'_> {
 ///
 /// As `WordArray::load`: `index` is inside the arrays.
 pub unsafe fn load_in(a: &Arrays<'_>, buffer: usize, index: usize) -> [u16; 4] {
-    debug_assert!(buffer < 4);
-    let mut w = [0u32; SPAN];
-    for k in words(buffer) {
-        // SAFETY: the caller's.
-        w[k] = a[k].as_ref().map_or(0, |a| unsafe { a.load(index) });
+    // SAFETY: the caller's.
+    unsafe { Reader::new(a, buffer).at(index) }
+}
+
+/// `load_in` and `store_in` for many pixels of one buffer, looking its two arrays up once.
+pub struct Reader<'a, 'b> {
+    hi: Option<&'b WordArray<'a>>,
+    lo: Option<&'b WordArray<'a>>,
+    shift: u32,
+}
+
+impl<'a, 'b> Reader<'a, 'b> {
+    pub fn new(a: &'b Arrays<'a>, buffer: usize) -> Self {
+        debug_assert!(buffer < 4);
+        let first = BITS * buffer / 32;
+        Reader { hi: a[first].as_ref(), lo: a[first + 1].as_ref(), shift: 64 - BITS as u32 - (BITS * buffer % 32) as u32 }
     }
-    load(&w, buffer)
+
+    /// Store `rgba` as the buffer at `index`; the rest of its two words stay. An absent array is not written.
+    ///
+    /// # Safety
+    ///
+    /// As `store_in`.
+    #[inline(always)]
+    pub unsafe fn put(&self, index: usize, rgba: [u16; 4]) {
+        // SAFETY: the caller's.
+        unsafe {
+            let old = (self.hi.map_or(0, |a| a.load(index)) as u64) << 32 | self.lo.map_or(0, |a| a.load(index)) as u64;
+            let new = old & !(((1u64 << BITS) - 1) << self.shift) | pack(rgba) << self.shift;
+            if let Some(hi) = self.hi {
+                hi.store(index, (new >> 32) as u32);
+            }
+            if let Some(lo) = self.lo {
+                lo.store(index, new as u32);
+            }
+        }
+    }
+
+    /// The buffer's components at `index`.
+    ///
+    /// # Safety
+    ///
+    /// As `WordArray::load`: `index` is inside the arrays.
+    #[inline(always)]
+    pub unsafe fn at(&self, index: usize) -> [u16; 4] {
+        // SAFETY: the caller's.
+        let (hi, lo) = unsafe { (self.hi.map_or(0, |a| a.load(index)), self.lo.map_or(0, |a| a.load(index))) };
+        unpack(((hi as u64) << 32 | lo as u64) >> self.shift)
+    }
+}
+
+/// The four 12-bit components of a buffer's 48 bits, red first.
+#[inline(always)]
+fn unpack(value: u64) -> [u16; 4] {
+    [(value >> 36 & MAX12 as u64) as u16, (value >> 24 & MAX12 as u64) as u16, (value >> 12 & MAX12 as u64) as u16, (value & MAX12 as u64) as u16]
+}
+
+/// The 48 bits of four 12-bit components, red first.
+#[inline(always)]
+fn pack(rgba: [u16; 4]) -> u64 {
+    ((rgba[0] as u64 & MAX12 as u64) << 36) | ((rgba[1] as u64 & MAX12 as u64) << 24) | ((rgba[2] as u64 & MAX12 as u64) << 12) | (rgba[3] as u64 & MAX12 as u64)
 }
 
 /// Store `rgba` as buffer `buffer` (0 to 3) of the pixel at `index`, leaving the rest of its words.
@@ -80,20 +132,8 @@ pub unsafe fn load_in(a: &Arrays<'_>, buffer: usize, index: usize) -> [u16; 4] {
 ///
 /// As `WordArray::store`; the arrays of `words(buffer)` are allocated (a draw's set-up does it).
 pub unsafe fn store_in(a: &Arrays<'_>, buffer: usize, index: usize, rgba: [u16; 4]) {
-    debug_assert!(buffer < 4);
-    let mut w = [0u32; SPAN];
-    for k in words(buffer) {
-        // SAFETY: the caller's.
-        w[k] = a[k].as_ref().map_or(0, |a| unsafe { a.load(index) });
-    }
-    store(&mut w, buffer, rgba);
-    for k in words(buffer) {
-        debug_assert!(a[k].is_some(), "colour word {k} of a wide window is not allocated");
-        if let Some(a) = &a[k] {
-            // SAFETY: the caller's.
-            unsafe { a.store(index, w[k]) };
-        }
-    }
+    // SAFETY: the caller's.
+    unsafe { Reader::new(a, buffer).put(index, rgba) }
 }
 
 /// `load_in` for one pixel, resolving the arrays of the string from word position `base`. An absent
@@ -204,5 +244,24 @@ mod tests {
         assert_eq!(unsafe { (load_at(&s, 3, 0, 5), load_at(&s, 3, 1, 5)) }, (a, b));
         assert_eq!(s.read(1, 1, 3), 0xabc1_23fe, "the string starts at word position `base`");
         assert_eq!(unsafe { load_at(&s, 3, 1, 4) }, [0; 4]);
+    }
+
+    /// The pixel-indexed path agrees with the slice path in all four buffers.
+    #[test]
+    fn the_pixel_indexed_path_matches_the_slice_path_in_all_four_buffers() {
+        let s = PixelStore::new(4, 2);
+        (3..9).for_each(|w| s.ensure(w));
+        let mut colour = [0x1234_5678_u32; 6];
+        (0..6usize).for_each(|k| assert!(s.write(1, 1, 3 + k, colour[k])));
+        for b in 0..4usize {
+            let rgba = [0x100 * b as u16 + 0xa, 0x200 + b as u16, 0xfff - b as u16, 0x7f0 + b as u16];
+            store(&mut colour, b, rgba);
+            // SAFETY: inside the 4 x 2 arrays.
+            unsafe { store_at(&s, 3, b, 5, rgba) };
+            assert_eq!((0..6usize).map(|k| s.read(1, 1, 3 + k)).collect::<Vec<_>>(), colour.to_vec(), "words after buffer {b}");
+        }
+        for b in 0..4usize {
+            assert_eq!(unsafe { load_at(&s, 3, b, 5) }, load(&colour, b), "buffer {b}");
+        }
     }
 }
