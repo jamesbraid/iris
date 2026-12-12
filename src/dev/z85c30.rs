@@ -1652,6 +1652,52 @@ pub(crate) mod tests {
         assert!(scc.channel_b.lock().rx_queue.is_empty(), "the receiver is fed from the transmitter alone");
     }
 
+    /// The Indigo stand-alone diagnostic's internal loopback test (setup at image address 0xa85550f8); chips 256e13f3, devices/z85c30/README.md.
+    #[test]
+    fn the_indigo_loopback_diagnostic_passes_on_both_channels() {
+        fn wr(scc: &Z85c30, ch: usize, reg: u8, val: u8) {
+            let ptr = if reg >= 8 { 0x08 | (reg - 8) } else { reg };
+            if ch == 0 { scc.write_a_control(ptr); scc.write_a_control(val); } else { scc.write_b_control(ptr); scc.write_b_control(val); }
+        }
+        fn rr(scc: &Z85c30, ch: usize, reg: u8) -> u8 {
+            if ch == 0 { scc.write_a_control(reg); scc.read_a_control() } else { scc.write_b_control(reg); scc.read_b_control() }
+        }
+        let data = |scc: &Z85c30, ch: usize| if ch == 0 { scc.read_a_data() } else { scc.read_b_data() };
+
+        for ch in 0..2 {
+            let clock = crate::test_board::Stepped::new();
+            let scc = Z85c30::new(None, &clock.tm);
+            scc.start();
+            for baud in [38400u32, 19200, 9600, 7200, 4800, 2400, 1200, 300, 600] {
+                let tc = (3_672_000 + 16 * baud) / (32 * baud) - 2;
+                for (reg, val) in [
+                    (9, 0x80), (9, 0x40), (4, 0x44), (3, 0xc0), (5, 0x60), (10, 0), (11, 0x50), (14, 0),
+                    (12, tc as u8), (13, (tc >> 8) as u8), (14, 0x11), (3, 0xc1), (5, 0x68),
+                ] {
+                    wr(&scc, ch, reg, val);
+                }
+                if ch == 0 { scc.write_a_control(0x10) } else { scc.write_b_control(0x10) } // reset external/status
+                while rr(&scc, ch, 0) & rr0::RX_CHAR_AVAILABLE != 0 {
+                    data(&scc, ch);
+                }
+                let step = if ch == 0 { &scc.channel_a } else { &scc.channel_b }.lock().tx_delay * 1000 / 4;
+                for byte in [0xff, 0x55, 0x33, 0x0f, 0xf0, 0xcc, 0xaa, 0x00, 0x01] {
+                    let wait_for = |want: u8| (0..16).any(|_| {
+                        if rr(&scc, ch, 0) & want != 0 { return true; }
+                        clock.step(step);
+                        false
+                    });
+                    if ch == 0 { scc.write_a_data(byte) } else { scc.write_b_data(byte) }
+                    assert!(wait_for(rr0::TX_BUFFER_EMPTY), "channel {ch} baud {baud} byte {byte:#x}: transmit buffer never empties");
+                    assert!(wait_for(rr0::RX_CHAR_AVAILABLE), "channel {ch} baud {baud} byte {byte:#x}: nothing received");
+                    assert_eq!(rr(&scc, ch, 1) & 0x70, 0, "channel {ch} baud {baud} byte {byte:#x}: RR1 error bits");
+                    assert_eq!(data(&scc, ch), byte, "channel {ch} baud {baud}");
+                }
+            }
+            scc.stop();
+        }
+    }
+
     struct Scc(Z85c30, #[allow(dead_code)] Arc<TimerManager>);
 
     impl crate::dev::serial_host::tests::Port for Scc {
