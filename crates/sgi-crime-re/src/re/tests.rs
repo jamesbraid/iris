@@ -40,11 +40,11 @@ impl<H: RamHost> Bus for Engine<H> {
 /// while the interface buffer is full and then wait for the engine, so
 /// a test sees each write carried out; `put32`/`put64` only retry.
 /// Addresses are CRIME's bus addresses; the offset is what the engine sees.
-struct TestRe(Arc<Engine<O2Memory>>);
+struct TestRe<const PLAIN: bool = false>(Arc<Engine<TestHost<PLAIN>>>);
 
-impl TestRe {
+impl<const PLAIN: bool> TestRe<PLAIN> {
     /// RE_THREADS and RE_BIN set the threads and bin size (`set_threads`).
-    fn new(ram: Arc<O2Memory>) -> Self {
+    fn new(ram: Arc<TestHost<PLAIN>>) -> Self {
         let re = Arc::new(Engine::new(ram).unwrap());
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
         re.set_threads(env("RE_THREADS").unwrap_or(DEFAULT_THREADS) as usize, env("RE_BIN").unwrap_or(DEFAULT_BIN));
@@ -80,15 +80,15 @@ impl TestRe {
 }
 
 /// The engine's thread holds the engine: stop it, and the workers.
-impl Drop for TestRe {
+impl<const PLAIN: bool> Drop for TestRe<PLAIN> {
     fn drop(&mut self) {
         self.0.stop();
     }
 }
 
-impl std::ops::Deref for TestRe {
-    type Target = Engine<O2Memory>;
-    fn deref(&self) -> &Engine<O2Memory> {
+impl<const PLAIN: bool> std::ops::Deref for TestRe<PLAIN> {
+    type Target = Engine<TestHost<PLAIN>>;
+    fn deref(&self) -> &Engine<TestHost<PLAIN>> {
         &self.0
     }
 }
@@ -1509,4 +1509,68 @@ fn write_throughput() {
     let s = t.elapsed().as_secs_f64();
     eprintln!("write_throughput: {n} writes in {s:.3} s: {:.2} M writes/s", n as f64 / s / 1e6);
     re.stop();
+}
+
+/// A frame of every primitive kind, with the pipeline states that shape kernels, drawn into
+/// fresh RAM: the guest's view of the colour and depth tiles.
+fn scene<const PLAIN: bool>() -> Vec<u8> {
+    let ram = Arc::new(TestHost::<PLAIN>::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = 0x1500_0000;
+    re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+    re.write64(base + TLB_A + 8, (0x8000u64 | 0x110) << 48);
+    re.write32(base + BUFMODE_DST, 0x220);
+    re.write32(base + PRIMITIVE, 0x0200_0000);
+    re.write32(base + BLEND_FUNC, 0x45);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    let tri = |dm: u32, x: u32, a: u32| {
+        re.write32(base + DRAWMODE, dm);
+        re.write64(base + TRI_V0, (gl(x) as u64) << 32 | gl(x) as u64);
+        re.write64(base + TRI_V0 + 8, (gl(x + 40) as u64) << 32 | gl(x) as u64);
+        re.write64(base + TRI_V0 + 16, (gl(x) as u64) << 32 | gl(x + 24) as u64);
+        re.write64(base + SHADE_R, ((200u64 << 12) << 32) | (60u64 << 12));
+        re.write64(base + SHADE_R + 8, ((a as u64) << 12 << 32) | (20u64 << 12));
+        re.write32(base + (FG | 0x800), 0);
+    };
+    for (n, dm) in [0x0041_0478u32, 0x0041_0878, 0x0041_0578, 0x0041_0478 | 1 << 9, 0x0041_0470].into_iter().enumerate() {
+        tri(dm, 2 + 10 * n as u32, 128);
+    }
+    // A smooth GL line and a flat X rectangle.
+    re.write64(base + SCISSOR, 0x1000_1000);
+    re.write32(base + DRAWMODE, 0x0051_0178);
+    re.write32(base + PRIMITIVE, 0x0104_0000);
+    re.write64(base + TRI_V0, (gl(100) as u64) << 32 | gl(101) as u64);
+    re.write64(base + TRI_V0 + 8, (gl(130) as u64) << 32 | gl(101) as u64);
+    let start = |c: f32| (2048.0 + c).to_bits() as u64;
+    re.write64(base + SHADE_R, start(0.0) << 32 | start(255.0));
+    re.write64(base + SHADE_R + 8, start(10.0) << 32 | start(255.0));
+    re.write64(base + SHADE_GRAD, (16u64 << 12) << 32 | (-16i64 << 12) as u32 as u64);
+    re.write32(base + (FG | 0x800), 0);
+    re.write32(base + FG, 0x1122_3344);
+    re.write32(base + DRAWMODE, 0x0000_0078);
+    re.write32(base + PRIMITIVE, 0x0301_0000);
+    re.write32(base + VERTEX_0, (140 << 16) | 4);
+    re.write32(base + (VERTEX_1 | 0x800), (150 << 16) | 20);
+    let mut out = ram.bytes(0x0100_0000, 128 * 512);
+    out.extend(ram.bytes(0x0110_0000, 128 * 512));
+    out
+}
+
+/// What the guest sees does not depend on how the host stores its RAM, kernels or not.
+#[test]
+fn the_two_layouts_draw_the_same_frame() {
+    let want = scene::<false>();
+    assert!(want.iter().any(|&b| b != 0), "the scene drew nothing");
+    assert_eq!(scene::<true>(), want);
+    // The same again through the built-in kernels where there are some.
+    let (hits, was) = (super::jit::HITS.load(std::sync::atomic::Ordering::Relaxed), super::jit::mode());
+    super::jit::set_mode(super::jit::MODE_SYNC);
+    let (a, b) = (scene::<false>(), scene::<true>());
+    super::jit::set_mode(was);
+    assert_eq!(a, want, "word-swapped kernels draw what the interpreter draws");
+    assert_eq!(b, want, "plain kernels draw what the interpreter draws");
+    let drawn = super::jit::HITS.load(std::sync::atomic::Ordering::Relaxed) - hits;
+    eprintln!("the_two_layouts_draw_the_same_frame: {drawn} primitives drawn by a kernel");
+    // The last one's key is among the built-in kernels in every build.
+    assert!(drawn > 0, "no kernel drew");
 }

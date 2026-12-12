@@ -53,7 +53,7 @@ use std::sync::{OnceLock, RwLock};
 #[cfg(feature = "jit")]
 use std::sync::Mutex;
 
-use crate::ram::Ram;
+use crate::ram::{Layout, Ram};
 
 
 /// The kernel ABI: state and primitive contexts, memory base, colour and depth block offsets,
@@ -450,7 +450,7 @@ pub(in crate::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: supe
 /// `jit_parts`), the render state's at `sat` (filled once per version),
 /// counted; None where no kernel covers it or it is still compiling, or
 /// there is nowhere to build a context.
-pub(in crate::re) fn compile_for(r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
+pub(in crate::re) fn compile_for(layout: Layout, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
     if at.is_null() || sat.is_null() {
         return None;
     }
@@ -462,7 +462,7 @@ pub(in crate::re) fn compile_for(r: &super::tiles::PipeRegs, sat: *mut SCtx, at:
         fill_sctx(r, sctx);
     }
     match parts(ctx) {
-        Some(key) => Compiled::new(key, sat, at),
+        Some(key) => Compiled::new(key, layout, sat, at),
         None => {
             DECLINED.fetch_add(1, Relaxed);
             None
@@ -489,10 +489,10 @@ pub(crate) struct Compiled {
 impl Compiled {
     /// The kernel for `key` if there is one (now, or after compiling, in
     /// sync mode), counted.
-    pub fn new(key: Key, sctx: *const SCtx, ctx: *const Ctx) -> Option<Compiled> {
+    pub fn new(key: Key, layout: Layout, sctx: *const SCtx, ctx: *const Ctx) -> Option<Compiled> {
         match mode() {
             MODE_OFF => None,
-            m => match Self::lookup(key, m == MODE_SYNC) {
+            m => match Self::lookup(key, layout, m == MODE_SYNC) {
                 Some(f) => {
                     HITS.fetch_add(1, Relaxed);
                     Some(Self::make(f, key, sctx, ctx))
@@ -507,17 +507,17 @@ impl Compiled {
 
     /// The kernel for `key`: the one this thread last found if the key is
     /// the same (a run of primitives usually is), else from the store.
-    fn lookup(key: Key, sync: bool) -> Option<KernelFn> {
+    fn lookup(key: Key, layout: Layout, sync: bool) -> Option<KernelFn> {
         thread_local! {
-            static LAST: std::cell::Cell<Option<(Key, KernelFn)>> = const { std::cell::Cell::new(None) };
+            static LAST: std::cell::Cell<Option<(Key, Layout, KernelFn)>> = const { std::cell::Cell::new(None) };
         }
-        if let Some((k, f)) = LAST.get() {
-            if k == key {
+        if let Some((k, l, f)) = LAST.get() {
+            if k == key && l == layout {
                 return Some(f);
             }
         }
-        let f = store().get(key, sync)?;
-        LAST.set(Some((key, f)));
+        let f = store().get(key, layout, sync)?;
+        LAST.set(Some((key, layout, f)));
         Some(f)
     }
 
@@ -544,8 +544,8 @@ impl Compiled {
 
     /// The kernel for `key`, compiled now if need be, whatever the mode.
     #[cfg(test)]
-    pub fn sync(key: Key, sctx: SCtx, ctx: Ctx) -> Option<Compiled> {
-        let f = store().get(key, true)?;
+    pub fn sync(key: Key, layout: Layout, sctx: SCtx, ctx: Ctx) -> Option<Compiled> {
+        let f = store().get(key, layout, true)?;
         let own = Box::new((sctx, ctx));
         let mut c = Self::make(f, key, &own.0, &own.1);
         c.own = Some(own);
@@ -628,6 +628,14 @@ impl std::hash::Hasher for Fx {
     }
 }
 
+/// A key's built-in kernel in each layout this build has them for.
+pub(crate) struct Kernels {
+    #[cfg(feature = "word-swapped")]
+    pub word_swapped: KernelFn,
+    #[cfg(feature = "plain")]
+    pub plain: KernelFn,
+}
+
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 enum Entry {
     Queued,
@@ -640,13 +648,15 @@ enum Entry {
 #[cfg(feature = "jit")]
 struct Request {
     key: Key,
+    layout: Layout,
     /// Signalled when the key is settled (sync requests).
     done: Option<SyncSender<()>>,
 }
 
 /// The process-wide kernel map: kernels depend only on their key.
 pub struct Store {
-    map: RwLock<HashMap<Key, Entry, std::hash::BuildHasherDefault<Fx>>>,
+    /// By key and the layout the kernel addresses memory in.
+    map: RwLock<HashMap<(Key, Layout), Entry, std::hash::BuildHasherDefault<Fx>>>,
     #[cfg(feature = "jit")]
     tx: Mutex<Option<SyncSender<Request>>>,
 }
@@ -654,10 +664,13 @@ pub struct Store {
 pub fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
-        let mut map: HashMap<Key, Entry, _> = HashMap::default();
+        let mut map: HashMap<(Key, Layout), Entry, _> = HashMap::default();
         if native_on() {
-            for &(key, f) in shapes::KERNELS {
-                map.insert(key, Entry::Native(f));
+            for (key, k) in shapes::KERNELS {
+                #[cfg(feature = "word-swapped")]
+                map.insert((*key, Layout::WordSwapped), Entry::Native(k.word_swapped));
+                #[cfg(feature = "plain")]
+                map.insert((*key, Layout::Plain), Entry::Native(k.plain));
             }
         }
         Store {
@@ -686,9 +699,10 @@ impl Store {
                     let mut comp = compiler::Compiler::new();
                     for req in rx {
                         let s = store();
-                        let settled = matches!(s.map.read().unwrap().get(&req.key), Some(Entry::Ready(..) | Entry::Failed));
+                        let mk = (req.key, req.layout);
+                        let settled = matches!(s.map.read().unwrap().get(&mk), Some(Entry::Ready(..) | Entry::Failed));
                         if !settled {
-                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| comp.compile(&req.key)));
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| comp.compile(&req.key, req.layout)));
                             let entry = match r {
                                 Ok(Some((f, bytes))) => Entry::Ready(f, bytes),
                                 Ok(None) => Entry::Failed,
@@ -698,7 +712,7 @@ impl Store {
                                     Entry::Failed
                                 }
                             };
-                            s.map.write().unwrap().insert(req.key, entry);
+                            s.map.write().unwrap().insert(mk, entry);
                         }
                         if let Some(done) = req.done {
                             let _ = done.send(());
@@ -713,8 +727,9 @@ impl Store {
 
     /// The kernel for a key. Async: None until it is compiled (the first
     /// miss queues it). Sync: compile now if need be and wait.
-    pub(crate) fn get(&self, key: Key, sync: bool) -> Option<KernelFn> {
-        match self.map.read().unwrap().get(&key) {
+    pub(crate) fn get(&self, key: Key, layout: Layout, sync: bool) -> Option<KernelFn> {
+        let mk = (key, layout);
+        match self.map.read().unwrap().get(&mk) {
             Some(Entry::Ready(f, _)) => return Some(*f),
             Some(Entry::Native(f)) => {
                 NATIVE_HITS.fetch_add(1, Relaxed);
@@ -730,9 +745,9 @@ impl Store {
         #[cfg(feature = "jit")]
         if sync {
             let (dtx, drx) = mpsc::sync_channel(1);
-            self.sender().send(Request { key, done: Some(dtx) }).ok()?;
+            self.sender().send(Request { key, layout, done: Some(dtx) }).ok()?;
             drx.recv().ok()?;
-            return match self.map.read().unwrap().get(&key) {
+            return match self.map.read().unwrap().get(&mk) {
                 Some(Entry::Ready(f, _)) => Some(*f),
                 _ => None,
             };
@@ -741,15 +756,15 @@ impl Store {
         {
             {
                 let mut map = self.map.write().unwrap();
-                if map.contains_key(&key) {
+                if map.contains_key(&mk) {
                     return None;
                 }
-                map.insert(key, Entry::Queued);
+                map.insert(mk, Entry::Queued);
             }
             // Never block the engine: a full queue drops the request, and a
             // later primitive asks again.
-            if self.sender().try_send(Request { key, done: None }).is_err() {
-                self.map.write().unwrap().remove(&key);
+            if self.sender().try_send(Request { key, layout, done: None }).is_err() {
+                self.map.write().unwrap().remove(&mk);
             }
         }
         #[cfg(not(feature = "jit"))]
@@ -761,8 +776,9 @@ impl Store {
     /// the lines `tools/gen_crm_kernels.py` reads (`re jit keys`).
     pub fn keys(&self) -> Vec<String> {
         let map = self.map.read().unwrap();
-        let mut v: Vec<String> = map.iter().filter(|(_, e)| matches!(e, Entry::Ready(..) | Entry::Native(_))).map(|(k, _)| format!("{k:?}")).collect();
+        let mut v: Vec<String> = map.iter().filter(|(_, e)| matches!(e, Entry::Ready(..) | Entry::Native(_))).map(|((k, _), _)| format!("{k:?}")).collect();
         v.sort();
+        v.dedup();
         v
     }
 

@@ -9,14 +9,15 @@
 //! truncates as `sdiv` does, its wrapping release arithmetic is Cranelift's,
 //! and stores keep the low bytes as `put_be` does.
 //!
-//! Guest memory is the window at `base`: an aligned word of guest offset
-//! `p` is the host u32 at `base + p`, a halfword the host u16 at `p ^ 2`
-//! and a byte at `p ^ 3` (`RamWindow::get_be`).
+//! Guest memory is the window at `base`. In `Layout::WordSwapped` an aligned word
+//! of guest offset `p` is the host u32 at `base + p`, a halfword the host u16 at
+//! `p ^ 2` and a byte at `p ^ 3`. In `Layout::Plain` byte `p` is at `base + p` and
+//! the kernel byte-swaps words and halfwords on the way in and out.
 
 use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64, I8};
+use cranelift_codegen::ir::types::{I16, I32, I64, I8};
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
@@ -25,6 +26,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
 use super::{CtxPlane, Key, KernelFn, Nar, OutKey, DITHER_NIBBLES};
+use crate::ram::Layout;
 
 /// A field's offset in the primitive's context (`Ctx`) ...
 macro_rules! crm_off {
@@ -59,7 +61,7 @@ impl Compiler {
     }
 
     /// Compile the kernel for a key: its entry and code size.
-    pub fn compile(&mut self, key: &Key) -> Option<(KernelFn, u32)> {
+    pub fn compile(&mut self, key: &Key, layout: Layout) -> Option<(KernelFn, u32)> {
         let ptr = self.module.target_config().pointer_type();
         let name = format!("crm_tri_{}", self.n);
         self.n += 1;
@@ -82,7 +84,7 @@ impl Compiler {
         {
             let b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
             let fc = self.module.target_config();
-            E::emit(b, *key, fc);
+            E::emit(b, *key, layout, fc);
         }
         let disasm = std::env::var_os("CRM_JIT_DISASM").is_some();
         self.ctx.set_disasm(disasm);
@@ -123,6 +125,8 @@ pub(super) struct E<'a> {
     /// Pixel memory.
     pub m: MemFlagsData,
     pub base: Value,
+    /// How memory holds guest bytes: the kernel swaps words for `Layout::Plain`.
+    pub layout: Layout,
     /// The primitive's context and the render state's.
     pub ctx: Value,
     pub sctx: Value,
@@ -139,7 +143,7 @@ pub(super) struct Args {
 }
 
 impl<'a> E<'a> {
-    fn emit(mut b: FunctionBuilder<'a>, key: Key, fc: cranelift_codegen::isa::TargetFrontendConfig) {
+    fn emit(mut b: FunctionBuilder<'a>, key: Key, layout: Layout, fc: cranelift_codegen::isa::TargetFrontendConfig) {
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
@@ -156,7 +160,7 @@ impl<'a> E<'a> {
         // Context fields are loaded where they are used, with loads the
         // optimiser leaves in place: hoisted into the entry block, a
         // kernel's invariants outnumber the registers and spill.
-        let mut e = E { b, out, m: MemFlagsData::trusted(), base: p[2], ctx: p[1], sctx: p[0] };
+        let mut e = E { b, out, m: MemFlagsData::trusted(), base: p[2], layout, ctx: p[1], sctx: p[0] };
         match key {
             Key::Tri(k) => e.tri(k, &a),
             Key::Line(k) => e.line(k, &a),
@@ -244,6 +248,7 @@ impl<'a> E<'a> {
     /// Host address of the `n`-byte item at guest offset `p`.
     pub fn addr(&mut self, p: Value, n: u32) -> Value {
         let p = match n {
+            _ if self.layout == Layout::Plain => p,
             1 => self.b.ins().bxor_imm_s(p, 3),
             2 => self.b.ins().bxor_imm_s(p, 2),
             _ => p,
@@ -253,10 +258,20 @@ impl<'a> E<'a> {
 
     /// The `n`-byte item at host address `a`.
     pub fn load_host(&mut self, a: Value, n: u32) -> Value {
-        match n {
-            1 => self.b.ins().uload8(I64, self.m, a, 0),
-            2 => self.b.ins().uload16(I64, self.m, a, 0),
-            _ => self.b.ins().uload32(self.m, a, 0),
+        match (n, self.layout) {
+            (1, _) => self.b.ins().uload8(I64, self.m, a, 0),
+            (2, Layout::Plain) => {
+                let v = self.b.ins().load(I16, self.m, a, 0);
+                let v = self.b.ins().bswap(v);
+                self.b.ins().uextend(I64, v)
+            }
+            (2, _) => self.b.ins().uload16(I64, self.m, a, 0),
+            (_, Layout::Plain) => {
+                let v = self.b.ins().load(I32, self.m, a, 0);
+                let v = self.b.ins().bswap(v);
+                self.b.ins().uextend(I64, v)
+            }
+            (_, _) => self.b.ins().uload32(self.m, a, 0),
         }
     }
 
@@ -269,10 +284,20 @@ impl<'a> E<'a> {
     /// `RamWindow::put_be`: the low `n` bytes of `v`.
     pub fn store_px(&mut self, p: Value, n: u32, v: Value) {
         let a = self.addr(p, n);
-        match n {
-            1 => self.b.ins().istore8(self.m, v, a, 0),
-            2 => self.b.ins().istore16(self.m, v, a, 0),
-            _ => self.b.ins().istore32(self.m, v, a, 0),
+        match (n, self.layout) {
+            (1, _) => self.b.ins().istore8(self.m, v, a, 0),
+            (2, Layout::Plain) => {
+                let v = self.b.ins().ireduce(I16, v);
+                let v = self.b.ins().bswap(v);
+                self.b.ins().store(self.m, v, a, 0)
+            }
+            (2, _) => self.b.ins().istore16(self.m, v, a, 0),
+            (_, Layout::Plain) => {
+                let v = self.b.ins().ireduce(I32, v);
+                let v = self.b.ins().bswap(v);
+                self.b.ins().store(self.m, v, a, 0)
+            }
+            (_, _) => self.b.ins().istore32(self.m, v, a, 0),
         };
     }
 
