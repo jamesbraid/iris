@@ -659,6 +659,10 @@ pub struct Store {
     map: RwLock<HashMap<(Key, Layout), Entry, std::hash::BuildHasherDefault<Fx>>>,
     #[cfg(feature = "jit")]
     tx: Mutex<Option<SyncSender<Request>>>,
+    /// The compiler thread: process-wide, as the store is, and it touches no
+    /// guest RAM and calls nothing of the host's.
+    #[cfg(feature = "jit")]
+    compiler: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 pub fn store() -> &'static Store {
@@ -677,6 +681,8 @@ pub fn store() -> &'static Store {
             map: RwLock::new(map),
             #[cfg(feature = "jit")]
             tx: Mutex::new(None),
+            #[cfg(feature = "jit")]
+            compiler: Mutex::new(None),
         }
     })
 }
@@ -693,7 +699,7 @@ impl Store {
         let mut tx = self.tx.lock().unwrap();
         tx.get_or_insert_with(|| {
             let (tx, rx) = mpsc::sync_channel::<Request>(256);
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("crm-jit".into())
                 .spawn(move || {
                     let mut comp = compiler::Compiler::new();
@@ -720,9 +726,22 @@ impl Store {
                     }
                 })
                 .expect("spawn crm-jit thread");
+            *self.compiler.lock().unwrap() = Some(handle);
             tx
         })
         .clone()
+    }
+
+    /// End the compiler thread once the requests already queued are done and
+    /// join it. A later request starts a new one. Without `jit` there is none.
+    pub fn shutdown(&self) {
+        #[cfg(feature = "jit")]
+        {
+            *self.tx.lock().unwrap() = None;
+            if let Some(t) = self.compiler.lock().unwrap().take() {
+                let _ = t.join();
+            }
+        }
     }
 
     /// The kernel for a key. Async: None until it is compiled (the first

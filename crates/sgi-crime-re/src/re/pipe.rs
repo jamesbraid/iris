@@ -635,6 +635,9 @@ impl<H: RamHost> Engine<H> {
             if super::jit::mode() != super::jit::MODE_OFF {
                 self.attach_jit(&p, &mut kernel, &walk);
             }
+            if !kernel.has_kernel() {
+                self.interp_draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             drop(r);
             let acc = match (pool, &kernel) {
                 (Some(pool), _) => pool.submit(mem, Job { regs: jr, kernel }, walk, &clip),

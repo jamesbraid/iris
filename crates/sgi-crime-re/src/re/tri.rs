@@ -100,7 +100,7 @@ pub(super) struct TriFrag {
     /// Whether any pixel needs the RGBA colour (rather than `colour_at`).
     needs_rgba: bool,
     /// The compiled kernel for this pipeline, when there is one.
-    jit: Option<super::jit::Compiled>,
+    pub(super) jit: Option<super::jit::Compiled>,
 }
 
 /// The depth/stencil buffer: 32-bit words through TLB C.

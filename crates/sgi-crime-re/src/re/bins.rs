@@ -48,6 +48,15 @@ impl Kernel {
         }
     }
 
+    /// Whether a compiled or built-in kernel draws it, not the interpreter.
+    pub(super) fn has_kernel(&self) -> bool {
+        match self {
+            Kernel::Tri(f) => f.jit.is_some(),
+            Kernel::Line(f) => f.jit.is_some(),
+            Kernel::Paint(f) => f.jit.is_some(),
+        }
+    }
+
     /// Whether the kernel reads a coverage byte per pixel.
     fn takes_cov(&self) -> bool {
         matches!(self, Kernel::Line(f) if f.aa)

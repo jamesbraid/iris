@@ -1513,7 +1513,7 @@ fn write_throughput() {
 
 /// A frame of every primitive kind, with the pipeline states that shape kernels, drawn into
 /// fresh RAM: the guest's view of the colour and depth tiles.
-fn scene<const PLAIN: bool>() -> Vec<u8> {
+fn scene<const PLAIN: bool>() -> (Vec<u8>, u64) {
     let ram = Arc::new(TestHost::<PLAIN>::single(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
@@ -1553,24 +1553,214 @@ fn scene<const PLAIN: bool>() -> Vec<u8> {
     re.write32(base + (VERTEX_1 | 0x800), (150 << 16) | 20);
     let mut out = ram.bytes(0x0100_0000, 128 * 512);
     out.extend(ram.bytes(0x0110_0000, 128 * 512));
-    out
+    re.wait_idle();
+    (out, re.drawn() - re.interp_draws())
 }
 
 /// What the guest sees does not depend on how the host stores its RAM, kernels or not.
 #[test]
 fn the_two_layouts_draw_the_same_frame() {
-    let want = scene::<false>();
+    let _g = MODE_LOCK.lock().unwrap();
+    let was = super::jit::mode();
+    super::jit::set_mode(super::jit::MODE_OFF);
+    let (want, by_kernel) = scene::<false>();
     assert!(want.iter().any(|&b| b != 0), "the scene drew nothing");
-    assert_eq!(scene::<true>(), want);
-    // The same again through the built-in kernels where there are some.
-    let (hits, was) = (super::jit::HITS.load(std::sync::atomic::Ordering::Relaxed), super::jit::mode());
+    assert_eq!(by_kernel, 0);
+    assert_eq!(scene::<true>().0, want);
+    // The same again through the kernels: the built-in ones, and compiled ones with `jit`.
     super::jit::set_mode(super::jit::MODE_SYNC);
-    let (a, b) = (scene::<false>(), scene::<true>());
+    let (a, a_kernels) = scene::<false>();
+    let (b, b_kernels) = scene::<true>();
     super::jit::set_mode(was);
     assert_eq!(a, want, "word-swapped kernels draw what the interpreter draws");
     assert_eq!(b, want, "plain kernels draw what the interpreter draws");
-    let drawn = super::jit::HITS.load(std::sync::atomic::Ordering::Relaxed) - hits;
-    eprintln!("the_two_layouts_draw_the_same_frame: {drawn} primitives drawn by a kernel");
-    // The last one's key is among the built-in kernels in every build.
-    assert!(drawn > 0, "no kernel drew");
+    eprintln!("the_two_layouts_draw_the_same_frame: primitives drawn by a kernel: {a_kernels} word-swapped, {b_kernels} plain");
+    // The scene's last triangle is among the built-in word-swapped kernels.
+    if cfg!(any(feature = "word-swapped", feature = "jit")) {
+        assert!(a_kernels > 0);
+    }
+    if cfg!(any(feature = "plain", feature = "jit")) {
+        assert!(b_kernels > 0);
+    }
+}
+
+/// Tests that change the kernel mode, which is a process-wide setting, take turns.
+static MODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Push `n` shaded triangles into `re` (started or not), as register writes.
+fn push_triangles<H: RamHost>(re: &Engine<H>, n: u32) {
+    let w32 = |off: u32, v: u32| while !re.write(off, v as u64, 32) {};
+    let w64 = |off: u32, v: u64| while !re.write(off, v, 64) {};
+    w64(TLB_A, (0x8000u64 | 0x100) << 48);
+    w32(BUFMODE_DST, 0x220);
+    w32(PRIMITIVE, 0x0200_0000);
+    w32(BLEND_FUNC, 0x45);
+    w32(DRAWMODE, 0x0041_0478);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    for i in 0..n {
+        let x = 1 + i % 40;
+        w64(TRI_V0, (gl(x) as u64) << 32 | gl(x) as u64);
+        w64(TRI_V0 + 8, (gl(x + 30) as u64) << 32 | gl(x) as u64);
+        w64(TRI_V0 + 16, (gl(x) as u64) << 32 | gl(x + 20) as u64);
+        w64(SHADE_R, (((20 + 5 * i) as u64 & 0xff) << 12) << 32 | (60u64 << 12));
+        w64(SHADE_R + 8, (128u64 << 12) << 32 | (20u64 << 12));
+        w32(FG | 0x800, 0);
+    }
+}
+
+fn frame(ram: &O2Memory) -> Vec<u8> {
+    ram.bytes(0x0100_0000, 128 * 512)
+}
+
+#[test]
+fn interpreter_draws_are_counted() {
+    let _g = MODE_LOCK.lock().unwrap();
+    let was = super::jit::mode();
+    super::jit::set_mode(super::jit::MODE_OFF);
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram);
+    push_triangles(&re, 3);
+    re.wait_idle();
+    super::jit::set_mode(was);
+    assert_eq!(re.interp_draws(), 3);
+    assert_eq!(re.drawn(), 3);
+}
+
+#[test]
+fn queued_writes_move_to_another_engine_and_draw_the_same() {
+    let a_ram = Arc::new(O2Memory::single(32 << 20));
+    let a = Arc::new(Engine::new(a_ram.clone()).unwrap());
+    a.set_threads(3, 32);
+    push_triangles(&a, 400);
+    assert!(a.ib_len() > 400, "nothing runs before start");
+    let words = a.export_state().unwrap();
+    let b_ram = Arc::new(O2Memory::single(32 << 20));
+    let b = Arc::new(Engine::new(b_ram.clone()).unwrap());
+    b.set_threads(3, 32);
+    b.import_state(&words).unwrap();
+    assert_eq!(b.export_state().unwrap(), words, "what goes in comes out");
+    a.start();
+    b.start();
+    a.wait_idle();
+    b.wait_idle();
+    assert_eq!(frame(&a_ram), frame(&b_ram));
+    assert!(frame(&a_ram).iter().any(|&x| x != 0));
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn a_halted_engine_resumes_where_it_stopped() {
+    let want = {
+        let ram = Arc::new(O2Memory::single(32 << 20));
+        let re = TestRe::new(ram.clone());
+        push_triangles(&re, 3000);
+        re.wait_idle();
+        frame(&ram)
+    };
+    let a_ram = Arc::new(O2Memory::single(32 << 20));
+    let a = Arc::new(Engine::new(a_ram.clone()).unwrap());
+    a.set_threads(3, 32);
+    a.start();
+    push_triangles(&a, 3000);
+    a.halt();
+    let left = a.ib_len();
+    assert!(left > 0, "nothing was left to resume");
+    let words = a.export_state().unwrap();
+    // The machine's RAM goes with the state.
+    let b_ram = Arc::new(O2Memory::single(32 << 20));
+    b_ram.write(0x0100_0000, &frame(&a_ram));
+    let b = Arc::new(Engine::new(b_ram.clone()).unwrap());
+    b.set_threads(3, 32);
+    b.import_state(&words).unwrap();
+    b.start();
+    b.wait_idle();
+    eprintln!("halted with {left} writes of about 18000 queued");
+    assert!(want.iter().any(|&x| x != 0), "the scene drew nothing");
+    assert_eq!(frame(&b_ram), want);
+    // The halted engine can start again as well.
+    a.start();
+    a.wait_idle();
+    assert_eq!(frame(&a_ram), want);
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn reset_puts_the_registers_back_and_empties_the_queue() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let fresh = Engine::new(ram.clone()).unwrap().export_state().unwrap();
+    let re = Arc::new(Engine::new(ram).unwrap());
+    push_triangles(&re, 20);
+    assert_ne!(re.export_state().unwrap(), fresh);
+    re.start();
+    assert_eq!(re.reset(), Err(StateError::Running));
+    re.halt();
+    re.reset().unwrap();
+    assert_eq!(re.export_state().unwrap(), fresh);
+    assert!(re.is_idle());
+    assert_eq!(re.import_state(&fresh[1..]), Err(StateError::Malformed));
+    re.start();
+    assert_eq!(re.export_state(), Err(StateError::Running));
+    re.stop();
+}
+
+#[test]
+fn a_read_without_waiting_says_busy_at_once() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = Arc::new(Engine::new(ram).unwrap());
+    // Queued, engine not running: busy, and the buffer's level shows.
+    assert!(re.write(FG, 0x1234_5678, 32));
+    assert_eq!(re.read_reg_nowait(FG), None, "a register read waits for the engine");
+    assert_eq!(re.read_reg_nowait(STATUS), Some(1 << 18), "the status shows one entry queued");
+    re.start();
+    assert!(re.wait_idle_for(std::time::Duration::from_secs(5)));
+    assert_eq!(re.read_reg_nowait(STATUS), Some(RE_STATUS_IDLE));
+    assert_eq!(re.read_reg_nowait(FG), Some(0x1234_5678));
+    re.stop();
+}
+
+/// How long the engine takes per pixel, to bound `stop` and `halt`:
+/// `cargo test --release -p sgi-crime-re drain_cost -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn drain_cost() {
+    let _g = MODE_LOCK.lock().unwrap();
+    let was = super::jit::mode();
+    for (name, mode, dm, threads) in [
+        ("interpreter, 1 thread", super::jit::MODE_OFF, 0x0041_0478u32, 1),
+        ("interpreter, 3 threads", super::jit::MODE_OFF, 0x0041_0478, 3),
+        ("kernel, 1 thread", super::jit::MODE_SYNC, 0x0041_0470, 1),
+        ("kernel, 3 threads", super::jit::MODE_SYNC, 0x0041_0470, 3),
+    ] {
+        super::jit::set_mode(mode);
+        let ram = Arc::new(O2Memory::single(32 << 20));
+        let re = Arc::new(Engine::new(ram).unwrap());
+        re.set_threads(threads, 32);
+        re.start();
+        let w32 = |off: u32, v: u32| while !re.write(off, v as u64, 32) {};
+        let w64 = |off: u32, v: u64| while !re.write(off, v, 64) {};
+        w64(TLB_A, (0x8000u64 | 0x100) << 48);
+        w32(BUFMODE_DST, 0x220);
+        w32(PRIMITIVE, 0x0200_0000);
+        w32(BLEND_FUNC, 0x45);
+        w32(DRAWMODE, dm);
+        let gl = |c: u32| 0x4800_0000 | (c * 64);
+        let n = 2000u32;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            w64(TRI_V0, (gl(0) as u64) << 32 | gl(0) as u64);
+            w64(TRI_V0 + 8, (gl(120) as u64) << 32 | gl(0) as u64);
+            w64(TRI_V0 + 16, (gl(0) as u64) << 32 | gl(120) as u64);
+            w64(SHADE_R, (200u64 << 12) << 32 | (60u64 << 12));
+            w64(SHADE_R + 8, (128u64 << 12) << 32 | (20u64 << 12));
+            w32(FG | 0x800, 0);
+        }
+        re.wait_idle();
+        let s = t.elapsed().as_secs_f64();
+        let px = n as f64 * 7260.0;
+        eprintln!("{name}: {n} triangles of 7260 px in {s:.3} s: {:.1} Mpx/s, {} by the interpreter", px / s / 1e6, re.interp_draws());
+        re.stop();
+    }
+    super::jit::set_mode(was);
 }
