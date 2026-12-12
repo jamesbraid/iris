@@ -775,6 +775,65 @@ impl std::ops::Index<usize> for RamWindow {
     }
 }
 
+/// The engine's view of RAM (`sgi-crime-re`): the inherent methods, named for the trait's.
+// SAFETY: `base` is the whole ppmem window, `holds` checks the mapped slots, `decode_gen` moves with every remap.
+unsafe impl sgi_crime_re::ram::Ram for RamWindow {
+    const LAYOUT: sgi_crime_re::ram::Layout = sgi_crime_re::ram::Layout::WordSwapped;
+
+    fn begin(&mut self) {
+        RamWindow::begin(self)
+    }
+    fn end(&mut self) {
+        RamWindow::end(self)
+    }
+    fn generation(&self) -> u64 {
+        self.decode_gen
+    }
+    #[inline]
+    fn translate(&self, bus: u32, len: usize) -> Option<usize> {
+        self.dma_offset(bus).filter(|&o| self.holds(o, len))
+    }
+    #[inline]
+    fn get_be(&self, loc: usize, n: u32) -> u32 {
+        RamWindow::get_be(self, loc, n)
+    }
+    #[inline]
+    fn put_be(&mut self, loc: usize, n: u32, v: u32) {
+        RamWindow::put_be(self, loc, n, v)
+    }
+    #[inline]
+    fn byte(&self, loc: usize) -> u8 {
+        self[loc]
+    }
+    fn read(&self, loc: usize, out: &mut [u8]) {
+        for (k, b) in out.iter_mut().enumerate() {
+            *b = self[loc + k];
+        }
+    }
+    fn write(&mut self, loc: usize, data: &[u8]) {
+        RamWindow::write(self, loc, data)
+    }
+    #[inline]
+    fn write_span(&mut self, loc: usize, len: usize, byte: impl FnMut(usize) -> Option<u8>) {
+        RamWindow::write_span(self, loc, len, byte)
+    }
+    fn fill_words_masked(&mut self, loc: usize, words: usize, val: u32, mask: u32) {
+        RamWindow::fill_words_masked(self, loc, words, val, mask)
+    }
+    #[inline]
+    fn base_ptr(&self) -> *mut u8 {
+        self.base
+    }
+    #[inline]
+    fn wrote(&mut self, loc: usize, len: usize) {
+        RamWindow::wrote(self, loc, len)
+    }
+    #[inline]
+    fn tile_cache(&self) -> &std::cell::Cell<(u64, usize)> {
+        &self.tile
+    }
+}
+
 /// A [`RamWindow`] for one primitive: the decode taken when it starts, the
 /// pages it wrote bumped when it ends.
 pub struct Draw<'a>(&'a mut RamWindow);
