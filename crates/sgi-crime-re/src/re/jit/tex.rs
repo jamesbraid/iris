@@ -1,5 +1,5 @@
 //! Texturing in a kernel: `Texture::texel`, `sample_level` and `sample`,
-//! `CrimeRe::tex_lod`, `tex_coord` and `tex_env`, step for step. The key
+//! `Re::tex_lod`, `tex_coord` and `tex_env`, step for step. The key
 //! fixes the map's format, wrap, filters and texture function; its size,
 //! its levels' places and the texture TLB come from the context.
 
@@ -104,7 +104,7 @@ impl E<'_> {
         [self.b.ins().select(z, zero, s), self.b.ins().select(z, zero, tt)]
     }
 
-    /// `CrimeRe::tex_lod` from steps (ds, dt) to the neighbouring pixels.
+    /// `Re::tex_lod` from steps (ds, dt) to the neighbouring pixels.
     pub fn tex_lod(&mut self, t: &TexInv, steps: &[[Value; 2]]) -> Value {
         let mut rho = None;
         for &[ds, dt] in steps {
@@ -409,7 +409,7 @@ impl E<'_> {
         if k.trunc != 0 { c.map(|v| self.b.ins().band_imm_s(v, !0xff)) } else { c }
     }
 
-    /// `CrimeRe::tex_env`: the texture function on fragment colour `f`
+    /// `Re::tex_env`: the texture function on fragment colour `f`
     /// (8 bits) and texel `tx` (8.8).
     pub fn tex_env(&mut self, t: &TexInv, tx: [Value; 4], f: [Value; 4]) -> [Value; 4] {
         let k = t.k;

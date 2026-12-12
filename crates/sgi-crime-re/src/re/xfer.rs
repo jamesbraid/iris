@@ -3,7 +3,35 @@
 
 use super::*;
 
-impl CrimeRe {
+impl Re {
+    /// Whether a transfer into a buffer of `dbd`-byte words blends: with
+    /// DrawMode.enBlend set and an RGB(A) destination of 32-bit words, not
+    /// split for double buffering. NetBSD's X server draws antialiased text
+    /// and other Render composites this way, a linear buffer of pixels with
+    /// alpha blended onto the screen.
+    pub(super) fn xfer_blends<R: RegFile + ?Sized>(r: &R, dbd: u32) -> bool {
+        let (dm, dmode) = (r[(DRAWMODE / 4) as usize], r[(BUFMODE_DST / 4) as usize]);
+        dm & draw::BLEND != 0 && dbd == 4 && (dmode >> 4) & 0xf != 0 && dmode & 2 == 0
+    }
+
+    /// Source pixel `s`, as read from its buffer, blended over destination
+    /// pixel `d` by the Blend register, in the destination's pixel type. A
+    /// pixel narrower than its 32-bit type arrives zero-extended, so an
+    /// 8-bit buffer of RGBA pixels gives alpha only: NetBSD blends black
+    /// text from its 8-bit glyph masks so, with a ZERO source factor.
+    pub(super) fn blend_xfer<R: RegFile + ?Sized>(r: &R, s: u32, d: u32) -> u32 {
+        let g = |off: u32| r[(off / 4) as usize];
+        let (smode, dmode) = (g(BUFMODE_SRC), g(BUFMODE_DST));
+        let split = |v: u32, mode: u32| {
+            let v = Self::convert(v, mode, 0x20, 4);
+            [v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]
+        };
+        let [r8, g8, b8, a8] = Self::blend(g(BLEND_FUNC), g(BLEND_CONST), split(s, smode), split(d, dmode));
+        Self::convert(r8 << 24 | g8 << 16 | b8 << 8 | a8, 0x20, dmode, 4)
+    }
+}
+
+impl<H: RamHost> Engine<H> {
     /// A rectangle pixel transfer with a linear buffer at either end: the
     /// X server keeps icons and saved screen areas in linear B and copies
     /// them in and out this way. The linear end starts at a byte address
@@ -25,7 +53,7 @@ impl CrimeRe {
             self.note(format_args!("xfer buffers src {sb} dst {db}"));
             return;
         }
-        let (ox, oy) = Self::offset_xy(g(WINOFFSET_DST));
+        let (ox, oy) = Re::offset_xy(g(WINOFFSET_DST));
         // Under DrawMode's GL bit (glDrawPixels, IRIS GL's lrectwrite) the
         // corners are in the GL vertex registers and the rectangle is
         // walked from the first one in the edge type's directions, as a
@@ -37,7 +65,7 @@ impl CrimeRe {
             let v = |off: u32| ((gl_fixed(g(off)) >> 6) as i32, (gl_fixed(g(off + 4)) >> 6) as i32);
             (v(TRI_V0), v(TRI_V0 + 8))
         } else {
-            (Self::xy(g(VERTEX_0)), Self::xy(g(VERTEX_1)))
+            (Re::xy(g(VERTEX_0)), Re::xy(g(VERTEX_1)))
         };
         let (x0, y0, x1, y1) = (x0 + ox, y0 + oy, x1 + ox, y1 + oy);
         let (w, h) = if gl {
@@ -68,47 +96,47 @@ impl CrimeRe {
         let row = ((w - 1) as u32).wrapping_mul(step_x).wrapping_add(step_row);
         let lin_off = |i: usize, j: usize| -> u32 { (j as u32).wrapping_mul(row).wrapping_add((i as u32).wrapping_mul(step_x)) };
         let at = |i: usize, j: usize| (sx + i as i32 * dx, sy + j as i32 * dy);
-        let (sx0, sy0) = Self::xy(g(XFER_SRC));
+        let (sx0, sy0) = Re::xy(g(XFER_SRC));
         let src_tiled = Buf { tlb: TLB_A + 0x200 * sb.min(2), bd: sbd };
         let dst_tiled = Buf { tlb: TLB_A + 0x200 * db.min(2), bd: dbd };
-        let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mut ram = self.draw();
+        let mem: &mut H::Window = &mut ram;
         let clip = Clip::new(r, mem);
-        let src_at = |mem: &RamWindow, i: usize, j: usize| -> Option<usize> {
+        let src_at = |mem: &H::Window, i: usize, j: usize| -> Option<usize> {
             if lin(sb) {
                 let a = g(XFER_SRC).wrapping_add(lin_off(i, j));
-                Self::linear(r, mem, sb - 4, a & !(sbd - 1))
+                Re::linear(r, mem, sb - 4, a & !(sbd - 1))
             } else {
                 let (x, y) = at(i, j);
                 let (px, py) = (x + sx0 - x0, y + sy0 - y0);
                 if px < 0 || py < 0 {
                     return None;
                 }
-                Self::locate(r, mem, src_tiled, px as u32, py as u32)
+                Re::locate(r, mem, src_tiled, px as u32, py as u32)
             }
         };
-        let dst_at = |mem: &RamWindow, i: usize, j: usize| -> Option<usize> {
+        let dst_at = |mem: &H::Window, i: usize, j: usize| -> Option<usize> {
             if lin(db) {
                 let a = g(XFER_DST).wrapping_add(lin_off(i, j));
-                Self::linear(r, mem, db - 4, a & !(dbd - 1))
+                Re::linear(r, mem, db - 4, a & !(dbd - 1))
             } else {
                 let (x, y) = at(i, j);
                 if x < 0 || y < 0 {
                     return None;
                 }
-                Self::locate(r, mem, dst_tiled, x as u32, y as u32)
+                Re::locate(r, mem, dst_tiled, x as u32, y as u32)
             }
         };
         // Read the whole source first, as the tiled copy does.
-        let blend = Self::xfer_blends(r, dbd);
+        let blend = Re::xfer_blends(r, dbd);
         self.banded_copy(
             mem,
             w as usize,
             h as usize,
             false,
             |mem, j, i| {
-                let v = src_at(mem, i, j).map(|o| Self::get_px(mem, o, sbd)).unwrap_or(0);
-                if blend { v } else { Self::convert(v, sm, dmode, sbd.min(dbd)) }
+                let v = src_at(mem, i, j).map(|o| Re::get_px(mem, o, sbd)).unwrap_or(0);
+                if blend { v } else { Re::convert(v, sm, dmode, sbd.min(dbd)) }
             },
             |mem, j, i, v| {
                 let (x, y) = at(i, j);
@@ -116,8 +144,8 @@ impl CrimeRe {
                     return;
                 }
                 if let Some(o) = dst_at(mem, i, j) {
-                    let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
-                    if lin(db) { Self::put(r, mem, o, dbd, v) } else { Self::put_px(r, mem, o, dmode, dbd, v) }
+                    let v = if blend { Re::blend_xfer(r, v, Re::get_px(mem, o, 4)) } else { v };
+                    if lin(db) { Re::put(r, mem, o, dbd, v) } else { Re::put_px(r, mem, o, dmode, dbd, v) }
                 }
             },
         );
@@ -150,7 +178,7 @@ impl CrimeRe {
             let fx = |off: u32| (g(off) as i32) >> 6;
             ((fx(TRI_V0), fx(TRI_V0 + 4)), (fx(TRI_V0 + 8), fx(TRI_V0 + 12)))
         } else {
-            (Self::xy(g(VERTEX_0)), Self::xy(g(VERTEX_1)))
+            (Re::xy(g(VERTEX_0)), Re::xy(g(VERTEX_1)))
         };
         let (w, h) = ((x1 - x0).abs() + 1, (y1 - y0).abs() + 1);
         if w > 4096 || h > 4096 {
@@ -159,51 +187,25 @@ impl CrimeRe {
         }
         let edge = (g(PRIMITIVE) >> 16) & 3;
         let (dx, dy) = (if edge & 1 != 0 { -1 } else { 1 }, if edge & 2 != 0 { 1 } else { -1 });
-        let (sx0, sy0) = Self::xy(g(XFER_SRC));
+        let (sx0, sy0) = Re::xy(g(XFER_SRC));
         let (step_x, step_y) = (g(XFER_STEP_X) as i32 * dx, g(XFER_STEP_ROW) as i32 * dy);
-        let (ox, oy) = Self::offset_xy(g(WINOFFSET_SRC));
+        let (ox, oy) = Re::offset_xy(g(WINOFFSET_SRC));
         let src = Buf { tlb: TLB_A + 0x200 * sb, bd: sbd };
         let dst0 = g(XFER_DST);
         let pitch = ((w - 1) as u32).wrapping_mul(dbd).wrapping_add(g(XFER_DST_STRIDE));
-        let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mut ram = self.draw();
+        let mem: &mut H::Window = &mut ram;
         for j in 0..h {
             let row = dst0.wrapping_add((j as u32).wrapping_mul(pitch));
             for i in 0..w {
                 let sx = ((sx0 + i * step_x + ox) & 0xfff) as u32;
                 let sy = ((sy0 + j * step_y + oy) & 0xfff) as u32;
-                let v = Self::locate(r, mem, src, sx, sy).map(|o| Self::get_px(mem, o, sbd)).unwrap_or(0);
+                let v = Re::locate(r, mem, src, sx, sy).map(|o| Re::get_px(mem, o, sbd)).unwrap_or(0);
                 let a = row.wrapping_add(i as u32 * dbd);
-                if let Some(o) = Self::linear(r, mem, db - 4, a & !(dbd - 1)) {
-                    Self::put(r, mem, o, dbd, Self::convert(v, sm, dmode, sbd.min(dbd)));
+                if let Some(o) = Re::linear(r, mem, db - 4, a & !(dbd - 1)) {
+                    Re::put(r, mem, o, dbd, Re::convert(v, sm, dmode, sbd.min(dbd)));
                 }
             }
         }
-    }
-
-    /// Whether a transfer into a buffer of `dbd`-byte words blends: with
-    /// DrawMode.enBlend set and an RGB(A) destination of 32-bit words, not
-    /// split for double buffering. NetBSD's X server draws antialiased text
-    /// and other Render composites this way, a linear buffer of pixels with
-    /// alpha blended onto the screen.
-    pub(super) fn xfer_blends<R: RegFile + ?Sized>(r: &R, dbd: u32) -> bool {
-        let (dm, dmode) = (r[(DRAWMODE / 4) as usize], r[(BUFMODE_DST / 4) as usize]);
-        dm & draw::BLEND != 0 && dbd == 4 && (dmode >> 4) & 0xf != 0 && dmode & 2 == 0
-    }
-
-    /// Source pixel `s`, as read from its buffer, blended over destination
-    /// pixel `d` by the Blend register, in the destination's pixel type. A
-    /// pixel narrower than its 32-bit type arrives zero-extended, so an
-    /// 8-bit buffer of RGBA pixels gives alpha only: NetBSD blends black
-    /// text from its 8-bit glyph masks so, with a ZERO source factor.
-    pub(super) fn blend_xfer<R: RegFile + ?Sized>(r: &R, s: u32, d: u32) -> u32 {
-        let g = |off: u32| r[(off / 4) as usize];
-        let (smode, dmode) = (g(BUFMODE_SRC), g(BUFMODE_DST));
-        let split = |v: u32, mode: u32| {
-            let v = Self::convert(v, mode, 0x20, 4);
-            [v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]
-        };
-        let [r8, g8, b8, a8] = Self::blend(g(BLEND_FUNC), g(BLEND_CONST), split(s, smode), split(d, dmode));
-        Self::convert(r8 << 24 | g8 << 16 | b8 << 8 | a8, 0x20, dmode, 4)
     }
 }

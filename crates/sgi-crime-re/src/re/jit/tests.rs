@@ -1,6 +1,7 @@
 //! The compiled kernels against the interpreter: random fragment state,
 //! blocks, masks, textures and memory, the two runs compared byte for byte.
 
+use super::super::tests::{O2Memory, TWin};
 use super::super::*;
 use super::{Compiled, Key};
 
@@ -180,8 +181,8 @@ fn random_regs(rng: &mut Rng, textured: bool) -> Vec<u32> {
 /// tiles filled with random texels.
 struct Bench {
     ram: Arc<O2Memory>,
-    re: CrimeRe,
-    win: RamWindow,
+    re: Engine<O2Memory>,
+    win: TWin,
     cbase: usize,
     zbase: usize,
     rng: Rng,
@@ -196,14 +197,14 @@ impl Bench {
         let ram = Arc::new(O2Memory::from_kits(&[128, 128]).unwrap());
         ram.set_ctrl(0, 0x100);
         ram.set_ctrl(2, 0x100 | 4);
-        let re = CrimeRe::new(ram.clone());
+        let re = Engine::new(ram.clone()).unwrap();
         let mut win = ram.window();
         win.begin();
-        let cbase = win.dma_offset(COLOUR_TILE << 16).unwrap();
-        let zbase = win.dma_offset(DEPTH_TILE << 16).unwrap();
+        let cbase = win.translate_one(COLOUR_TILE << 16).unwrap();
+        let zbase = win.translate_one(DEPTH_TILE << 16).unwrap();
         let mut rng = Rng(seed);
         for t in 0..16 {
-            let o = win.dma_offset((TEX_TILE0 + t) << 16).expect("texture tile mapped");
+            let o = win.translate_one((TEX_TILE0 + t) << 16).expect("texture tile mapped");
             let fill: Vec<u8> = (0..0x10000).map(|_| rng.next() as u8).collect();
             win.write(o, &fill);
         }
@@ -212,15 +213,15 @@ impl Bench {
 
     /// Draw block `b` through the interpreter (`interp`) and the kernel `j`
     /// from the same random memory, and compare.
-    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut RamWindow)) {
+    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut TWin)) {
         let rows = |t: usize| t + b.y as usize * 512;
         let fill: Vec<u8> = (0..2 * 8 * 512).map(|_| self.rng.next() as u8).collect();
         let (cb, zb) = (self.cbase, self.zbase);
-        let put = |win: &mut RamWindow| {
+        let put = |win: &mut TWin| {
             win.write(rows(cb), &fill[..4096]);
             win.write(rows(zb), &fill[4096..]);
         };
-        let take = |win: &RamWindow| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
+        let take = |win: &TWin| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
         put(&mut self.win);
         interp(&mut self.win);
         let want = take(&self.win);
@@ -289,14 +290,14 @@ fn kernel_for(kind: Kind, key: Key, sctx: super::SCtx, ctx: super::Ctx) -> Compi
 
 /// Which kernels a sweep checks.
 #[derive(Clone, Copy, PartialEq)]
-#[cfg_attr(not(feature = "crm-jit"), allow(dead_code))]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 enum Kind {
     Cranelift,
     /// The Rust kernels, the key read at run time.
     Native,
 }
 
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 fn triangles(textured: bool, seed: u64) {
     triangles_with(textured, seed, Kind::Cranelift)
 }
@@ -315,7 +316,7 @@ fn triangles_with(textured: bool, seed: u64, kind: Kind) {
         let mut ctx = super::Ctx::default();
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
-        super::fill_sctx(&t.re, &p, &mut sctx);
+        super::fill_sctx(&p, &mut sctx);
         let j = kernel_for(kind, key, sctx, ctx);
         t.keys.insert(key);
         for _ in 0..4 {
@@ -337,13 +338,13 @@ fn triangles_with(textured: bool, seed: u64, kind: Kind) {
     }
 }
 
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 #[test]
 fn compiled_triangle_kernels_match_the_interpreter() {
     triangles(false, 0x9e37_79b9_7f4a_7c15);
 }
 
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 #[test]
 fn compiled_textured_triangle_kernels_match_the_interpreter() {
     triangles(true, 0x2545_f491_4f6c_dd1d);
@@ -359,7 +360,7 @@ fn native_textured_triangle_kernels_match_the_interpreter() {
     triangles_with(true, 0x2545_f491_4f6c_dd1d, Kind::Native);
 }
 
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 #[test]
 fn compiled_line_kernels_match_the_interpreter() {
     lines(Kind::Cranelift);
@@ -393,11 +394,11 @@ fn lines(kind: Kind) {
         let p = PipeRegs::new(&regs, Arc::new(Tiles::build(&regs, &t.win)));
         let Some(dst) = t.re.buf(&p, p[(BUFMODE_DST / 4) as usize], "dst") else { continue };
         let skip_last = regs[(PRIMITIVE / 4) as usize] & (1 << 18) != 0;
-        let (f, acc) = CrimeRe::gl_line(&p, dst, 0, 0, skip_last, point, &std::cell::Cell::new(None), block::BlockAcc::reserve());
+        let (f, acc) = Re::gl_line(&p, dst, 0, 0, skip_last, point, &std::cell::Cell::new(None), block::BlockAcc::reserve());
         let mut ctx = super::Ctx::default();
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
-        super::fill_sctx(&t.re, &p, &mut sctx);
+        super::fill_sctx(&p, &mut sctx);
         let j = kernel_for(kind, key, sctx, ctx);
         t.keys.insert(key);
         for (b, cov) in &acc.blocks {
@@ -410,7 +411,7 @@ fn lines(kind: Kind) {
     assert!(t.changed.0 > t.compared / 4 && t.changed.1 > t.compared / 20, "too few blocks drew: {:?} of {}", t.changed, t.compared);
 }
 
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 #[test]
 fn compiled_register_colour_kernels_match_the_interpreter() {
     paints(Kind::Cranelift);
@@ -433,7 +434,7 @@ fn paints(kind: Kind) {
         let mut ctx = super::Ctx::default();
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
-        super::fill_sctx(&t.re, &p, &mut sctx);
+        super::fill_sctx(&p, &mut sctx);
         let j = kernel_for(kind, key, sctx, ctx);
         t.keys.insert(key);
         for _ in 0..4 {
@@ -449,7 +450,7 @@ fn paints(kind: Kind) {
 
 /// Interpreter and kernel on full blocks for a few common pipelines:
 /// `cargo test --release --features crm-jit kernel_speed -- --ignored --nocapture`.
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 #[test]
 #[ignore]
 fn kernel_speed() {
@@ -499,11 +500,11 @@ fn kernel_speed() {
         let mut ctx = super::Ctx::default();
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
-        super::fill_sctx(&t.re, &p, &mut sctx);
+        super::fill_sctx(&p, &mut sctx);
         let j = Compiled::sync(key, sctx, ctx).unwrap();
         let blocks: Vec<Block8> = (0..256u32).map(|n| Block8 { x: 8 * (n % 16), y: 8 * (n / 16), mask: !0, fg: !0 }).collect();
         let reps = if tmode != 0 { 40 } else { 200 };
-        let time = |run: &mut dyn FnMut(&mut RamWindow, &Block8)| {
+        let time = |run: &mut dyn FnMut(&mut TWin, &Block8)| {
             let mut win = t.ram.window();
             win.begin();
             let mut best = f64::MAX;
@@ -533,7 +534,7 @@ fn kernel_speed() {
 /// reciprocal estimate corrected in integers, exact past 2^50) against
 /// `tex_coord` for numerators and divisors of every sign and size; pixel
 /// comparisons rarely see a coordinate one 2^-30 out.
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 #[test]
 fn compiled_texture_coordinates_match_tex_coord() {
     let j = Compiled::sync(Key::StProbe, Default::default(), Default::default()).unwrap();

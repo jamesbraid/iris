@@ -66,8 +66,12 @@ pub unsafe trait Ram: Send {
     /// The engine's one-entry tile cache for this thread: (key, loc).
     fn tile_cache(&self) -> &Cell<(u64, usize)>;
 
-    /// Move the runs recorded since the last call into `out`. A window that
-    /// publishes at `end` has none.
+    /// Whether `end` recorded runs that [`Ram::take_runs`] has not taken. A
+    /// window that publishes at `end` has none.
+    fn runs_pending(&self) -> bool {
+        false
+    }
+    /// Move the runs recorded since the last call into `out`.
     fn take_runs(&mut self, _out: &mut Vec<Run>) {}
 }
 

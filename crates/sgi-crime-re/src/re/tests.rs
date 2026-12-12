@@ -1,29 +1,63 @@
 use super::*;
 use super::texture::*;
-use crate::dev::crime::gbe::gbe_reg::*;
-use crate::dev::crime::gbe::*;
+use crate::testing::TestHost;
+
+/// RAM the tests draw into, as the engine sees iris's: bus address `a` is `Loc` `a`.
+pub(super) type O2Memory = TestHost<false>;
+
+const BUS_OK: u32 = 0;
+const BUS_BUSY: u32 = 0x100;
+
+struct Rd {
+    status: u32,
+    data: u32,
+}
+
+/// The engine's register port as a bus device answers it: a status and the data.
+trait Bus {
+    fn write32(&self, addr: u64, val: u32) -> u32;
+    fn write64(&self, addr: u64, val: u64) -> u32;
+    fn read32(&self, addr: u64) -> Rd;
+}
+
+impl<H: RamHost> Bus for Engine<H> {
+    fn write32(&self, addr: u64, val: u32) -> u32 {
+        if self.write(addr as u32 & 0x7ffc, val as u64, 32) { BUS_OK } else { BUS_BUSY }
+    }
+    fn write64(&self, addr: u64, val: u64) -> u32 {
+        if self.write(addr as u32 & 0x7ff8, val, 64) { BUS_OK } else { BUS_BUSY }
+    }
+    fn read32(&self, addr: u64) -> Rd {
+        match self.read_reg(addr as u32 & 0x7ffc) {
+            Some(v) => Rd { status: BUS_OK, data: v },
+            None => Rd { status: BUS_BUSY, data: 0 },
+        }
+    }
+}
+
 
 /// An engine on its own thread, for tests: `write32`/`write64` retry
 /// while the interface buffer is full and then wait for the engine, so
 /// a test sees each write carried out; `put32`/`put64` only retry.
-struct TestRe(Arc<CrimeRe>);
+/// Addresses are CRIME's bus addresses; the offset is what the engine sees.
+struct TestRe(Arc<Engine<O2Memory>>);
 
 impl TestRe {
     /// RE_THREADS and RE_BIN set the threads and bin size (`set_threads`).
     fn new(ram: Arc<O2Memory>) -> Self {
-        let re = Arc::new(CrimeRe::new(ram));
+        let re = Arc::new(Engine::new(ram).unwrap());
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
         re.set_threads(env("RE_THREADS").unwrap_or(DEFAULT_THREADS) as usize, env("RE_BIN").unwrap_or(DEFAULT_BIN));
-        re.start(re.clone(), |r| r);
+        re.start();
         TestRe(re)
     }
     fn put32(&self, addr: u32, val: u32) {
-        while self.0.write32(addr as u64, val) == BUS_BUSY {
+        while !self.0.write(addr & 0x7ffc, val as u64, 32) {
             std::hint::spin_loop();
         }
     }
     fn put64(&self, addr: u32, val: u64) {
-        while self.0.write64(addr as u64, val) == BUS_BUSY {
+        while !self.0.write(addr & 0x7ff8, val, 64) {
             std::hint::spin_loop();
         }
     }
@@ -37,9 +71,8 @@ impl TestRe {
     }
     fn reg32(&self, addr: u32) -> u32 {
         loop {
-            let r = self.0.read32(addr as u64);
-            if r.is_ok() {
-                return r.data;
+            if let Some(v) = self.0.read_reg(addr & 0x7ffc) {
+                return v;
             }
             std::hint::spin_loop();
         }
@@ -54,58 +87,13 @@ impl Drop for TestRe {
 }
 
 impl std::ops::Deref for TestRe {
-    type Target = CrimeRe;
-    fn deref(&self) -> &CrimeRe {
+    type Target = Engine<O2Memory>;
+    fn deref(&self) -> &Engine<O2Memory> {
         &self.0
     }
 }
 
-fn gbe() -> Gbe {
-    let t = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    Gbe::new(Arc::new(move || t.load(std::sync::atomic::Ordering::Relaxed)))
-}
 
-#[test]
-fn re_save_load_round_trip() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
-    let src = TestRe::new(ram.clone());
-    src.write32(0x1500_0000 + FG, 0x1234_5678);
-    src.write32(0x1500_0000 + BG, 0x9abc_def0);
-    src.write64(0x1500_0000 + TLB_A, 0x0123_4567_89ab_cdef);
-    let v1 = src.save_state();
-
-    let dst = CrimeRe::new(ram);
-    dst.load_state(&v1).expect("load_state");
-    assert_eq!(v1, dst.save_state(), "CrimeRe save_state mismatch after load_state round-trip");
-}
-
-#[test]
-fn the_polls_the_prom_and_the_bsds_run_terminate() {
-    let g = gbe();
-    assert_eq!(g.read32(GBE_CTRLSTAT_ADDR as u64).data & 0xf, 1, "chip id 1");
-    assert_ne!(g.read32(GBE_CTRLSTAT_ADDR as u64).data & (1 << 12), 0, "board revision strap");
-    assert_eq!(g.read32((0x1600_0000 + CM_FIFO) as u64).data, 0);
-    g.write32((0x1600_0000 + FRM_CONTROL_SHADOW) as u64, 0x00d6_0001);
-    assert_eq!(g.read32((0x1600_0000 + FRM_CONTROL) as u64).data, 0x00d6_0001, "live follows shadow exactly");
-    g.write32((0x1600_0000 + DOTCLOCK) as u64, 0x0010_020f);
-    assert_ne!(g.read32((0x1600_0000 + DOTCLOCK) as u64).data & DOTCLOCK_RUN, 0);
-    assert_eq!(g.read32((0x1600_0000 + VT_XY) as u64).data, VT_FREEZE, "frozen at reset");
-    g.write32((0x1600_0000 + VT_XYMAX) as u64, 0x0042_9690);
-    g.write32((0x1600_0000 + VT_XY) as u64, 0);
-    // The PROM's wait for blanking: x in 1280..=1480 or y in 1024..=1044.
-    let mut seen = false;
-    for _ in 0..100_000 {
-        let xy = g.read32((0x1600_0000 + VT_XY) as u64).data;
-        let (x, y) = (xy & 0xfff, (xy >> 12) & 0xfff);
-        if (1280..=1480).contains(&x) || (1024..=1044).contains(&y) {
-            seen = true;
-            break;
-        }
-    }
-    assert!(seen, "the beam reaches blanking with guest time standing still");
-}
-
-const GBE_CTRLSTAT_ADDR: u32 = 0x1600_0000;
 
 /// How fast the engine replays a recorded trace, for comparing changes
 /// without a guest: RE_SPEED=trace [RE_SPEED_PASSES=n]. The trace is
@@ -133,7 +121,7 @@ fn replay_speed() {
     // RE_SPEED_PROGRESS=n: print the rate every n writes, and stop with
     // the engine's state when one write waits longer than 2 s.
     let progress: usize = std::env::var("RE_SPEED_PROGRESS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let state = |re: &CrimeRe| {
+    let state = |re: &Engine<O2Memory>| {
         format!(
             "ib {} busy {} pool idle {} drawn {}",
             re.ib.len(),
@@ -194,7 +182,7 @@ fn replay_speed() {
 }
 
 /// Replay a recorded register trace (`re rec`) into a fresh RE and save what TLB A shows
-/// at 32 bpp as a PNG: RE_REPLAY=trace RE_REPLAY_PNG=out.png. CPU writes
+/// at 32 bpp as a binary PPM: RE_REPLAY=trace RE_REPLAY_PPM=out.ppm. CPU writes
 /// to the frame buffer are not in the trace, so only drawing shows.
 #[test]
 #[ignore]
@@ -204,7 +192,7 @@ fn replay_a_recorded_trace() {
     if let Some((f, v)) = std::env::var("RE_GOURAUD").ok().as_deref().and_then(|s| s.split_once(',')) {
         GOURAUD.store(f.parse::<u32>().unwrap() << 8 | v.parse::<u32>().unwrap(), std::sync::atomic::Ordering::Relaxed);
     }
-    let out = std::env::var("RE_REPLAY_PNG").unwrap_or("replay.png".into());
+    let out = std::env::var("RE_REPLAY_PPM").unwrap_or("replay.ppm".into());
     // 256 MB as two 128 MB banks, placed the way the PROM places them.
     let m = O2Memory::from_kits(&[128, 128]).unwrap();
     m.set_ctrl(0, 0x100);
@@ -260,33 +248,33 @@ fn replay_a_recorded_trace() {
         for x in 0..w {
             let i = ((y * w + x) * 4) as usize;
             if eight != 0 {
-                if let Some(o) = CrimeRe::locate(&r, &mem, Buf { tlb: TLB_A + 0x200 * eight, bd: 1 }, x, y) {
-                    let v = mem[o].wrapping_mul(85);
+                if let Some(o) = Re::locate(&r, &mem, Buf { tlb: TLB_A + 0x200 * eight, bd: 1 }, x, y) {
+                    let v = mem.byte(o).wrapping_mul(85);
                     rgba[i..i + 4].copy_from_slice(&[v, v, v, 255]);
                 }
-            } else if let Some(o) = CrimeRe::locate(&r, &mem, Buf { tlb: TLB_A, bd: 4 }, x, y) {
+            } else if let Some(o) = Re::locate(&r, &mem, Buf { tlb: TLB_A, bd: 4 }, x, y) {
                 rgba[i..i + 3].copy_from_slice(&mem.bytes(o, (o + 3) - (o)));
                 rgba[i + 3] = 255;
                 // RE_REPLAY_LOW=1: the low byte (an 8-bit window's index) as grey.
                 if low {
-                    rgba[i..i + 3].copy_from_slice(&[mem[o + 3]; 3]);
+                    rgba[i..i + 3].copy_from_slice(&[mem.byte(o + 3); 3]);
                 }
                 // RE_REPLAY_HALF=lo or hi: a double-pix window's A1R5G5B5 half.
                 if let Some(off) = half {
-                    let p = u16::from_be_bytes([mem[o + off], mem[o + off + 1]]) as u32;
+                    let p = u16::from_be_bytes([mem.byte(o + off), mem.byte(o + off + 1)]) as u32;
                     let e = |v: u32| ((v << 3) | (v >> 2)) as u8;
                     rgba[i..i + 3].copy_from_slice(&[e((p >> 10) & 31), e((p >> 5) & 31), e(p & 31)]);
                 }
             }
         }
     }
-    crate::disp::write_png(std::path::Path::new(&out), w, h, png::ColorType::Rgba, &rgba).unwrap();
+    write_ppm(&out, w, h, &rgba);
     // RE_REPLAY_PX="x,y x,y": the raw 32-bit words there.
     for xy in std::env::var("RE_REPLAY_PX").unwrap_or_default().split_whitespace() {
         let (x, y) = xy.split_once(',').unwrap();
         let (x, y) = (x.parse::<u32>().unwrap(), y.parse::<u32>().unwrap());
-        if let Some(o) = CrimeRe::locate(&r, &mem, Buf { tlb: TLB_A, bd: 4 }, x, y) {
-            eprintln!("replay px {x},{y} = {:02x}{:02x}{:02x}{:02x}", mem[o], mem[o + 1], mem[o + 2], mem[o + 3]);
+        if let Some(o) = Re::locate(&r, &mem, Buf { tlb: TLB_A, bd: 4 }, x, y) {
+            eprintln!("replay px {x},{y} = {:02x}{:02x}{:02x}{:02x}", mem.byte(o), mem.byte(o + 1), mem.byte(o + 2), mem.byte(o + 3));
         }
     }
 }
@@ -641,21 +629,6 @@ fn dithering_reaches_rectangles_and_lines() {
     assert_eq!(row, [10, 10, 10, 11]);
 }
 
-#[test]
-fn trace_decodes_a_primitive_with_the_registers_it_runs_with() {
-    let mut r = vec![0u32; RE_WORDS];
-    let set = |r: &mut Vec<u32>, off: u32, v: u32| r[(off / 4) as usize] = v;
-    set(&mut r, DRAWMODE, 0x0041_0578);
-    set(&mut r, BUFMODE_DST, 0x226);
-    set(&mut r, PRIMITIVE, 0x0203_0000);
-    set(&mut r, SHADE_R, 0x0005_1ffa);
-    set(&mut r, TRI_V0, 0x4804_1620);
-    let t = crate::dev::o2gfx_trace::decode_prim(&r);
-    assert!(t.starts_with("TRI edge 3 (4184.500, "), "{t}");
-    assert!(t.contains("[GL SHADE BLEND DITHER LANES=f]"), "{t}");
-    assert!(t.contains("dst [tlbA 4B RGBA 16 doublepix lo]"), "{t}");
-    assert!(t.contains("shade 81.999"), "{t}");
-}
 
 /// The real O2's dither (`dither_to`): for each screen position the
 /// first green (c + 1/4, shaded quads into a 5,5,5 window) that reaches
@@ -666,32 +639,32 @@ fn dithering_matches_the_real_o2() {
     let first = [[8, 4, 6, 2], [3, 7, 1, 5], [6, 2, 8, 4], [1, 5, 3, 7]];
     for y in 0..4 {
         for x in 0..4 {
-            let c = (0..16).find(|&c| CrimeRe::dither_to(c * 16 + 4, 5, x, y) >= 1).unwrap();
+            let c = (0..16).find(|&c| Re::dither_to(c * 16 + 4, 5, x, y) >= 1).unwrap();
             assert_eq!(c, first[y as usize][x as usize], "({x}, {y})");
         }
     }
-    let g = |x: i32, y: i32| CrimeRe::dither_to(128 * 16 + 8, 3, x, y);
+    let g = |x: i32, y: i32| Re::dither_to(128 * 16 + 8, 3, x, y);
     assert_eq!((0..4).map(|x| g(x, 0)).collect::<Vec<_>>(), [3, 4, 3, 4]);
     assert_eq!((0..4).map(|x| g(x, 1)).collect::<Vec<_>>(), [4, 3, 4, 3]);
-    let b3 = (0..16).filter(|&i| CrimeRe::dither_to(191 * 16 + 8, 2, i % 4, i / 4) == 3).count();
+    let b3 = (0..16).filter(|&i| Re::dither_to(191 * 16 + 8, 2, i % 4, i / 4) == 3).count();
     assert_eq!(b3, 4);
-    assert!((0..16).all(|i| CrimeRe::dither5(255, i % 4, i / 4) == 31 && CrimeRe::dither5(0, i % 4, i / 4) == 0));
+    assert!((0..16).all(|i| Re::dither5(255, i % 4, i / 4) == 31 && Re::dither5(0, i % 4, i / 4) == 0));
 }
 
 #[test]
 fn blending_follows_the_blend_register() {
     let (s, d) = ([200, 100, 0, 128], [0, 100, 200, 255]);
     // ADD, SRC_ALPHA, ONE_MINUS_SRC_ALPHA: IRIX's 0x45.
-    assert_eq!(CrimeRe::blend(0x45, 0, s, d), [100, 100, 100, 191]);
+    assert_eq!(Re::blend(0x45, 0, s, d), [100, 100, 100, 191]);
     // ADD, ONE, ONE saturates.
-    assert_eq!(CrimeRe::blend(0x11, 0, s, d), [200, 200, 200, 255]);
+    assert_eq!(Re::blend(0x11, 0, s, d), [200, 200, 200, 255]);
     // MIN and MAX ignore the factors.
-    assert_eq!(CrimeRe::blend(0x100, 0, s, d), [0, 100, 0, 128]);
-    assert_eq!(CrimeRe::blend(0x200, 0, s, d), [200, 100, 200, 255]);
+    assert_eq!(Re::blend(0x100, 0, s, d), [0, 100, 0, 128]);
+    assert_eq!(Re::blend(0x200, 0, s, d), [200, 100, 200, 255]);
     // REVERSE_SUBTRACT, ONE, ONE: d - s.
-    assert_eq!(CrimeRe::blend(0x411, 0, s, d), [0, 0, 200, 127]);
+    assert_eq!(Re::blend(0x411, 0, s, d), [0, 0, 200, 127]);
     // CONSTANT_COLOR, ZERO.
-    assert_eq!(CrimeRe::blend(0x080, 0x8040_2000, [255; 4], d), [128, 64, 32, 0]);
+    assert_eq!(Re::blend(0x080, 0x8040_2000, [255; 4], d), [128, 64, 32, 0]);
 }
 
 /// A smooth GL triangle with blending 0x45 into a 32-bit RGBA buffer
@@ -947,13 +920,13 @@ fn a_smooth_gl_line_steps_its_colour() {
 fn fog_mixes_towards_the_fog_colour_by_its_factor() {
     let c = [200, 100, 0, 77];
     let fog = 0x10_20_30_00;
-    assert_eq!(CrimeRe::fog_rgb(fog, 255 << 12, c), c);
-    assert_eq!(CrimeRe::fog_rgb(fog, 0, c), [0x10, 0x20, 0x30, 77]);
-    assert_eq!(CrimeRe::fog_rgb(fog, -5 << 12, c), [0x10, 0x20, 0x30, 77]);
-    assert_eq!(CrimeRe::fog_rgb(fog, 128 << 12 | 0xfff, c), [108, 66, 24, 77]);
+    assert_eq!(Re::fog_rgb(fog, 255 << 12, c), c);
+    assert_eq!(Re::fog_rgb(fog, 0, c), [0x10, 0x20, 0x30, 77]);
+    assert_eq!(Re::fog_rgb(fog, -5 << 12, c), [0x10, 0x20, 0x30, 77]);
+    assert_eq!(Re::fog_rgb(fog, 128 << 12 | 0xfff, c), [108, 66, 24, 77]);
     // White fogged to black reads back the factor itself, as on the real O2.
     for f8 in 0..=255i64 {
-        assert_eq!(CrimeRe::fog_rgb(0, f8 << 12 | 0x800, [255, 255, 255, 255])[0], f8 as u32);
+        assert_eq!(Re::fog_rgb(0, f8 << 12 | 0x800, [255, 255, 255, 255])[0], f8 as u32);
     }
 }
 
@@ -1099,10 +1072,10 @@ fn a_32bit_linear_end_off_its_word_does_not_abort() {
 #[test]
 fn rgb_pixmaps_become_rgba_on_the_way_to_the_screen() {
     // BufMode pixel types: 1 RGB, 2 RGBA, 3 ABGR, in bits 7:4.
-    assert_eq!(CrimeRe::convert(0x00c0_c0c0, 0x1618, 0x228, 4), 0xc0c0_c0ff);
-    assert_eq!(CrimeRe::convert(0x1122_3344, 0x228, 0x1618, 4), 0x0011_2233);
-    assert_eq!(CrimeRe::convert(0x1122_3344, 0x228, 0x238, 4), 0x4433_2211);
-    assert_eq!(CrimeRe::convert(0x1122_3344, 0x228, 0x228, 4), 0x1122_3344);
+    assert_eq!(Re::convert(0x00c0_c0c0, 0x1618, 0x228, 4), 0xc0c0_c0ff);
+    assert_eq!(Re::convert(0x1122_3344, 0x228, 0x1618, 4), 0x0011_2233);
+    assert_eq!(Re::convert(0x1122_3344, 0x228, 0x238, 4), 0x4433_2211);
+    assert_eq!(Re::convert(0x1122_3344, 0x228, 0x228, 4), 0x1122_3344);
 }
 
 /// 4Dwm redraws jot's frame with all five screen masks (mode 0x3ff, as
@@ -1116,15 +1089,15 @@ fn all_five_screen_masks_clip_and_their_max_edges_are_exclusive() {
         r[(CLIP_RECT0 / 4) as usize + 2 * i + 1] = (x1 << 16) | y1;
     }
     r[(CLIP_MODE / 4) as usize] = 0x3ff;
-    assert!(CrimeRe::clip_ok(&r, 400, 15), "the title bar, in mask 4");
-    assert!(CrimeRe::clip_ok(&r, 24, 100), "the left border");
-    assert!(!CrimeRe::clip_ok(&r, 874, 15), "max x is exclusive");
-    assert!(!CrimeRe::clip_ok(&r, 400, 100), "the client area is not in any mask");
+    assert!(Re::clip_ok(&r, 400, 15), "the title bar, in mask 4");
+    assert!(Re::clip_ok(&r, 24, 100), "the left border");
+    assert!(!Re::clip_ok(&r, 874, 15), "max x is exclusive");
+    assert!(!Re::clip_ok(&r, 400, 100), "the client area is not in any mask");
     // Mode 0x21: mask 0 alone, inside; 0x20: mask 0 alone, outside.
     r[(CLIP_MODE / 4) as usize] = 0x21;
-    assert!(CrimeRe::clip_ok(&r, 30, 680) && !CrimeRe::clip_ok(&r, 400, 15));
+    assert!(Re::clip_ok(&r, 30, 680) && !Re::clip_ok(&r, 400, 15));
     r[(CLIP_MODE / 4) as usize] = 0x20;
-    assert!(!CrimeRe::clip_ok(&r, 30, 680) && CrimeRe::clip_ok(&r, 400, 15));
+    assert!(!Re::clip_ok(&r, 30, 680) && Re::clip_ok(&r, 400, 15));
 }
 
 /// Writes left in the interface buffer as fast as it takes them draw
@@ -1168,8 +1141,8 @@ fn a_pipelined_engine_draws_the_same_and_reports_idle_after() {
 /// keeps drawing while the engine works.
 #[test]
 fn a_status_wait_loop_outlasts_an_engine_held_off_the_processor() {
-    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
-    let status = |re: &CrimeRe| re.read32((0x1500_0000 + STATUS) as u64).data;
+    let re = Arc::new(Engine::new(Arc::new(O2Memory::single(32 << 20))).unwrap());
+    let status = |re: &Engine<O2Memory>| re.read32((0x1500_0000 + STATUS) as u64).data;
     for i in 0..1000u32 {
         assert_eq!(re.write32((0x1500_0000 + FG) as u64, i), BUS_OK);
     }
@@ -1184,7 +1157,7 @@ fn a_status_wait_loop_outlasts_an_engine_held_off_the_processor() {
     let late = re.clone();
     let starter = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        late.start(late.clone(), |r| r);
+        late.start();
     });
     let idle = (0..256).any(|_| status(&re) == RE_STATUS_IDLE);
     starter.join().unwrap();
@@ -1203,7 +1176,7 @@ fn a_status_read_answers_only_once_a_queued_transfer_is_done() {
     let ram = Arc::new(O2Memory::single(32 << 20));
     let addr = 0x0011_4000u32;
     ram.write(addr as usize, &[0x55; 0x2000]);
-    let re = Arc::new(CrimeRe::new(ram.clone()));
+    let re = Arc::new(Engine::new(ram.clone()).unwrap());
     let reg = |off: u32| (0x1500_0000 + off) as u64;
     let page = addr >> 12;
     let pair = ((1u64 << 31 | page as u64) << 32) | (1u64 << 31 | (page + 1) as u64);
@@ -1216,7 +1189,7 @@ fn a_status_read_answers_only_once_a_queued_transfer_is_done() {
     let late = re.clone();
     let starter = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        late.start(late.clone(), |r| r);
+        late.start();
     });
     // The PROM's one read, retried while it answers busy as the CPU
     // retries it.
@@ -1237,8 +1210,8 @@ fn a_status_read_answers_only_once_a_queued_transfer_is_done() {
 /// entries would: what is queued below that, one entry past it.
 #[test]
 fn a_full_interface_buffer_asks_the_cpu_to_retry() {
-    let re = CrimeRe::new(Arc::new(O2Memory::single(32 << 20)));
-    let level = |re: &CrimeRe| re.read32((0x1500_0000 + STATUS) as u64).data;
+    let re = Engine::new(Arc::new(O2Memory::single(32 << 20))).unwrap();
+    let level = |re: &Engine<O2Memory>| re.read32((0x1500_0000 + STATUS) as u64).data;
     for i in 0..(IB_DEPTH as u32 - 1) {
         assert_eq!(re.write32((0x1500_0000 + FG) as u64, i), BUS_OK, "write {i}");
         if i == 9 {
@@ -1249,7 +1222,7 @@ fn a_full_interface_buffer_asks_the_cpu_to_retry() {
     assert_eq!(level(&re), 1 << RE_STATUS_IB_LEVEL_SHIFT, "full: busy, one entry shown");
     assert_eq!(re.read32((0x1500_0000 + FG) as u64).status, BUS_BUSY);
     let re = Arc::new(re);
-    re.start(re.clone(), |r| r);
+    re.start();
     while re.write32((0x1500_0000 + FG) as u64, 999) == BUS_BUSY {
         std::hint::spin_loop();
     }
@@ -1458,358 +1431,6 @@ fn the_clip_id_test_draws_where_the_mte_set_the_plane() {
     assert_eq!(px(5), vec![0x11, 0x22, 0x33, 0x44], "map 1 holds nothing");
 }
 
-/// IRIX's mode set writes the overlay shadow with DMA on and then waits
-/// for the live register to read the old state; it must see it until
-/// vertical blanking, and the new value after.
-#[test]
-fn a_running_beam_latches_shadow_controls_at_the_next_frame() {
-    let t = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let tc = t.clone();
-    let g = Gbe::new(Arc::new(move || tc.load(std::sync::atomic::Ordering::Relaxed)));
-    let base = 0x1600_0000;
-    g.write32((base + DOTCLOCK) as u64, 0x0010_020f);
-    g.write32((base + VT_XYMAX) as u64, 0x0042_9690);
-    g.write32((base + VT_XY) as u64, 0);
-    g.write32((base + OVR_CONTROL_SHADOW) as u64, 0x0035_b9c1);
-    assert_eq!(g.read32((base + OVR_CONTROL) as u64).data & 1, 0, "the old state until blanking");
-    // A frame at 108 MHz is about 15 ms of guest time.
-    t.store(40_000, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(g.read32((base + OVR_CONTROL) as u64).data, 0x0035_b9c1, "the new value after it");
-}
-
-/// With a display running the frame, its retrace is GBE's: the shadows
-/// go live there, the beam the guest reads starts from the first blank
-/// line, and the timing interrupts are where IRIX puts them (line 1028,
-/// in the blank; line 992, 32 lines before the picture ends).
-#[test]
-fn the_display_s_retrace_is_the_frame_s() {
-    let t = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let tc = t.clone();
-    let g = Gbe::new(Arc::new(move || tc.load(std::sync::atomic::Ordering::Relaxed)));
-    let base = 0x1600_0000;
-    assert_eq!(g.retrace(), [None; 4], "no interrupts while the timing generator is stopped");
-    g.write32((base + DOTCLOCK) as u64, 0x0010_020f);
-    g.write32((base + VT_XYMAX) as u64, 0x0042_9690);
-    g.write32((base + VT_VCMAP) as u64, 0x0040_0429);
-    g.write32((base + VT_INTR01) as u64, 0x0040_43e0);
-    g.write32((base + VT_INTR23) as u64, 0x00ff_ffff);
-    g.write32((base + VT_XY) as u64, 0);
-    assert_eq!(g.retrace(), [Some(4), Some(1033), None, None]);
-    assert_eq!(g.vt_crossings(), 0, "the service thread raises none of them");
-    let line = |g: &Gbe| (g.read32((base + VT_XY) as u64).data >> 12) & 0xfff;
-    assert_eq!(line(&g), 1024, "the first line of the blank");
-    g.write32((base + OVR_CONTROL_SHADOW) as u64, 0x0035_b9c1);
-    // However long the frame takes, the shadow waits for the retrace.
-    t.store(40_000, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(g.read32((base + OVR_CONTROL) as u64).data & 1, 0, "the old state until blanking");
-    g.retrace();
-    assert_eq!(g.read32((base + OVR_CONTROL) as u64).data, 0x0035_b9c1, "the new value after it");
-    // 1680 dots at 106.67 MHz: a line is 15.75 us.
-    t.store(40_000 + 1000, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(line(&g), (1024 + 63) % 1065);
-}
-
-/// `render_direct` makes the frame `render` makes, pixel for pixel, over
-/// random memory and random display state: every pixel size and type,
-/// both halves, colour maps and gamma on and off, window-ID tables,
-/// the overlay, a cursor off the corner, a missing tile, and a stream
-/// whose lines are longer than the screen's.
-#[test]
-fn the_direct_scanout_is_the_renderer_s() {
-    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let mut rnd = move || {
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
-    };
-    let ram = Arc::new(O2Memory::single(32 << 20));
-    let mut win = ram.window();
-    let mut bytes = vec![0u8; 0x10000];
-    // Pages 0x10 to 0x2f: random tiles (the overlay's mostly zero).
-    for page in 0x10..0x30usize {
-        for b in bytes.iter_mut() {
-            *b = if page >= 0x28 && rnd() % 7 != 0 { 0 } else { rnd() as u8 };
-        }
-        ram.write(page << 16, &bytes);
-    }
-    let mut want = vec![0u8; 2048 * 2048 * 4];
-    let mut got = vec![0u32; 1024 * 512];
-    for trial in 0..18 {
-        let g = gbe();
-        let bpp = [1usize, 2, 4][trial % 3];
-        let (w, h) = (96 + 32 * (rnd() as usize % 12), 140 + rnd() as usize % 60);
-        // The stream's line: the screen's, or (every sixth) a tile more.
-        let line_bytes = w * bpp + if trial % 6 == 5 { 512 } else { 0 };
-        let (wt, rhs) = (line_bytes / 512, (line_bytes % 512) / 32);
-        let per_row = wt + (rhs != 0) as usize;
-        let (list, ovr_list, did_table) = (0x0030_0000u32, 0x0031_0000u32, 0x0032_0000u32);
-        for i in 0..per_row * 2 {
-            // One tile missing now and then.
-            let e: u16 = if rnd() % 23 == 0 { 0 } else { 0x10 + (rnd() % 0x18) as u16 };
-            ram.write(list as usize + 2 * i, &e.to_be_bytes());
-        }
-        let ovr_per_row = w.div_ceil(512);
-        for i in 0..ovr_per_row * 2 {
-            ram.write(ovr_list as usize + 2 * i, &(0x28 + (rnd() % 8) as u16).to_be_bytes());
-        }
-        // Window IDs: four line tables in block 1, a frame entry a band.
-        for t in 0..4u32 {
-            let mut x = 0;
-            for k in 0..6u32 {
-                x += 1 + rnd() % (w as u32 / 3);
-                let le = ((rnd() % 32) << 11 | if k == 5 { 0x7ff } else { x.min(0x7fe) }) as u16;
-                ram.write((did_table + 512 + 2 * (16 * t + k)) as usize, &le.to_be_bytes());
-            }
-        }
-        let mut yend = 0;
-        for i in 0..16u32 {
-            yend += 1 + rnd() % 40;
-            let fe = 1 << 19 | (16 * (rnd() % 4)) << 11 | yend.min(0x7ff);
-            ram.write((did_table + 4 * i) as usize, &fe.to_be_bytes());
-        }
-        for (off, v) in [
-            (CTRLSTAT, 0x300a_a000u32),
-            (DOTCLOCK, 0x0010_020f),
-            (VT_XYMAX, 0x0042_9690),
-            (FRM_CONTROL_SHADOW, list | 1),
-            (OVR_CONTROL_SHADOW, ovr_list | (trial % 4 != 3) as u32),
-            (DID_CONTROL_SHADOW, did_table >> 16 | ((trial % 5 != 4) as u32) << 16),
-            (VT_XY, 0),
-            (VT_HCMAP, (w as u32) << 12),
-            (VT_VCMAP, (h as u32) << 12),
-            (FRM_SIZE_TILE, (bpp.trailing_zeros() << 13) | (wt as u32) << 5 | rhs as u32),
-            (FRM_SIZE_PIXEL, (h as u32 - trial as u32 % 3) << 16),
-            (OVR_WIDTH_TILE, (w as u32 / 512) << 5 | (w as u32 % 512).div_ceil(32)),
-            (CRS_CTL, (trial % 2) as u32),
-            (CRS_POS, [0x0ffa_0ffa, (h as u32 - 10) << 16 | (w as u32 - 10), 0x0020_0030][trial % 3]),
-        ] {
-            g.write32((0x1600_0000 + off) as u64, v);
-        }
-        for i in 0..32 {
-            // Type, colour map, gamma bypass and buffer, at random.
-            g.write32((0x1600_0000 + MODE + 4 * i) as u64, (rnd() & 0x7ff) | if i == 0 { 0 } else { 0 });
-        }
-        for i in 0..6144 {
-            g.write32((0x1600_0000 + CMAP + 4 * i) as u64, rnd() & 0xffff_ff00);
-        }
-        for i in 0..256 {
-            g.write32((0x1600_0000 + GMAP + 4 * i) as u64, rnd() & 0xffff_ff00);
-        }
-        for i in 0..67 {
-            g.write32((0x1600_0000 + if i < 3 { CRS_CMAP1 + 4 * i } else { CRS_GLYPH + 4 * (i - 3) }) as u64, rnd());
-        }
-        let size = g.render_from(&ram, &mut want).expect("display on");
-        assert_eq!(size, (w as u32, h as u32), "trial {trial}");
-        got.fill(0x5555_5555);
-        assert_eq!(g.render_direct(&mut win, &mut got, 1024, &mut ScanMemo::default()), Some((size.0, size.1, true)), "trial {trial}");
-        let colours: std::collections::HashSet<u32> = got[..1024 * h].iter().copied().collect();
-        assert!(colours.len() > 64, "trial {trial}: a picture, not a blank ({} colours)", colours.len());
-        for y in 0..h {
-            for x in 0..w {
-                let b = &want[(y * w + x) * 4..(y * w + x) * 4 + 4];
-                assert_eq!(got[y * 1024 + x], u32::from_le_bytes([b[0], b[1], b[2], 0xff]), "trial {trial} ({bpp} bytes a pixel, {w} x {h}): ({x}, {y})");
-            }
-            assert_eq!(got[y * 1024 + w], 0x5555_5555, "trial {trial}: row {y} past the width");
-        }
-    }
-}
-
-/// A scan that remembers the last frame leaves what a scan of the whole
-/// frame leaves, whatever changed in between: pixels, a tile of the
-/// list, the overlay, the window-ID tables, the cursor's place and
-/// image, a colour map entry, a mode-table entry; and says "nothing
-/// written" exactly when nothing did.
-#[test]
-fn a_remembered_scan_is_a_whole_one() {
-    let (ram, g) = desktop(true, true, 1024);
-    let mut win = ram.window();
-    let mut seed = 0x0bad_5eed_1234_5678u64;
-    let mut rnd = move || {
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
-    };
-    let (mut kept, mut whole) = (vec![0u32; 2048 * 1024], vec![0u32; 2048 * 1024]);
-    let mut memo = ScanMemo::default();
-    assert_eq!(g.render_direct(&mut win, &mut kept, 2048, &mut memo), Some((1280, 1024, true)));
-    assert_eq!(g.render_direct(&mut win, &mut kept, 2048, &mut memo), Some((1280, 1024, false)), "nothing changed");
-    let reg = |off: u32, v: u32| g.write32((0x1600_0000 + off) as u64, v);
-    for trial in 0..60 {
-        let what = trial % 10;
-        match what {
-            // One pixel of the frame, anywhere.
-            0 | 1 => { ram.write(0x0100_0000 + (rnd() as usize % (10 * 8 << 16)), &[rnd() as u8 | 1]); }
-            // A byte of the overlay.
-            2 => { ram.write(0x0180_0000 + (rnd() as usize % (3 * 8 << 16)), &[1 + rnd() as u8 % 200]); }
-            // A tile of the list points at another.
-            3 => { ram.write(0x0030_0000 + 2 * (rnd() as usize % 80), &(0x100 + (rnd() % 80) as u16).to_be_bytes()); }
-            // A window's edge moves.
-            4 => { ram.write(0x0032_0200, &((300 + rnd() % 200) as u16).to_be_bytes()); }
-            5 => { reg(CRS_POS, (rnd() % 1100) << 16 | rnd() % 1300); }
-            6 => { reg(CRS_GLYPH + 4 * (rnd() % 64), rnd()); }
-            7 => { reg(CMAP + 4 * (0x1000 + rnd() % 256), rnd() & 0xffff_ff00); }
-            8 => { reg(MODE + 4, [5 << 2, 4 << 2, 3 << 2 | 2, 0x203][rnd() as usize % 4]); }
-            // Nothing at all.
-            _ => {}
-        }
-        let got = g.render_direct(&mut win, &mut kept, 2048, &mut memo).expect("on");
-        assert_eq!(g.render_direct(&mut win, &mut whole, 2048, &mut ScanMemo::default()), Some((1280, 1024, true)));
-        assert!(kept == whole, "trial {trial}: change {what} left a different frame");
-        if what == 9 {
-            assert!(!got.2, "trial {trial}: nothing changed, something was written");
-        }
-    }
-}
-
-/// A screen as IRIX's desktop sets it up, for timing the scan-out:
-/// 1280x1024 in 32-bit words, window IDs on (an 8-bit indexed root, a
-/// 32-bit RGB window, a 15-bit one), the overlay on and mostly clear,
-/// the cursor on. `did`, `overlay`: those parts on.
-#[cfg(test)]
-fn desktop(did: bool, overlay: bool, h: usize) -> (Arc<O2Memory>, Gbe) {
-    let ram = Arc::new(O2Memory::single(64 << 20));
-    let mut seed = 0x1234_5678_9abc_def1u64;
-    let mut rnd = move || {
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
-    };
-    let g = gbe();
-    let (w, bpp) = (1280usize, 4usize);
-    let (wt, rhs) = (w * bpp / 512, 0);
-    let (list, ovr_list, did_table) = (0x0030_0000u32, 0x0031_0000u32, 0x0032_0000u32);
-    // Frame tiles from 0x0100_0000, overlay tiles (clear) from 0x0180_0000.
-    let mut bytes = vec![0u8; 0x10000];
-    for i in 0..wt * 8 {
-        for b in bytes.iter_mut() {
-            *b = rnd() as u8;
-        }
-        ram.write(0x0100_0000 + (i << 16), &bytes);
-        ram.write(list as usize + 2 * i, &(0x100 + i as u16).to_be_bytes());
-    }
-    for i in 0..3 * 8 {
-        ram.write(ovr_list as usize + 2 * i, &(0x180 + i as u16).to_be_bytes());
-    }
-    // Three windows side by side on every line.
-    for (k, (d, xend)) in [(0u32, 399u32), (1, 899), (2, 0x7ff)].into_iter().enumerate() {
-        ram.write((did_table + 512 + 2 * k as u32) as usize, &((d << 11 | xend) as u16).to_be_bytes());
-    }
-    ram.write(did_table as usize, &(1u32 << 19 | 0x7ff).to_be_bytes());
-    for (off, v) in [
-        (CTRLSTAT, 0x300a_a000u32),
-        (DOTCLOCK, 0x0010_020f),
-        (VT_XYMAX, 0x0042_9690),
-        (FRM_CONTROL_SHADOW, list | 1),
-        (OVR_CONTROL_SHADOW, ovr_list | overlay as u32),
-        (DID_CONTROL_SHADOW, did_table >> 16 | (did as u32) << 16),
-        (VT_XY, 0),
-        (VT_HCMAP, (w as u32) << 12),
-        (VT_VCMAP, (h as u32) << 12),
-        (FRM_SIZE_TILE, (bpp.trailing_zeros() << 13) | (wt as u32) << 5 | rhs as u32),
-        (FRM_SIZE_PIXEL, (h as u32) << 16),
-        (OVR_WIDTH_TILE, (w as u32 / 512) << 5 | (w as u32 % 512).div_ceil(32)),
-        (CRS_CTL, 1),
-        (CRS_POS, 0x0200_0300),
-        (MODE, 0x203),
-        (MODE + 4, 5 << 2),
-        (MODE + 8, 4 << 2),
-    ] {
-        g.write32((0x1600_0000 + off) as u64, v);
-    }
-    for i in 0..6144 {
-        g.write32((0x1600_0000 + CMAP + 4 * i) as u64, rnd() & 0xffff_ff00);
-    }
-    for i in 0..256u32 {
-        g.write32((0x1600_0000 + GMAP + 4 * i) as u64, i * 0x0101_0100);
-    }
-    (ram, g)
-}
-
-/// How long a frame of the desktop takes to scan out, and what each
-/// part of it costs. `cargo test --release o2gfx::tests::scanout_speed
-/// -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn scanout_speed() {
-    let mut out = vec![0u32; 2048 * 1024];
-    for (name, did, overlay, h) in [
-        ("whole frame", true, true, 1024),
-        ("no overlay", true, false, 1024),
-        ("no window IDs", false, true, 1024),
-        ("neither", false, false, 1024),
-        ("one line (the fixed cost)", true, true, 1),
-    ] {
-        let (ram, g) = desktop(did, overlay, h);
-        let mut win = ram.window();
-        let mut memo = ScanMemo::default();
-        assert!(g.render_direct(&mut win, &mut out, 2048, &mut memo).is_some());
-        let n = 200;
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            memo.forget();
-            g.render_direct(&mut win, &mut out, 2048, &mut memo);
-        }
-        let all = t.elapsed().as_secs_f64() * 1e3 / n as f64;
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            assert_eq!(g.render_direct(&mut win, &mut out, 2048, &mut memo).map(|r| r.2), Some(false));
-        }
-        println!("{name:28} {all:.3} ms scanned, {:.3} ms unchanged", t.elapsed().as_secs_f64() * 1e3 / n as f64);
-    }
-}
-
-/// Fill a rectangle through TLB A, then scan it out through a tile list.
-#[test]
-fn a_filled_rectangle_comes_out_of_scanout_in_its_cmap_colour() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
-    let re = TestRe::new(ram.clone());
-    let g = gbe();
-    // One 64 KB tile at 0x0010_0000, so a 512 x 128 screen at 8 bpp.
-    let tile = 0x0010_0000u32;
-    let list = 0x0020_0000u32;
-    ram.write(list as usize, &((tile >> 16) as u16).to_be_bytes());
-    // TLB A entry 0: valid, tile address >> 16.
-    re.write64(0x1500_0000 + TLB_A, (0x8000u64 | (tile >> 16) as u64) << 48);
-    re.write32(0x1500_0000 + BUFMODE_DST, 0);
-    re.write32(0x1500_0000 + DRAWMODE, 0xf << 3);
-    re.write32(0x1500_0000 + PRIMITIVE, 3 << 24);
-    re.write32(0x1500_0000 + FG, 0x0505_0505);
-    re.write32(0x1500_0000 + VERTEX_0, (10 << 16) | 20);
-    re.write32(0x1500_0000 + (VERTEX_1 | 0x800), (19 << 16) | 29);
-    {
-        let m = &*ram;
-        assert_eq!(m[(tile + 20 * 512 + 10) as usize], 5);
-        assert_eq!(m[(tile + 29 * 512 + 19) as usize], 5, "inclusive corner");
-        assert_eq!(m[(tile + 29 * 512 + 20) as usize], 0);
-    }
-    // GBE: 512 x 128, one whole tile per row, 8 bpp, WID 0 = I8, gamma bypass.
-    for (off, v) in [
-        (CTRLSTAT, 0x300a_a000u32),
-        (DOTCLOCK, 0x0010_020f),
-        (VT_XYMAX, 0x0042_9690),
-        // Before the beam runs, so the copy to live is immediate: guest
-        // time stands still here and no blanking would come.
-        (FRM_CONTROL_SHADOW, list | 1),
-        (VT_XY, 0),
-        (VT_HCMAP, 512 << 12),
-        (VT_VCMAP, 128 << 12),
-        (FRM_SIZE_TILE, 1 << 5),
-        (FRM_SIZE_PIXEL, 128 << 16),
-        (MODE, 0x403),
-        (CMAP + 4 * 5, 0x11223300),
-    ] {
-        g.write32((0x1600_0000 + off) as u64, v);
-    }
-    let mut out = vec![0u8; 2048 * 2048 * 4];
-    let (w, h) = g.render_from(&ram, &mut out).expect("display on");
-    assert_eq!((w, h), (512, 128));
-    let px = |x: usize, y: usize| &out[(y * 512 + x) * 4..(y * 512 + x) * 4 + 3];
-    assert_eq!(px(10, 20), [0x11, 0x22, 0x33]);
-    assert_eq!(px(9, 20), [0, 0, 0]);
-}
 
 /// IRIX draws menu text into the 8-bit overlay as stippled lines with
 /// FG 0x00000002: every set bit is index 2, whatever its byte in the word.
@@ -1837,47 +1458,6 @@ fn an_8bit_stippled_line_takes_its_colour_from_the_low_byte() {
     assert_eq!(re.reg32(b + STIPPLE_MODE), 0x001f_0000);
 }
 
-#[test]
-fn overlay_pixels_cover_the_normal_planes_and_zero_is_clear() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
-    let g = gbe();
-    // Normal planes: one tile of 5s. Overlay: its own tile, one pixel 7.
-    let (tile, list, otile, olist) = (0x0010_0000u32, 0x0020_0000u32, 0x0030_0000u32, 0x0020_0100u32);
-    {
-        let m = &*ram;
-        m.write(list as usize, &((tile >> 16) as u16).to_be_bytes());
-        m.write(olist as usize, &((otile >> 16) as u16).to_be_bytes());
-        m.write(tile as usize, &[5u8; 0x10000]);
-        m.write((otile + 4 * 512 + 3) as usize, &[7]);
-    }
-    for (off, v) in [
-        (CTRLSTAT, 0x300a_a000u32),
-        (DOTCLOCK, 0x0010_020f),
-        (VT_XYMAX, 0x0042_9690),
-        (FRM_CONTROL_SHADOW, list | 1),
-        (OVR_CONTROL_SHADOW, olist | 1),
-        (VT_XY, 0),
-        (VT_HCMAP, 512 << 12),
-        (VT_VCMAP, 128 << 12),
-        (FRM_SIZE_TILE, 1 << 5),
-        (OVR_WIDTH_TILE, 1 << 5),
-        (FRM_SIZE_PIXEL, 128 << 16),
-        (MODE, 0x403),
-        (CMAP + 4 * 5, 0x11223300),
-        (CMAP + 4 * 0x1107, 0xaabbcc00),
-        // Identity gamma for the overlay colour's three bytes.
-        (GMAP + 4 * 0xaa, 0xaaaaaa00),
-        (GMAP + 4 * 0xbb, 0xbbbbbb00),
-        (GMAP + 4 * 0xcc, 0xcccccc00),
-    ] {
-        g.write32((0x1600_0000 + off) as u64, v);
-    }
-    let mut out = vec![0u8; 2048 * 2048 * 4];
-    g.render_from(&ram, &mut out).expect("display on");
-    let px = |x: usize, y: usize| &out[(y * 512 + x) * 4..(y * 512 + x) * 4 + 3];
-    assert_eq!(px(3, 4), [0xaa, 0xbb, 0xcc], "overlay colour from entry 0x1100 + 7");
-    assert_eq!(px(4, 4), [0x11, 0x22, 0x33], "overlay 0 shows the normal planes");
-}
 
 /// The level of detail as the real O2 takes it (test/gltest/lodtest.c, 64
 /// steps an octave, x alone): rho in 1/512 texel, a 1/32 step up, cut to
@@ -1887,7 +1467,7 @@ fn overlay_pixels_cover_the_normal_planes_and_zero_is_clear() {
 fn the_level_of_detail_follows_the_real_o2() {
     let t = Texture { w: 64, h: 64, repeat_s: true, repeat_t: true, linear: false, base: 0, bpt: 4, typ: 2, map_level: 4, max_level: 6, min_filter: 4, subtiled: true };
     // A step of `ratio` texels a pixel in s, in tex_coord units (2^-30 map).
-    let lod = |ratio: f64| CrimeRe::tex_lod(&t, [((ratio / 64.0 * (1u64 << 30) as f64) as i64, 0)]);
+    let lod = |ratio: f64| Re::tex_lod(&t, [((ratio / 64.0 * (1u64 << 30) as f64) as i64, 0)]);
     let real = [
         (1.0, 0), (1.0109, 1), (1.1265, 2), (1.1388, 3), (1.4142, 7), (1.6105, 10), (1.6280, 11), (1.9571, 16),
         (2.0218, 16), (2.0661, 17), (2.1810, 17), (2.2048, 18), (3.9569, 32),
@@ -1899,57 +1479,34 @@ fn the_level_of_detail_follows_the_real_o2() {
     assert!(lod(0.5) <= 0);
 }
 
-/// A composed-frame pin for the O2, with no guest. Rectangles of
-/// three cmap colours are drawn through the engine's register path into
-/// one screen tile list, the GBE is set to a 512 x 128 8-bit mode, and the
-/// frame `render_from` makes is hashed with its size.
+
+/// An RGBA image as a binary PPM (alpha dropped), for looking at a replay.
+fn write_ppm(path: &str, w: u32, h: u32, rgba: &[u8]) {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    write!(f, "P6\n{w} {h}\n255\n").unwrap();
+    for px in rgba.chunks_exact(4) {
+        f.write_all(&px[..3]).unwrap();
+    }
+}
+
+/// Register writes through the interface buffer while the engine's thread consumes them:
+/// `cargo test --release -p sgi-crime-re write_throughput -- --ignored --nocapture`.
 #[test]
-fn o2_composed_frame_is_pinned() {
-    let run = || {
-        let ram = Arc::new(O2Memory::single(32 << 20));
-        let re = TestRe::new(ram.clone());
-        let g = gbe();
-        let tile = 0x0010_0000u32;
-        let list = 0x0020_0000u32;
-        ram.write(list as usize, &((tile >> 16) as u16).to_be_bytes());
-        re.write64(0x1500_0000 + TLB_A, (0x8000u64 | (tile >> 16) as u64) << 48);
-        re.write32(0x1500_0000 + BUFMODE_DST, 0);
-        re.write32(0x1500_0000 + DRAWMODE, 0xf << 3);
-        re.write32(0x1500_0000 + PRIMITIVE, 3 << 24);
-        for (i, (x0, y0, x1, y1)) in [(10u32, 20u32, 99u32, 59u32), (60, 40, 200, 100), (300, 5, 340, 120)].into_iter().enumerate() {
-            re.write32(0x1500_0000 + FG, 0x0101_0101 * (i as u32 + 5));
-            re.write32(0x1500_0000 + VERTEX_0, (x0 << 16) | y0);
-            re.write32(0x1500_0000 + (VERTEX_1 | 0x800), (x1 << 16) | y1);
+#[ignore]
+fn write_throughput() {
+    let re = Arc::new(Engine::new(Arc::new(O2Memory::single(32 << 20))).unwrap());
+    re.set_threads(1, 32);
+    re.start();
+    let n = 20_000_000u64;
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        while !re.write(FG, i, 32) {
+            std::hint::spin_loop();
         }
-        for (off, v) in [
-            (CTRLSTAT, 0x300a_a000u32),
-            (DOTCLOCK, 0x0010_020f),
-            (VT_XYMAX, 0x0042_9690),
-            (FRM_CONTROL_SHADOW, list | 1),
-            (VT_XY, 0),
-            (VT_HCMAP, 512 << 12),
-            (VT_VCMAP, 128 << 12),
-            (FRM_SIZE_TILE, 1 << 5),
-            (FRM_SIZE_PIXEL, 128 << 16),
-            (MODE, 0x403),
-            (CMAP + 4 * 5, 0x11223300),
-            (CMAP + 4 * 6, 0xc0402000),
-            (CMAP + 4 * 7, 0x30d06000),
-        ] {
-            g.write32((0x1600_0000 + off) as u64, v);
-        }
-        let mut bytes = vec![0u8; 2048 * 2048 * 4];
-        let (w, h) = g.render_from(&ram, &mut bytes).expect("display on");
-        assert_eq!((w, h), (512, 128));
-        let (w, h) = (w as usize, h as usize);
-        // R, G, B, A bytes: 0xAABBGGRR as a little-endian word.
-        let px: Vec<u32> = bytes[..w * h * 4].chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
-        let colours = crate::test_frame_pin::colour_count(w, h, w, &px);
-        assert!(colours >= 4, "{colours} colours");
-        crate::test_frame_pin::frame_hash(w, h, w, &px)
-    };
-    let a = run();
-    eprintln!("o2 frame hash {a}");
-    assert_eq!(a, run(), "two runs");
-    assert_eq!(a, "157f9d6d7ec6fdb63e840b5b5568bb081ef850edc0d5d868684e0a455122fd38");
+    }
+    re.wait_idle();
+    let s = t.elapsed().as_secs_f64();
+    eprintln!("write_throughput: {n} writes in {s:.3} s: {:.2} M writes/s", n as f64 / s / 1e6);
+    re.stop();
 }

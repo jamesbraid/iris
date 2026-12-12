@@ -5,7 +5,7 @@
 
 use super::*;
 
-/// How a pixel narrower than its 32-bit word sits in it (`CrimeRe::narrow`).
+/// How a pixel narrower than its 32-bit word sits in it (`Re::narrow`).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Narrow {
     Word,
@@ -22,36 +22,7 @@ pub(super) struct Buf {
     pub(super) bd: u32,
 }
 
-/// Pixel offsets along a row of a buffer, located once per tile: a tile row
-/// is contiguous, so the rest of it is the first pixel's offset plus a
-/// stride. Locating every pixel was a sixth of the engine's time under GL.
-pub(super) struct RowCursor {
-    pub(super) buf: Buf,
-    pub(super) y: u32,
-    pub(super) x_lo: u32,
-    pub(super) x_hi: u32,
-    pub(super) base: Option<usize>,
-}
-
-impl RowCursor {
-    pub(super) fn new(buf: Buf) -> Self {
-        RowCursor { buf, y: u32::MAX, x_lo: 1, x_hi: 0, base: None }
-    }
-
-    #[inline]
-    pub(super) fn at<R: RegFile + ?Sized>(&mut self, r: &R, mem: &RamWindow, x: u32, y: u32) -> Option<usize> {
-        if y != self.y || x < self.x_lo || x > self.x_hi {
-            let tw = 512 / self.buf.bd;
-            self.y = y;
-            self.x_lo = x - x % tw;
-            self.x_hi = self.x_lo + tw - 1;
-            self.base = CrimeRe::locate(r, mem, self.buf, self.x_lo, y);
-        }
-        self.base.map(|b| b + ((x - self.x_lo) * self.buf.bd) as usize)
-    }
-}
-
-/// The screen masks of [`CrimeRe::clip_ok`], decoded once per primitive:
+/// The screen masks of [`Re::clip_ok`], decoded once per primitive:
 /// testing every pixel against the registers was a sixth of the engine's
 /// time under GL. Also the clip-ID test (ClipMode bit 11).
 /// Antialiased-line coverage (0..255) by eighth of |slope| (Antialias.line's
@@ -134,10 +105,10 @@ pub(super) struct CidMap {
 }
 
 impl CidMap {
-    pub(super) fn new<R: RegFile + ?Sized>(r: &R, mem: &RamWindow) -> Self {
+    pub(super) fn new<R: RegFile + ?Sized, M: Ram>(r: &R, mem: &M) -> Self {
         let mut tiles = [None; 16];
         for (n, t) in tiles.iter_mut().enumerate() {
-            *t = CrimeRe::locate(r, mem, Buf { tlb: TLB_CID, bd: 1 }, 0, 128 * n as u32);
+            *t = Re::locate(r, mem, Buf { tlb: TLB_CID, bd: 1 }, 0, 128 * n as u32);
         }
         CidMap { tiles, col0: if r[(CLIP_MODE / 4) as usize] & (1 << 10) != 0 { 256 } else { 0 } }
     }
@@ -145,19 +116,19 @@ impl CidMap {
     /// Whether (x, y) is in the map. Through an invalid entry the engine
     /// reads nothing; the pixel is drawn, as before the plane was modelled.
     #[inline]
-    pub(super) fn ok(&self, mem: &RamWindow, x: i32, y: i32) -> bool {
+    pub(super) fn ok<M: Ram>(&self, mem: &M, x: i32, y: i32) -> bool {
         let (x, y) = (x as u32, y as u32);
         let col = self.col0 + x / 8;
         let Some(Some(base)) = self.tiles.get((y >> 7) as usize) else { return true };
         if col >= 512 {
             return true;
         }
-        (mem[base + ((y & 127) * 512 + col) as usize] >> (7 - (x & 7))) & 1 != 0
+        (mem.byte(base + ((y & 127) * 512 + col) as usize) >> (7 - (x & 7))) & 1 != 0
     }
 }
 
 impl Clip {
-    pub(super) fn new<R: RegFile + ?Sized>(r: &R, mem: &RamWindow) -> Self {
+    pub(super) fn new<R: RegFile + ?Sized, M: Ram>(r: &R, mem: &M) -> Self {
         let mut c = Self::masks(r);
         if r[(CLIP_MODE / 4) as usize] & (1 << 11) != 0 {
             c.cid = Some(CidMap::new(r, mem));
@@ -175,17 +146,17 @@ impl Clip {
         // 0x1014103010501062. The destination window offset puts it on the
         // screen, as it does the vertices.
         if r[(DRAWMODE / 4) as usize] & draw::SCISSOR != 0 {
-            let (x0, y0) = CrimeRe::xy(r[(SCISSOR / 4) as usize]);
-            let (x1, y1) = CrimeRe::xy(r[(SCISSOR / 4 + 1) as usize]);
-            let (ox, oy) = CrimeRe::offset_xy(r[(WINOFFSET_DST / 4) as usize]);
+            let (x0, y0) = Re::xy(r[(SCISSOR / 4) as usize]);
+            let (x1, y1) = Re::xy(r[(SCISSOR / 4 + 1) as usize]);
+            let (ox, oy) = Re::offset_xy(r[(WINOFFSET_DST / 4) as usize]);
             c.scissor = Some([x0 + ox, y0 + oy, x1 + ox, y1 + oy]);
         }
         for i in 0..5 {
             if mode & (1 << (5 + i)) == 0 {
                 continue;
             }
-            let (x0, y0) = CrimeRe::xy(r[((CLIP_RECT0 + 8 * i) / 4) as usize]);
-            let (x1, y1) = CrimeRe::xy(r[((CLIP_RECT0 + 8 * i) / 4 + 1) as usize]);
+            let (x0, y0) = Re::xy(r[((CLIP_RECT0 + 8 * i) / 4) as usize]);
+            let (x1, y1) = Re::xy(r[((CLIP_RECT0 + 8 * i) / 4 + 1) as usize]);
             if mode & (1 << i) != 0 {
                 c.inside[c.n_inside] = [x0, y0, x1, y1];
                 c.n_inside += 1;
@@ -206,25 +177,14 @@ impl Clip {
     }
 
     #[inline]
-    pub(super) fn ok(&self, mem: &RamWindow, x: i32, y: i32) -> bool {
+    pub(super) fn ok<M: Ram>(&self, mem: &M, x: i32, y: i32) -> bool {
         self.masks_ok(x, y) && self.cid.as_ref().is_none_or(|c| x < 0 || y < 0 || c.ok(mem, x, y))
     }
 }
 
-impl CrimeRe {
-    pub(super) fn buf<R: RegFile + ?Sized>(&self, r: &R, mode: u32, what: &str) -> Option<Buf> {
-        let b = (mode >> 10) & 7;
-        let bd = 1 << ((mode >> 8) & 3).min(2);
-        if b > 2 {
-            self.note(format_args!("{what} buffer {b} (linear/other)"));
-            return None;
-        }
-        let _ = r;
-        Some(Buf { tlb: TLB_A + 0x200 * b, bd })
-    }
-
+impl Re {
     /// Byte offset in `mem` of pixel (x, y) of `buf`, through its tile TLB.
-    pub(super) fn locate<R: RegFile + ?Sized>(r: &R, mem: &RamWindow, buf: Buf, x: u32, y: u32) -> Option<usize> {
+    pub(super) fn locate<R: RegFile + ?Sized, M: Ram>(r: &R, mem: &M, buf: Buf, x: u32, y: u32) -> Option<usize> {
         let tw = 512 / buf.bd;
         // TLB.cid is one tile wide: entry n is the n-th band of 128 rows.
         let cols = if buf.tlb == TLB_CID { 1 } else { 16 };
@@ -236,7 +196,7 @@ impl CrimeRe {
         Some(base + ((y % 128) * 512 + (x % tw) * buf.bd) as usize)
     }
 
-    pub(super) fn get_px(mem: &RamWindow, o: usize, bd: u32) -> u32 {
+    pub(super) fn get_px<M: Ram>(mem: &M, o: usize, bd: u32) -> u32 {
         mem.get_be(o, bd)
     }
 
@@ -271,7 +231,7 @@ impl CrimeRe {
 
     /// Write `src` to the pixel at `o`, through the logic op, plane mask and
     /// byte-lane enables.
-    pub(super) fn put<R: RegFile + ?Sized>(r: &R, mem: &mut RamWindow, o: usize, bd: u32, src: u32) {
+    pub(super) fn put<R: RegFile + ?Sized, M: Ram>(r: &R, mem: &mut M, o: usize, bd: u32, src: u32) {
         let dm = r[(DRAWMODE / 4) as usize];
         let reads = dm & (draw::LOGIC_OP | draw::PLANE_MASK) != 0;
         let old = if reads { Self::get_px(mem, o, bd) } else { 0 };
@@ -301,7 +261,7 @@ impl CrimeRe {
 
     /// `put` for a pixel of BufMode `mode`: a narrow one (`narrow`) into
     /// its half or byte of the word only.
-    pub(super) fn put_px<R: RegFile + ?Sized>(r: &R, mem: &mut RamWindow, o: usize, mode: u32, bd: u32, v: u32) {
+    pub(super) fn put_px<R: RegFile + ?Sized, M: Ram>(r: &R, mem: &mut M, o: usize, mode: u32, bd: u32, v: u32) {
         match Self::narrow(mode, bd) {
             Narrow::Half(off) => Self::put(r, mem, o + off, 2, v),
             Narrow::Byte332(off) => Self::put(r, mem, o + off, 1, v),
@@ -313,6 +273,7 @@ impl CrimeRe {
         ((v >> 16) as i32, (v & 0xffff) as i32)
     }
 
+    #[cfg(test)]
     /// Whether the screen masks let pixel (x, y) be drawn. CLIP_MODE bit
     /// 5 + i enables ScrMask[i] (CLIP_RECT0 + 8i, 64 bits: x0, y0 high, x1,
     /// y1 low, the max edges exclusive) and bit i says whether a pixel must
@@ -365,330 +326,6 @@ impl CrimeRe {
             (_, 1) => rgba >> 8,
             (_, 3) => rgba.swap_bytes(),
             _ => rgba,
-        }
-    }
-
-    pub(super) fn pixel_pipe(&self) {
-        crate::pf_scope!(crate::perfetto::events::RE_PRIM, self.drawn.load(std::sync::atomic::Ordering::Relaxed));
-        self.drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let r = self.regs.lock().unwrap();
-        let g = |off: u32| r[(off / 4) as usize];
-        let (dm, prim) = (g(DRAWMODE), g(PRIMITIVE));
-        // A transfer to or from a linear buffer reads the linear TLB and the
-        // transfer registers: it runs on the registers themselves.
-        if dm & draw::PIXEL_XFER != 0 && (prim >> 24) & 3 == 3 {
-            let (sb, db) = ((g(BUFMODE_SRC) >> 10) & 7, (g(BUFMODE_DST) >> 10) & 7);
-            if matches!(sb, 4 | 5) || matches!(db, 4 | 5) {
-                self.fence();
-                self.xfer_linear(&r);
-                return;
-            }
-        }
-        // Everything else is set up from the registers as they are now and
-        // the engine's tile tables (decoded again, with the pipe drained, if
-        // a TLB or the memory decode changed); workers draw with the
-        // primitive's render-state version (`state.rs`).
-        let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
-        let pool = self.pool.get();
-        let (tiles, rebuilt) = self.tiles.current(&r, mem, |mem| {
-            if let Some(pool) = pool {
-                pool.drain(mem);
-            }
-        });
-        // SAFETY: the registers stay locked while `p` is used (setup), and
-        // the tables change only with nothing queued.
-        let p = unsafe { PipeRegs::view(r[PAGE..].as_ptr(), tiles) };
-        // A copy reads what earlier primitives drew.
-        if dm & draw::PIXEL_XFER != 0 {
-            if let Some(pool) = pool {
-                pool.drain(mem);
-            }
-        }
-        // Where this primitive's kernel context goes: the pool slot it will
-        // take (once that slot's last primitive has retired), or the
-        // engine's own with one thread.
-        if super::jit::mode() != super::jit::MODE_OFF {
-            let at = match pool {
-                Some(pool) => pool.reserve_ctx(mem),
-                None => self.solo_ctx.0.get(),
-            };
-            self.next_ctx.store(at, std::sync::atomic::Ordering::Relaxed);
-        }
-        // The render-state version: the current one, or a new one if a
-        // render-state word changed (or the tables did).
-        let changed = self.state_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || rebuilt;
-        let seq = pool.map_or(0, |pool| pool.staged());
-        let states = self.states.raster();
-        let (v, new) = states.version(&r, changed, seq, |last| {
-            if let Some(pool) = pool {
-                pool.wait_retired(mem, last);
-            }
-        });
-        if new {
-            self.state_versions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        if super::jit::mode() != super::jit::MODE_OFF {
-            self.next_sctx.store(states.sctx(v), std::sync::atomic::Ordering::Relaxed);
-        }
-        // SAFETY: the version's page is not written again until this
-        // primitive has retired, nor are the tables.
-        let jr = unsafe { PipeRegs::view(states.page(v), tiles) };
-        let stipple = std::cell::Cell::new(None);
-        if let Some((mut kernel, walk, clip)) = self.prepare(&p, mem, &stipple) {
-            if super::jit::mode() != super::jit::MODE_OFF {
-                self.attach_jit(&p, &mut kernel, &walk);
-            }
-            drop(r);
-            let acc = match (pool, &kernel) {
-                (Some(pool), _) => pool.submit(mem, Job { regs: jr, kernel }, walk, &clip),
-                // One thread: each block drawn as the walk makes it.
-                (None, Kernel::Tri(f)) => walk.run(mem, &clip, |mem, b, _| f.block(&jr, mem, b)),
-                (None, Kernel::Line(f)) => walk.run(mem, &clip, |mem, b, c| f.block(&jr, mem, b, c)),
-                (None, Kernel::Paint(f)) => walk.run(mem, &clip, |mem, b, _| f.block(&jr, mem, b)),
-            };
-            if let Some(acc) = acc {
-                *self.acc.raster() = acc;
-            }
-        } else {
-            drop(r);
-        }
-        // A stippled line leaves the pattern where it stopped, so the next
-        // segment of a strip carries on from there.
-        if let Some(mode) = stipple.get() {
-            self.regs.lock().unwrap()[(STIPPLE_MODE / 4) as usize] = mode;
-        }
-    }
-
-    /// A copy of `h` rows of `w` pixels: `read(mem, j, i)` gives row j's
-    /// pixel i and `write(mem, j, i, v)` puts it. Everything is read
-    /// before anything is written, through the engine's scratch, which
-    /// holds any screen; a larger copy goes in bands of rows, the last
-    /// band first when `rev` (the order that leaves a row of an
-    /// overlapping copy unwritten until it has been read).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn banded_copy(
-        &self,
-        mem: &mut RamWindow,
-        w: usize,
-        h: usize,
-        rev: bool,
-        mut read: impl FnMut(&RamWindow, usize, usize) -> u32,
-        mut write: impl FnMut(&mut RamWindow, usize, usize, u32),
-    ) {
-        let s = self.scratch.raster();
-        let band = (s.len() / w.max(1)).max(1);
-        let mut done = 0;
-        while done < h {
-            let n = band.min(h - done);
-            let first = if rev { h - done - n } else { done };
-            for j in 0..n {
-                for i in 0..w {
-                    s[j * w + i] = read(mem, first + j, i);
-                }
-            }
-            for j in 0..n {
-                for i in 0..w {
-                    write(mem, first + j, i, s[j * w + i]);
-                }
-            }
-            done += n;
-        }
-    }
-
-    /// A line's or register-colour primitive's kernel (triangles get theirs
-    /// in `tri_frag`). One of a few pixels draws faster than its kernel is
-    /// set up, and stays with the interpreter.
-    fn attach_jit(&self, r: &PipeRegs, kernel: &mut Kernel, walk: &Walk) {
-        let small = match walk {
-            Walk::Acc(acc) => acc.blocks.iter().map(|(b, _)| b.mask.count_ones() as u64).sum::<u64>() <= super::jit::SMALL,
-            Walk::Rect { rect: (xa, ya, xb, yb), .. } => (*xb - *xa + 1) as u64 * (*yb - *ya + 1) as u64 <= super::jit::SMALL,
-            Walk::Tri(_) => false,
-        };
-        match kernel {
-            Kernel::Line(_) | Kernel::Paint(_) if small => {
-                super::jit::SMALL_PRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            Kernel::Line(f) => f.jit = super::jit::compile_for(self, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
-            Kernel::Paint(f) => f.jit = super::jit::compile_for(self, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
-            Kernel::Tri(_) => {}
-        }
-    }
-
-    /// Where the current primitive's kernel context is built (`pixel_pipe`).
-    pub(super) fn next_ctx(&self) -> *mut super::jit::Ctx {
-        self.next_ctx.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// The current render-state version's kernel context (`pixel_pipe`).
-    pub(super) fn next_sctx(&self) -> *mut super::jit::SCtx {
-        self.next_sctx.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// The engine's block accumulator, lent to a line or point and given
-    /// back once its blocks are queued.
-    fn take_acc(&self) -> BlockAcc {
-        let mut a = std::mem::take(self.acc.raster());
-        // Given back, it is empty; only a walk that never ran leaves one
-        // to make again.
-        if a.blocks.capacity() < block::ACC_BLOCKS {
-            a = BlockAcc::reserve();
-        }
-        a.blocks.clear();
-        a
-    }
-
-    /// Set the current primitive up: its kernel, how its blocks are made
-    /// and its clipping. A copy runs here (with every earlier primitive
-    /// drawn) and gives None.
-    pub(super) fn prepare(&self, r: &PipeRegs, mem: &mut RamWindow, stipple_out: &std::cell::Cell<Option<u32>>) -> Option<(Kernel, Walk, Clip)> {
-        let g = |off: u32| r[(off / 4) as usize];
-        let dm = g(DRAWMODE);
-        let prim = g(PRIMITIVE);
-        let dst = self.buf(r, g(BUFMODE_DST), "dst")?;
-        let (ox, oy) = Self::offset_xy(g(WINOFFSET_DST));
-        // In GL mode points and rectangles take their corners from the GL
-        // vertex registers too (perfly's panel text: one stippled GL
-        // rectangle per glyph row).
-        let ((x0, y0), (x1, y1)) = if dm & draw::GL != 0 {
-            let v = |off: u32| ((gl_fixed(g(off)) >> 6) as i32, (gl_fixed(g(off + 4)) >> 6) as i32);
-            (v(TRI_V0), v(TRI_V0 + 8))
-        } else {
-            (Self::xy(g(VERTEX_0)), Self::xy(g(VERTEX_1)))
-        };
-        let (x0, y0, x1, y1) = (x0 + ox, y0 + oy, x1 + ox, y1 + oy);
-        let smode = g(STIPPLE_MODE);
-        let pattern = g(STIPPLE_PATTERN);
-        let clip = Clip::new(r, mem);
-        let paint = PaintFrag::new(r, dst);
-
-        match (prim >> 24) & 3 {
-            // A shaded GL point: a line from the vertex to itself, so it
-            // takes the shade colour, blending and a double-pix half as GL
-            // lines do. bz's world is shaded GL points; painted with FG
-            // they all came out black. (A flat one, or one into an 8-bit
-            // colour-index buffer such as flight's, keeps FG as it stands.)
-            // A depth-tested one goes the same way: glCopyPixels of depth
-            // redraws the copied values as points that write Z. So does a
-            // blended one: antialiased points arrive as one point per pixel
-            // with the coverage in FG's alpha.
-            0 if dm & draw::GL != 0 && dm & (draw::SHADE | draw::DEPTH_TEST | draw::BLEND) != 0 && (dst.bd == 4 || Self::narrow(g(BUFMODE_DST), dst.bd) != Narrow::Word) => {
-                let (f, acc) = Self::gl_line(r, dst, ox, oy, false, true, stipple_out, self.take_acc());
-                Some((Kernel::Line(f), Walk::Acc(acc), clip))
-            }
-            // Point.
-            0 => {
-                let mut acc = self.take_acc();
-                acc.add(x0, y0, 0, true);
-                Some((Kernel::Paint(paint), Walk::Acc(acc), clip))
-            }
-            // Line, Bresenham, the end pixel unless told to skip it.
-            1 if dm & draw::GL != 0 => {
-                let skip_last = prim & (1 << 18) != 0;
-                let (f, acc) = Self::gl_line(r, dst, ox, oy, skip_last, false, stipple_out, self.take_acc());
-                Some((Kernel::Line(f), Walk::Acc(acc), clip))
-            }
-            1 => Some((Kernel::Paint(paint), Walk::Acc(Self::x_line(dm, prim, (x0, y0), (x1, y1), smode, pattern, self.take_acc())), clip)),
-            // Rectangle: both corners inclusive.
-            3 => {
-                let (xa, xb) = (x0.min(x1).max(0) as u32, x0.max(x1).max(0) as u32);
-                let (ya, yb) = (y0.min(y1).max(0) as u32, y0.max(y1).max(0) as u32);
-                if (xb - xa) > 4096 || (yb - ya) > 4096 {
-                    self.note(format_args!("rect {xa},{ya}..{xb},{yb}"));
-                    return None;
-                }
-                if dm & draw::PIXEL_XFER != 0 {
-                    // A copy, read whole before any write, so overlaps come
-                    // out as the drivers' traversal order intends.
-                    let src = self.buf(r, g(BUFMODE_SRC), "src")?;
-                    let (sx0, sy0) = Self::xy(g(XFER_SRC));
-                    let blend = Self::xfer_blends(r, dst.bd);
-                    if dm & draw::GL != 0 {
-                        // glCopyPixels: as a read-back's source end
-                        // (`xfer_to_linear`), XFER_SRC is a pixel in window
-                        // coordinates the source offset places modulo 4096,
-                        // stepping XFER_STEP_X / XFER_STEP_ROW per column
-                        // and row in the edge type's directions; the
-                        // destination walks from the first vertex the same
-                        // way. Taken as screen coordinates, glprim's copy of
-                        // its left half read the screen's top-left corner.
-                        let edge = (prim >> 16) & 3;
-                        let (ddx, ddy) = (if edge & 1 != 0 { -1 } else { 1 }, if edge & 2 != 0 { 1 } else { -1 });
-                        let (stx, sty) = (g(XFER_STEP_X) as i32 * ddx, g(XFER_STEP_ROW) as i32 * ddy);
-                        let (sox, soy) = Self::offset_xy(g(WINOFFSET_SRC));
-                        let (w, h) = ((x1 - x0).abs() + 1, (y1 - y0).abs() + 1);
-                        // Rows in bands, those the source reaches before
-                        // the destination does first.
-                        let src_first = (sy0 + soy) & 0xfff;
-                        let rev = (src_first - y0) * ddy < 0;
-                        self.banded_copy(
-                            mem,
-                            w as usize,
-                            h as usize,
-                            rev,
-                            |mem, j, i| {
-                                let (i, j) = (i as i32, j as i32);
-                                let sx = ((sx0 + i * stx + sox) & 0xfff) as u32;
-                                let sy = ((sy0 + j * sty + soy) & 0xfff) as u32;
-                                let v = Self::locate(r, mem, src, sx, sy).map(|o| Self::get_px(mem, o, src.bd)).unwrap_or(0);
-                                if blend { v } else { Self::convert(v, g(BUFMODE_SRC), g(BUFMODE_DST), src.bd.min(dst.bd)) }
-                            },
-                            |mem, j, i, v| {
-                                let (x, y) = (x0 + i as i32 * ddx, y0 + j as i32 * ddy);
-                                if x < 0 || y < 0 || !clip.ok(mem, x, y) {
-                                    return;
-                                }
-                                if let Some(o) = Self::locate(r, mem, dst, x as u32, y as u32) {
-                                    let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
-                                    Self::put_px(r, mem, o, g(BUFMODE_DST), dst.bd, v);
-                                }
-                            },
-                        );
-                        return None;
-                    }
-                    let (dxs, dys) = (sx0 - x0, sy0 - y0);
-                    // Rows in bands: top first when the source is below.
-                    self.banded_copy(
-                        mem,
-                        (xb - xa + 1) as usize,
-                        (yb - ya + 1) as usize,
-                        dys < 0,
-                        |mem, j, i| {
-                            let (px, py) = (xa as i32 + i as i32 + dxs, ya as i32 + j as i32 + dys);
-                            let v = if px >= 0 && py >= 0 {
-                                Self::locate(r, mem, src, px as u32, py as u32).map(|o| Self::get_px(mem, o, src.bd)).unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            if blend { v } else { Self::convert(v, g(BUFMODE_SRC), g(BUFMODE_DST), src.bd.min(dst.bd)) }
-                        },
-                        |mem, j, i, v| {
-                            let (x, y) = (xa + i as u32, ya + j as u32);
-                            if !clip.ok(mem, x as i32, y as i32) {
-                                return;
-                            }
-                            if let Some(o) = Self::locate(r, mem, dst, x, y) {
-                                let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
-                                Self::put_px(r, mem, o, g(BUFMODE_DST), dst.bd, v);
-                            }
-                        },
-                    );
-                    None
-                } else {
-                    let stipple = (dm & draw::POLY_STIPPLE != 0).then_some(((smode >> 24) & 0x1f, (smode >> 16) & 0x1f, pattern));
-                    let opaque = dm & draw::OPAQUE_STIPPLE != 0;
-                    Some((Kernel::Paint(paint), Walk::Rect { rect: (xa, ya, xb, yb), stipple, opaque }, clip))
-                }
-            }
-            // Triangles: `CrimeRe::triangle` (re/tri.rs).
-            2 => {
-                let (f, edges) = self.triangle(r, dst, ox, oy)?;
-                Some((Kernel::Tri(f), Walk::Tri(edges), clip))
-            }
-            _ => {
-                self.note(format_args!("primitive type 3?"));
-                None
-            }
         }
     }
 
@@ -755,6 +392,7 @@ impl CrimeRe {
         dm & draw::DITHER != 0 && DITHER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     /// A shaded (stepped) 8-bit channel reduced to 5 bits, dithered at
     /// (x, y): see `dither_to`.
     pub(super) fn dither5(c: u32, x: i32, y: i32) -> u32 {
@@ -910,6 +548,343 @@ impl CrimeRe {
             5 => a != aref,
             6 => a >= aref,
             _ => true,
+        }
+    }
+}
+
+impl<H: RamHost> Engine<H> {
+    pub(super) fn buf<R: RegFile + ?Sized>(&self, r: &R, mode: u32, what: &str) -> Option<Buf> {
+        let b = (mode >> 10) & 7;
+        let bd = 1 << ((mode >> 8) & 3).min(2);
+        if b > 2 {
+            self.note(format_args!("{what} buffer {b} (linear/other)"));
+            return None;
+        }
+        let _ = r;
+        Some(Buf { tlb: TLB_A + 0x200 * b, bd })
+    }
+
+    pub(super) fn pixel_pipe(&self) {
+        let _scope = self.host.scope(Scope::Primitive, self.drawn.load(std::sync::atomic::Ordering::Relaxed));
+        self.drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let r = self.regs.lock().unwrap();
+        let g = |off: u32| r[(off / 4) as usize];
+        let (dm, prim) = (g(DRAWMODE), g(PRIMITIVE));
+        // A transfer to or from a linear buffer reads the linear TLB and the
+        // transfer registers: it runs on the registers themselves.
+        if dm & draw::PIXEL_XFER != 0 && (prim >> 24) & 3 == 3 {
+            let (sb, db) = ((g(BUFMODE_SRC) >> 10) & 7, (g(BUFMODE_DST) >> 10) & 7);
+            if matches!(sb, 4 | 5) || matches!(db, 4 | 5) {
+                self.fence();
+                self.xfer_linear(&r);
+                return;
+            }
+        }
+        // Everything else is set up from the registers as they are now and
+        // the engine's tile tables (decoded again, with the pipe drained, if
+        // a TLB or the memory decode changed); workers draw with the
+        // primitive's render-state version (`state.rs`).
+        let mut ram = self.draw();
+        let mem: &mut H::Window = &mut ram;
+        let pool = self.pool.get();
+        let (tiles, rebuilt) = self.tiles.current(&r, mem, |mem| {
+            if let Some(pool) = pool {
+                pool.drain(mem);
+            }
+        });
+        // SAFETY: the registers stay locked while `p` is used (setup), and
+        // the tables change only with nothing queued.
+        let p = unsafe { PipeRegs::view(r[PAGE..].as_ptr(), tiles) };
+        // A copy reads what earlier primitives drew.
+        if dm & draw::PIXEL_XFER != 0 {
+            if let Some(pool) = pool {
+                pool.drain(mem);
+            }
+        }
+        // Where this primitive's kernel context goes: the pool slot it will
+        // take (once that slot's last primitive has retired), or the
+        // engine's own with one thread.
+        if super::jit::mode() != super::jit::MODE_OFF {
+            let at = match pool {
+                Some(pool) => pool.reserve_ctx(mem),
+                None => self.solo_ctx.0.get(),
+            };
+            self.next_ctx.store(at, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The render-state version: the current one, or a new one if a
+        // render-state word changed (or the tables did).
+        let changed = self.state_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) || rebuilt;
+        let seq = pool.map_or(0, |pool| pool.staged());
+        let states = self.states.raster();
+        let (v, new) = states.version(&r, changed, seq, |last| {
+            if let Some(pool) = pool {
+                pool.wait_retired(mem, last);
+            }
+        });
+        if new {
+            self.state_versions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if super::jit::mode() != super::jit::MODE_OFF {
+            self.next_sctx.store(states.sctx(v), std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the version's page is not written again until this
+        // primitive has retired, nor are the tables.
+        let jr = unsafe { PipeRegs::view(states.page(v), tiles) };
+        let stipple = std::cell::Cell::new(None);
+        if let Some((mut kernel, walk, clip)) = self.prepare(&p, mem, &stipple) {
+            if super::jit::mode() != super::jit::MODE_OFF {
+                self.attach_jit(&p, &mut kernel, &walk);
+            }
+            drop(r);
+            let acc = match (pool, &kernel) {
+                (Some(pool), _) => pool.submit(mem, Job { regs: jr, kernel }, walk, &clip),
+                // One thread: each block drawn as the walk makes it.
+                (None, Kernel::Tri(f)) => walk.run(mem, &clip, |mem, b, _| f.block(&jr, mem, b)),
+                (None, Kernel::Line(f)) => walk.run(mem, &clip, |mem, b, c| f.block(&jr, mem, b, c)),
+                (None, Kernel::Paint(f)) => walk.run(mem, &clip, |mem, b, _| f.block(&jr, mem, b)),
+            };
+            if let Some(acc) = acc {
+                *self.acc.raster() = acc;
+            }
+        } else {
+            drop(r);
+        }
+        // A stippled line leaves the pattern where it stopped, so the next
+        // segment of a strip carries on from there.
+        if let Some(mode) = stipple.get() {
+            self.regs.lock().unwrap()[(STIPPLE_MODE / 4) as usize] = mode;
+        }
+    }
+
+    /// A copy of `h` rows of `w` pixels: `read(mem, j, i)` gives row j's
+    /// pixel i and `write(mem, j, i, v)` puts it. Everything is read
+    /// before anything is written, through the engine's scratch, which
+    /// holds any screen; a larger copy goes in bands of rows, the last
+    /// band first when `rev` (the order that leaves a row of an
+    /// overlapping copy unwritten until it has been read).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn banded_copy<M: Ram>(
+        &self,
+        mem: &mut M,
+        w: usize,
+        h: usize,
+        rev: bool,
+        mut read: impl FnMut(&M, usize, usize) -> u32,
+        mut write: impl FnMut(&mut M, usize, usize, u32),
+    ) {
+        let s = self.scratch.raster();
+        let band = (s.len() / w.max(1)).max(1);
+        let mut done = 0;
+        while done < h {
+            let n = band.min(h - done);
+            let first = if rev { h - done - n } else { done };
+            for j in 0..n {
+                for i in 0..w {
+                    s[j * w + i] = read(mem, first + j, i);
+                }
+            }
+            for j in 0..n {
+                for i in 0..w {
+                    write(mem, first + j, i, s[j * w + i]);
+                }
+            }
+            done += n;
+        }
+    }
+
+    /// A line's or register-colour primitive's kernel (triangles get theirs
+    /// in `tri_frag`). One of a few pixels draws faster than its kernel is
+    /// set up, and stays with the interpreter.
+    fn attach_jit(&self, r: &PipeRegs, kernel: &mut Kernel, walk: &Walk) {
+        let small = match walk {
+            Walk::Acc(acc) => acc.blocks.iter().map(|(b, _)| b.mask.count_ones() as u64).sum::<u64>() <= super::jit::SMALL,
+            Walk::Rect { rect: (xa, ya, xb, yb), .. } => (*xb - *xa + 1) as u64 * (*yb - *ya + 1) as u64 <= super::jit::SMALL,
+            Walk::Tri(_) => false,
+        };
+        match kernel {
+            Kernel::Line(_) | Kernel::Paint(_) if small => {
+                super::jit::SMALL_PRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Kernel::Line(f) => f.jit = super::jit::compile_for(r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
+            Kernel::Paint(f) => f.jit = super::jit::compile_for(r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
+            Kernel::Tri(_) => {}
+        }
+    }
+
+    /// Where the current primitive's kernel context is built (`pixel_pipe`).
+    pub(super) fn next_ctx(&self) -> *mut super::jit::Ctx {
+        self.next_ctx.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The current render-state version's kernel context (`pixel_pipe`).
+    pub(super) fn next_sctx(&self) -> *mut super::jit::SCtx {
+        self.next_sctx.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The engine's block accumulator, lent to a line or point and given
+    /// back once its blocks are queued.
+    fn take_acc(&self) -> BlockAcc {
+        let mut a = std::mem::take(self.acc.raster());
+        // Given back, it is empty; only a walk that never ran leaves one
+        // to make again.
+        if a.blocks.capacity() < block::ACC_BLOCKS {
+            a = BlockAcc::reserve();
+        }
+        a.blocks.clear();
+        a
+    }
+
+    /// Set the current primitive up: its kernel, how its blocks are made
+    /// and its clipping. A copy runs here (with every earlier primitive
+    /// drawn) and gives None.
+    pub(super) fn prepare<M: Ram>(&self, r: &PipeRegs, mem: &mut M, stipple_out: &std::cell::Cell<Option<u32>>) -> Option<(Kernel, Walk, Clip)> {
+        let g = |off: u32| r[(off / 4) as usize];
+        let dm = g(DRAWMODE);
+        let prim = g(PRIMITIVE);
+        let dst = self.buf(r, g(BUFMODE_DST), "dst")?;
+        let (ox, oy) = Re::offset_xy(g(WINOFFSET_DST));
+        // In GL mode points and rectangles take their corners from the GL
+        // vertex registers too (perfly's panel text: one stippled GL
+        // rectangle per glyph row).
+        let ((x0, y0), (x1, y1)) = if dm & draw::GL != 0 {
+            let v = |off: u32| ((gl_fixed(g(off)) >> 6) as i32, (gl_fixed(g(off + 4)) >> 6) as i32);
+            (v(TRI_V0), v(TRI_V0 + 8))
+        } else {
+            (Re::xy(g(VERTEX_0)), Re::xy(g(VERTEX_1)))
+        };
+        let (x0, y0, x1, y1) = (x0 + ox, y0 + oy, x1 + ox, y1 + oy);
+        let smode = g(STIPPLE_MODE);
+        let pattern = g(STIPPLE_PATTERN);
+        let clip = Clip::new(r, mem);
+        let paint = PaintFrag::new(r, dst);
+
+        match (prim >> 24) & 3 {
+            // A shaded GL point: a line from the vertex to itself, so it
+            // takes the shade colour, blending and a double-pix half as GL
+            // lines do. bz's world is shaded GL points; painted with FG
+            // they all came out black. (A flat one, or one into an 8-bit
+            // colour-index buffer such as flight's, keeps FG as it stands.)
+            // A depth-tested one goes the same way: glCopyPixels of depth
+            // redraws the copied values as points that write Z. So does a
+            // blended one: antialiased points arrive as one point per pixel
+            // with the coverage in FG's alpha.
+            0 if dm & draw::GL != 0 && dm & (draw::SHADE | draw::DEPTH_TEST | draw::BLEND) != 0 && (dst.bd == 4 || Re::narrow(g(BUFMODE_DST), dst.bd) != Narrow::Word) => {
+                let (f, acc) = Re::gl_line(r, dst, ox, oy, false, true, stipple_out, self.take_acc());
+                Some((Kernel::Line(f), Walk::Acc(acc), clip))
+            }
+            // Point.
+            0 => {
+                let mut acc = self.take_acc();
+                acc.add(x0, y0, 0, true);
+                Some((Kernel::Paint(paint), Walk::Acc(acc), clip))
+            }
+            // Line, Bresenham, the end pixel unless told to skip it.
+            1 if dm & draw::GL != 0 => {
+                let skip_last = prim & (1 << 18) != 0;
+                let (f, acc) = Re::gl_line(r, dst, ox, oy, skip_last, false, stipple_out, self.take_acc());
+                Some((Kernel::Line(f), Walk::Acc(acc), clip))
+            }
+            1 => Some((Kernel::Paint(paint), Walk::Acc(Re::x_line(dm, prim, (x0, y0), (x1, y1), smode, pattern, self.take_acc())), clip)),
+            // Rectangle: both corners inclusive.
+            3 => {
+                let (xa, xb) = (x0.min(x1).max(0) as u32, x0.max(x1).max(0) as u32);
+                let (ya, yb) = (y0.min(y1).max(0) as u32, y0.max(y1).max(0) as u32);
+                if (xb - xa) > 4096 || (yb - ya) > 4096 {
+                    self.note(format_args!("rect {xa},{ya}..{xb},{yb}"));
+                    return None;
+                }
+                if dm & draw::PIXEL_XFER != 0 {
+                    // A copy, read whole before any write, so overlaps come
+                    // out as the drivers' traversal order intends.
+                    let src = self.buf(r, g(BUFMODE_SRC), "src")?;
+                    let (sx0, sy0) = Re::xy(g(XFER_SRC));
+                    let blend = Re::xfer_blends(r, dst.bd);
+                    if dm & draw::GL != 0 {
+                        // glCopyPixels: as a read-back's source end
+                        // (`xfer_to_linear`), XFER_SRC is a pixel in window
+                        // coordinates the source offset places modulo 4096,
+                        // stepping XFER_STEP_X / XFER_STEP_ROW per column
+                        // and row in the edge type's directions; the
+                        // destination walks from the first vertex the same
+                        // way. Taken as screen coordinates, glprim's copy of
+                        // its left half read the screen's top-left corner.
+                        let edge = (prim >> 16) & 3;
+                        let (ddx, ddy) = (if edge & 1 != 0 { -1 } else { 1 }, if edge & 2 != 0 { 1 } else { -1 });
+                        let (stx, sty) = (g(XFER_STEP_X) as i32 * ddx, g(XFER_STEP_ROW) as i32 * ddy);
+                        let (sox, soy) = Re::offset_xy(g(WINOFFSET_SRC));
+                        let (w, h) = ((x1 - x0).abs() + 1, (y1 - y0).abs() + 1);
+                        // Rows in bands, those the source reaches before
+                        // the destination does first.
+                        let src_first = (sy0 + soy) & 0xfff;
+                        let rev = (src_first - y0) * ddy < 0;
+                        self.banded_copy(
+                            mem,
+                            w as usize,
+                            h as usize,
+                            rev,
+                            |mem, j, i| {
+                                let (i, j) = (i as i32, j as i32);
+                                let sx = ((sx0 + i * stx + sox) & 0xfff) as u32;
+                                let sy = ((sy0 + j * sty + soy) & 0xfff) as u32;
+                                let v = Re::locate(r, mem, src, sx, sy).map(|o| Re::get_px(mem, o, src.bd)).unwrap_or(0);
+                                if blend { v } else { Re::convert(v, g(BUFMODE_SRC), g(BUFMODE_DST), src.bd.min(dst.bd)) }
+                            },
+                            |mem, j, i, v| {
+                                let (x, y) = (x0 + i as i32 * ddx, y0 + j as i32 * ddy);
+                                if x < 0 || y < 0 || !clip.ok(mem, x, y) {
+                                    return;
+                                }
+                                if let Some(o) = Re::locate(r, mem, dst, x as u32, y as u32) {
+                                    let v = if blend { Re::blend_xfer(r, v, Re::get_px(mem, o, 4)) } else { v };
+                                    Re::put_px(r, mem, o, g(BUFMODE_DST), dst.bd, v);
+                                }
+                            },
+                        );
+                        return None;
+                    }
+                    let (dxs, dys) = (sx0 - x0, sy0 - y0);
+                    // Rows in bands: top first when the source is below.
+                    self.banded_copy(
+                        mem,
+                        (xb - xa + 1) as usize,
+                        (yb - ya + 1) as usize,
+                        dys < 0,
+                        |mem, j, i| {
+                            let (px, py) = (xa as i32 + i as i32 + dxs, ya as i32 + j as i32 + dys);
+                            let v = if px >= 0 && py >= 0 {
+                                Re::locate(r, mem, src, px as u32, py as u32).map(|o| Re::get_px(mem, o, src.bd)).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            if blend { v } else { Re::convert(v, g(BUFMODE_SRC), g(BUFMODE_DST), src.bd.min(dst.bd)) }
+                        },
+                        |mem, j, i, v| {
+                            let (x, y) = (xa + i as u32, ya + j as u32);
+                            if !clip.ok(mem, x as i32, y as i32) {
+                                return;
+                            }
+                            if let Some(o) = Re::locate(r, mem, dst, x, y) {
+                                let v = if blend { Re::blend_xfer(r, v, Re::get_px(mem, o, 4)) } else { v };
+                                Re::put_px(r, mem, o, g(BUFMODE_DST), dst.bd, v);
+                            }
+                        },
+                    );
+                    None
+                } else {
+                    let stipple = (dm & draw::POLY_STIPPLE != 0).then_some(((smode >> 24) & 0x1f, (smode >> 16) & 0x1f, pattern));
+                    let opaque = dm & draw::OPAQUE_STIPPLE != 0;
+                    Some((Kernel::Paint(paint), Walk::Rect { rect: (xa, ya, xb, yb), stipple, opaque }, clip))
+                }
+            }
+            // Triangles: `Re::triangle` (re/tri.rs).
+            2 => {
+                let (f, edges) = self.triangle(r, dst, ox, oy)?;
+                Some((Kernel::Tri(f), Walk::Tri(edges), clip))
+            }
+            _ => {
+                self.note(format_args!("primitive type 3?"));
+                None
+            }
         }
     }
 }

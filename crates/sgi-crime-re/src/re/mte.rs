@@ -3,7 +3,7 @@
 
 use super::*;
 
-impl CrimeRe {
+impl Re {
     /// Run the memory transfer engine's current transfer (NetBSD's clears
     /// and scrolls).
     /// RAM offset of byte `addr` of linear buffer `which` (0 = A, 1 = B).
@@ -14,16 +14,18 @@ impl CrimeRe {
     /// the byte is at `page << 12 | addr & 0xfff`. IRIX maps a buffer onto
     /// the pages it is about to clear or copy, with the page number equal to
     /// the address it then hands the MTE.
-    pub(super) fn linear(r: &[u32], mem: &RamWindow, which: u32, addr: u32) -> Option<usize> {
+    pub(super) fn linear<M: Ram>(r: &[u32], mem: &M, which: u32, addr: u32) -> Option<usize> {
         let idx = (addr >> 12) & 31;
         let word = TLB_LINEAR_A + 0x80 * which + 8 * (idx / 2);
         let e = r[(word / 4 + (idx & 1)) as usize];
         if e & (1 << 31) == 0 {
             return None;
         }
-        mem.dma_offset(((e & 0x000f_ffff) << 12) | (addr & 0xfff))
+        mem.translate(((e & 0x000f_ffff) << 12) | (addr & 0xfff), 1)
     }
+}
 
+impl<H: RamHost> Engine<H> {
     /// An MTE clear or copy whose buffers are linear: DST0..=DST1 (and SRC0
     /// on) are byte addresses, not x/y. The kernel zeroes and copies pages
     /// this way; doing nothing left them holding whatever was there before.
@@ -37,8 +39,8 @@ impl CrimeRe {
         let s0 = g(MTE_SRC0);
         let fg = g(MTE_FG);
         let mask = g(MTE_BYTEMASK);
-        let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mut ram = self.draw();
+        let mem: &mut H::Window = &mut ram;
         // A 4 KB page at a time: each is contiguous behind its TLB entry.
         let mut a = d0;
         // A copy's page of source bytes in the engine's scratch (0x100
@@ -47,7 +49,7 @@ impl CrimeRe {
         while a <= d1 {
             let end = d1.min(a | 0xfff);
             let n = (end - a + 1) as usize;
-            let Some(o) = Self::linear(r, mem, dbuf - 4, a) else {
+            let Some(o) = Re::linear(r, mem, dbuf - 4, a) else {
                 a = end + 1;
                 continue;
             };
@@ -59,9 +61,9 @@ impl CrimeRe {
                 for (k, b) in src[..n].iter_mut().enumerate() {
                     let sa = s0.wrapping_add(a - d0 + k as u32);
                     if page.0 != sa >> 12 {
-                        page = (sa >> 12, Self::linear(r, mem, sbuf - 4, sa & !0xfff));
+                        page = (sa >> 12, Re::linear(r, mem, sbuf - 4, sa & !0xfff));
                     }
-                    *b = page.1.map_or(0x100, |so| mem[so + (sa & 0xfff) as usize] as u32);
+                    *b = page.1.map_or(0x100, |so| mem.byte(so + (sa & 0xfff) as usize) as u32);
                 }
                 mem.write_span(o, n, |k| if wanted(k) && src[k] < 0x100 { Some(src[k] as u8) } else { None });
             } else {
@@ -74,8 +76,8 @@ impl CrimeRe {
     /// Carry out an MTE transfer, and count it done for a status read
     /// waiting on it.
     pub(super) fn transfer(&self) {
-        if !self.transfer_lag.is_zero() {
-            std::thread::sleep(self.transfer_lag);
+        if !self.transfer_lag.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            std::thread::sleep(std::time::Duration::from_micros(self.transfer_lag.load(std::sync::atomic::Ordering::Relaxed)));
         }
         self.fence();
         self.mte();
@@ -83,7 +85,7 @@ impl CrimeRe {
     }
 
     pub(super) fn mte(&self) {
-        crate::pf_scope!(crate::perfetto::events::RE_MTE, self.drawn.load(std::sync::atomic::Ordering::Relaxed));
+        let _scope = self.host.scope(Scope::Transfer, self.drawn.load(std::sync::atomic::Ordering::Relaxed));
         self.drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The registers stay locked for the primitive: copying all 24 KB of
         // them per primitive was a tenth of the engine's time under X.
@@ -111,9 +113,9 @@ impl CrimeRe {
             self.note(format_args!("mte buffers src {sbuf} dst {dbuf}"));
             return;
         };
-        let (dx0, dy0) = Self::xy(g(MTE_DST0));
-        let (dx1, dy1) = Self::xy(g(MTE_DST1));
-        let (sx0, sy0) = Self::xy(g(MTE_SRC0));
+        let (dx0, dy0) = Re::xy(g(MTE_DST0));
+        let (dx1, dy1) = Re::xy(g(MTE_DST1));
+        let (sx0, sy0) = Re::xy(g(MTE_SRC0));
         let dstep = g(MTE_DST_STEP) as i32;
         let sstep = g(MTE_SRC_STEP) as i32;
         let (dstep, sstep) = (if dstep < 0 { -1 } else { 1 }, if sstep < 0 { -1 } else { 1 });
@@ -128,8 +130,8 @@ impl CrimeRe {
         let stippled = mode & (1 << 10) != 0;
         let stipple = g(MTE_STIPPLE);
         let bpp = 1u32 << ((mode >> 8) & 3).min(2);
-        let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mut ram = self.draw();
+        let mem: &mut H::Window = &mut ram;
         // A copy's source row (at most 8193 bytes: the span is checked
         // above) in the engine's scratch; a clear needs none.
         let mut scratch = copy.then(|| self.scratch.raster());
@@ -146,10 +148,10 @@ impl CrimeRe {
                 while x <= xb {
                     let sx = sx0 + (x - xa);
                     let n = if sx < 0 { 1 } else { (xb - x + 1).min(512 - (sx & 511)) };
-                    let base = if sx < 0 || sy < 0 { None } else { Self::locate(&r[..], mem, src, sx as u32, sy as u32) };
+                    let base = if sx < 0 || sy < 0 { None } else { Re::locate(&r[..], mem, src, sx as u32, sy as u32) };
                     let at = (x - xa) as usize;
                     for k in 0..n as usize {
-                        row[at + k] = base.map_or(0, |o| mem[o + k] as u32);
+                        row[at + k] = base.map_or(0, |o| mem.byte(o + k) as u32);
                     }
                     x += n;
                 }
@@ -158,7 +160,7 @@ impl CrimeRe {
             let mut x = xa;
             while x <= xb {
                 let n = (xb - x + 1).min(512 - (x & 511));
-                let Some(o) = Self::locate(&r[..], mem, dst, x as u32, dy as u32) else {
+                let Some(o) = Re::locate(&r[..], mem, dst, x as u32, dy as u32) else {
                     x += n;
                     continue;
                 };

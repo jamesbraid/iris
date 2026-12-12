@@ -32,34 +32,37 @@
 //! `IRIS_CRM_JIT=off|async|sync` picks the mode (`re jit` changes it);
 //! `IRIS_NO_JIT` stops the compiling and leaves the built-in kernels.
 
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 #[macro_use]
 mod compiler;
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 mod kernels;
 #[macro_use]
 mod native;
 mod shapes;
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 mod tex;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock};
+#[cfg(feature = "jit")]
+use std::sync::Mutex;
 
-use crate::dev::crime::mem::RamWindow;
+use crate::ram::Ram;
+
 
 /// The kernel ABI: state and primitive contexts, memory base, colour and depth block offsets,
 /// block origin, mask, and the FG mask or coverage array (`Compiled::run`).
-pub(in crate::dev::crime::re) type KernelFn = unsafe extern "C" fn(*const SCtx, *const Ctx, *mut u8, u64, u64, u64, u64, u64, u64);
+pub(crate) type KernelFn = unsafe extern "C" fn(*const SCtx, *const Ctx, *mut u8, u64, u64, u64, u64, u64, u64);
 
-/// The ordered dither matrix (`CrimeRe::dither_to`), entry (x & 3, y & 3)
+/// The ordered dither matrix (`Re::dither_to`), entry (x & 3, y & 3)
 /// in nibble 4 (y & 3) + (x & 3).
-pub(in crate::dev::crime::re) const DITHER_NIBBLES: u64 = {
+pub(crate) const DITHER_NIBBLES: u64 = {
     const M: [[u64; 4]; 4] = [[1, 9, 5, 13], [11, 3, 15, 7], [4, 12, 0, 8], [14, 6, 10, 2]];
     let mut v = 0u64;
     let mut y = 0;
@@ -75,11 +78,11 @@ pub(in crate::dev::crime::re) const DITHER_NIBBLES: u64 = {
 };
 
 /// Interpreter only.
-pub(in crate::dev::crime::re) const MODE_OFF: u32 = 1;
+pub const MODE_OFF: u32 = 1;
 /// Compile in the background; the interpreter draws until a kernel is ready.
-pub(in crate::dev::crime::re) const MODE_ASYNC: u32 = 0;
+pub const MODE_ASYNC: u32 = 0;
 /// Compile on first use and wait (tests, comparisons).
-pub(in crate::dev::crime::re) const MODE_SYNC: u32 = 2;
+pub const MODE_SYNC: u32 = 2;
 
 static MODE: OnceLock<AtomicU32> = OnceLock::new();
 
@@ -97,12 +100,12 @@ fn mode_cell() -> &'static AtomicU32 {
     })
 }
 
-pub(in crate::dev::crime::re) fn mode() -> u32 {
+pub(crate) fn mode() -> u32 {
     mode_cell().load(Relaxed)
 }
 
 /// Set the mode (`re jit`).
-pub(in crate::dev::crime::re) fn set_mode(m: u32) {
+pub fn set_mode(m: u32) {
     mode_cell().store(m, Relaxed);
 }
 
@@ -112,25 +115,25 @@ pub(in crate::dev::crime::re) fn set_mode(m: u32) {
 /// either way.
 fn may_compile() -> bool {
     static MAY: OnceLock<bool> = OnceLock::new();
-    *MAY.get_or_init(|| cfg!(feature = "crm-jit") && std::env::var_os("IRIS_NO_JIT").is_none())
+    *MAY.get_or_init(|| cfg!(feature = "jit") && std::env::var_os("IRIS_NO_JIT").is_none())
 }
 
 /// Primitives drawn by a kernel / by the interpreter while theirs compiled /
 /// that no kernel covers.
-pub(in crate::dev::crime::re) static HITS: AtomicU64 = AtomicU64::new(0);
-pub(in crate::dev::crime::re) static MISSES: AtomicU64 = AtomicU64::new(0);
-pub(in crate::dev::crime::re) static DECLINED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MISSES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DECLINED: AtomicU64 = AtomicU64::new(0);
 /// Lines and register-colour primitives of `SMALL` pixels or fewer, left to
 /// the interpreter: setting a kernel up costs more than they draw.
-pub(in crate::dev::crime::re) static SMALL_PRIMS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SMALL_PRIMS: AtomicU64 = AtomicU64::new(0);
 /// Store lookups that found a built-in kernel (each primitive's lookup
 /// after the first of a run hits the thread's last kernel instead).
-pub(in crate::dev::crime::re) static NATIVE_HITS: AtomicU64 = AtomicU64::new(0);
-pub(in crate::dev::crime::re) const SMALL: u64 = 16;
+pub(crate) static NATIVE_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) const SMALL: u64 = 16;
 
 /// Where a pixel narrower than its word sits (`pipe::Narrow`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(in crate::dev::crime::re) enum Nar {
+pub(crate) enum Nar {
     #[default]
     Word,
     /// A1R5G5B5 at this byte offset.
@@ -140,9 +143,9 @@ pub(in crate::dev::crime::re) enum Nar {
 }
 
 /// How a kernel writes its pixels: the destination's format and
-/// `CrimeRe::put`'s stages.
+/// `Re::put`'s stages.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(in crate::dev::crime::re) struct OutKey {
+pub(crate) struct OutKey {
     /// Bytes per pixel word of the destination (1, 2 or 4).
     pub bd: u8,
     /// BufMode pixel type (7:4).
@@ -154,10 +157,10 @@ pub(in crate::dev::crime::re) struct OutKey {
     pub lanes: bool,
 }
 
-/// What shapes texturing (`Texture::sample`, `CrimeRe::tex_env`); the map's
+/// What shapes texturing (`Texture::sample`, `Re::tex_env`); the map's
 /// size and where its levels are come from the context.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(in crate::dev::crime::re) struct TexKey {
+pub(crate) struct TexKey {
     /// Texture.mode 23:20.
     pub typ: u8,
     /// Bytes a texel, 2 or 4.
@@ -183,7 +186,7 @@ pub(in crate::dev::crime::re) struct TexKey {
 /// What shapes a triangle's fragment pipeline: everything the
 /// interpreter's `TriFrag::fragment` branches on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(in crate::dev::crime::re) struct TriKey {
+pub(crate) struct TriKey {
     pub out: OutKey,
     pub smooth: bool,
     pub shaded: bool,
@@ -210,7 +213,7 @@ impl TriKey {
 
 /// What shapes a GL line's (or shaded point's) pipeline: `LineFrag::block`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(in crate::dev::crime::re) struct LineKey {
+pub(crate) struct LineKey {
     pub out: OutKey,
     pub smooth: bool,
     /// Major axis y.
@@ -224,19 +227,20 @@ pub(in crate::dev::crime::re) struct LineKey {
 
 /// A register-colour primitive (`PaintFrag`): X points, lines, fills.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(in crate::dev::crime::re) struct PaintKey {
+pub(crate) struct PaintKey {
     pub out: OutKey,
     pub dither: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(in crate::dev::crime::re) enum Key {
+pub(crate) enum Key {
     Tri(TriKey),
     Line(LineKey),
     Paint(PaintKey),
     /// Test only: the texture coordinates of `Ctx::sqp`, `tqp` and `qp`'s
     /// starts, as two i64 at the colour offset (`compiler::E::st_probe`).
     #[cfg(test)]
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     StProbe,
 }
 
@@ -266,7 +270,7 @@ impl Key {
 /// A plane in register units (`tri::Plane`).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
-pub(in crate::dev::crime::re) struct CtxPlane {
+pub(crate) struct CtxPlane {
     pub v0: i64,
     pub dx: i64,
     pub dy: i64,
@@ -278,7 +282,7 @@ pub(in crate::dev::crime::re) struct CtxPlane {
 /// `v0` and `dx`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::dev::crime::re) struct Ctx {
+pub(crate) struct Ctx {
     pub rx: i64,
     pub ry: i64,
     pub shade: [CtxPlane; 4],
@@ -308,7 +312,7 @@ pub(in crate::dev::crime::re) struct Ctx {
 /// (`fill_sctx`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub(in crate::dev::crime::re) struct SCtx {
+pub(crate) struct SCtx {
     /// Filled for this version.
     pub built: bool,
     pub aref: u32,
@@ -368,14 +372,14 @@ impl Default for SCtx {
 
 /// Fill a version's state context from registers `r` (whose render-state
 /// words are the version's) and the engine's tile tables.
-pub(in crate::dev::crime::re) fn fill_sctx(re: &super::CrimeRe, r: &super::tiles::PipeRegs, s: &mut SCtx) {
+pub(in crate::re) fn fill_sctx(r: &super::tiles::PipeRegs, s: &mut SCtx) {
     use super::re_reg::*;
     let g = |off: u32| r[(off / 4) as usize];
     let bytes = |v: u32| [v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
     *s = SCtx::default();
     let dmode = g(BUFMODE_DST);
     let bd = 1u32 << ((dmode >> 8) & 3).min(2);
-    let n = match super::CrimeRe::narrow(dmode, bd) {
+    let n = match super::Re::narrow(dmode, bd) {
         super::pipe::Narrow::Byte332(_) => 1,
         super::pipe::Narrow::Half(_) => 2,
         super::pipe::Narrow::Word => bd,
@@ -394,13 +398,12 @@ pub(in crate::dev::crime::re) fn fill_sctx(re: &super::CrimeRe, r: &super::tiles
             t.fill_sctx(r, r.tiles(), s);
         }
     }
-    let _ = re;
     s.built = true;
 }
 
 /// The engine's own kernel context, for a primitive drawn on the raster
 /// thread alone.
-pub(in crate::dev::crime::re) struct SoloCtx(pub std::cell::UnsafeCell<Ctx>);
+pub(crate) struct SoloCtx(pub std::cell::UnsafeCell<Ctx>);
 
 // SAFETY: only the raster thread writes or reads it, one primitive at a time.
 unsafe impl Sync for SoloCtx {}
@@ -410,9 +413,9 @@ unsafe impl Sync for SoloCtx {}
 unsafe impl Send for Compiled {}
 unsafe impl Sync for Compiled {}
 
-/// `put`'s byte-lane masks (`CrimeRe::put`) for an `n`-byte pixel at each
+/// `put`'s byte-lane masks (`Re::put`) for an `n`-byte pixel at each
 /// address & 3, from draw mode lanes 6:3.
-pub(in crate::dev::crime::re) fn lane_masks(lanes: u32, n: u32) -> [u32; 4] {
+pub(crate) fn lane_masks(lanes: u32, n: u32) -> [u32; 4] {
     std::array::from_fn(|a| {
         let mut m = 0u32;
         for k in 0..n as usize {
@@ -426,7 +429,7 @@ pub(in crate::dev::crime::re) fn lane_masks(lanes: u32, n: u32) -> [u32; 4] {
 
 /// The output stage's key: draw mode `dm`, LogicOp `logic`, destination
 /// word `bd` and BufMode `dmode`, the pixel where `nar` puts it.
-pub(in crate::dev::crime::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: super::pipe::Narrow) -> OutKey {
+pub(in crate::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: super::pipe::Narrow) -> OutKey {
     use super::draw;
     let lanes = (dm >> 3) & 0xf;
     OutKey {
@@ -447,7 +450,7 @@ pub(in crate::dev::crime::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u3
 /// `jit_parts`), the render state's at `sat` (filled once per version),
 /// counted; None where no kernel covers it or it is still compiling, or
 /// there is nowhere to build a context.
-pub(in crate::dev::crime::re) fn compile_for(re: &super::CrimeRe, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
+pub(in crate::re) fn compile_for(r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
     if at.is_null() || sat.is_null() {
         return None;
     }
@@ -456,7 +459,7 @@ pub(in crate::dev::crime::re) fn compile_for(re: &super::CrimeRe, r: &super::til
     // primitive is queued.
     let (ctx, sctx) = unsafe { (&mut *at, &mut *sat) };
     if !sctx.built {
-        fill_sctx(re, r, sctx);
+        fill_sctx(r, sctx);
     }
     match parts(ctx) {
         Some(key) => Compiled::new(key, sat, at),
@@ -468,7 +471,7 @@ pub(in crate::dev::crime::re) fn compile_for(re: &super::CrimeRe, r: &super::til
 }
 
 /// A primitive's compiled kernel and its context.
-pub(in crate::dev::crime::re) struct Compiled {
+pub(crate) struct Compiled {
     pub(super) f: KernelFn,
     /// In the primitive's pool slot and its render-state version (or the
     /// engine's own, or, in tests, `own`): they live as long as the
@@ -560,7 +563,7 @@ impl Compiled {
     /// `extra` is the FG mask of a register-colour kernel, the coverage
     /// array of a line kernel.
     #[inline]
-    pub fn run(&self, mem: &mut RamWindow, co: usize, zo: usize, bx: u32, by: u32, mask: u64, extra: u64) {
+    pub fn run<M: Ram>(&self, mem: &mut M, co: usize, zo: usize, bx: u32, by: u32, mask: u64, extra: u64) {
         // SAFETY: a block lies inside one 64 KB tile of each buffer, and
         // `block_base` gave tiles that are all in mapped memory; the kernel
         // writes only the block's pixels (rows 512 bytes apart) and reads
@@ -575,7 +578,7 @@ impl Compiled {
 }
 
 /// The mode, the kernels and the counts, for `re jit` and the replay test.
-pub(in crate::dev::crime::re) fn report() -> String {
+pub fn report() -> String {
     let (ready, queued, failed, bytes, native) = store().summary();
     let mode = match mode() {
         MODE_OFF => "off",
@@ -625,7 +628,7 @@ impl std::hash::Hasher for Fx {
     }
 }
 
-#[cfg_attr(not(feature = "crm-jit"), allow(dead_code))]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
 enum Entry {
     Queued,
     Ready(KernelFn, u32),
@@ -634,7 +637,7 @@ enum Entry {
     Native(KernelFn),
 }
 
-#[cfg(feature = "crm-jit")]
+#[cfg(feature = "jit")]
 struct Request {
     key: Key,
     /// Signalled when the key is settled (sync requests).
@@ -642,13 +645,13 @@ struct Request {
 }
 
 /// The process-wide kernel map: kernels depend only on their key.
-pub(in crate::dev::crime::re) struct Store {
+pub struct Store {
     map: RwLock<HashMap<Key, Entry, std::hash::BuildHasherDefault<Fx>>>,
-    #[cfg(feature = "crm-jit")]
+    #[cfg(feature = "jit")]
     tx: Mutex<Option<SyncSender<Request>>>,
 }
 
-pub(in crate::dev::crime::re) fn store() -> &'static Store {
+pub fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
         let mut map: HashMap<Key, Entry, _> = HashMap::default();
@@ -659,7 +662,7 @@ pub(in crate::dev::crime::re) fn store() -> &'static Store {
         }
         Store {
             map: RwLock::new(map),
-            #[cfg(feature = "crm-jit")]
+            #[cfg(feature = "jit")]
             tx: Mutex::new(None),
         }
     })
@@ -672,7 +675,7 @@ fn native_on() -> bool {
 }
 
 impl Store {
-    #[cfg(feature = "crm-jit")]
+    #[cfg(feature = "jit")]
     fn sender(&self) -> SyncSender<Request> {
         let mut tx = self.tx.lock().unwrap();
         tx.get_or_insert_with(|| {
@@ -710,7 +713,7 @@ impl Store {
 
     /// The kernel for a key. Async: None until it is compiled (the first
     /// miss queues it). Sync: compile now if need be and wait.
-    pub fn get(&self, key: Key, sync: bool) -> Option<KernelFn> {
+    pub(crate) fn get(&self, key: Key, sync: bool) -> Option<KernelFn> {
         match self.map.read().unwrap().get(&key) {
             Some(Entry::Ready(f, _)) => return Some(*f),
             Some(Entry::Native(f)) => {
@@ -724,7 +727,7 @@ impl Store {
         if !may_compile() {
             return None;
         }
-        #[cfg(feature = "crm-jit")]
+        #[cfg(feature = "jit")]
         if sync {
             let (dtx, drx) = mpsc::sync_channel(1);
             self.sender().send(Request { key, done: Some(dtx) }).ok()?;
@@ -734,7 +737,7 @@ impl Store {
                 _ => None,
             };
         }
-        #[cfg(feature = "crm-jit")]
+        #[cfg(feature = "jit")]
         {
             {
                 let mut map = self.map.write().unwrap();
@@ -749,7 +752,7 @@ impl Store {
                 self.map.write().unwrap().remove(&key);
             }
         }
-        #[cfg(not(feature = "crm-jit"))]
+        #[cfg(not(feature = "jit"))]
         let _ = sync;
         None
     }

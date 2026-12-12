@@ -40,7 +40,7 @@ pub(super) enum Kernel {
 
 impl Kernel {
     #[inline]
-    fn block(&self, r: &PipeRegs, mem: &mut RamWindow, b: &Block8, cov: &[u8; 64]) {
+    fn block<M: Ram>(&self, r: &PipeRegs, mem: &mut M, b: &Block8, cov: &[u8; 64]) {
         match self {
             Kernel::Tri(f) => f.block(r, mem, b),
             Kernel::Line(f) => f.block(r, mem, b, cov),
@@ -70,14 +70,14 @@ impl Walk {
     #[inline(always)]
     /// A line or point's accumulator comes back, empty, for the engine to
     /// lend again.
-    pub(super) fn run(self, mem: &mut RamWindow, clip: &Clip, mut out: impl FnMut(&mut RamWindow, &Block8, &[u8; 64])) -> Option<BlockAcc> {
+    pub(super) fn run<M: Ram>(self, mem: &mut M, clip: &Clip, mut out: impl FnMut(&mut M, &Block8, &[u8; 64])) -> Option<BlockAcc> {
         match self {
             Walk::Tri(e) => e.walk(mem, clip, |mem, b| out(mem, b, &NO_COV)),
             Walk::Acc(mut acc) => {
                 acc.flush(mem, clip, out);
                 return Some(acc);
             }
-            Walk::Rect { rect, stipple, opaque } => CrimeRe::rect_blocks(mem, clip, rect, stipple, opaque, |mem, b| out(mem, b, &NO_COV)),
+            Walk::Rect { rect, stipple, opaque } => Re::rect_blocks(mem, clip, rect, stipple, opaque, |mem, b| out(mem, b, &NO_COV)),
         }
         None
     }
@@ -218,6 +218,8 @@ pub(super) struct Pool {
     spinning: AtomicU32,
     exit: AtomicBool,
     threads: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    /// Where workers leave the runs their windows recorded (`Sink`).
+    sink: Arc<Sink>,
     /// The worker count and bin size, for `re status`.
     pub(super) workers: usize,
     pub(super) bin: u32,
@@ -232,14 +234,14 @@ unsafe impl Sync for Pool {}
 unsafe impl Send for Pool {}
 
 impl Pool {
-    /// Start `workers` threads, each drawing through its own window from
-    /// `ram`, on bins `bin` pixels square (a power of two, 32 to 128).
-    pub(super) fn start(ram: &O2Memory, workers: usize, bin: u32) -> Arc<Pool> {
+    /// A pool for `workers` threads on bins `bin` pixels square (a power of
+    /// two, 32 to 128), not running yet: see [`Self::spawn`].
+    pub(super) fn new(workers: usize, bin: u32, sink: Arc<Sink>) -> Arc<Pool> {
         let bin = bin.clamp(32, 128).next_power_of_two();
         let (grid_w, grid_h) = ((GRID_W / bin) as usize, (GRID_H / bin) as usize);
         let nbins = grid_w * grid_h;
         let queue = (QUEUE_BUDGET / nbins).clamp(16, 4096).next_power_of_two() as u64;
-        let p = Arc::new(Pool {
+        Arc::new(Pool {
             ring: (0..RING).map(|_| UnsafeCell::new(Slot::default())).collect(),
             refs: (0..RING).map(|_| AtomicU32::new(0)).collect(),
             staged: Default::default(),
@@ -256,19 +258,35 @@ impl Pool {
             queue,
             ready: crossbeam_queue::ArrayQueue::new(nbins),
             waiter: Waiter::default(),
-            spinning: AtomicU32::new(workers as u32),
+            spinning: AtomicU32::new(0),
             exit: AtomicBool::new(false),
             threads: std::sync::Mutex::new(Vec::new()),
+            sink,
             workers,
             bin,
-        });
-        let mut threads = p.threads.lock().unwrap();
-        for i in 0..workers {
-            let (c, mut mem) = (p.clone(), ram.window());
-            threads.push(std::thread::Builder::new().name(format!("CRIME-RE-{i}")).spawn(move || c.run_worker(&mut mem)).expect("CRIME-RE worker"));
+        })
+    }
+
+    /// Start the workers, each drawing through its own window from `host`.
+    /// After [`Self::stop`] they start again on the same rings.
+    pub(super) fn spawn<H: RamHost>(self: &Arc<Self>, host: &Arc<H>) {
+        let mut threads = self.threads.lock().unwrap();
+        self.exit.store(false, SeqCst);
+        self.spinning.store(self.workers as u32, SeqCst);
+        for i in 0..self.workers {
+            let (c, h) = (self.clone(), host.clone());
+            let mut mem = host.window().expect("a window for a worker, as for the engine's thread");
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("CRIME-RE-{i}"))
+                    .spawn(move || {
+                        h.thread_enter(&format!("CRIME-RE-{i}"));
+                        c.run_worker(&mut mem);
+                        h.thread_exit();
+                    })
+                    .expect("CRIME-RE worker"),
+            );
         }
-        drop(threads);
-        p
     }
 
     /// The bin holding pixel (x, y).
@@ -283,7 +301,7 @@ impl Pool {
     /// `clip`. `mem` is the raster thread's, for the walk and for running
     /// bins while it waits for room.
     /// Queue a primitive; a line or point's accumulator comes back (`Walk::run`).
-    pub(super) fn submit(&self, mem: &mut RamWindow, job: Job, walk: Walk, clip: &Clip) -> Option<BlockAcc> {
+    pub(super) fn submit<M: Ram>(&self, mem: &mut M, job: Job, walk: Walk, clip: &Clip) -> Option<BlockAcc> {
         let staged = self.staged.load(Relaxed);
         if staged - self.tail.load(Relaxed) >= RING as u64 {
             self.wait(mem, |p| staged - p.tail.load(Relaxed) >= RING as u64);
@@ -357,7 +375,7 @@ impl Pool {
     /// The context of the next primitive's kernel, in the slot it will
     /// take: once that slot's last primitive has retired, only the raster
     /// thread reaches it until the primitive is queued.
-    pub(super) fn reserve_ctx(&self, mem: &mut RamWindow) -> *mut super::jit::Ctx {
+    pub(super) fn reserve_ctx<M: Ram>(&self, mem: &mut M) -> *mut super::jit::Ctx {
         let staged = self.staged.load(Relaxed);
         if staged - self.tail.load(Relaxed) >= RING as u64 {
             self.wait(mem, |p| staged - p.tail.load(Relaxed) >= RING as u64);
@@ -387,7 +405,7 @@ impl Pool {
     /// Append `e` to bin t's queue, and put the bin on the ready queue
     /// unless it is there or owned.
     #[inline]
-    fn enqueue(&self, mem: &mut RamWindow, t: usize, e: Ent) {
+    fn enqueue<M: Ram>(&self, mem: &mut M, t: usize, e: Ent) {
         let bin = &self.bins[t];
         let head = bin.head.load(Relaxed);
         if head - bin.tail.load(Acquire) >= self.queue {
@@ -427,7 +445,7 @@ impl Pool {
     /// Wait until primitive `seq` has retired, running ready bins meanwhile.
     /// A number not queued yet has nothing to wait for (`StateRing` gives
     /// the number a primitive would take, and a copy never takes it).
-    pub(super) fn wait_retired(&self, mem: &mut RamWindow, seq: u64) {
+    pub(super) fn wait_retired<M: Ram>(&self, mem: &mut M, seq: u64) {
         if seq >= self.staged.load(Relaxed) {
             return;
         }
@@ -444,7 +462,7 @@ impl Pool {
     }
 
     /// Run one ready bin, if there is one, through `mem`.
-    pub(super) fn help(&self, mem: &mut RamWindow) -> bool {
+    pub(super) fn help<M: Ram>(&self, mem: &mut M) -> bool {
         match self.ready.pop() {
             Some(t) => {
                 self.run_bin(t, mem);
@@ -456,7 +474,7 @@ impl Pool {
 
     /// Wait while `busy`, running ready bins meanwhile.
     #[cold]
-    fn wait(&self, mem: &mut RamWindow, busy: impl Fn(&Self) -> bool) {
+    fn wait<M: Ram>(&self, mem: &mut M, busy: impl Fn(&Self) -> bool) {
         let mut spins = 0u32;
         loop {
             self.retire();
@@ -477,13 +495,13 @@ impl Pool {
 
     /// Wait until every primitive queued has been drawn, so memory is the
     /// raster thread's again.
-    pub(super) fn drain(&self, mem: &mut RamWindow) {
+    pub(super) fn drain<M: Ram>(&self, mem: &mut M) {
         let target = self.staged.load(Relaxed);
         self.wait(mem, |p| p.tail.load(Acquire) != target);
     }
 
     /// Stop the workers once everything has run.
-    pub(super) fn stop(&self, mem: &mut RamWindow) {
+    pub(super) fn stop<M: Ram>(&self, mem: &mut M) {
         self.drain(mem);
         self.exit.store(true, SeqCst);
         self.waiter.wake(true);
@@ -499,7 +517,7 @@ impl Pool {
     /// pulls the queue's lines away from the raster thread, and three
     /// workers looking without pause made the desktop replay three times
     /// slower than two.
-    fn run_worker(&self, mem: &mut RamWindow) {
+    fn run_worker<M: Ram>(&self, mem: &mut M) {
         let mut idle_since = None;
         let backoff = crossbeam_utils::Backoff::new();
         loop {
@@ -530,7 +548,7 @@ impl Pool {
     }
 
     /// Own bin t: run its entries in order until its queue is empty.
-    fn run_bin(&self, t: u32, mem: &mut RamWindow) {
+    fn run_bin<M: Ram>(&self, t: u32, mem: &mut M) {
         let bin = &self.bins[t as usize];
         mem.begin();
         loop {
@@ -554,6 +572,7 @@ impl Pool {
                 // The pages written get new generations before the entry
                 // counts as done.
                 mem.end();
+                self.sink.deposit(mem);
                 self.refs[e.slot as usize].fetch_sub(1, Release);
                 c += 1;
                 bin.tail.store(c, Release);
