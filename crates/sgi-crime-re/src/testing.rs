@@ -49,6 +49,70 @@ impl<const PLAIN: bool> TestHost<PLAIN> {
     }
 }
 
+/// What the engine's tests do with RAM, by address.
+impl<const PLAIN: bool> TestHost<PLAIN> {
+    /// `bytes` of RAM.
+    pub fn single(bytes: usize) -> Self {
+        Self::new(bytes)
+    }
+
+    /// RAM of the kits' sizes in MB together. (iris's O2Memory fits banks; here it is one block.)
+    pub fn from_kits(kits: &[u32]) -> Result<Self, String> {
+        Ok(Self::new(kits.iter().map(|&m| (m as usize) << 20).sum()))
+    }
+
+    /// Bank controls place iris's RAM; here memory is one block, so this does nothing.
+    pub fn set_ctrl(&self, _bank: usize, _val: u64) {}
+
+    /// A window of its own, as a worker has.
+    pub fn window(&self) -> Window<PLAIN> {
+        RamHost::window(self).unwrap()
+    }
+
+    pub fn write(&self, loc: usize, data: &[u8]) {
+        self.window().write(loc, data);
+    }
+
+    pub fn bytes(&self, loc: usize, n: usize) -> Vec<u8> {
+        let mut v = vec![0; n];
+        self.window().read(loc, &mut v);
+        v
+    }
+
+    pub fn get_be(&self, loc: usize, n: u32) -> u32 {
+        self.window().get_be(loc, n)
+    }
+
+    pub fn len(&self) -> usize {
+        self.mem.len
+    }
+
+    /// Where bus address `bus` is, if there is RAM there.
+    pub fn dma_offset(&self, bus: u32) -> Option<usize> {
+        self.window().translate(bus, 1)
+    }
+
+    /// `n` bytes from `loc` as the host keeps them: in a word-swapped host each word's bytes are reversed.
+    pub fn raw(&self, loc: usize, n: usize) -> Vec<u8> {
+        // SAFETY: a copy out of the buffer, which `n` is checked against.
+        assert!(loc + n <= self.mem.len);
+        unsafe { std::slice::from_raw_parts(self.mem.base.add(loc), n).to_vec() }
+    }
+
+    pub fn put_be(&self, loc: usize, n: u32, v: u32) {
+        self.window().put_be(loc, n, v)
+    }
+}
+
+impl<const PLAIN: bool> std::ops::Index<usize> for TestHost<PLAIN> {
+    type Output = u8;
+    fn index(&self, loc: usize) -> &u8 {
+        assert!(loc < self.mem.len);
+        // SAFETY: in the buffer, by the check.
+        unsafe { &*self.mem.base.add(if PLAIN { loc } else { loc ^ 3 }) }
+    }
+}
+
 impl<const PLAIN: bool> RamHost for TestHost<PLAIN> {
     type Window = Window<PLAIN>;
 
@@ -74,6 +138,19 @@ impl<const PLAIN: bool> Window<PLAIN> {
         assert!(loc < self.mem.len, "test RAM access {loc:#x}");
         // SAFETY: in the buffer, by the check.
         unsafe { self.mem.base.add(if PLAIN { loc } else { loc ^ 3 }) }
+    }
+}
+
+impl<const PLAIN: bool> Window<PLAIN> {
+    pub fn bytes(&self, loc: Loc, n: usize) -> Vec<u8> {
+        let mut v = vec![0; n];
+        self.read(loc, &mut v);
+        v
+    }
+
+    /// Where bus address `bus` is, if there is RAM there.
+    pub fn translate_one(&self, bus: u32) -> Option<Loc> {
+        self.translate(bus, 1)
     }
 }
 
@@ -152,6 +229,10 @@ unsafe impl<const PLAIN: bool> Ram for Window<PLAIN> {
         &self.tile
     }
 
+    fn runs_pending(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
     fn take_runs(&mut self, out: &mut Vec<Run>) {
         self.dirty.take(out);
     }
@@ -164,7 +245,7 @@ mod tests {
 
     fn round_trip<const PLAIN: bool>() {
         let host = TestHost::<PLAIN>::new(0x10000);
-        let mut w = host.window().unwrap();
+        let mut w = RamHost::window(&host).unwrap();
         w.put_be(0x100, 4, 0x1122_3344);
         assert_eq!(w.get_be(0x100, 4), 0x1122_3344);
         assert_eq!(w.get_be(0x100, 2), 0x1122);
@@ -184,7 +265,7 @@ mod tests {
     #[test]
     fn dirty_runs_are_coalesced_and_handed_back() {
         let host = TestHost::<true>::new(0x10000);
-        let mut w = host.window().unwrap();
+        let mut w = RamHost::window(&host).unwrap();
         {
             let mut d = Draw::new(&mut w);
             d.put_be(0x100, 4, 1);

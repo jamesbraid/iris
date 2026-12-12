@@ -478,8 +478,7 @@ pub struct CrimeSpace {
 
 impl CrimeSpace {
     pub fn new(regs: std::sync::Arc<Crime>, ram: std::sync::Arc<crate::dev::crime_mem::O2Memory>) -> Self {
-        let mut re = crate::dev::o2gfx::CrimeRe::new(ram.clone());
-        re.tr = regs.tr.clone();
+        let re = crate::dev::o2gfx::CrimeRe::new(ram.clone(), regs.tr.clone());
         Self { re, regs, ram }
     }
 

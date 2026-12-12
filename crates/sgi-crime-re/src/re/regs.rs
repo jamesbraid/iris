@@ -37,7 +37,7 @@ pub mod re_reg {
     pub const SHADE_GRAD: u32 = 0x20f0;
     pub const TEX_MODE: u32 = 0x2110;
     /// Fog colour (R 31:24, G 23:16, B 15:8) and the fog factor stepper:
-    /// start, x and y gradients, 9.12 (`CrimeRe::fog_rgb`).
+    /// start, x and y gradients, 9.12 (`Re::fog_rgb`).
     pub const FOG_COLOR: u32 = 0x2170;
     pub const FOG_FS: u32 = 0x2178;
     pub const FOG_DFDX: u32 = 0x2180;
@@ -91,7 +91,7 @@ pub mod re_reg {
     /// Blend constant colour, RGBA with R high.
     pub const BLEND_CONST: u32 = 0x21a0;
     /// Blend op in 11:8, source factor in 7:4, destination factor in 3:0
-    /// (OpenGL's, in the spec's order; see `CrimeRe::blend`).
+    /// (OpenGL's, in the spec's order; see `Re::blend`).
     pub const BLEND_FUNC: u32 = 0x21a8;
     pub const LOGIC_OP: u32 = 0x21b0;
     pub const COLOR_MASK: u32 = 0x21b8;

@@ -20,7 +20,7 @@ use cranelift_codegen::ir::types::{I32, I64, I8};
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
@@ -29,14 +29,14 @@ use super::{CtxPlane, Key, KernelFn, Nar, OutKey, DITHER_NIBBLES};
 /// A field's offset in the primitive's context (`Ctx`) ...
 macro_rules! crm_off {
     ($($f:tt)+) => {
-        std::mem::offset_of!(crate::dev::crime::re::jit::Ctx, $($f)+) as i32
+        std::mem::offset_of!(crate::re::jit::Ctx, $($f)+) as i32
     };
 }
 
 /// ... and in the render state's (`SCtx`).
 macro_rules! crm_soff {
     ($($f:tt)+) => {
-        std::mem::offset_of!(crate::dev::crime::re::jit::SCtx, $($f)+) as i32
+        std::mem::offset_of!(crate::re::jit::SCtx, $($f)+) as i32
     };
 }
 
@@ -226,7 +226,7 @@ impl<'a> E<'a> {
         self.clamp(s, 0, 255)
     }
 
-    /// `cmp_fn` / `CrimeRe::alpha_pass`: `a` against `b` by function `f`.
+    /// `cmp_fn` / `Re::alpha_pass`: `a` against `b` by function `f`.
     pub fn cmp(&mut self, f: u8, a: Value, b: Value) -> Value {
         let cc = match f {
             0 => return self.b.ins().iconst(I8, 0),
@@ -364,7 +364,7 @@ impl<'a> E<'a> {
 
     // ── shared stages ────────────────────────────────────────────────────
 
-    /// `CrimeRe::fog_rgb`, `f` the stepper's value.
+    /// `Re::fog_rgb`, `f` the stepper's value.
     pub fn fog_rgb(&mut self, f: Value, fogc: [Value; 4], c: [Value; 4]) -> [Value; 4] {
         let f = self.b.ins().sshr_imm_s(f, 12);
         let f8 = self.clamp(f, 0, 255);
@@ -379,7 +379,7 @@ impl<'a> E<'a> {
         [mix(self, 0), mix(self, 1), mix(self, 2), c[3]]
     }
 
-    /// `CrimeRe::blend` of source `s` over destination `d` by Blend
+    /// `Re::blend` of source `s` over destination `d` by Blend
     /// register `func`, constant channels `k`.
     pub fn blend(&mut self, func: u16, k: [Value; 4], s: [Value; 4], d: [Value; 4]) -> [Value; 4] {
         let func = func as u32;
@@ -562,7 +562,7 @@ impl<'a> E<'a> {
         self.b.ins().band_imm_s(m, 15)
     }
 
-    /// `CrimeRe::dither_to`: channel `c` (8 bits) plus `f` sixteenths,
+    /// `Re::dither_to`: channel `c` (8 bits) plus `f` sixteenths,
     /// reduced to `bits`, `m` the pixel's matrix entry.
     pub fn dither_to(&mut self, c: Value, f: Value, bits: u32, m: Value) -> Value {
         let max = (1i64 << bits) - 1;
@@ -622,7 +622,7 @@ impl<'a> E<'a> {
         }
     }
 
-    /// `CrimeRe::put`: the logic op, the plane mask and the byte lanes.
+    /// `Re::put`: the logic op, the plane mask and the byte lanes.
     pub fn put(&mut self, at: Value, n: u32, src: Value) {
         let k = self.out;
         let reads = k.logic.is_some() || k.plane_mask;
@@ -659,7 +659,7 @@ impl<'a> E<'a> {
             };
         }
         if k.plane_mask {
-            // `CrimeRe::lane`: the mask's low bytes for a narrow pixel.
+            // `Re::lane`: the mask's low bytes for a narrow pixel.
             let cm = self.sld32(crm_soff!(cmask));
             let m = if n >= 4 { cm } else { self.b.ins().band_imm_s(cm, (1i64 << (8 * n)) - 1) };
             let keep = self.b.ins().band(v, m);

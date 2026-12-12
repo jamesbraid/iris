@@ -44,7 +44,7 @@ pub(super) fn rect_mask(x0: i32, y0: i32, x1: i32, y1: i32, bx: i32, by: i32) ->
 impl CidMap {
     /// `ok` for the 64 pixels of block (bx, by): one byte of the plane per
     /// row, the leftmost pixel in bit 7.
-    pub(super) fn block_mask(&self, mem: &RamWindow, bx: u32, by: u32) -> u64 {
+    pub(super) fn block_mask<M: Ram>(&self, mem: &M, bx: u32, by: u32) -> u64 {
         let col = self.col0 + bx / 8;
         let Some(Some(base)) = self.tiles.get((by >> 7) as usize) else { return !0 };
         if col >= 512 {
@@ -52,7 +52,7 @@ impl CidMap {
         }
         let mut m = 0u64;
         for j in 0..8u32 {
-            let b = mem[base + (((by + j) & 127) * 512 + col) as usize];
+            let b = mem.byte(base + (((by + j) & 127) * 512 + col) as usize);
             m |= (b.reverse_bits() as u64) << (8 * j);
         }
         m
@@ -66,7 +66,7 @@ impl Clip {
     }
 
     /// `ok` for the 64 pixels of block (bx, by).
-    pub(super) fn block_mask(&self, mem: &RamWindow, bx: u32, by: u32) -> u64 {
+    pub(super) fn block_mask<M: Ram>(&self, mem: &M, bx: u32, by: u32) -> u64 {
         let (x, y) = (bx as i32, by as i32);
         let rm = |b: &[i32; 4]| rect_mask(b[0], b[1], b[2], b[3], x, y);
         let mut m = if self.n_inside == 0 { !0 } else { self.inside[..self.n_inside].iter().fold(0, |m, b| m | rm(b)) };
@@ -137,7 +137,7 @@ impl BlockAcc {
 
     /// Fold `clip` into every block and hand the non-empty ones to `run`,
     /// leaving the accumulator empty.
-    pub(super) fn flush(&mut self, mem: &mut RamWindow, clip: &Clip, mut run: impl FnMut(&mut RamWindow, &Block8, &[u8; 64])) {
+    pub(super) fn flush<M: Ram>(&mut self, mem: &mut M, clip: &Clip, mut run: impl FnMut(&mut M, &Block8, &[u8; 64])) {
         let open = clip.open();
         for (mut b, c) in self.blocks.drain(..) {
             if !open {
@@ -153,8 +153,8 @@ impl BlockAcc {
 /// Where block `b`'s top-left pixel is in `buf`, if the tile is mapped:
 /// pixel (x, y) of the block is `base + (y & 7) * 512 + (x & 7) * bd`.
 #[inline]
-pub(super) fn block_base<R: RegFile + ?Sized>(r: &R, mem: &RamWindow, buf: Buf, b: &Block8) -> Option<usize> {
-    CrimeRe::locate(r, mem, buf, b.x, b.y)
+pub(super) fn block_base<R: RegFile + ?Sized, M: Ram>(r: &R, mem: &M, buf: Buf, b: &Block8) -> Option<usize> {
+    Re::locate(r, mem, buf, b.x, b.y)
 }
 
 /// The pixels of a mask, as (index, x, y) in the block's buffer coordinates.

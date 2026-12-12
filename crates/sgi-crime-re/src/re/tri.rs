@@ -115,7 +115,7 @@ impl TriFrag {
 
     fn pack(&self, [cr, cg, cb, ca]: [u32; 4]) -> u32 {
         if self.b332 {
-            CrimeRe::pack332([cr, cg, cb, ca], None, [0; 3])
+            Re::pack332([cr, cg, cb, ca], None, [0; 3])
         } else if self.half {
             let c5 = |c: u32| c >> 3;
             (u32::from(ca >= 0x80) << 15) | (c5(cr) << 10) | (c5(cg) << 5) | c5(cb)
@@ -133,17 +133,17 @@ impl TriFrag {
     /// `frac` is each channel's fraction in sixteenths (`dither_to`).
     fn pack_at(&self, x: i32, y: i32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3]) -> u32 {
         if self.b332 {
-            return CrimeRe::pack332([cr, cg, cb, ca], Some((x, y)), frac);
+            return Re::pack332([cr, cg, cb, ca], Some((x, y)), frac);
         }
-        let d = |c: u32, f: u32| CrimeRe::dither_to(c * 16 + f, 5, x, y);
+        let d = |c: u32, f: u32| Re::dither_to(c * 16 + f, 5, x, y);
         (u32::from(ca >= 0x80) << 15) | (d(cr, frac[0]) << 10) | (d(cg, frac[1]) << 5) | d(cb, frac[2])
     }
 
     fn unpack(&self, v: u32) -> [u32; 4] {
         if self.b332 {
-            CrimeRe::unpack332(v)
+            Re::unpack332(v)
         } else if self.half {
-            CrimeRe::unpack1555(v)
+            Re::unpack1555(v)
         } else {
             let v = match (self.dmode >> 4) & 0xf {
                 1 => (v << 8) | 0xff,
@@ -162,7 +162,7 @@ impl TriFrag {
 
     /// The source colour at a pixel as RGBA, before fog and packing.
     #[inline]
-    fn rgba_tex<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64) -> [u32; 4] {
+    fn rgba_tex<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &M, px: i64, py: i64) -> [u32; 4] {
         let Some(t) = &self.tex else {
             return if self.shaded { self.channels(px, py) } else { self.cref };
         };
@@ -171,30 +171,30 @@ impl TriFrag {
             return self.cref;
         }
         let st = |dx: i64, dy: i64| {
-            let d = CrimeRe::persp_q(self.qp.at(dx, dy));
+            let d = Re::persp_q(self.qp.at(dx, dy));
             if d == 0 {
                 return (0, 0);
             }
-            (tex_coord(CrimeRe::persp_q(self.sq.at(dx, dy)), d, self.ks), tex_coord(CrimeRe::persp_q(self.tq.at(dx, dy)), d, self.kt))
+            (tex_coord(Re::persp_q(self.sq.at(dx, dy)), d, self.ks), tex_coord(Re::persp_q(self.tq.at(dx, dy)), d, self.kt))
         };
         let (s0, t0) = st(dx, dy);
         // Level of detail from the texel steps to the next pixel in x and
         // y, at the base level (spec 7.3.7.5).
         let lod = {
             let ((sx, tx_), (sy, ty)) = (st(dx + 1, dy), st(dx, dy + 1));
-            CrimeRe::tex_lod(t, [(sx - s0, tx_ - t0), (sy - s0, ty - t0)])
+            Re::tex_lod(t, [(sx - s0, tx_ - t0), (sy - s0, ty - t0)])
         };
         let tx = t.sample(r, mem, s0, t0, lod);
-        CrimeRe::tex_env(r, t, tx, self.channels(px, py))
+        Re::tex_env(r, t, tx, self.channels(px, py))
     }
 
     #[inline]
-    fn rgba_at<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64) -> [u32; 4] {
+    fn rgba_at<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &M, px: i64, py: i64) -> [u32; 4] {
         let c = self.rgba_tex(r, mem, px, py);
         if !self.fog {
             return c;
         }
-        CrimeRe::fog_rgb(self.fog_colour, self.fogp.at(px - self.rx, py - self.ry), c)
+        Re::fog_rgb(self.fog_colour, self.fogp.at(px - self.rx, py - self.ry), c)
     }
 
     /// What a colour carries below its 8 bits into dithering: a flat FG
@@ -228,7 +228,7 @@ impl TriFrag {
     }
 
     /// The interpreter's block kernel: every fragment of `b`.
-    pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8) {
+    pub(super) fn block<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &mut M, b: &Block8) {
         let cbase = block_base(r, mem, self.dst, b);
         let zbase = if self.depth || self.stencil { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
@@ -246,12 +246,12 @@ impl TriFrag {
     /// One fragment at (x, y): its colour word at `co` and its depth and
     /// stencil word at `zo`, where those are mapped.
     #[inline(always)]
-    fn fragment<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: i32, y: i32, co: Option<usize>, zo: Option<usize>) {
+    fn fragment<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &mut M, x: i32, y: i32, co: Option<usize>, zo: Option<usize>) {
         let (px, py) = (x as i64, y as i64);
         // GL order: the alpha test before the depth test, so a rejected
         // fragment leaves depth alone.
         let src = if self.needs_rgba { Some(self.rgba_at(r, mem, px, py)) } else { None };
-        if self.atest && !CrimeRe::alpha_pass(self.afunc, self.aref, src.unwrap()[3]) {
+        if self.atest && !Re::alpha_pass(self.afunc, self.aref, src.unwrap()[3]) {
             return;
         }
         // GL order: the stencil test, then depth; the stencil op is chosen
@@ -259,7 +259,7 @@ impl TriFrag {
         if self.depth || self.stencil {
             let zs = (self.zp.at(px - self.rx, py - self.ry) >> 12).clamp(0, 0xff_ffff) as u32;
             if let Some(zo) = zo {
-                let old = CrimeRe::get_px(mem, zo, 4);
+                let old = Re::get_px(mem, zo, 4);
                 let (sd, zd) = (old >> 24, old & 0xff_ffff);
                 let smode = self.smode;
                 // GL: the reference, masked, against the stored value.
@@ -285,7 +285,7 @@ impl TriFrag {
         let colour = match src {
             Some(c) if self.blend => {
                 let (at, n) = if self.b332 { (o + self.b332_off, 1) } else if self.half { (o + self.half_off, 2) } else { (o, 4) };
-                let c = CrimeRe::blend(self.bfunc, self.bconst, c, self.unpack(CrimeRe::get_px(mem, at, n)));
+                let c = Re::blend(self.bfunc, self.bconst, c, self.unpack(Re::get_px(mem, at, n)));
                 if self.dither { self.pack_at(x, y, c, if self.smooth { [0; 3] } else { [8; 3] }) } else { self.pack(c) }
             }
             Some(c) if self.dither => self.pack_at(x, y, c, self.frac_at(px, py)),
@@ -299,11 +299,11 @@ impl TriFrag {
             }
         };
         if self.b332 {
-            CrimeRe::put(r, mem, o + self.b332_off, 1, colour);
+            Re::put(r, mem, o + self.b332_off, 1, colour);
         } else if self.half {
-            CrimeRe::put(r, mem, o + self.half_off, 2, colour);
+            Re::put(r, mem, o + self.half_off, 2, colour);
         } else {
-            CrimeRe::put(r, mem, o, self.dst.bd, colour);
+            Re::put(r, mem, o, self.dst.bd, colour);
         }
     }
 }
@@ -351,7 +351,7 @@ impl Edges {
 
     /// Hand every covered 8x8 block, its mask cut by `clip`, to `run`.
     #[inline(always)]
-    pub(super) fn walk(&self, mem: &mut RamWindow, clip: &Clip, mut run: impl FnMut(&mut RamWindow, &Block8)) {
+    pub(super) fn walk<M: Ram>(&self, mem: &mut M, clip: &Clip, mut run: impl FnMut(&mut M, &Block8)) {
         if self.x0 > self.x1 || self.y0 > self.y1 {
             return;
         }
@@ -420,7 +420,7 @@ impl Edges {
     }
 }
 
-impl CrimeRe {
+impl<H: RamHost> Engine<H> {
     /// A triangle: three vertices at 0x2080/0x2088/0x2090 (x in the high
     /// word, y in the low), floats biased by 2^17 so the mantissa holds
     /// 13.6 fixed point, plus the signed window offset. Colour from the
@@ -500,13 +500,13 @@ impl CrimeRe {
         // pixel is A1R5G5B5, as GBE decodes it. A single-buffered
         // 5,5,5 window is the same without bit 1, and a 3,3,2 one
         // RG3B2 in the low byte (`narrow`).
-        let nar = Self::narrow(dmode, dst.bd);
+        let nar = Re::narrow(dmode, dst.bd);
         let half = matches!(nar, Narrow::Half(_));
         let b332 = matches!(nar, Narrow::Byte332(_));
         // Dithering into the 5-bit channels of a double-pix window
         // (Quake 2's): without it a lightmapped wall falls into a few
         // flat steps of 8 levels each.
-        let dither = Self::dithers(dm) && nar != Narrow::Word;
+        let dither = Re::dithers(dm) && nar != Narrow::Word;
         // Texture (draw mode bit 15): s/q and t/q from the same start
         // point as the colours, modulating them (perfly's texture
         // function; the others are not modelled yet).
@@ -602,7 +602,7 @@ impl CrimeRe {
         // which drew gr_osview's index-2 bars as index 0.
         f.flat = if (dmode >> 4) & 0xf == 0 && !smooth { fgc } else { f.pack(f.cref) };
         if super::jit::mode() != super::jit::MODE_OFF {
-            f.jit = super::jit::compile_for(self, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c));
+            f.jit = super::jit::compile_for(r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c));
         }
         f
     }

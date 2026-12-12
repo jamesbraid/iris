@@ -85,23 +85,23 @@ impl LineFrag {
     /// Texture, as for triangles, with the slopes along the major axis (the
     /// driver zeroes the minor ones): s/q, t/q and the level of detail from
     /// one step to the next.
-    fn texel<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, t: &Texture, k: i64, c: [u32; 4]) -> Option<[u32; 4]> {
+    fn texel<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &M, t: &Texture, k: i64, c: [u32; 4]) -> Option<[u32; 4]> {
         let st = |k: i64| {
-            let q = CrimeRe::persp_q(self.q0 + self.dq * k);
-            (q != 0).then(|| (tex_coord(CrimeRe::persp_q(self.sq0 + self.ds * k), q, self.ks), tex_coord(CrimeRe::persp_q(self.tq0 + self.dt * k), q, self.kt)))
+            let q = Re::persp_q(self.q0 + self.dq * k);
+            (q != 0).then(|| (tex_coord(Re::persp_q(self.sq0 + self.ds * k), q, self.ks), tex_coord(Re::persp_q(self.tq0 + self.dt * k), q, self.kt)))
         };
         let (s0, t0) = st(k)?;
         let lod = match st(k + 1) {
-            Some((s1, t1)) => CrimeRe::tex_lod(t, [(s1 - s0, t1 - t0)]),
+            Some((s1, t1)) => Re::tex_lod(t, [(s1 - s0, t1 - t0)]),
             None => 0,
         };
         let tx = t.sample(r, mem, s0, t0, lod);
-        Some(CrimeRe::tex_env(r, t, tx, c))
+        Some(Re::tex_env(r, t, tx, c))
     }
 
     /// The interpreter's block kernel; `cov` holds an antialiased line's
     /// coverage (`AA_COVERAGE`) per pixel.
-    pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8, cov: &[u8; 64]) {
+    pub(super) fn block<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &mut M, b: &Block8, cov: &[u8; 64]) {
         let cbase = block_base(r, mem, self.dst, b);
         let zbase = if self.depth { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
@@ -139,11 +139,11 @@ impl LineFrag {
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn plot<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: u32, y: u32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3], dmaj: i64, co: Option<usize>, zo: Option<usize>) {
+    fn plot<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &mut M, x: u32, y: u32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3], dmaj: i64, co: Option<usize>, zo: Option<usize>) {
         if self.depth {
             let zs = ((self.z0 + dmaj * self.dz) >> 12).clamp(0, 0xff_ffff) as u32;
             if let Some(zo) = zo {
-                let old = CrimeRe::get_px(mem, zo, 4);
+                let old = Re::get_px(mem, zo, 4);
                 let zd = old & 0xff_ffff;
                 if !cmp_fn(self.zfunc, zs, zd) {
                     return;
@@ -162,30 +162,30 @@ impl LineFrag {
         if let Narrow::Byte332(off) = self.nar {
             let o = o + off;
             let c = [cr, cg, cb, sa];
-            let c = if self.blend { CrimeRe::blend(func, konst, c, CrimeRe::unpack332(CrimeRe::get_px(mem, o, 1))) } else { c };
-            CrimeRe::put(r, mem, o, 1, CrimeRe::pack332(c, CrimeRe::dithers(dm).then_some((x, y)), if self.blend && self.smooth { [0; 3] } else { frac }));
+            let c = if self.blend { Re::blend(func, konst, c, Re::unpack332(Re::get_px(mem, o, 1))) } else { c };
+            Re::put(r, mem, o, 1, Re::pack332(c, Re::dithers(dm).then_some((x, y)), if self.blend && self.smooth { [0; 3] } else { frac }));
         } else if let Narrow::Half(_) = self.nar {
             let o = o + self.half_off;
-            let d = CrimeRe::get_px(mem, o, 2);
+            let d = Re::get_px(mem, o, 2);
             let e = |v: u32| (v << 3) | (v >> 2);
             let dc = [e((d >> 10) & 0x1f), e((d >> 5) & 0x1f), e(d & 0x1f), if d & 0x8000 != 0 { 255 } else { 0 }];
-            let [r8, g8, b8, _] = if self.blend { CrimeRe::blend(func, konst, [cr, cg, cb, sa], dc) } else { [cr, cg, cb, ca] };
+            let [r8, g8, b8, _] = if self.blend { Re::blend(func, konst, [cr, cg, cb, sa], dc) } else { [cr, cg, cb, ca] };
             let f = if self.blend && self.smooth { [0; 3] } else { frac };
-            let c5 = |c: u32, f: u32| if CrimeRe::dithers(dm) { CrimeRe::dither_to(c * 16 + f, 5, x, y) } else { c >> 3 };
+            let c5 = |c: u32, f: u32| if Re::dithers(dm) { Re::dither_to(c * 16 + f, 5, x, y) } else { c >> 3 };
             let v = (d & 0x8000) | (c5(r8, f[0]) << 10) | (c5(g8, f[1]) << 5) | c5(b8, f[2]);
-            CrimeRe::put(r, mem, o, 2, v);
+            Re::put(r, mem, o, 2, v);
         } else {
             // The destination is read only to blend, which needs 32-bit
             // pixels: an 8-bit one read as a word is off its alignment
             // (flight's shaded points into its colour-index window
             // stopped the emulator).
             let [r8, g8, b8, _] = if self.blend {
-                let (dr, dg, db) = self.unpack(CrimeRe::get_px(mem, o, 4));
-                CrimeRe::blend(func, konst, [cr, cg, cb, sa], [dr, dg, db, 255])
+                let (dr, dg, db) = self.unpack(Re::get_px(mem, o, 4));
+                Re::blend(func, konst, [cr, cg, cb, sa], [dr, dg, db, 255])
             } else {
                 [cr, cg, cb, ca]
             };
-            CrimeRe::put(r, mem, o, self.dst.bd, self.pack(r8, g8, b8, ca));
+            Re::put(r, mem, o, self.dst.bd, self.pack(r8, g8, b8, ca));
         }
     }
 }
@@ -207,10 +207,10 @@ impl PaintFrag {
     pub(super) fn new<R: RegFile + ?Sized>(r: &R, dst: Buf) -> Self {
         let g = |off: u32| r[(off / 4) as usize];
         let dmode = g(BUFMODE_DST);
-        let nar = CrimeRe::narrow(dmode, dst.bd);
+        let nar = Re::narrow(dmode, dst.bd);
         // Dithered like any other fragment: IRIX's GL falls back to a
         // dithered rectangle when a clear colour is off the dither grid.
-        let dither = nar != Narrow::Word && CrimeRe::dithers(g(DRAWMODE));
+        let dither = nar != Narrow::Word && Re::dithers(g(DRAWMODE));
         PaintFrag {
             dst,
             dmode,
@@ -222,7 +222,7 @@ impl PaintFrag {
         }
     }
 
-    pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8) {
+    pub(super) fn block<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &mut M, b: &Block8) {
         let Some(base) = block_base(r, mem, self.dst, b) else { return };
         if let Some(j) = &self.jit {
             j.run(mem, base, 0, b.x, b.y, b.mask, b.fg);
@@ -242,29 +242,29 @@ impl PaintFrag {
     /// its ABGR windows with FG 0x00d4d4d4, and storing that unchanged
     /// showed the grey as 0x00d4d4 (the cyan Motif bevels).
     #[inline]
-    fn paint<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, o: usize, x: i32, y: i32, c: u32) {
+    fn paint<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &mut M, o: usize, x: i32, y: i32, c: u32) {
         match self.nar {
             Narrow::Byte332(off) => {
                 let rgba = [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
-                CrimeRe::put(r, mem, o + off, 1, CrimeRe::pack332(rgba, self.dither.then_some((x, y)), [8; 3]));
+                Re::put(r, mem, o + off, 1, Re::pack332(rgba, self.dither.then_some((x, y)), [8; 3]));
             }
             Narrow::Half(off) => {
                 let ch = |sh: u32| {
                     let v = (c >> sh) & 0xff;
-                    if self.dither { CrimeRe::dither_to(v * 16 + 8, 5, x, y) } else { v >> 3 }
+                    if self.dither { Re::dither_to(v * 16 + 8, 5, x, y) } else { v >> 3 }
                 };
                 let v = (((c & 0xff) >= 0x80) as u32) << 15 | ch(24) << 10 | ch(16) << 5 | ch(8);
-                CrimeRe::put(r, mem, o + off, 2, v);
+                Re::put(r, mem, o + off, 2, v);
             }
             Narrow::Word => {
                 let bd = self.dst.bd;
-                CrimeRe::put(r, mem, o, bd, CrimeRe::lane(CrimeRe::convert(c, 0x20, self.dmode, bd), o, bd));
+                Re::put(r, mem, o, bd, Re::lane(Re::convert(c, 0x20, self.dmode, bd), o, bd));
             }
         }
     }
 }
 
-impl CrimeRe {
+impl Re {
     /// A GL line: float ends at 0x2080/0x2088 (as the triangle's, biased by
     /// 2^17), coloured by the shade registers. With antialiasing on (draw
     /// mode bit 12) each step along the major axis covers the two pixels
@@ -506,7 +506,7 @@ impl CrimeRe {
     /// if the stipple is opaque.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    pub(super) fn rect_blocks(mem: &mut RamWindow, clip: &Clip, (xa, ya, xb, yb): (u32, u32, u32, u32), stipple: Option<(u32, u32, u32)>, opaque: bool, mut run: impl FnMut(&mut RamWindow, &Block8)) {
+    pub(super) fn rect_blocks<M: Ram>(mem: &mut M, clip: &Clip, (xa, ya, xb, yb): (u32, u32, u32, u32), stipple: Option<(u32, u32, u32)>, opaque: bool, mut run: impl FnMut(&mut M, &Block8)) {
         let open = clip.open();
         let (xa, ya, xb, yb) = (xa as i32, ya as i32, xb as i32, yb as i32);
         let mut by = ya & !7;
@@ -547,6 +547,7 @@ impl CrimeRe {
     }
 }
 
+
 impl LineFrag {
     /// The compiled kernel's key and context for this line.
     pub(super) fn jit_parts(&self, r: &PipeRegs, ctx: &mut super::jit::Ctx) -> Option<super::jit::Key> {
@@ -560,7 +561,7 @@ impl LineFrag {
             out,
             smooth: self.smooth,
             steep: self.steep,
-            dither: CrimeRe::dithers(dm) && self.nar != Narrow::Word,
+            dither: Re::dithers(dm) && self.nar != Narrow::Word,
             blend: self.blend.then_some((self.func & 0xfff) as u16),
             depth: self.depth.then_some((self.zfunc as u8, self.zmask)),
             aa: self.aa,
@@ -593,9 +594,9 @@ impl PaintFrag {
         let out = super::jit::out_key(g(DRAWMODE), g(LOGIC_OP), self.dst.bd, self.dmode, self.nar);
         let rgba = |c: u32| [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
         let px = |c: u32| match self.nar {
-            Narrow::Byte332(_) => CrimeRe::pack332(rgba(c), None, [8; 3]),
+            Narrow::Byte332(_) => Re::pack332(rgba(c), None, [8; 3]),
             Narrow::Half(_) => (((c & 0xff) >= 0x80) as u32) << 15 | ((c >> 24) & 0xff) >> 3 << 10 | ((c >> 16) & 0xff) >> 3 << 5 | ((c >> 8) & 0xff) >> 3,
-            Narrow::Word => CrimeRe::lane(CrimeRe::convert(c, 0x20, self.dmode, self.dst.bd), 0, self.dst.bd),
+            Narrow::Word => Re::lane(Re::convert(c, 0x20, self.dmode, self.dst.bd), 0, self.dst.bd),
         };
         ctx.fgv = px(self.fg);
         ctx.bgv = px(self.bg);

@@ -18,7 +18,8 @@
 use std::ops::Index;
 use std::sync::Arc;
 
-use crate::dev::crime::mem::RamWindow;
+use crate::ram::Ram;
+
 
 /// Entries from 0x1000 to the end of TLB.cid (0x1700), two bytes each.
 pub(super) const TLB_ENTRIES: usize = 0x700 / 2;
@@ -36,7 +37,7 @@ pub(super) trait RegFile: Index<usize, Output = u32> {
     fn tlb_entry(&self, idx: usize) -> u16;
     /// Where entry `idx`'s tile starts in `mem`, if the entry is valid and
     /// the whole tile is fitted memory.
-    fn tile_base(&self, mem: &RamWindow, idx: usize) -> Option<usize>;
+    fn tile_base<M: Ram>(&self, mem: &M, idx: usize) -> Option<usize>;
 }
 
 impl RegFile for [u32] {
@@ -46,7 +47,7 @@ impl RegFile for [u32] {
         if idx % 2 == 0 { (w >> 16) as u16 } else { w as u16 }
     }
 
-    fn tile_base(&self, mem: &RamWindow, idx: usize) -> Option<usize> {
+    fn tile_base<M: Ram>(&self, mem: &M, idx: usize) -> Option<usize> {
         let e = self.tlb_entry(idx);
         if e & 0x8000 == 0 {
             return None;
@@ -57,13 +58,13 @@ impl RegFile for [u32] {
         // memory, not a thread-local: on macOS each thread-local access is
         // a call.)
         let tile = (e & 0x7fff) as u64;
-        let key = tile | (mem.decode_gen() << 16);
-        let (k, b) = mem.tile.get();
+        let key = tile | (mem.generation() << 16);
+        let (k, b) = mem.tile_cache().get();
         if k == key {
             return Some(b);
         }
         let b = tile_offset(mem, tile)?;
-        mem.tile.set((key, b));
+        mem.tile_cache().set((key, b));
         Some(b)
     }
 }
@@ -73,14 +74,14 @@ impl RegFile for Vec<u32> {
         self[..].tlb_entry(idx)
     }
 
-    fn tile_base(&self, mem: &RamWindow, idx: usize) -> Option<usize> {
+    fn tile_base<M: Ram>(&self, mem: &M, idx: usize) -> Option<usize> {
         self[..].tile_base(mem, idx)
     }
 }
 
 /// Tile `tile`'s offset in `mem`, if all 64 KB of it are there.
-fn tile_offset(mem: &RamWindow, tile: u64) -> Option<usize> {
-    mem.dma_offset((tile as u32) << 16).filter(|&o| mem.holds(o, 0x10000))
+fn tile_offset<M: Ram>(mem: &M, tile: u64) -> Option<usize> {
+    mem.translate((tile as u32) << 16, 0x10000)
 }
 
 /// The engine's one copy of the tables: decoded again, after the pipe has
@@ -110,11 +111,11 @@ impl TileTable {
     /// The tables for registers `r` and the decode `mem` has now, and
     /// whether they were decoded again: then `drain` first waits for every
     /// queued primitive. Raster thread only.
-    pub(super) fn current(&self, r: &[u32], mem: &mut RamWindow, drain: impl FnOnce(&mut RamWindow)) -> (*const Tiles, bool) {
+    pub(super) fn current<M: Ram>(&self, r: &[u32], mem: &mut M, drain: impl FnOnce(&mut M)) -> (*const Tiles, bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let p = self.t.get();
         // SAFETY: only this thread writes the tables.
-        let stale = !self.ok.load(Relaxed) || unsafe { (*p).decode_gen } != mem.decode_gen();
+        let stale = !self.ok.load(Relaxed) || unsafe { (*p).decode_gen } != mem.generation();
         if stale {
             drain(mem);
             // SAFETY: drained: no primitive reads them now.
@@ -141,15 +142,16 @@ impl Tiles {
         self.base[entry_index(super::re_reg::TLB_TEX, 0)..].as_ptr()
     }
 
-    pub(super) fn build(r: &[u32], mem: &RamWindow) -> Tiles {
+    #[cfg(test)]
+    pub(super) fn build<M: Ram>(r: &[u32], mem: &M) -> Tiles {
         let mut t = Tiles { entries: [0; TLB_ENTRIES], base: [usize::MAX; TLB_ENTRIES], decode_gen: 0 };
         t.rebuild(r, mem);
         t
     }
 
     /// Decode the TLBs again, in place.
-    pub(super) fn rebuild(&mut self, r: &[u32], mem: &RamWindow) {
-        self.decode_gen = mem.decode_gen();
+    pub(super) fn rebuild<M: Ram>(&mut self, r: &[u32], mem: &M) {
+        self.decode_gen = mem.generation();
         for i in 0..TLB_ENTRIES {
             let e = r.tlb_entry(i);
             self.entries[i] = e;
@@ -213,6 +215,7 @@ unsafe impl Send for PipeRegs {}
 unsafe impl Sync for PipeRegs {}
 
 impl PipeRegs {
+    #[cfg(test)]
     /// A copy of its own of `r`'s page and `tiles` (tests).
     pub(super) fn new(r: &[u32], tiles: Arc<Tiles>) -> PipeRegs {
         let mut own = Box::new(([0; PAGE_WORDS], tiles));
@@ -256,7 +259,7 @@ impl RegFile for PipeRegs {
     }
 
     #[inline(always)]
-    fn tile_base(&self, _mem: &RamWindow, idx: usize) -> Option<usize> {
+    fn tile_base<M: Ram>(&self, _mem: &M, idx: usize) -> Option<usize> {
         let b = self.tiles().base[idx];
         (b != usize::MAX).then_some(b)
     }

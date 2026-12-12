@@ -2,8 +2,8 @@
 //! levels sit in the texture TLB, and sampling with filtering.
 
 use super::re_reg::*;
+use crate::ram::Ram;
 use super::tiles::{entry_index, RegFile};
-use crate::dev::crime::mem::RamWindow;
 
 /// A texture as the rendering engine samples it: its base level's size, how
 /// it wraps, and where its texels are. Worked out from perfly, whose hubcap
@@ -151,7 +151,7 @@ impl Texture {
 
     /// The texel at integer (u, v) of mip level `level` (0 = the base),
     /// wrapped or clamped, as R, G, B, A.
-    pub(super) fn texel<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, level: u32, u: i64, v: i64) -> [u32; 4] {
+    pub(super) fn texel<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &M, level: u32, u: i64, v: i64) -> [u32; 4] {
         let (w, h) = ((self.w >> level).max(1), (self.h >> level).max(1));
         let wrap = |c: i64, n: u32, rep: bool| if rep { c.rem_euclid(n as i64) as u32 } else { c.clamp(0, n as i64 - 1) as u32 };
         let (u, v) = (wrap(u, w, self.repeat_s), wrap(v, h, self.repeat_t));
@@ -180,9 +180,9 @@ impl Texture {
             return [0; 4];
         };
         if n == 4 {
-            return [mem[o], mem[o + 1], mem[o + 2], mem[o + 3]].map(|b| b as u32);
+            return [mem.byte(o), mem.byte(o + 1), mem.byte(o + 2), mem.byte(o + 3)].map(|b| b as u32);
         }
-        texel16(self.typ, ((mem[o] as u32) << 8) | mem[o + 1] as u32)
+        texel16(self.typ, ((mem.byte(o) as u32) << 8) | mem.byte(o + 1) as u32)
     }
 
     /// Whether the map's texels carry alpha (RGBA, RGBA4, ALPHA,
@@ -209,7 +209,7 @@ impl Texture {
     /// Nearest takes the texel the coordinate falls in. Bilinear weighs the
     /// four around the sample point (half a texel back) by its fraction kept
     /// to `TEX_WEIGHT_BITS` bits.
-    pub(super) fn sample_level<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, level: u32, linear: bool, s: i64, t: i64) -> [u32; 4] {
+    pub(super) fn sample_level<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &M, level: u32, linear: bool, s: i64, t: i64) -> [u32; 4] {
         let (w, h) = ((self.w >> level).max(1) as i64, (self.h >> level).max(1) as i64);
         // In texels with 16 fraction bits.
         let (u, v) = (((s - (16384 << 16)) * w) >> 14, ((t - (16384 << 16)) * h) >> 14);
@@ -231,7 +231,7 @@ impl Texture {
     }
 
     /// The map at (s, t) (`sample_level`'s units) with level of detail
-    /// `lod` in sixteenths (`CrimeRe::tex_lod`): the magnification filter at
+    /// `lod` in sixteenths (`Re::tex_lod`): the magnification filter at
     /// or below 0, the minification filter above, choosing or blending mip
     /// levels. R, G, B, A in 8.8.
     ///
@@ -239,12 +239,12 @@ impl Texture {
     /// at half a level, (lod + 8) / 16; MIPMAP_LINEAR blends the two levels
     /// either side in the lod's sixteenths (255, 247, 239, ... from a 255
     /// level towards a 127 one).
-    pub(super) fn sample<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, s: i64, t: i64, lod: i64) -> [u32; 4] {
+    pub(super) fn sample<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &M, s: i64, t: i64, lod: i64) -> [u32; 4] {
         let c = self.sample_filtered(r, mem, s, t, lod);
         if TEX_TRUNC.load(std::sync::atomic::Ordering::Relaxed) != 0 { c.map(|v| v & !0xff) } else { c }
     }
 
-    fn sample_filtered<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, s: i64, t: i64, lod: i64) -> [u32; 4] {
+    fn sample_filtered<R: RegFile + ?Sized, M: Ram>(&self, r: &R, mem: &M, s: i64, t: i64, lod: i64) -> [u32; 4] {
         if lod <= 0 || !self.mipmapped() {
             let linear = if lod <= 0 { self.linear } else { self.min_filter == 1 };
             return self.sample_level(r, mem, 0, linear, s, t);
@@ -272,16 +272,16 @@ impl Texture {
 /// 1 after the mip blend, 2 at each level and after the blend;
 /// `re texbits N frac|trunc|level`.
 /// The real O2 cuts after the blend (`clanker/devices/o2-mip-lod-and-filtering.md`).
-pub(super) static TEX_TRUNC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+pub static TEX_TRUNC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 /// How the texture env divides: 0 to nearest, 1 truncated; `re texenv`.
-pub(super) static TEX_ENV_TRUNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static TEX_ENV_TRUNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Bits of a bilinear weight (`Texture::sample_level`); `re texbits`. The
 /// real O2's are 4: every texwrap case matches with 4, half with 5 to 8.
-pub(super) static TEX_WEIGHT_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+pub static TEX_WEIGHT_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
 
 /// A texture coordinate from its steppers' values: s/q (or t/q) after the
-/// divider drops their low 12 bits (`CrimeRe::persp_q`), times the scale
+/// divider drops their low 12 bits (`Re::persp_q`), times the scale
 /// flag's 16 or 1, in 2^-30 of the map.
 pub(super) fn tex_coord(num: i64, q: i64, scale: i64) -> i64 {
     let n = (num * scale) << 16;
@@ -290,7 +290,7 @@ pub(super) fn tex_coord(num: i64, q: i64, scale: i64) -> i64 {
 }
 
 /// `tex_coord`'s division, `n` already scaled, for the JIT's tests.
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 pub(super) fn tex_coord_wrapping(n: i64, q: i64) -> i64 {
     let d = n / q;
     if (n % q != 0) && ((n < 0) != (q < 0)) { d - 1 } else { d }

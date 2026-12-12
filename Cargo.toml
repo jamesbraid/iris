@@ -213,7 +213,7 @@ gr4-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelif
 gr2-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
 # Cranelift-based JIT for the O2's (CRIME) fragment kernels: one 8x8-block
 # kernel per pipeline key (src/dev/crime/re/jit).
-crm-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
+crm-jit = ["sgi-crime-re/jit", "cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
 # Every graphics JIT: `--features gpujit` for `rex-jit,gr4-jit,gr2-jit,crm-jit`.
 gpujit = ["rex-jit", "gr4-jit", "gr2-jit", "crm-jit"]
 # JIT v2: physical-page PIC region compiler (see clanker/jitv2/jit-v2-design.md).
