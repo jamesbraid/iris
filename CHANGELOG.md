@@ -125,6 +125,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   out-of-range clock field no longer crashes iris. Indigo2.
 - The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
   through with `hostserial` (a Spaceball, a modem) got garbage.
+- The SCC's local loopback (WR14 bit 4) feeds the transmitter back to the receiver, as a serial driver's
+  loopback test expects. Indy and Indigo2.
 
 ### Storage
 
