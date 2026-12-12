@@ -212,7 +212,7 @@ gr4-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelif
 # span pipelines monomorphised on a packed key (src/dev/gr2/re3_jit).
 gr2-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
 # Cranelift-based JIT for the O2's (CRIME) fragment kernels: one 8x8-block
-# kernel per pipeline key (src/dev/crime/re/jit).
+# kernel per pipeline key (crates/sgi-crime-re/src/re/jit).
 crm-jit = ["sgi-crime-re/jit", "cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
 # Every graphics JIT: `--features gpujit` for `rex-jit,gr4-jit,gr2-jit,crm-jit`.
 gpujit = ["rex-jit", "gr4-jit", "gr2-jit", "crm-jit"]

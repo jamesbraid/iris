@@ -767,9 +767,9 @@ mistaken for GUI settings.
 | Variable | Effect / accepted value | Reader |
 |---|---|---|
 | `GR2_JIT_DISASM` | Any presence prints each GR2 span shader's machine code as it compiles. | [src/dev/gr2/re3_jit/compiler.rs](src/dev/gr2/re3_jit/compiler.rs) |
-| `CRM_JIT_DISASM` | Any presence prints each O2 fragment kernel's machine code as it compiles. | [src/dev/crime/re/jit/compiler.rs](src/dev/crime/re/jit/compiler.rs) |
-| `CRM_JIT_KEYS` | Any presence prints each O2 fragment kernel's number, code size and key as it compiles. | [src/dev/crime/re/jit/compiler.rs](src/dev/crime/re/jit/compiler.rs) |
-| `CRM_JIT_CASES` | Random primitive states each of the O2 fragment JIT's equivalence tests draws (default 3000; 2000 for register colours). | [src/dev/crime/re/jit/tests.rs](src/dev/crime/re/jit/tests.rs) |
+| `CRM_JIT_DISASM` | Any presence prints each O2 fragment kernel's machine code as it compiles. | [crates/sgi-crime-re/src/re/jit/compiler.rs](crates/sgi-crime-re/src/re/jit/compiler.rs) |
+| `CRM_JIT_KEYS` | Any presence prints each O2 fragment kernel's number, code size and key as it compiles. | [crates/sgi-crime-re/src/re/jit/compiler.rs](crates/sgi-crime-re/src/re/jit/compiler.rs) |
+| `CRM_JIT_CASES` | Random primitive states each of the O2 fragment JIT's equivalence tests draws (default 3000; 2000 for register colours). | [crates/sgi-crime-re/src/re/jit/tests.rs](crates/sgi-crime-re/src/re/jit/tests.rs) |
 | `GR4_JIT_DISASM` | Any presence prints each IMPACT raster shader's machine code as it compiles. | [src/dev/mgras/rss_jit/compiler.rs](src/dev/mgras/rss_jit/compiler.rs) |
 | `IRIS_BAKE_HOOKS` | Any presence bakes callout hook addresses into JIT code (experimental). | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_AUDIO_DUMP` | File to record what every sound card plays (HAL2, MACE audio, RAD1, ICE1724) at the card's own rate, before conversion. RAD1 and ICE1724 record only with audio enabled. The layout is in the module. | [src/dev/audio_dump.rs](src/dev/audio_dump.rs) |
@@ -782,8 +782,8 @@ mistaken for GUI settings.
 | `IRIS_GPRCACHE` | Guest registers a JIT v2 function with a loop keeps in host registers, 0 to 31 (`j2 gprcache`; default 6, 10 on AArch64). | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_GPRCACHE_EVERYWHERE` | Presence caches registers in functions without a loop too. For test runs: slower to compile, no faster to run. | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_GR2_JIT` | Starting mode of the GR2 span JIT (`gr2-jit` builds): `off` or `0`, `sync` (compile on first use and wait), `async`, `on` or `1` (the default). `gr2 jit` changes it later. | [src/dev/gr2/re3_jit/mod.rs](src/dev/gr2/re3_jit/mod.rs) |
-| `IRIS_CRM_NATIVE` | `off` or `0`: the O2 fragment JIT ignores its built-in kernels and compiles every key with Cranelift. | [src/dev/crime/re/jit/mod.rs](src/dev/crime/re/jit/mod.rs) |
-| `IRIS_CRM_JIT` | Starting mode of the O2 fragment kernels: `off` or `0` (interpreter only), `sync`, `async`, `on` or `1` (the default; off in unit tests). `re jit` changes it later. | [src/dev/crime/re/jit/mod.rs](src/dev/crime/re/jit/mod.rs) |
+| `IRIS_CRM_NATIVE` | `off` or `0`: the O2 fragment JIT ignores its built-in kernels and compiles every key with Cranelift. | [crates/sgi-crime-re/src/re/jit/mod.rs](crates/sgi-crime-re/src/re/jit/mod.rs) |
+| `IRIS_CRM_JIT` | Starting mode of the O2 fragment kernels: `off` or `0` (interpreter only), `sync`, `async`, `on` or `1` (the default; off in unit tests). `re jit` changes it later. | [crates/sgi-crime-re/src/re/jit/mod.rs](crates/sgi-crime-re/src/re/jit/mod.rs) |
 | `IRIS_GR4_JIT` | Starting mode of the IMPACT raster JIT (`gr4-jit` builds): `off` or `0`, `sync`, `async`, `on` or `1` (the default). `mgras jit` changes it later. | [src/dev/mgras/rss_jit/mod.rs](src/dev/mgras/rss_jit/mod.rs) |
 | `IRIS_GUI_GL` | 1 selects the GUI GL capture path. | [iris-gui/core/src/model/framebuffer.rs](iris-gui/core/src/model/framebuffer.rs) |
 | `IRIS_GUI_DATA_DIR` | A folder to use for the GUI's library and preferences instead of the user's own (testing a front end on a scratch library). | [iris-gui/core/src/model/settings.rs](iris-gui/core/src/model/settings.rs) |
@@ -819,7 +819,7 @@ mistaken for GUI settings.
 | `IRIS_NO_FETCH_VERIFY` | 1 suppresses fetchverify checks in a fetchverify build. | [src/cpu/mips_exec.rs](src/cpu/mips_exec.rs) |
 | `IRIS_NO_IDLE` | Any presence disables idle parking at startup (`idle-pause` builds); `idle on` re-enables it. | [src/cpu/idle_park.rs](src/cpu/idle_park.rs) |
 | `IRIS_NO_INLINE_MEM` | Any presence disables JIT inline memory emission. | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
-| `IRIS_NO_JIT` | Any presence disables the REX3 shader JIT, the IMPACT raster JIT, the GR2 span JIT and the O2 fragment JIT's compiler (the O2's built-in kernels still run); does not select the MIPS engine. | [src/dev/ng1/rex3.rs](src/dev/ng1/rex3.rs), [src/dev/mgras/rss_jit/mod.rs](src/dev/mgras/rss_jit/mod.rs), [src/dev/gr2/re3_jit/mod.rs](src/dev/gr2/re3_jit/mod.rs), [src/dev/crime/re/jit/mod.rs](src/dev/crime/re/jit/mod.rs) |
+| `IRIS_NO_JIT` | Any presence disables the REX3 shader JIT, the IMPACT raster JIT, the GR2 span JIT and the O2 fragment JIT's compiler (the O2's built-in kernels still run); does not select the MIPS engine. | [src/dev/ng1/rex3.rs](src/dev/ng1/rex3.rs), [src/dev/mgras/rss_jit/mod.rs](src/dev/mgras/rss_jit/mod.rs), [src/dev/gr2/re3_jit/mod.rs](src/dev/gr2/re3_jit/mod.rs), [crates/sgi-crime-re/src/re/jit/mod.rs](crates/sgi-crime-re/src/re/jit/mod.rs) |
 | `IRIS_O2_AUDIO_CAPTURE` | O2 host audio capture: a WAV of what the host device is given, at the device's rate. | [src/dev/mace_audio.rs](src/dev/mace_audio.rs) |
 | `IRIS_OCTANE_AUDIO_CAPTURE` | Octane and Onyx2 (RAD1) host audio capture: a WAV of what the host device is given, at the device's rate. | [src/dev/rad1.rs](src/dev/rad1.rs) |
 | `IRIS_ODSY_BACKEND` | `inline` keeps the VPro fragment pipeline's shading and back end (depth, stencil, blend and stores) on the raster thread, with no worker pool. | [src/dev/odyssey/raster_unit.rs](src/dev/odyssey/raster_unit.rs) |
@@ -893,7 +893,7 @@ tests, and subprocesses the tests start. A normal run never needs them.
 | `REX3_CORPUS_OUT` | Existing directory, relative to the repository, the ignored REX3 shader-corpus generator writes into. | [src/dev/ng1/rex3_corpus.rs](src/dev/ng1/rex3_corpus.rs) |
 | `REX3_REPLAY` | Recording for the ignored one-file REX3 replay test. `REX3_REPLAY_ENGINE` is `jit` (default), `interp`, or `resident` (the GPU raster, `wgpu`, with `REX3_GPU_BACKEND`); `REX3_REPLAY_LIMIT=<n>` replays the first n records; `REX3_REPLAY_NOCHECK` skips the checkpoints; `REX3_REPLAY_TRACE=<file>` traces the replay; `REX3_REPLAY_STATE=<file>` writes the final register state as TOML; `REX3_REPLAY_OUT=<png>` saves the screen. | [src/dev/ng1/rex3_rec.rs](src/dev/ng1/rex3_rec.rs) |
 | `REX3_RESIDENT_BACKEND` | Test-only resident GPU adapter backend: `auto`, `vulkan`, `dx12`, `metal` or `gl`. The ignored hardware tests require the selected backend and a hardware adapter; this variable does not enable a live renderer. See [TESTING.md](TESTING.md). | [src/dev/ng1/wgpu/resident_tests.rs](src/dev/ng1/wgpu/resident_tests.rs) |
-| `RE_REPLAY`, `RE_SPEED` | O2 rendering-engine traces (`re rec`) for the ignored replay and replay-speed tests. `RE_REPLAY_PNG` names the replay's image (default `replay.png`); `RE_REPLAY_BUF`, `RE_REPLAY_LOW`, `RE_REPLAY_HALF`, `RE_REPLAY_PX`, `RE_REPLAY_PRELOAD`, `RE_REPLAY_PRELOAD_EVERY` and `RE_GOURAUD` select what it shows and preloads; `RE_SPEED_PASSES` (default 5) the timed passes; `RE_SPEED_KEYS` names a file for the replay's kernel keys (`tools/gen_crm_kernels.py`). `RE_THREADS` and `RE_BIN` set the engine's threads and bin size for every CRIME test engine (default 3 and 32). | [src/dev/crime/re/tests.rs](src/dev/crime/re/tests.rs) |
+| `RE_REPLAY`, `RE_SPEED` | O2 rendering-engine traces (`re rec`) for the ignored replay and replay-speed tests. `RE_REPLAY_PPM` names the replay's image, a binary PPM (default `replay.ppm`); `RE_REPLAY_BUF`, `RE_REPLAY_LOW`, `RE_REPLAY_HALF`, `RE_REPLAY_PX`, `RE_REPLAY_PRELOAD`, `RE_REPLAY_PRELOAD_EVERY` and `RE_GOURAUD` select what it shows and preloads; `RE_SPEED_PASSES` (default 5) the timed passes; `RE_SPEED_KEYS` names a file for the replay's kernel keys (`tools/gen_crm_kernels.py`). `RE_THREADS` and `RE_BIN` set the engine's threads and bin size for every CRIME test engine (default 3 and 32). | [crates/sgi-crime-re/src/re/tests.rs](crates/sgi-crime-re/src/re/tests.rs) and [src/dev/crime/re/tests.rs](src/dev/crime/re/tests.rs) |
 | `VPRO_GOLDEN` | `tolerance` lets a VPro golden frame whose hash changed pass inside its stored limits. | [src/dev/odyssey/golden/mod.rs](src/dev/odyssey/golden/mod.rs) |
 | `VPRO_GOLDEN_BLESS`, `VPRO_GOLDEN_SCENE` | The ignored `bless` test requires `VPRO_GOLDEN_BLESS` before replacing reference hashes/images; `VPRO_GOLDEN_SCENE` restricts it to one scene. | [src/dev/odyssey/golden/mod.rs](src/dev/odyssey/golden/mod.rs) |
 | `VPRO_GOLDEN_OUT` | Directory for images of failing golden frames; does not replace the references. | [src/dev/odyssey/golden/mod.rs](src/dev/odyssey/golden/mod.rs) |
@@ -1235,7 +1235,7 @@ to 115), smooth shading 2-3x. Small triangles gain nothing: the HQ2 side
 ### O2 fragment kernels (built in; `--features crm-jit` compiles the rest)
 
 The O2 rendering engine draws with fragment kernels
-(`src/dev/crime/re/jit`). The engine walks each primitive in 8x8 blocks;
+(`crates/sgi-crime-re/src/re/jit`). The engine walks each primitive in 8x8 blocks;
 a kernel draws one block. Triangles, GL lines and shaded points, and the
 register-colour primitives the X server draws (points, lines, rectangle
 fills) each have a kernel per key. The key is the state that shapes the
@@ -1255,7 +1255,7 @@ do blocks whose memory tiles are not mapped.
 
 With `crm-jit`, kernels compile on a background thread, and the
 interpreter draws a primitive until its kernel is ready. They write the same memory as the
-interpreter: `src/dev/crime/re/jit/tests.rs` draws random states, textures,
+interpreter: `crates/sgi-crime-re/src/re/jit/tests.rs` draws random states, textures,
 blocks and masks with both and compares them byte for byte.
 
 The keys seen most often have kernels built into every binary, with or
