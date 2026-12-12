@@ -12,6 +12,6 @@ mod re;
 pub mod testing;
 
 pub use re::{
-    gl_coord, jit_report, jit_set_mode, jit_store, re_reg, Engine, DITHER_ENABLED, MODE_ASYNC, MODE_OFF, MODE_SYNC, TEX_ENV_TRUNC,
+    gl_coord, jit_report, jit_shutdown, jit_set_mode, jit_store, re_reg, Engine, StateError, DITHER_ENABLED, MODE_ASYNC, MODE_OFF, MODE_SYNC, TEX_ENV_TRUNC,
     TEX_TRUNC, TEX_WEIGHT_BITS,
 };

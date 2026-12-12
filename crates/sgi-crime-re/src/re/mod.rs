@@ -40,6 +40,12 @@ mod tests;
 pub use jit::{report as jit_report, set_mode as jit_set_mode, store as jit_store, MODE_ASYNC, MODE_OFF, MODE_SYNC};
 pub use texture::{TEX_ENV_TRUNC, TEX_TRUNC, TEX_WEIGHT_BITS};
 
+/// End the process-wide Cranelift compiler thread, if one runs (feature `jit`), after the
+/// requests it has queued. A later kernel request starts it again.
+pub fn jit_shutdown() {
+    jit::store().shutdown();
+}
+
 pub use regs::re_reg;
 use re_reg::*;
 use texture::*;
@@ -280,6 +286,18 @@ impl<M: Ram> Drop for EngineDraw<'_, M> {
     }
 }
 
+/// Why [`Engine::export_state`], [`Engine::import_state`] or [`Engine::reset`] refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StateError {
+    /// The engine's thread is running: halt or stop it first.
+    Running,
+    /// The words are not an exported state of this engine.
+    Malformed,
+}
+
+/// The layout version of [`Engine::export_state`]'s words.
+const STATE_VERSION: u32 = 1;
+
 /// CRIME's rendering engine over a host's RAM: register writes queue, its threads draw.
 pub struct Engine<H: RamHost> {
     /// On a cache line of its own: the engine locks it for every entry,
@@ -320,6 +338,8 @@ pub struct Engine<H: RamHost> {
     next_sctx: std::sync::atomic::AtomicPtr<jit::SCtx>,
     /// Primitives run, for the end-of-run report.
     drawn: std::sync::atomic::AtomicU64,
+    /// Primitives the interpreter drew because no kernel covered them (or kernels are off).
+    interp_draws: std::sync::atomic::AtomicU64,
     /// Test aid: the engine's thread waits this many microseconds before
     /// each MTE transfer, as if the host had kept it off a processor. It
     /// opens the window of the race a status read guards against (see
@@ -348,6 +368,8 @@ pub struct Engine<H: RamHost> {
     /// Set by [`Self::stop`]: the engine's thread ends once the buffer is
     /// empty.
     quit: std::sync::atomic::AtomicBool,
+    /// Set by [`Self::halt`]: the engine's thread ends after the write it is on, leaving the rest queued.
+    halt: std::sync::atomic::AtomicBool,
     engine: Mutex<Option<std::thread::Thread>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -356,9 +378,7 @@ impl<H: RamHost> Engine<H> {
     /// An engine over `host`'s RAM, or None if it has no window to give.
     pub fn new(host: Arc<H>) -> Option<Self> {
         let win = host.window()?;
-        // byteMask resets to all ones: NetBSD's MTE clears never write it.
-        let mut regs = vec![0; RE_WORDS];
-        regs[(MTE_BYTEMASK / 4) as usize] = 0xffff_ffff;
+        let regs = Self::initial_regs();
         Some(Self {
             regs: crossbeam_utils::CachePadded::new(Mutex::new(regs)),
             tiles: TileTable::new(),
@@ -376,6 +396,7 @@ impl<H: RamHost> Engine<H> {
             asleep: std::sync::atomic::AtomicBool::new(false),
             started: std::sync::atomic::AtomicBool::new(false),
             quit: std::sync::atomic::AtomicBool::new(false),
+            halt: std::sync::atomic::AtomicBool::new(false),
             engine: Mutex::new(None),
             worker: Mutex::new(None),
             win: RasterCell::new(win),
@@ -391,6 +412,7 @@ impl<H: RamHost> Engine<H> {
             next_ctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             next_sctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             drawn: std::sync::atomic::AtomicU64::new(0),
+            interp_draws: std::sync::atomic::AtomicU64::new(0),
             transfer_lag: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -417,6 +439,7 @@ impl<H: RamHost> Engine<H> {
             return;
         }
         self.quit.store(false, Relaxed);
+        self.halt.store(false, Relaxed);
         let threads = self.threads.load(Relaxed) as usize;
         if threads > 1 {
             self.pool.get_or_init(|| Pool::new(threads - 1, self.bin.load(Relaxed), self.sink.clone())).spawn(&self.host);
@@ -434,12 +457,25 @@ impl<H: RamHost> Engine<H> {
         *self.worker.lock().unwrap() = Some(worker);
     }
 
-    /// End the engine's thread and its workers once they have carried out
-    /// what is queued, and join them: the engine's thread holds the engine
-    /// until then.
+    /// Carry out everything queued, then end and join the threads. Waits only for the
+    /// engine's own work (up to `IB_DEPTH` writes), never on anything a guest can hold.
     pub fn stop(&self) {
+        self.end(false);
+    }
+
+    /// End and join the threads after the write in hand and the primitives the workers
+    /// already hold (at most 1024), leaving later writes queued for `export_state` or `start`.
+    pub fn halt(&self) {
+        self.end(true);
+    }
+
+    fn end(&self, abandon: bool) {
         let Some(worker) = self.worker.lock().unwrap().take() else { return };
-        self.quit.store(true, std::sync::atomic::Ordering::SeqCst);
+        if abandon {
+            self.halt.store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            self.quit.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         worker.thread().unpark();
         let _ = worker.join();
         if let Some(pool) = self.pool.get() {
@@ -507,6 +543,18 @@ impl<H: RamHost> Engine<H> {
         let mut busy = false;
         let mut idle_since = None;
         loop {
+            if self.halt.load(Relaxed) {
+                // Between writes: let the workers finish what they were given.
+                while busy && !self.pool_done() {
+                    backoff.spin();
+                }
+                self.ib.flush_head();
+                self.busy.store(false, Release);
+                if busy {
+                    self.host.busy(false);
+                }
+                return;
+            }
             let Some((a, val)) = self.ib.peek() else {
                 self.ib.flush_head();
                 // Busy until the workers have drawn everything, helping
@@ -627,6 +675,11 @@ impl<H: RamHost> Engine<H> {
         true
     }
 
+    /// Wait up to `limit` for the engine to be idle; whether it is.
+    pub fn wait_idle_for(&self, limit: std::time::Duration) -> bool {
+        self.drain(limit)
+    }
+
     /// Wait until the engine is idle (tests and replays; the CPU retries).
     pub fn wait_idle(&self) {
         let backoff = crossbeam_utils::Backoff::new();
@@ -687,6 +740,12 @@ impl<H: RamHost> Engine<H> {
         self.drawn.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Triangles, lines and register-colour primitives drawn by the interpreter
+    /// instead of a kernel: none when every one found a built-in or compiled kernel.
+    pub fn interp_draws(&self) -> u64 {
+        self.interp_draws.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Entries waiting in the interface buffer, and its depth.
     pub fn ib_len(&self) -> usize {
         self.ib.len()
@@ -715,6 +774,89 @@ impl<H: RamHost> Engine<H> {
         }
         self.tiles.invalidate();
         self.state_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The state as plain words: version, registers, then the queued writes (offset with
+    /// `WIDE` for 64 bits, value low, value high). The thread must be stopped or halted.
+    pub fn export_state(&self) -> Result<Vec<u32>, StateError> {
+        if self.started.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(StateError::Running);
+        }
+        let regs = self.regs.lock().unwrap();
+        let queued = self.ib.pending_at(0);
+        let mut w = Vec::with_capacity(3 + regs.len() + 3 * queued);
+        w.push(STATE_VERSION);
+        w.push(regs.len() as u32);
+        w.extend_from_slice(&regs);
+        w.push(queued as u32);
+        for n in 0..queued {
+            let (a, v) = self.ib.peek_nth_at(0, n).expect("a published entry");
+            w.extend_from_slice(&[a, v as u32, (v >> 32) as u32]);
+        }
+        Ok(w)
+    }
+
+    /// Load words from [`Self::export_state`]; `start` carries out the queued writes. The
+    /// thread must not be running. An error changes nothing.
+    pub fn import_state(&self, words: &[u32]) -> Result<(), StateError> {
+        if self.started.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(StateError::Running);
+        }
+        let bad = || StateError::Malformed;
+        let [version, nregs, rest @ ..] = words else { return Err(bad()) };
+        if *version != STATE_VERSION || *nregs as usize != RE_WORDS || rest.len() < RE_WORDS + 1 {
+            return Err(bad());
+        }
+        let (regs, rest) = rest.split_at(RE_WORDS);
+        let (queued, entries) = (rest[0] as usize, &rest[1..]);
+        if queued >= IB_DEPTH || entries.len() != 3 * queued {
+            return Err(bad());
+        }
+        self.clear_queue();
+        *self.regs.lock().unwrap() = regs.to_vec();
+        for e in entries.chunks_exact(3) {
+            let ok = self.ib.try_push(e[0], e[1] as u64 | (e[2] as u64) << 32);
+            debug_assert!(ok);
+            if e[0] & 0xf800 == 0x3800 {
+                self.transfers_queued.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.tiles.invalidate();
+        self.state_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Power-on registers and an empty queue; notes and counts stay. The thread must not be running.
+    pub fn reset(&self) -> Result<(), StateError> {
+        if self.started.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(StateError::Running);
+        }
+        self.clear_queue();
+        *self.regs.lock().unwrap() = Self::initial_regs();
+        self.tiles.invalidate();
+        self.state_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn initial_regs() -> Vec<u32> {
+        // byteMask resets to all ones: NetBSD's MTE clears never write it.
+        let mut regs = vec![0; RE_WORDS];
+        regs[(MTE_BYTEMASK / 4) as usize] = 0xffff_ffff;
+        regs
+    }
+
+    /// Drop the queued writes and the pacing counters that go with them.
+    /// With the engine's thread not running, this thread is the buffer's consumer.
+    fn clear_queue(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        while self.ib.peek().is_some() {
+            self.ib.consume();
+        }
+        self.ib.flush_head();
+        self.busy.store(false, Relaxed);
+        self.polled_busy.store(false, Relaxed);
+        self.transfers_queued.store(0, Relaxed);
+        self.transfers_done.store(0, Relaxed);
     }
 
     /// Whether the engine has carried out every write it was given.
@@ -761,8 +903,19 @@ impl<H: RamHost> Engine<H> {
     }
 
     /// A CPU read: `None` (the CPU retries) for a register while the
-    /// engine is busy.
+    /// engine is busy. A status read waits a bounded time (100 us, then 20 ms
+    /// in a polling loop) for a busy engine first, as iris's CPU needs.
     pub fn read_reg(&self, off: u32) -> Option<u32> {
+        self.read_reg_waiting(off, true)
+    }
+
+    /// [`Self::read_reg`] without the waits: `None` at once while busy or an MTE transfer is
+    /// outstanding (STATUS of a busy engine still answers, with its level).
+    pub fn read_reg_nowait(&self, off: u32) -> Option<u32> {
+        self.read_reg_waiting(off, false)
+    }
+
+    fn read_reg_waiting(&self, off: u32, wait: bool) -> Option<u32> {
         match off & !3 {
             // Busy: the four idle bits clear, and the interface buffer's
             // level as CRIME's own 64 entries would show it: what is
@@ -778,8 +931,8 @@ impl<H: RamHost> Engine<H> {
             // Primitives draw into main memory too, so software that reads
             // pixels back without an idle wait could race the same way. No
             // known guest does, and holding there would cost drawing overlap.
-            STATUS | 0x4004 if !self.transfers_caught_up(RE_STATUS_POLL_WAIT) => None,
-            STATUS | 0x4004 => Some(if self.idle() || self.drain(self.status_wait()) {
+            STATUS | 0x4004 if !self.transfers_caught_up(if wait { RE_STATUS_POLL_WAIT } else { std::time::Duration::ZERO }) => None,
+            STATUS | 0x4004 => Some(if self.idle() || (wait && self.drain(self.status_wait())) {
                 self.polled_busy.store(false, std::sync::atomic::Ordering::Relaxed);
                 RE_STATUS_IDLE
             } else {
