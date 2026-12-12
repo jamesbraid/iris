@@ -17,6 +17,9 @@ use crate::traits::{BusDevice, BusRead32, BusRead64, Saveable, BUS_BUSY, BUS_OK}
 pub use sgi_crime_re::{gl_coord, re_reg};
 use re_reg::STATUS;
 
+#[cfg(test)]
+mod tests;
+
 /// What the engine asks of iris around its RAM: the annotated trace, the
 /// recording and the profiler's tracks.
 struct O2Host {
