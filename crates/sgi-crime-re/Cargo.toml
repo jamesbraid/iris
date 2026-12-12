@@ -9,6 +9,10 @@ publish = false
 doctest = false
 
 [features]
+# The layout of the RAM the host lends: byte p at base + (p ^ 3) (iris), or at base + p (QEMU). Each builds its own set of built-in kernels; a layout with none draws with the interpreter, or the JIT.
+default = ["word-swapped"]
+word-swapped = []
+plain = []
 # Fragment kernels compiled with Cranelift as they are first needed. Off, the kernels built into the crate and the interpreter draw.
 jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
 # Reference RAM windows for tests (`testing`).

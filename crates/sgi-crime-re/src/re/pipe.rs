@@ -705,8 +705,8 @@ impl<H: RamHost> Engine<H> {
             Kernel::Line(_) | Kernel::Paint(_) if small => {
                 super::jit::SMALL_PRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            Kernel::Line(f) => f.jit = super::jit::compile_for(r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
-            Kernel::Paint(f) => f.jit = super::jit::compile_for(r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
+            Kernel::Line(f) => f.jit = super::jit::compile_for(<H::Window as Ram>::LAYOUT, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
+            Kernel::Paint(f) => f.jit = super::jit::compile_for(<H::Window as Ram>::LAYOUT, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c)),
             Kernel::Tri(_) => {}
         }
     }

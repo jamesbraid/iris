@@ -1,8 +1,9 @@
 //! The compiled kernels against the interpreter: random fragment state,
 //! blocks, masks, textures and memory, the two runs compared byte for byte.
 
-use super::super::tests::{O2Memory, TWin};
 use super::super::*;
+use crate::ram::Layout;
+use crate::testing::{TestHost, Window};
 use super::{Compiled, Key};
 
 /// xorshift64.
@@ -179,10 +180,11 @@ fn random_regs(rng: &mut Rng, textured: bool) -> Vec<u32> {
 
 /// The memory both runs share: colour and depth tiles, and the texture
 /// tiles filled with random texels.
-struct Bench {
-    ram: Arc<O2Memory>,
-    re: Engine<O2Memory>,
-    win: TWin,
+struct Bench<const PLAIN: bool> {
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    ram: Arc<TestHost<PLAIN>>,
+    re: Engine<TestHost<PLAIN>>,
+    win: Window<PLAIN>,
     cbase: usize,
     zbase: usize,
     rng: Rng,
@@ -192,9 +194,9 @@ struct Bench {
     keys: std::collections::HashSet<Key>,
 }
 
-impl Bench {
-    fn new(seed: u64) -> Bench {
-        let ram = Arc::new(O2Memory::from_kits(&[128, 128]).unwrap());
+impl<const PLAIN: bool> Bench<PLAIN> {
+    fn new(seed: u64) -> Self {
+        let ram = Arc::new(TestHost::<PLAIN>::from_kits(&[128, 128]).unwrap());
         ram.set_ctrl(0, 0x100);
         ram.set_ctrl(2, 0x100 | 4);
         let re = Engine::new(ram.clone()).unwrap();
@@ -213,15 +215,15 @@ impl Bench {
 
     /// Draw block `b` through the interpreter (`interp`) and the kernel `j`
     /// from the same random memory, and compare.
-    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut TWin)) {
+    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut Window<PLAIN>)) {
         let rows = |t: usize| t + b.y as usize * 512;
         let fill: Vec<u8> = (0..2 * 8 * 512).map(|_| self.rng.next() as u8).collect();
         let (cb, zb) = (self.cbase, self.zbase);
-        let put = |win: &mut TWin| {
+        let put = |win: &mut Window<PLAIN>| {
             win.write(rows(cb), &fill[..4096]);
             win.write(rows(zb), &fill[4096..]);
         };
-        let take = |win: &TWin| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
+        let take = |win: &Window<PLAIN>| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
         put(&mut self.win);
         interp(&mut self.win);
         let want = take(&self.win);
@@ -268,23 +270,27 @@ fn cases(default: usize) -> usize {
 
 // The key the run-time Rust kernel (`dyn_kernel`) draws with.
 std::thread_local! {
-    static DYN_KEY: std::cell::Cell<Option<Key>> = const { std::cell::Cell::new(None) };
+    static DYN_KEY: std::cell::Cell<Option<(Layout, Key)>> = const { std::cell::Cell::new(None) };
 }
 
 /// `native::any_dyn` with this thread's `DYN_KEY`, as a kernel.
 unsafe extern "C" fn dyn_kernel(s: *const super::SCtx, c: *const super::Ctx, base: *mut u8, co: u64, zo: u64, bx: u64, by: u64, mask: u64, extra: u64) {
     // SAFETY: the kernel ABI.
-    unsafe { super::native::any_dyn(DYN_KEY.get().unwrap(), &*s, &*c, base, co, zo, bx, by, mask, extra) }
+    unsafe {
+        let (layout, key) = DYN_KEY.get().unwrap();
+        super::native::any_dyn(layout, key, &*s, &*c, base, co, zo, bx, by, mask, extra)
+    }
 }
 
 /// The kernel a sweep checks for `key`.
-fn kernel_for(kind: Kind, key: Key, sctx: super::SCtx, ctx: super::Ctx) -> Compiled {
+fn kernel_for<const PLAIN: bool>(kind: Kind, key: Key, sctx: super::SCtx, ctx: super::Ctx) -> Compiled {
+    let layout = if PLAIN { Layout::Plain } else { Layout::WordSwapped };
     match kind {
         Kind::Native => {
-            DYN_KEY.set(Some(key));
+            DYN_KEY.set(Some((layout, key)));
             Compiled::with(dyn_kernel, key, sctx, ctx)
         }
-        Kind::Cranelift => Compiled::sync(key, sctx, ctx).unwrap_or_else(|| panic!("no kernel for {key:?}")),
+        Kind::Cranelift => Compiled::sync(key, layout, sctx, ctx).unwrap_or_else(|| panic!("no kernel for {key:?}")),
     }
 }
 
@@ -299,11 +305,12 @@ enum Kind {
 
 #[cfg(feature = "jit")]
 fn triangles(textured: bool, seed: u64) {
-    triangles_with(textured, seed, Kind::Cranelift)
+    triangles_with::<false>(textured, seed, Kind::Cranelift);
+    triangles_with::<true>(textured, seed, Kind::Cranelift)
 }
 
-fn triangles_with(textured: bool, seed: u64, kind: Kind) {
-    let mut t = Bench::new(seed);
+fn triangles_with<const PLAIN: bool>(textured: bool, seed: u64, kind: Kind) {
+    let mut t = Bench::<PLAIN>::new(seed);
     let n = cases(3000);
     let mut textured_drawn = 0;
     for case in 0..n {
@@ -317,7 +324,7 @@ fn triangles_with(textured: bool, seed: u64, kind: Kind) {
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
         super::fill_sctx(&p, &mut sctx);
-        let j = kernel_for(kind, key, sctx, ctx);
+        let j = kernel_for::<PLAIN>(kind, key, sctx, ctx);
         t.keys.insert(key);
         for _ in 0..4 {
             let b = t.random_block();
@@ -352,27 +359,31 @@ fn compiled_textured_triangle_kernels_match_the_interpreter() {
 
 #[test]
 fn native_triangle_kernels_match_the_interpreter() {
-    triangles_with(false, 0x9e37_79b9_7f4a_7c15, Kind::Native);
+    triangles_with::<false>(false, 0x9e37_79b9_7f4a_7c15, Kind::Native);
+    triangles_with::<true>(false, 0x9e37_79b9_7f4a_7c15, Kind::Native);
 }
 
 #[test]
 fn native_textured_triangle_kernels_match_the_interpreter() {
-    triangles_with(true, 0x2545_f491_4f6c_dd1d, Kind::Native);
+    triangles_with::<false>(true, 0x2545_f491_4f6c_dd1d, Kind::Native);
+    triangles_with::<true>(true, 0x2545_f491_4f6c_dd1d, Kind::Native);
 }
 
 #[cfg(feature = "jit")]
 #[test]
 fn compiled_line_kernels_match_the_interpreter() {
-    lines(Kind::Cranelift);
+    lines::<false>(Kind::Cranelift);
+    lines::<true>(Kind::Cranelift);
 }
 
 #[test]
 fn native_line_kernels_match_the_interpreter() {
-    lines(Kind::Native);
+    lines::<false>(Kind::Native);
+    lines::<true>(Kind::Native);
 }
 
-fn lines(kind: Kind) {
-    let mut t = Bench::new(0x1234_5678_9abc_def1);
+fn lines<const PLAIN: bool>(kind: Kind) {
+    let mut t = Bench::<PLAIN>::new(0x1234_5678_9abc_def1);
     let n = cases(3000);
     for case in 0..n {
         let textured = t.rng.chance(1, 3);
@@ -399,7 +410,7 @@ fn lines(kind: Kind) {
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
         super::fill_sctx(&p, &mut sctx);
-        let j = kernel_for(kind, key, sctx, ctx);
+        let j = kernel_for::<PLAIN>(kind, key, sctx, ctx);
         t.keys.insert(key);
         for (b, cov) in &acc.blocks {
             let (Some(co), Some(zo)) = (block_base(&p, &t.win, dst, b), block_base(&p, &t.win, ZBUF, b)) else { continue };
@@ -414,16 +425,18 @@ fn lines(kind: Kind) {
 #[cfg(feature = "jit")]
 #[test]
 fn compiled_register_colour_kernels_match_the_interpreter() {
-    paints(Kind::Cranelift);
+    paints::<false>(Kind::Cranelift);
+    paints::<true>(Kind::Cranelift);
 }
 
 #[test]
 fn native_register_colour_kernels_match_the_interpreter() {
-    paints(Kind::Native);
+    paints::<false>(Kind::Native);
+    paints::<true>(Kind::Native);
 }
 
-fn paints(kind: Kind) {
-    let mut t = Bench::new(0x0bad_cafe_dead_beef);
+fn paints<const PLAIN: bool>(kind: Kind) {
+    let mut t = Bench::<PLAIN>::new(0x0bad_cafe_dead_beef);
     let n = cases(2000);
     for case in 0..n {
         let mut regs = random_regs(&mut t.rng, false);
@@ -435,7 +448,7 @@ fn paints(kind: Kind) {
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
         super::fill_sctx(&p, &mut sctx);
-        let j = kernel_for(kind, key, sctx, ctx);
+        let j = kernel_for::<PLAIN>(kind, key, sctx, ctx);
         t.keys.insert(key);
         for _ in 0..4 {
             let b = t.random_block();
@@ -454,7 +467,7 @@ fn paints(kind: Kind) {
 #[test]
 #[ignore]
 fn kernel_speed() {
-    let t = Bench::new(7);
+    let t = Bench::<false>::new(7);
     let mut rng = Rng(7);
     // (name, draw mode bits, BufMode, texture mode)
     let cases: [(&str, u32, u32, u32); 7] = [
@@ -501,10 +514,10 @@ fn kernel_speed() {
         let key = f.jit_parts(&p, &mut ctx).unwrap();
         let mut sctx = super::SCtx::default();
         super::fill_sctx(&p, &mut sctx);
-        let j = Compiled::sync(key, sctx, ctx).unwrap();
+        let j = Compiled::sync(key, Layout::WordSwapped, sctx, ctx).unwrap();
         let blocks: Vec<Block8> = (0..256u32).map(|n| Block8 { x: 8 * (n % 16), y: 8 * (n / 16), mask: !0, fg: !0 }).collect();
         let reps = if tmode != 0 { 40 } else { 200 };
-        let time = |run: &mut dyn FnMut(&mut TWin, &Block8)| {
+        let time = |run: &mut dyn FnMut(&mut Window<false>, &Block8)| {
             let mut win = t.ram.window();
             win.begin();
             let mut best = f64::MAX;
@@ -537,7 +550,7 @@ fn kernel_speed() {
 #[cfg(feature = "jit")]
 #[test]
 fn compiled_texture_coordinates_match_tex_coord() {
-    let j = Compiled::sync(Key::StProbe, Default::default(), Default::default()).unwrap();
+    let j = Compiled::sync(Key::StProbe, Layout::WordSwapped, Default::default(), Default::default()).unwrap();
     let mut rng = Rng(0x5eed_0f_d1d1);
     let n = cases(3000) * 300;
     let mut out = [0i64; 2];
@@ -580,4 +593,116 @@ fn compiled_texture_coordinates_match_tex_coord() {
     }
     eprintln!("{n} coordinate pairs, {big} quotients past 2^50, {neg} negative");
     assert!(big > n / 20 && neg > n / 4);
+}
+
+/// Every table key has a kernel in each layout the crate is built for.
+#[test]
+fn every_built_in_key_has_a_kernel_in_each_built_layout() {
+    let layouts = cfg!(feature = "word-swapped") as usize + cfg!(feature = "plain") as usize;
+    let (.., native) = super::store().summary();
+    assert_eq!(native, super::shapes::KERNELS.len() * layouts);
+    assert!(super::shapes::KERNELS.len() > 250);
+    #[cfg(feature = "plain")]
+    for (key, _) in super::shapes::KERNELS {
+        assert!(super::store().get(*key, Layout::Plain, false).is_some(), "{key:?}");
+    }
+}
+
+/// Contexts for each kind of kernel, from the sweeps' generators: without a texture, then with one.
+/// Each keeps the tile tables its state points into.
+fn context_pool<const PLAIN: bool>(t: &mut Bench<PLAIN>) -> [Vec<(super::SCtx, super::Ctx, Arc<Tiles>)>; 6] {
+    let mut pool: [Vec<(super::SCtx, super::Ctx, Arc<Tiles>)>; 6] = Default::default();
+    for _ in 0..4000 {
+        if pool.iter().take(5).all(|v| v.len() >= 3) {
+            break;
+        }
+        let textured = t.rng.chance(1, 2);
+        let mut regs = random_regs(&mut t.rng, textured);
+        let kind = t.rng.below(3) as usize;
+        match kind {
+            1 => {
+                regs[(PRIMITIVE / 4) as usize] = 1 << 24;
+                for k in 0..4 {
+                    regs[(TRI_V0 / 4) as usize + k] = t.rng.range(2 * 64, 126 * 64) as u32;
+                }
+            }
+            2 => regs[(DRAWMODE / 4) as usize] &= !draw::GL,
+            _ => {}
+        }
+        let tiles = Arc::new(Tiles::build(&regs, &t.win));
+        let p = PipeRegs::new(&regs, tiles.clone());
+        let Some(dst) = t.re.buf(&p, p[(BUFMODE_DST / 4) as usize], "dst") else { continue };
+        let mut ctx = super::Ctx::default();
+        let key = match kind {
+            0 => {
+                let v: [(i64, i64); 3] = std::array::from_fn(|_| (t.rng.range(0, 128 * 64), t.rng.range(0, 128 * 64)));
+                t.re.tri_frag(&p, dst, v).jit_parts(&p, &mut ctx)
+            }
+            1 => Re::gl_line(&p, dst, 0, 0, false, false, &std::cell::Cell::new(None), block::BlockAcc::reserve()).0.jit_parts(&p, &mut ctx),
+            _ => line::PaintFrag::new(&p, dst).jit_parts(&p, &mut ctx),
+        };
+        let Some(key) = key else { continue };
+        let mut sctx = super::SCtx::default();
+        super::fill_sctx(&p, &mut sctx);
+        let slot = &mut pool[kind * 2 + matches!(key, Key::Tri(super::TriKey { tex: Some(_), .. }) | Key::Line(super::LineKey { tex: Some(_), .. })) as usize];
+        slot.push((sctx, ctx, tiles));
+    }
+    pool
+}
+
+/// The built-in kernel of `ks` in `layout`, if this build has it.
+#[allow(unused_variables)]
+fn built_in(ks: &super::Kernels, layout: Layout) -> Option<super::KernelFn> {
+    match layout {
+        #[cfg(feature = "word-swapped")]
+        Layout::WordSwapped => Some(ks.word_swapped),
+        #[cfg(feature = "plain")]
+        Layout::Plain => Some(ks.plain),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+/// Each of the table's kernels draws what the run-time instance of the same code draws,
+/// from random memory and contexts of its kind.
+fn table_matches_the_generic_kernels<const PLAIN: bool>() {
+    let layout = if PLAIN { Layout::Plain } else { Layout::WordSwapped };
+    let mut t = Bench::<PLAIN>::new(0x7ab1_e000_5eed_0001);
+    let pool = context_pool(&mut t);
+    let (mut checked, mut drew) = (0, 0);
+    for (key, ks) in super::shapes::KERNELS {
+        let Some(table) = built_in(ks, layout) else { continue };
+        let (kind, tex) = match key {
+            Key::Tri(k) => (0, k.tex.is_some()),
+            Key::Line(k) => (1, k.tex.is_some()),
+            _ => (2, false),
+        };
+        let ctxs = &pool[kind * 2 + tex as usize];
+        assert!(!ctxs.is_empty(), "no context for {key:?}");
+        for &(sctx, ctx, _) in ctxs.iter().take(2) {
+            DYN_KEY.set(Some((layout, *key)));
+            let reference = Compiled::with(dyn_kernel, *key, sctx, ctx);
+            let built = Compiled::with(table, *key, sctx, ctx);
+            let b = t.random_block();
+            let cov: Vec<u8> = (0..64).map(|_| t.rng.next() as u8).collect();
+            let extra = if kind == 1 { cov.as_ptr() as u64 } else { b.fg };
+            let (co, zo) = (t.cbase + b.y as usize * 512 + b.x as usize * 4, t.zbase + b.y as usize * 512 + b.x as usize * 4);
+            let before = t.changed.0;
+            t.compare(&format!("table kernel for {key:?}"), &reference, &b, co, zo, extra, &mut |win| built.run(win, co, zo, b.x, b.y, b.mask, extra));
+            drew += (t.changed.0 > before) as usize;
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2 * (super::shapes::KERNELS.len() - 3), "{checked} comparisons");
+    assert!(drew > checked / 3, "too few kernels drew: {drew} of {checked}");
+}
+
+#[test]
+fn every_built_in_kernel_matches_the_generic_one_in_each_built_layout() {
+    if cfg!(feature = "word-swapped") {
+        table_matches_the_generic_kernels::<false>();
+    }
+    if cfg!(feature = "plain") {
+        table_matches_the_generic_kernels::<true>();
+    }
 }

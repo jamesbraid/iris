@@ -602,7 +602,7 @@ impl<H: RamHost> Engine<H> {
         // which drew gr_osview's index-2 bars as index 0.
         f.flat = if (dmode >> 4) & 0xf == 0 && !smooth { fgc } else { f.pack(f.cref) };
         if super::jit::mode() != super::jit::MODE_OFF {
-            f.jit = super::jit::compile_for(r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c));
+            f.jit = super::jit::compile_for(<H::Window as Ram>::LAYOUT, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c));
         }
         f
     }
