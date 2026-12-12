@@ -1,5 +1,5 @@
 [workspace]
-members = ["iris-gui", "iris-time", "iris-hostcall", "iris-checks", "iris-prom", "iris-gui/frontends/appkit", "iris-gui/frontends/gtk4", "iris-gui/frontends/win32", "crates/sgi-gpu-core", "crates/sgi-gl-math", "crates/sgi-engine", "crates/sgi-mgras", "crates/sgi-odyssey", "crates/sgi-kona", "crates/sgi-gr2", "crates/sgi-crime", "crates/idle-detect", "crates/sgi-gfx-bench"]
+members = ["iris-gui", "iris-time", "iris-hostcall", "iris-checks", "iris-prom", "iris-gui/frontends/appkit", "iris-gui/frontends/gtk4", "iris-gui/frontends/win32", "crates/sgi-gpu-core", "crates/sgi-gl-math", "crates/sgi-engine", "crates/sgi-mgras", "crates/sgi-odyssey", "crates/sgi-kona", "crates/sgi-gr2", "crates/sgi-crime", "crates/sgi-crime-re", "crates/idle-detect", "crates/sgi-gfx-bench"]
 # iris-hostgl is built only through `--features hostgl`, never by a plain or
 # `--workspace` build: it links the host's OpenGL (OpenGL.framework, libGL), which hosts
 # such as RISC-V boards do not have.
@@ -371,6 +371,8 @@ shared_memory = { package = "shared_memory_extended", version = "0.13" }
 raw_sync      = { version = "0.1" }
 # The tile pool (src/lib.rs re-exports sgi_engine::tile_pool).
 sgi-engine = { path = "crates/sgi-engine" }
+# The O2 rendering engine over a host RAM trait (src/dev/crime/re is its shell).
+sgi-crime-re = { path = "crates/sgi-crime-re" }
 iris-hostcall = { path = "iris-hostcall", optional = true }
 iris-hostgl = { path = "iris-hostgl", optional = true }
 # JUnit reports from `iris-bench run --junit` and the bare-metal suite tests,

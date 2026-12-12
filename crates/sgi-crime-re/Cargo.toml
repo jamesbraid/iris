@@ -1,0 +1,15 @@
+[package]
+name = "sgi-crime-re"
+version = "0.1.0"
+edition = "2021"
+description = "The O2's CRIME rendering engine (interface buffer, pixel pipe, memory transfer engine) over a host's RAM, without the board"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+# Reference RAM windows for tests (`testing`).
+testing = []
+
+[dependencies]
