@@ -23,8 +23,5 @@ cranelift-jit = { version = "0.134", optional = true }
 cranelift-module = { version = "0.134", optional = true }
 cranelift-native = { version = "0.134", optional = true }
 
-[dev-dependencies]
-sgi-crime-re = { path = ".", features = ["testing"] }
-
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", 'cfg(feature, values("developer"))'] }
