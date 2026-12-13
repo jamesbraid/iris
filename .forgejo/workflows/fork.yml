@@ -61,7 +61,7 @@ jobs:
   # SDK, so this Linux container can check Windows and macOS from the targets' std alone.
   xplat:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: skunkworks-docker
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -86,7 +86,7 @@ jobs:
   # builds the crates by path from rust/sgi-gpu. Do the same from GitHub, the wrap's URL.
   standalone:
     if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    runs-on: skunkworks-docker
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
       image: code.forgejo.org/oci/node:22-bookworm
