@@ -8,6 +8,9 @@
 //! (`gfx_display`, `chunk_store`, `dev::w1`) or a small stand-in
 //! (`irq`, `traits`, `physical`, `disp`, `cpu`, `hostinput`) for a part of
 //! iris that is the machine's, not the engine's.
+// The mounted files' unit tests need iris's Kona board, which is not here, and
+// `test = false` does not stop `cargo check --all-targets`: build the test target empty.
+#![cfg(not(test))]
 #![allow(dead_code, unused_imports, private_interfaces)]
 
 pub use sgi_gpu_core as wgpu;
