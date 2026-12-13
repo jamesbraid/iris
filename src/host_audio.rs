@@ -15,8 +15,9 @@ pub use iris_audio::Output;
 
 use crate::config::{AudioConfig, AudioHost};
 
-#[cfg(target_os = "android")]
-pub fn set_muted(muted: bool) { iris_audio::backend::aaudio::set_muted(muted); }
+/// Silence the host output of every sound device, or restore it. The guest
+/// sees no change.
+pub use iris_audio::set_muted;
 
 #[cfg(target_os = "android")]
 pub fn output_error() -> Option<String> { iris_audio::backend::aaudio::output_error() }

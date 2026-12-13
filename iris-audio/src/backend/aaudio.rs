@@ -43,8 +43,7 @@ const LOW_LATENCY: i32 = 12;
 const RETRY: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(10);
 
-// One runner owns one machine: mute and the latest output error are process-wide.
-static MUTED: AtomicBool = AtomicBool::new(false);
+// One runner owns one machine: the latest output error is process-wide.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 struct OutputState {
@@ -68,8 +67,6 @@ impl Drop for Registration {
         OUTPUT_STATE.lock().unwrap_or_else(|e| e.into_inner()).errors.remove(&self.0);
     }
 }
-
-pub fn set_muted(muted: bool) { MUTED.store(muted, Ordering::Release); }
 
 pub fn output_error() -> Option<String> {
     OUTPUT_STATE.lock().unwrap_or_else(|e| e.into_inner()).errors.last_key_value()
@@ -238,7 +235,6 @@ unsafe extern "C" fn render(_: *mut c_void, data: *mut c_void, samples: *mut c_v
             }
         }
     }
-    if MUTED.load(Ordering::Acquire) { out.fill(0.0); }
     0
 }
 
@@ -648,7 +644,6 @@ mod tests {
     #[test]
     fn optional_output_paces_while_starting_then_plays_on_the_device() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_muted(false);
         let frames = Arc::new(AtomicUsize::new(0));
         let (formats, configured) = mpsc::channel();
         let signal = TrackFormat(Signal(frames.clone()), formats);
@@ -863,21 +858,5 @@ mod tests {
             Err("open stream: -899".into())
         });
         assert!(matches!(result, Err(Error::Backend { backend: "aaudio", message }) if message == "open stream: -899"));
-    }
-
-    #[test]
-    fn mute_drains_pcm_and_unmute_resumes_it() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let rendered = Arc::new(AtomicUsize::new(0));
-        let state = Callbacks::new(Rendering::Direct(UnsafeCell::new(Box::new(Signal(rendered.clone())))), Arc::new(Output::new(0)), 2);
-        let mut out = [0.0f32; 8];
-        set_muted(true);
-        unsafe { render(std::ptr::null_mut(), std::ptr::from_ref(&state).cast_mut().cast(), out.as_mut_ptr().cast(), 4); }
-        assert_eq!(out, [0.0; 8]);
-        assert_eq!(rendered.load(Ordering::Relaxed), 8);
-        set_muted(false);
-        unsafe { render(std::ptr::null_mut(), std::ptr::from_ref(&state).cast_mut().cast(), out.as_mut_ptr().cast(), 4); }
-        assert_eq!(out, [0.5; 8]);
-        assert_eq!(rendered.load(Ordering::Relaxed), 16);
     }
 }
