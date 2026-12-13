@@ -76,6 +76,10 @@ pub mod trace;
 pub mod worker;
 #[path = "../../../../src/dev/odyssey/display_fifo.rs"]
 pub mod display_fifo;
+// The fill-rate benchmark that depth_word's and the raster's tests draw scenes with.
+#[cfg(test)]
+#[path = "../../../../src/dev/odyssey/raster_bench.rs"]
+pub mod raster_bench;
 
 pub mod back;
 pub mod engine;
