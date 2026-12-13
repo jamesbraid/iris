@@ -865,6 +865,22 @@ impl Gpu {
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
+    /// Sleep until `submission` (everything, with None) finishes or `timeout` passes, then run the
+    /// callbacks that are ready. For a waiter with nothing else to do, which `poll` in a loop would
+    /// spin. True when the work finished.
+    pub fn wait_timeout(&self, submission: Option<wgpu::SubmissionIndex>, timeout: Duration) -> Result<bool, String> {
+        let done = match self.device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: Some(timeout) }) {
+            Ok(_) => true,
+            Err(wgpu::PollError::Timeout) => false,
+            Err(e) => {
+                self.fail(&format!("wait for GPU: {e}"));
+                false
+            }
+        };
+        self.check()?;
+        Ok(done)
+    }
+
     /// Run `f` after every submission so far has finished. The callback
     /// runs on a wgpu thread or inside a later `poll`; keep it short.
     pub fn on_done(&self, f: impl FnOnce() + Send + 'static) {
@@ -1041,6 +1057,24 @@ pub(crate) mod import_tests {
         assert_eq!(gpu.read_vec(&dst, &[(0, 64)]).unwrap(), bytes);
         gpu.check().unwrap();
         assert_eq!(gpu.host_visible_submits(), 1);
+    }
+
+    /// A timed wait returns once the submission is done, with its callbacks run, and a wait on nothing in flight returns at once.
+    #[test]
+    fn a_timed_wait_returns_when_the_submission_is_done() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let (a, b) = (gpu.buffer("a", 64, usage), gpu.buffer("b", 64, usage));
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut enc = gpu.encoder("copy");
+        enc.copy_buffer_to_buffer(&a, 0, &b, 0, 64);
+        let sub = gpu.submit(enc);
+        let flag = Arc::clone(&ran);
+        gpu.on_done(move || flag.store(true, Ordering::Release));
+        assert!(gpu.wait_timeout(Some(sub), Duration::from_secs(30)).unwrap());
+        assert!(ran.load(Ordering::Acquire), "the done callback ran in the wait");
+        assert!(gpu.wait_timeout(None, Duration::from_secs(30)).unwrap());
+        gpu.check().unwrap();
     }
 
     /// A trailing buffer runs behind the next submission's work, and an upload-only submission leaves it.
