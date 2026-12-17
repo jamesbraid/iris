@@ -256,7 +256,7 @@ mod tests {
     }
 
     fn importing_gpu() -> Option<Arc<Gpu>> {
-        let gpu = gpu(GpuOptions { software: std::env::var_os("SGI_GPU_TEST_SOFTWARE").is_some_and(|v| v == "1"), ..GpuOptions::default() })?;
+        let gpu = gpu(GpuOptions::default())?;
         if gpu.caps.host_import.is_none() {
             if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
                 panic!("no host import on {}", gpu.caps);

@@ -1,7 +1,7 @@
 //! The integer libraries a kernel computes models' wide arithmetic with,
 //! against the host: `f64.wgsl`'s double add, subtract, multiply, floor
 //! and ceil bit for bit against Rust's f64, and `wide.wgsl`'s 128-bit
-//! products and shifts against i128. Needs a GPU (or lavapipe); skips
+//! products and shifts against i128. Needs a GPU (or lavapipe with `SGI_GPU=software`); skips
 //! without one.
 
 use std::sync::Arc;

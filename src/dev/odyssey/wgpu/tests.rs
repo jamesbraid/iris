@@ -2,7 +2,7 @@
 //! triangles, shaded quads and clears through `pipe::raster`,
 //! `pipe::interp`, `pipe::fixed` and `pipe::backend` into a `Vram`, and
 //! through `GpuRaster` into its GPU memory, then both memories compared.
-//! They need a GPU (or lavapipe) and skip without one.
+//! They need a GPU (or lavapipe with `SGI_GPU=software`) and skip without one.
 
 use std::sync::Arc;
 

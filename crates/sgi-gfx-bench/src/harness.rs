@@ -60,7 +60,7 @@ pub fn gpu_paths(which: Paths, backend: &str) -> (Vec<Path>, Vec<String>) {
         let opts = GpuOptions { software, backend: backend.into(), ..GpuOptions::default() };
         match Gpu::standalone(&opts) {
             Ok(g) => {
-                // `software` only prefers a software adapter; the device type says whether it got one.
+                // `software` opens only a software adapter, and without it one is refused; check the device type anyway.
                 let cpu = format!("{:?}", g.caps.device_type) == "Cpu";
                 if !software && cpu {
                     notes.push(format!("no hardware adapter: the default adapter is {}", g.caps.adapter));

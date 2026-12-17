@@ -48,8 +48,8 @@ pub struct GpuOptions {
     /// Ask for the optional features the kernels can use when present
     /// (subgroups, 64-bit integers and atomics, timestamps).
     pub optional_features: bool,
-    /// Prefer a software adapter (lavapipe, SwiftShader) when one exists:
-    /// what CI runs the goldens on.
+    /// Open a software adapter (lavapipe, SwiftShader, WARP) and only that; without it one is
+    /// refused. `SGI_GPU=software` sets it for every caller.
     pub software: bool,
     /// Open a Vulkan device that can import host memory (`Caps::host_import`)
     /// when the adapter allows it.
@@ -404,6 +404,7 @@ impl Gpu {
 
     pub fn new(opts: &GpuOptions, fatal: Box<dyn Fn(&str) + Send + Sync>) -> Result<Arc<Gpu>, String> {
         let _opening = OPENING.lock();
+        let opts = &GpuOptions { software: software_opt_in(opts.software, std::env::var_os("SGI_GPU"))?, ..opts.clone() };
         let fatal: Arc<dyn Fn(&str) + Send + Sync> = Arc::from(fatal);
         // wgpu's own `WGPU_BACKEND` (a comma list: vulkan, metal, dx12, gl)
         // overrides `[graphics] gpu_backend`.
@@ -431,7 +432,7 @@ impl Gpu {
                     }
                     Err(e) => {
                         let how = if display.is_some() { " (with the window's display)" } else { "" };
-                        failures.push(format!("{name}{how}: {e}"));
+                        note_failure(&mut failures, name, how, &e);
                     }
                 }
             }
@@ -466,6 +467,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("request adapter: {e}"))?;
         let info = adapter.get_info();
+        refuse_software(&info, opts.software)?;
         let have = adapter.features();
         let limits = adapter.limits();
 
@@ -978,6 +980,49 @@ fn open_with_extension(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_
     unsafe { adapter.create_device_from_hal(open, &desc) }.map_err(|e| format!("create device: {e}"))
 }
 
+/// Record why `name` failed. The retry without the window's display fails the same way: say it once.
+fn note_failure(failures: &mut Vec<String>, name: &str, how: &str, e: &str) {
+    let tail = format!(": {e}");
+    if !failures.iter().any(|f| f.starts_with(name) && f.ends_with(&tail)) {
+        failures.push(format!("{name}{how}{tail}"));
+    }
+}
+
+/// `SGI_GPU=software` (any case) opts into a software adapter; unset, empty and `off` (QEMU's own
+/// switch) leave `option`, and any other value is an error.
+fn software_opt_in(option: bool, env: Option<std::ffi::OsString>) -> Result<bool, String> {
+    let Some(value) = env else { return Ok(option) };
+    match value.to_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("" | "off") => Ok(option),
+        Some("software") => Ok(true),
+        _ => Err(format!("SGI_GPU={}: the only value is `software`; unset it to use a hardware adapter", value.to_string_lossy())),
+    }
+}
+
+/// Whether `info` is a renderer on the host CPU. GL types softpipe and swrast
+/// `Other`, so that type is judged by name; a virtual GPU is never one.
+fn is_software(info: &wgpu::AdapterInfo) -> bool {
+    let name = info.name.to_lowercase();
+    match info.device_type {
+        wgpu::DeviceType::Cpu => true,
+        wgpu::DeviceType::Other => ["llvmpipe", "lavapipe", "softpipe", "swiftshader", "swrast", "basic render driver"].iter().any(|n| name.contains(n)),
+        _ => false,
+    }
+}
+
+/// Refuse a software adapter unless `software`: the GPU path would run on
+/// the host CPU, which `raster = "cpu"` does without the GPU layer.
+fn refuse_software(info: &wgpu::AdapterInfo, software: bool) -> Result<(), String> {
+    if software || !is_software(info) {
+        return Ok(());
+    }
+    Err(format!(
+        "GPU adapter {:?} ({:?}, {:?}) is a software renderer, so the GPU path would run on the host CPU: \
+         use the CPU rasteriser (QEMU x-gpu=off, iris raster = \"cpu\"), or set SGI_GPU=software to run on it",
+        info.name, info.backend, info.device_type,
+    ))
+}
+
 fn candidates(backend: &str) -> Result<Vec<(&'static str, wgpu::Backends)>, String> {
     Ok(match backend {
         "vulkan" => vec![("vulkan", wgpu::Backends::VULKAN)],
@@ -1016,7 +1061,6 @@ pub(crate) mod import_tests {
 
     /// None when there is no GPU, unless `IRIS_REQUIRE_GPU=1`, which fails instead.
     pub(crate) fn gpu(opts: GpuOptions) -> Option<Arc<Gpu>> {
-        let opts = GpuOptions { software: opts.software || std::env::var_os("SGI_GPU_TEST_SOFTWARE").is_some_and(|v| v == "1"), ..opts };
         match Gpu::standalone(&opts) {
             Ok(g) => Some(g),
             Err(e) => {
@@ -1152,4 +1196,95 @@ pub(crate) mod import_tests {
 #[inline(never)]
 pub fn set_bind_group(pass: &mut wgpu::ComputePass<'_>, index: u32, group: &wgpu::BindGroup) {
     pass.set_bind_group(index, group, &[]);
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    fn info(name: &str, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan) }
+    }
+
+    #[test]
+    fn a_software_adapter_is_refused_unless_opted_in() {
+        // GL types softpipe and swrast `Other`, so the name table catches them.
+        for name in ["llvmpipe (LLVM 19.1.7, 256 bits)", "Lavapipe", "softpipe", "SwiftShader Device", "Mesa swrast", "Microsoft Basic Render Driver"] {
+            for t in [wgpu::DeviceType::Cpu, wgpu::DeviceType::Other] {
+                let lvp = info(name, t);
+                let why = refuse_software(&lvp, false).unwrap_err();
+                for hint in [name, "x-gpu=off", "raster = \"cpu\"", "SGI_GPU=software"] {
+                    assert!(why.contains(hint), "{hint} missing from: {why}");
+                }
+                assert!(refuse_software(&lvp, true).is_ok(), "{name} {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_and_virtual_adapters_are_never_refused() {
+        for t in [wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::IntegratedGpu, wgpu::DeviceType::VirtualGpu] {
+            // A virtual GPU's name may mention the renderer behind it.
+            assert!(refuse_software(&info("NVIDIA RTX 4090 llvmpipe", t), false).is_ok(), "{t:?}");
+        }
+        assert!(refuse_software(&info("Some Other GPU", wgpu::DeviceType::Other), false).is_ok());
+    }
+
+    #[test]
+    fn sgi_gpu_software_is_the_only_opt_in() {
+        let os = |v: &str| Some(std::ffi::OsString::from(v));
+        assert_eq!(software_opt_in(false, None), Ok(false));
+        assert_eq!(software_opt_in(true, None), Ok(true));
+        for v in ["", "off", "OFF"] {
+            assert_eq!((software_opt_in(false, os(v)), software_opt_in(true, os(v))), (Ok(false), Ok(true)), "{v:?}");
+        }
+        for v in ["software", "SOFTWARE", "Software"] {
+            assert_eq!(software_opt_in(false, os(v)), Ok(true), "{v:?}");
+        }
+        for bad in ["hardware", "auto", "1"] {
+            let why = software_opt_in(false, os(bad)).unwrap_err();
+            assert!(why.contains(bad) && why.contains("software"), "{why}");
+        }
+    }
+
+    /// With SGI_GPU=software set by the harness, a default open on a software-only host succeeds:
+    /// `Gpu::new` itself reads the variable. (The refusal test above covers it unset.)
+    #[test]
+    fn sgi_gpu_software_opens_a_software_only_host() {
+        if !std::env::var("SGI_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("software")) {
+            return eprintln!("skipped: SGI_GPU=software is not set");
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        if adapters.is_empty() || !adapters.iter().all(|a| is_software(&a.get_info())) {
+            return eprintln!("skipped: the host has no adapter, or a hardware one");
+        }
+        let gpu = Gpu::standalone(&GpuOptions::default()).expect("opens");
+        assert!(is_software(&gpu.adapter.get_info()), "{}", gpu.caps);
+    }
+
+    #[test]
+    fn a_failure_the_display_retry_repeats_is_noted_once() {
+        let mut f = Vec::new();
+        note_failure(&mut f, "vulkan", " (with the window's display)", "refused");
+        note_failure(&mut f, "vulkan", "", "refused");
+        note_failure(&mut f, "gl", "", "refused");
+        note_failure(&mut f, "gl", "", "no adapter");
+        assert_eq!(f, ["vulkan (with the window's display): refused", "gl: refused", "gl: no adapter"]);
+    }
+
+    /// On a host whose only adapters are software, a default open fails with the refusal, once.
+    #[test]
+    fn a_default_open_where_only_software_exists_is_refused() {
+        if std::env::var_os("SGI_GPU").is_some() {
+            return eprintln!("skipped: SGI_GPU is set");
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        if adapters.is_empty() || !adapters.iter().all(|a| is_software(&a.get_info())) {
+            return eprintln!("skipped: the host has no adapter, or a hardware one");
+        }
+        let why = Gpu::standalone(&GpuOptions::default()).err().expect("refused");
+        assert!(why.contains("SGI_GPU=software"), "{why}");
+    }
 }

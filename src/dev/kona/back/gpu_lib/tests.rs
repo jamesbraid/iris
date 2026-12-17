@@ -2,7 +2,7 @@
 //! `lod_exp2` against the host's `f32::log2` and `exp2`, and `tex_sample`,
 //! `tex_sample3`, `tex_sample_enhanced` and `tex_environment` against
 //! `raster::texel` over random textures in a sparse texture store. Each test
-//! needs a GPU (or llvmpipe) and returns early without one. The adapter that
+//! needs a GPU (or llvmpipe with `SGI_GPU=software`) and returns early without one. The adapter that
 //! ran is printed (`cargo test -- --nocapture`).
 
 use std::sync::Arc;

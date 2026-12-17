@@ -8,7 +8,7 @@
 //! interpreter's: pixel pages, clip-ID planes, and the CPU-side state
 //! (character stipple position, GL line stipple position). Several
 //! primitives go into each batch, so order within a batch is tested too.
-//! They need a GPU (or lavapipe) and skip without one. On a software
+//! They need a GPU (or lavapipe with `SGI_GPU=software`) and skip without one. On a software
 //! rasteriser they take turns, one at a time to a process; on a hardware GPU
 //! up to `HARDWARE_AT_ONCE` run side by side (a plain `cargo test` ran each
 //! of the 13 sweeps, about 80 s apiece and 1.5 GB, one after another).

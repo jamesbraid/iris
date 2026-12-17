@@ -73,8 +73,9 @@ buffer cache, IRIX's own tools, X on REX3), driven over `iris-ci`.
 **GPU parity tests** — with the `wgpu` feature, the host-GPU raster path
 (`src/wgpu`, `src/dev/odyssey/wgpu`) is checked against the CPU pipeline: the
 same triangles, shaded fragments and clears go through both, and the two board
-memories are compared word for word. They need a GPU, or lavapipe, and print
-`skipped` without one.
+memories are compared word for word. They need a GPU, or lavapipe with
+`SGI_GPU=software` (a software adapter is refused without it), and print `skipped`
+without one.
 
 ```sh
 cargo test --features wgpu --lib -- wgpu::tests odyssey::wgpu
