@@ -767,9 +767,17 @@ fn o2_service_loop_power_off_without_a_controller() {
         let mut expect = Expect::new();
         expect.write_wave(&mut *m, 1);
         let before = workstation::EXIT_REQUESTS.load(Ordering::SeqCst);
+        let counted = workstation::guest_power_offs();
         guest_power_off(&mut *m);
         wait_for_exit_request(before);
         let at_exit = Snapshot::take(&dir);
+        // A host that embeds iris learns of the power-off from this count. It
+        // is process-wide, so another test's power-off may move it too.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while workstation::guest_power_offs() <= counted {
+            assert!(std::time::Instant::now() < deadline, "the O2's own power-off was not counted");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         drop(m);
         at_exit.restore(&dir);
 

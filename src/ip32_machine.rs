@@ -543,7 +543,7 @@ impl O2Machine {
                     return;
                 }
                 running.store(false, Ordering::SeqCst);
-                crate::workstation::exit_process("power-off", 0, || {
+                crate::workstation::guest_power_off(|| {
                     crate::workstation::flushed(bus.flush_disks(), "power-off")
                 });
             }

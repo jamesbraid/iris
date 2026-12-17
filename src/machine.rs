@@ -2482,6 +2482,7 @@ mod controller_lifetime_tests {
         // The handler would otherwise exit this test process.
         std::env::set_var("IRIS_NO_EXIT_ON_POWEROFF", "1");
         machine.register_system_controller();
+        let before = crate::workstation::guest_power_offs();
         machine.event_tx.send(crate::traits::MachineEvent::PowerOff).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while counted() != Some(2) && std::time::Instant::now() < deadline {
@@ -2490,6 +2491,12 @@ mod controller_lifetime_tests {
         assert_eq!(counted(), Some(2), "power-off did not flush the overlay's record");
         let held = crate::cow_disk::load_dirty_sidecar(std::path::Path::new(&sidecar)).unwrap_or_default();
         assert!(held.contains(&3) && held.contains(&4), "power-off left no record of the written sectors");
+        // The count follows the flush, so a host that reads it may end the process.
+        // It is process-wide: a power-off in another test of this binary may move it too.
+        while crate::workstation::guest_power_offs() <= before && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(crate::workstation::guest_power_offs() > before, "the power-off was not counted");
 
         // The machine closes its disks as it drops, before `nv` goes.
         drop(machine);

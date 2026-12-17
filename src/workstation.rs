@@ -774,6 +774,27 @@ pub fn guest_resets() -> u64 {
 
 static GUEST_RESETS: AtomicU64 = AtomicU64::new(0);
 
+/// Power-offs the guest has asked for (an Indy's front-panel power bit, an
+/// Octane's or Origin's soft power-off, an O2's clock switching it off), over
+/// the process. It moves once the machine has stopped and its disks are flushed.
+pub fn guest_power_offs() -> u64 {
+    GUEST_POWER_OFFS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static GUEST_POWER_OFFS: AtomicU64 = AtomicU64::new(0);
+
+/// Carry out a guest power-off and count it. Every path that ends the machine
+/// for the guest goes through here, so the count cannot miss one.
+pub(crate) fn guest_power_off(stop_and_flush: impl FnOnce() -> Flushed) {
+    // Hosts that embed iris as a library (e.g. iris-gui) set
+    // IRIS_NO_EXIT_ON_POWEROFF=1 so a guest halt does not kill the host.
+    #[cfg(not(feature = "developer"))]
+    exit_process("power-off", 0, stop_and_flush);
+    #[cfg(feature = "developer")]
+    let _ = stop_and_flush();
+    GUEST_POWER_OFFS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// End the process. This is the only place machine and device code may call
 /// `std::process::exit`: it skips every Drop, which is where a copy-on-write
 /// overlay would otherwise write its sector record, so the caller has to hand
@@ -859,14 +880,7 @@ pub(crate) fn register_system_controller(
                         // The process may exit below without dropping the
                         // disks, and an overlay's sector record is only
                         // written out on a flush.
-                        let flush = || stop_and_flush_slot(&ctrl.machine, "power-off");
-                        // Hosts that embed iris as a library (e.g. iris-gui)
-                        // set IRIS_NO_EXIT_ON_POWEROFF=1 so a guest halt
-                        // does not kill the host process.
-                        #[cfg(not(feature = "developer"))]
-                        exit_process("power-off", 0, flush);
-                        #[cfg(feature = "developer")]
-                        let _ = flush();
+                        guest_power_off(|| stop_and_flush_slot(&ctrl.machine, "power-off"));
                     }
                 }
             }
