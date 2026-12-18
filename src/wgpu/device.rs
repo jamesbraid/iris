@@ -374,6 +374,22 @@ fn wait_for(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) ->
     Err(wgpu::PollError::Timeout)
 }
 
+/// Poll, then sleep a little, until `done` or `timeout`; true when done. Polls at least once.
+fn poll_until(timeout: Duration, mut poll: impl FnMut(), done: impl Fn() -> bool) -> bool {
+    let end = std::time::Instant::now() + timeout;
+    loop {
+        poll();
+        if done() {
+            return true;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_micros(50)));
+    }
+}
+
 impl Drop for Gpu {
     /// The upload ring's host memory is ours to free, once the GPU is done
     /// with it.
@@ -922,18 +938,13 @@ impl Gpu {
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
-    /// Sleep until `submission` (everything, with None) finishes or `timeout` passes, then run the
-    /// callbacks that are ready. For a waiter with nothing else to do, which `poll` in a loop would
-    /// spin. True when the work finished.
-    pub fn wait_timeout(&self, submission: Option<wgpu::SubmissionIndex>, timeout: Duration) -> Result<bool, String> {
-        let done = match self.device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: Some(timeout) }) {
-            Ok(_) => true,
-            Err(wgpu::PollError::Timeout) => false,
-            Err(e) => {
-                self.fail(&format!("wait for GPU: {e}"));
-                false
-            }
-        };
+    /// Poll until everything submitted so far (not only `submission`) finishes or `timeout` passes; true if it did.
+    /// Not wgpu's timed wait, which panics when another thread's poll empties the queue after its fence read.
+    pub fn wait_timeout(&self, _submission: Option<wgpu::SubmissionIndex>, timeout: Duration) -> Result<bool, String> {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        self.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+        let done = poll_until(timeout, || self.poll(), || finished.load(Ordering::Acquire));
         self.check()?;
         Ok(done)
     }
@@ -1158,7 +1169,7 @@ pub(crate) mod import_tests {
         assert_eq!(gpu.host_visible_submits(), 1);
     }
 
-    /// A timed wait returns once the submission is done, with its callbacks run, and a wait on nothing in flight returns at once.
+    /// A timed wait returns once the submission is done, with its callbacks run, a wait on nothing in flight returns at once, and a failed device is reported.
     #[test]
     fn a_timed_wait_returns_when_the_submission_is_done() {
         let Some(gpu) = gpu(GpuOptions::default()) else { return };
@@ -1174,6 +1185,59 @@ pub(crate) mod import_tests {
         assert!(ran.load(Ordering::Acquire), "the done callback ran in the wait");
         assert!(gpu.wait_timeout(None, Duration::from_secs(30)).unwrap());
         gpu.check().unwrap();
+        gpu.fail("gone");
+        assert!(gpu.wait_timeout(None, Duration::from_secs(30)).unwrap_err().contains("gone"), "a failed device is reported");
+    }
+
+    /// Another thread's poll must not trip wgpu's queue-empty assertion in a timed wait. The window
+    /// is tiny, so it runs 30 s; the old wait panicked in 5 to 25 s on an RTX 4090. A software adapter
+    /// never hit it, so it is skipped there.
+    #[test]
+    fn a_timed_wait_survives_a_concurrent_poll() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+            eprintln!("skipped: a software adapter does not race");
+            return;
+        }
+        let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let (a, b) = (gpu.buffer("a", 4096, usage), gpu.buffer("b", 4096, usage));
+        let stop = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let (g, s) = (Arc::clone(&gpu), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    g.poll();
+                }
+            })
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < end {
+            let mut enc = gpu.encoder("copy");
+            enc.copy_buffer_to_buffer(&a, 0, &b, 0, 4096);
+            let sub = gpu.submit(enc);
+            gpu.wait_timeout(Some(sub), Duration::from_micros(20)).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        poller.join().unwrap();
+        gpu.wait(None).unwrap();
+        gpu.check().unwrap();
+    }
+
+    /// Needs no GPU: it polls at least once, sleeps between polls, stops when done and gives up at the timeout.
+    #[test]
+    fn poll_until_stops_when_done_and_at_the_timeout() {
+        let polls = std::cell::Cell::new(0u32);
+        assert!(poll_until(Duration::from_secs(30), || polls.set(polls.get() + 1), || polls.get() == 3));
+        assert_eq!(polls.get(), 3);
+        polls.set(0);
+        assert!(!poll_until(Duration::ZERO, || polls.set(polls.get() + 1), || false));
+        assert_eq!(polls.get(), 1);
+        polls.set(0);
+        let start = std::time::Instant::now();
+        assert!(!poll_until(Duration::from_millis(200), || polls.set(polls.get() + 1), || false));
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(5), "{took:?}");
+        assert!(polls.get() < 4001, "sleeps between polls: {} polls", polls.get());
     }
 
     /// A trailing buffer runs behind the next submission's work, and an upload-only submission leaves it.
