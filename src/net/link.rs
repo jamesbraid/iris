@@ -11,6 +11,13 @@ use crate::config::{NetMode, NetworkConfig};
 use super::stream::StreamBackend;
 use super::{GatewayConfig, NatControl, NatEngine, NetBackend, Wake};
 
+/// Print one line to stderr in a single write. `eprintln!` writes its pieces
+/// one by one, so a line from another thread can land inside it.
+fn eprint_line(line: std::fmt::Arguments<'_>) {
+    let line = format!("{line}\n");
+    eprint!("{line}");
+}
+
 /// The adapter's ends of a link.
 pub struct Rings {
     /// Frames the guest sends.
@@ -79,10 +86,10 @@ impl Session {
         let mut link = self.next.take()?;
         match link.renew() {
             Ok(next) => self.next = Some(next),
-            Err(e) => eprintln!("iris: {name}: network: {e}; down after this run"),
+            Err(e) => eprint_line(format_args!("iris: {name}: network: {e}; down after this run")),
         }
         self.running = None;
-        eprintln!("iris: {name}: backend = {}", link.describe());
+        eprint_line(format_args!("iris: {name}: backend = {}", link.describe()));
         self.running = link.spawn(name);
         let reporter = link.reporter();
         Some((link.rings.take(), reporter))
@@ -308,6 +315,54 @@ mod tests {
         link.reporter().expect("a stream reports").report(&mut text).unwrap();
         assert!(String::from_utf8(text).unwrap().contains("waiting for the peer"));
         assert!(link.renew().unwrap().reporter().is_none());
+    }
+
+    /// Stderr is unbuffered, so a line printed in pieces can have a whole line
+    /// from stdout land in the middle of it when both go to one file: the
+    /// Origami runner found the monitor's line inside the "backend =" line.
+    /// The racer runs in a child process, because the test harness captures
+    /// `eprintln!` in memory.
+    #[test]
+    #[ignore = "run by a_start_line_is_not_torn, which needs an uncaptured stderr"]
+    fn start_line_racer() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    println!("Monitor listening on 127.0.0.1:1");
+                }
+            })
+        };
+        let mut session = Session::default();
+        session.attach(Link::open(&NetworkConfig::default()).unwrap().unwrap());
+        for _ in 0..5_000 {
+            session.start("nic");
+        }
+        stop.store(true, Ordering::Relaxed);
+        monitor.join().unwrap();
+    }
+
+    #[test]
+    fn a_start_line_is_not_torn() {
+        let dir = crate::test_temp::TempPath::dir("start-line");
+        let log = dir.join("log");
+        let file = std::fs::File::create(&log).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "net::link::tests::start_line_racer", "--ignored", "--nocapture"])
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .status()
+            .unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(status.success(), "{text}");
+        assert!(text.contains("iris: nic: backend = "), "the racer did not run: {text}");
+        let torn: Vec<_> = text
+            .lines()
+            .filter(|l| l.contains("Monitor listening") || l.contains("backend ="))
+            .filter(|l| *l != "Monitor listening on 127.0.0.1:1" && !l.starts_with("iris: nic: backend = NAT (software gateway)"))
+            .collect();
+        assert!(torn.is_empty(), "{} lines torn, first {:?}", torn.len(), &torn[..torn.len().min(3)]);
     }
 
     #[test]
