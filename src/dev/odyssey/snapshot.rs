@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::board::{ODSY_HEIGHT, ODSY_WIDTH};
+#[cfg(test)]
 use super::state::ODYSSEY_STATE_MAX_BYTES;
 use super::Odyssey;
 use std::collections::HashMap;
@@ -356,13 +357,7 @@ mod tests {
             crate::clock::Clock::new(),
         ));
         let ram = Arc::new(HeartRam::try_new([128, 0, 0, 0]).expect("ram"));
-        let gpu = match crate::wgpu::Gpu::standalone(&Default::default()) {
-            Ok(gpu) => gpu,
-            Err(error) => {
-                eprintln!("skipped: {error}");
-                return;
-            }
-        };
+        let Some(gpu) = crate::wgpu::test_gpu::gpu() else { return };
         let vpro = match Odyssey::new(
             11,
             "v6",

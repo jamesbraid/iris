@@ -5,6 +5,18 @@
 pub const BUS_OK: u32 = 0;
 pub const BUS_ERR: u32 = 0x0800_001C;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineFatal {
+    pub source: &'static str,
+    pub message: String,
+}
+
+impl MachineFatal {
+    pub fn new(source: &'static str, message: impl Into<String>) -> Self {
+        Self { source, message: message.into() }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct BusRead8 {
     pub status: u32,

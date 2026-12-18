@@ -73,16 +73,7 @@ struct Board {
     stride: u32,
 }
 
-fn gpu() -> Option<Arc<Gpu>> {
-    match Gpu::new(&GpuOptions::default(), Box::new(|_| {})) {
-        Ok(g) => Some(g),
-        Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") { panic!("no GPU: {e}") }
-            eprintln!("skipped: {e}");
-            None
-        }
-    }
-}
+use crate::wgpu::test_gpu::gpu;
 
 /// Skip a test for `why`, which fails it instead under `IRIS_REQUIRE_GPU=1`.
 fn skip(why: &str) {

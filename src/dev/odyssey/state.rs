@@ -52,11 +52,11 @@ impl BoardLocks {
         if self.fifo.level() != 0 {
             return Err("VPro command FIFO is not empty".into());
         }
-        if let Some(error) = self.shared.gpu_fault.lock().as_ref() {
+        if let Some(error) = self.shared.gpu_fault.message() {
             return Err(format!("VPro GPU raster unit is faulted: {error}"));
         }
         self.with_stopped_board(|board| board.gpu_sync_result(super::gpu_unit::Observation::Snapshot))?;
-        if let Some(error) = self.shared.gpu_fault.lock().as_ref() {
+        if let Some(error) = self.shared.gpu_fault.message() {
             return Err(format!("VPro GPU raster unit is faulted: {error}"));
         }
         let (board_name, memory_bytes, board, line_phase) = self.with_stopped_board(|board| {

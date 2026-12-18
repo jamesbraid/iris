@@ -492,7 +492,13 @@ impl Default for RefusalStats {
 
 impl BoardLocks {
     pub fn gpu_fault(&self) -> Option<String> {
-        self.shared.gpu_fault.lock().clone()
+        self.shared.gpu_fault.message()
+    }
+
+    /// Whether the GPU fault is latched, without its message (every bus
+    /// access asks).
+    pub fn gpu_failed(&self) -> bool {
+        self.shared.gpu_fault.is_set()
     }
 
     /// The board for a processor holding `submit`, which `cpu` proves.

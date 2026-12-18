@@ -122,8 +122,9 @@ pub struct Scanout {
     /// What `run_wide` composes with, made on first use.
     wide: Option<Wide>,
     label: String,
-    /// Frames composed so far.
+    /// Frames composed so far, and bytes read back to the CPU.
     pub frames: u64,
+    pub read_back_bytes: u64,
 }
 
 impl Scanout {
@@ -149,7 +150,7 @@ impl Scanout {
         Scanout {
             gpu: Arc::clone(gpu), header_buf, out_buf, slot_buf, frame_group, slot_group,
             max_pixels, last_dimensions: None, slot_initialized: false, into: None, into_header, wide: None,
-            label: pipeline.label.clone(), frames: 0,
+            label: pipeline.label.clone(), frames: 0, read_back_bytes: 0,
         }
     }
 
@@ -235,7 +236,9 @@ impl Scanout {
     /// Read the last composed output, without composing or observing board
     /// memory. `out` changes only after the copy, map and device check succeed.
     pub fn read_output(&mut self, width: u32, height: u32, out: &mut [u32]) -> Result<(), String> {
-        self.read_inner(width, height, out).map_err(|e| self.fail(e))
+        self.read_inner(width, height, out).map_err(|e| self.fail(e))?;
+        self.read_back_bytes += width as u64 * height as u64 * 4;
+        Ok(())
     }
 
     fn read_inner(&mut self, width: u32, height: u32, out: &mut [u32]) -> Result<(), String> {

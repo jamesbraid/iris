@@ -56,7 +56,10 @@ impl AppController {
             }
         }
         match action {
-            SessionAction::PowerOn => self.power_on(false, fx),
+            SessionAction::PowerOn => {
+                self.restore_at_start = None;
+                self.power_on(false, fx);
+            }
             SessionAction::ShutDownGuest => {
                 self.session_mut().send(Cmd::HaltIrix);
                 fx.push(Effect::Toast(t!("toast-halt-sent")));
@@ -99,16 +102,27 @@ impl AppController {
                 Some(name) => self.session_mut().send(Cmd::SaveState(name)),
                 None => fx.push(Effect::Toast(t!("session-state-name-invalid"))),
             },
+            SessionAction::Suspend(name) => match plain_state_name(&name) {
+                Some(name) => {
+                    self.session_mut().send(Cmd::Suspend(name));
+                    self.session_mut().mark_stopping();
+                }
+                None => fx.push(Effect::Toast(t!("session-state-name-invalid"))),
+            },
             SessionAction::RestoreState(name) => {
                 if self.session().is_running() {
                     self.session_mut().send(Cmd::RestoreState(name));
                 } else {
-                    // Armed only once the start has really been sent: a start
-                    // that stops to ask, or fails its checks, must not leave
-                    // the restore waiting for some later Power On.
+                    // `power_on` arms it once the start is really sent: here,
+                    // or after the answer to a question the start stopped for.
+                    // A start that fails its checks drops it, so it cannot
+                    // wait for some later Power On.
+                    let machine = self.selected().map(str::to_string);
+                    self.restore_at_start = machine.map(|m| (m, name));
                     self.power_on(false, fx);
-                    if self.session().is_starting() {
-                        self.session_mut().restore_when_started(name);
+                    let asking = self.pending_convert.is_some() || !matches!(self.session().pending, Pending::None);
+                    if !self.session().is_starting() && !asking {
+                        self.restore_at_start = None;
                     }
                 }
             }
@@ -473,6 +487,12 @@ impl AppController {
             }
         }
         self.session_mut().start(cfg);
+        // A restore that waited for this start (see `restore_at_start`).
+        if let Some((machine, state)) = self.restore_at_start.take() {
+            if machine == name {
+                self.session_mut().restore_when_started(state);
+            }
+        }
         if !notes.is_empty() {
             fx.push(Effect::Toast(notes.join("\n")));
         }

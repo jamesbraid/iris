@@ -83,7 +83,7 @@ impl VproBack {
     /// the GPU when one is given and on the CPU otherwise.
     pub fn new(vram_bytes: u64, gpu: Option<&Arc<Gpu>>) -> Result<VproBack, String> {
         let mut vram = Vram::new(vram_bytes);
-        let fault = GpuFault::default();
+        let fault = crate::gpu_fault::GpuFault::new("VPro GPU raster");
         let gpu = match gpu {
             Some(g) => {
                 let mut unit = GpuRaster::new(g, vram_bytes, PLANE_SPAN, PLANE_SPAN)?;
@@ -111,7 +111,7 @@ impl VproBack {
 
     /// The first failure the GPU unit reported.
     pub fn fault(&self) -> Option<String> {
-        self.fault.lock().clone()
+        self.fault.message()
     }
 
     /// Store a clear over `clip` (plane-pixel boxes the window owns).

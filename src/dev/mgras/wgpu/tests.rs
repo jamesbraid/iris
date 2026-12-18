@@ -83,7 +83,8 @@ fn gpu() -> Option<Held> {
             Some(Held { gpu: g, _turn: turn, _slot: slot })
         }
         Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") { panic!("no GPU: {e}") }
+            if std::env::var("IRIS_GPU_TESTS").is_ok_and(|v| matches!(v.as_str(), "require" | "software")) { panic!("no GPU: {e}") }
+            eprintln!("skipped (set IRIS_GPU_TESTS=require to fail instead): {e}");
             eprintln!("skipped: {e}");
             None
         }
@@ -772,7 +773,7 @@ fn transfer_reads_see_the_drawing() {
             p.exec(reg::IR, 0x8);
             for line in 0..p.rng.range(1, 8) as u32 {
                 let want = p.cpu.dma_read_line(line);
-                p.gpu.gpu_sync_transfer(Observation::DmaRead).unwrap();
+                p.gpu.gpu_sync_transfer(Some(line), Observation::DmaRead).unwrap();
                 let got = p.gpu.dma_read_line(line);
                 assert_eq!(got, want, "step {step}, line {line}: the read differs\n{}", p.recent());
                 lines_read += 1;

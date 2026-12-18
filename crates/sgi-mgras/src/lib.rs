@@ -17,6 +17,9 @@ pub mod ffi;
 pub mod locks;
 pub mod dev;
 
+#[path = "../../../src/gpu_fault.rs"]
+pub mod gpu_fault;
+
 /// Stand-ins for the parts of iris the mounted whole-board tests name.
 #[cfg(test)]
 pub mod config {
@@ -34,9 +37,20 @@ pub mod config {
     }
 }
 
-#[cfg(test)]
 pub mod traits {
     pub const BUS_OK: u32 = 0;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct MachineFatal {
+        pub source: &'static str,
+        pub message: String,
+    }
+
+    impl MachineFatal {
+        pub fn new(source: &'static str, message: impl Into<String>) -> Self {
+            Self { source, message: message.into() }
+        }
+    }
 
     pub struct BusRead8 {
         pub data: u8,

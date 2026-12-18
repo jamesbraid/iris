@@ -27,7 +27,6 @@ use super::frame::Frame;
 use super::vram::VramPtr;
 use super::interface::HostInterface;
 use super::registers::cursor_rgb;
-use super::gpu_unit::{fail_gpu, GpuFault};
 #[cfg(feature = "wgpu")]
 use super::wgpu::scanout::VproScanout as GpuScanout;
 use super::scanout::ScanoutMode;
@@ -35,6 +34,15 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, Ordering::{Ac
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
+
+/// The board's GPU fault (`crate::gpu_fault`): shared by the raster unit,
+/// the scan-out and bus access.
+pub(super) type GpuFault = Arc<crate::gpu_fault::GpuFault>;
+
+/// Latch a device failure (`GpuFaultKind::Device`); the first message.
+pub(super) fn fail_gpu(fault: &GpuFault, operation: &str, error: impl std::fmt::Display) -> String {
+    fault.fail(crate::gpu_fault::GpuFaultKind::Device, operation, error)
+}
 
 #[cfg(not(feature = "wgpu"))]
 mod stub_scanout {
@@ -49,8 +57,7 @@ mod stub_scanout {
         pub fn run_wide(&mut self, _frame: &super::super::frame::Frame, _regs: &super::DisplayRegs, _width: u32, _height: u32, _out: &mut [u32]) -> Result<(), String> {
             match *self {}
         }
-    }
-}
+    }}
 #[cfg(not(feature = "wgpu"))]
 use stub_scanout::GpuScanout;
 
@@ -550,7 +557,7 @@ impl DisplayShared {
             mode: ModeCell::new(),
             vram: OnceLock::new(),
             gpu_scanout: OnceLock::new(),
-            gpu_fault: Default::default(),
+            gpu_fault: crate::gpu_fault::GpuFault::new("VPro GPU raster"),
             write_ns: AtomicI64::new(-1),
             covered: Arc::new(AtomicU64::new(u64::MAX)),
             front,
@@ -778,7 +785,7 @@ impl ScanoutReader {
     fn compose_on_gpu<T>(&mut self, wide: bool, run: impl FnOnce(&mut GpuScanout, &Frame, &DisplayRegs, u32, u32) -> Result<(T, u32, u32), String>) -> Option<(T, u32, u32)> {
         let shared = self.shared();
         let scanout = shared.gpu_scanout.get()?;
-        if shared.gpu_fault.lock().is_some() {
+        if shared.gpu_fault.is_set() {
             return None;
         }
         self.sync(&shared);
@@ -803,7 +810,7 @@ impl ScanoutReader {
     /// else every line (scan-out state changed, GPU scan-out or `whole`). `running`: units are still storing.
     pub fn take_damage(&mut self, running: bool, whole: bool) -> Vec<(u32, u32)> {
         let shared = self.shared();
-        if shared.gpu_fault.lock().is_some() {
+        if shared.gpu_fault.is_set() {
             return Vec::new();
         }
         self.sync(&shared);
@@ -858,7 +865,7 @@ impl ScanoutReader {
     /// mode or after a GPU fault. Not for the GPU scan-out.
     pub fn compose_rows(&mut self, first: u32, end: u32) -> bool {
         let shared = self.shared();
-        if shared.gpu_fault.lock().is_some() {
+        if shared.gpu_fault.is_set() {
             return false;
         }
         self.sync(&shared);
@@ -906,7 +913,7 @@ impl ScanoutReader {
     /// compares alone.
     pub fn compose_wide(&mut self) -> Option<(u32, u32, Vec<u32>)> {
         let shared = self.shared();
-        if shared.gpu_fault.lock().is_some() {
+        if shared.gpu_fault.is_set() {
             return None;
         }
         self.sync(&shared);
@@ -947,7 +954,7 @@ impl ScanoutReader {
     /// readback still lands in `frame`, in the screen's order.
     pub fn update_to(&mut self, target: Option<(&mut [u32], usize)>) -> Composed {
         let shared = self.shared();
-        if shared.gpu_fault.lock().is_some() {
+        if shared.gpu_fault.is_set() {
             return Composed::No;
         }
         // Taken before anything is read: a store that lands from here on

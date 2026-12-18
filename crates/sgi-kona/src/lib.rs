@@ -14,6 +14,14 @@ pub use sgi_gpu_core as wgpu;
 
 pub mod cpu;
 pub mod dev;
+
+pub mod config {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WgpuPresent {
+        Direct,
+        Readback,
+    }
+}
 pub mod devlog;
 pub mod ffi;
 pub mod disp;

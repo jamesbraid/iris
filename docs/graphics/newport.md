@@ -152,10 +152,10 @@ HostW, ordered HostR synchronization and scanout then use the bounded resident
 command stream; ordinary work neither accesses CPU framebuffer shadows nor
 falls back to CPU raster. Unsupported work and device loss stop the machine.
 
-`newport_mode = "direct"` is the default. It requires the standalone window
+`gpu_present = "direct"` is the default. It requires the standalone window
 to use `renderer = "wgpu"` on the same validated Vulkan or D3D12 device.
 Screenshots, CI and VNC map requested composed output, but ordinary
-presentation performs no readback. Explicit `newport_mode = "readback"` uses
+presentation performs no readback. Explicit `gpu_present = "readback"` uses
 the ordinary compositor after an attributed 16 MiB two-plane observation and
 is never selected as a fallback. HostR, snapshots and other raw consumers use
 separately attributed observation boundaries.
@@ -173,7 +173,11 @@ There is no video memory apart from the frame buffers. With CPU raster,
 `fb_rgb` and `fb_aux` are two `Box<[u32]>` allocations of 2048 x 1024 words.
 Resident mode instead makes equally sized wgpu buffers authoritative; the CPU
 allocations remain stale compatibility/snapshot storage until an explicit
-observation. Each bit of a pixel is one plane. The auxiliary plane carries the
+observation. RGB24 words use packed BGR storage. Physical COLORVRAM and WRMASK plane
+values (24-bit RGB draws with RWPACKED, as NetBSD's Xorg makes; IRIX leaves it
+clear and writes packed BGR) are decoded at the raster boundary, including resident GPU state slots;
+register and snapshot values retain the hardware encoding.
+Each bit of a pixel is one plane. The auxiliary plane carries the
 overlay, popup and CID planes (`CompositorSource`, `src/compositor.rs`).
 
 `rex-dirty-upload`, off by default, tracks damage in tiles (`rex3_dirty.rs`), so a

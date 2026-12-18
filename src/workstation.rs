@@ -58,13 +58,16 @@ static NEXT_MACHINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 fn build_machine(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
     let mut cfg = cfg.resolved()?;
     cfg.machine_id = NEXT_MACHINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    cfg.validate_newport_raster_gate()?;
+    cfg.validate_gpu_raster_gate()?;
     crate::devlog::set_slots(&cfg);
     crate::machine::set_emulator_profile(cfg.machine.profile);
     if let Some(line) = host_id_line(&cfg) {
         eprintln!("iris: {line}");
     }
     let shown = Arc::new(cfg.clone());
+    // Machine::try_new (the last arm) registers the host services itself;
+    // the other machines are built without them, so they get them here.
+    let mut has_services = false;
     let machine: Result<Box<dyn Workstation>, String> = match cfg.machine.profile {
         crate::config::MachineProfile::FuelIp34 => {
             Ok(Box::new(crate::ip35::machine(&cfg, crate::ip34_machine::node_specs, crate::ip34_machine::build_io)?))
@@ -85,9 +88,15 @@ fn build_machine(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
         crate::config::MachineProfile::Origin2000Ip27 | crate::config::MachineProfile::Onyx2Ip27 => {
             Ok(Box::new(crate::ip27::machine(&cfg, crate::ip27_machine::node_specs, crate::ip27_machine::build_io)?))
         }
-        _ => Ok(Box::new(Machine::try_new(cfg)?)),
+        _ => {
+            has_services = true;
+            Ok(Box::new(Machine::try_new(cfg)?))
+        }
     };
     let machine = machine?;
+    if !has_services {
+        Machine::register_host_services();
+    }
     machine.monitor().set_config(shown);
     Ok(machine)
 }
@@ -96,7 +105,7 @@ fn build_machine(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
 #[test]
 fn build_checks_newport_resident_mode_without_prior_full_validation() {
     let mut cfg = MachineConfig::default();
-    cfg.graphics.newport_mode = Some(crate::config::NewportWgpuMode::Readback);
+    cfg.graphics.gpu_present = Some(crate::config::WgpuPresent::Readback);
     let error = build(cfg).err().expect("Newport mode gate");
     assert!(error.contains("applies only"), "{error}");
 }

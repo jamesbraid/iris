@@ -166,6 +166,7 @@ pub mod topology;
 pub mod tree;
 pub mod identity;
 pub mod traits;
+pub mod gpu_fault;
 #[macro_use]
 pub mod devlog;
 pub mod ppmem;
@@ -222,6 +223,8 @@ pub mod irq;
 pub mod host_audio;
 pub mod pci;
 pub mod xtalk;
+// The emulator's own window; on iOS the app around it draws the picture.
+#[cfg(not(target_os = "ios"))]
 pub mod ui;
 pub mod cpu;
 pub mod dev;
@@ -246,6 +249,7 @@ pub mod keysym;
 pub mod vnc;
 pub mod compositor;
 pub mod gl_compositor;
+#[cfg(not(target_os = "ios"))]
 pub mod headless_gl;
 pub mod debug_overlay;
 pub mod disp;

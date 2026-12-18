@@ -83,6 +83,9 @@ pub enum SessionAction {
     /// Ask for a name, then save the state.
     AskSaveState,
     SaveState(String),
+    /// Save the state under this name and stop at once, with nothing asked
+    /// (an iPad app on its way into the background cannot ask).
+    Suspend(String),
     /// Restore a saved state; powers on first when stopped.
     RestoreState(String),
     RenameState(String),
@@ -398,6 +401,7 @@ impl SessionController {
             | SessionAction::Restart
             | SessionAction::AskSaveState
             | SessionAction::SaveState(_)
+            | SessionAction::Suspend(_)
             | SessionAction::Screenshot
             | SessionAction::SynchronizeDisks => Enabled::when(running, need_running),
             SessionAction::RestoreState(_) => Enabled::Yes,
@@ -792,6 +796,11 @@ impl SessionController {
 
     pub(crate) fn restore_when_started(&mut self, name: String) {
         self.restore_after_start = Some(name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_waiting(&self) -> Option<&str> {
+        self.restore_after_start.as_deref()
     }
 
     /// The worker handle, for the parts of the egui shell not yet on a

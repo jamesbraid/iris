@@ -21,6 +21,8 @@ pub mod host_simd;
 pub mod ffi;
 pub mod gfifo;
 pub mod gfx_display;
+#[path = "../../../src/gpu_fault.rs"]
+pub mod gpu_fault;
 pub mod ip30;
 pub mod irq;
 pub mod locks;

@@ -234,6 +234,7 @@ pub struct VproEngine {
     credits: Credits,
     failed: OnceLock<String>,
     fault_sent: Arc<AtomicBool>,
+    gpu_lost: Arc<AtomicBool>,
     /// Moves with every store, push, CPU write, load and reset: what the picture may follow
     /// (`frame_generation`, with the retrace swaps).
     activity: u64,
@@ -313,7 +314,10 @@ impl VproEngine {
         }));
         b.reset();
         let (cell, told) = (b.gpu_fault.clone(), out.clone());
+        let gpu_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = gpu_lost.clone();
         loss.attach(move |why| {
+            lost_flag.store(true, Ordering::Release);
             told.post(Event::GpuLost(why.to_string()));
             fail_gpu(&cell, "the GPU", why);
         });
@@ -337,6 +341,7 @@ impl VproEngine {
             credits: Credits::default(),
             failed: OnceLock::new(),
             fault_sent,
+            gpu_lost,
             activity: 0,
             behind,
             swaps: 0,
@@ -349,7 +354,7 @@ impl VproEngine {
     }
 
     fn faulted(&self) -> bool {
-        self.failed.get().is_some() || self.locks.shared.gpu_fault.lock().is_some()
+        self.failed.get().is_some() || self.locks.shared.gpu_fault.is_set()
     }
 
     fn size_of(bits: u32) -> Option<u32> {
@@ -1023,6 +1028,9 @@ impl BoardEngine for VproEngine {
             return Err(Refused::NotQuiesced);
         }
         self.locks.with_stopped_board(|b| b.reset());
+        if !self.gpu_lost.load(Ordering::Acquire) {
+            self.locks.shared.gpu_fault.clear();
+        }
         self.out.clear();
         // The stores the reset abandoned take their credits with them, as the
         // events that would have returned them.

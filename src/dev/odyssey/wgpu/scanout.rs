@@ -175,4 +175,9 @@ impl VproScanout {
     pub fn frames(&self) -> u64 {
         self.scanout.frames
     }
+
+    /// Frames composed and bytes read back so far.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.scanout.frames, self.scanout.read_back_bytes)
+    }
 }

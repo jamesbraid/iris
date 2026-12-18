@@ -13,6 +13,20 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ## December 2026
 
+### Video capture
+
+- On the Indy, camera detection follows the digital input connection. IRIX capture clients can share one IndyCam field and record at multiple frame sizes.
+
+### Builds
+
+- An iPad app (`iris-gui/frontends/uikit`) with the Mac app's features where iPadOS allows: the library, summary,
+  settings, New Machine, saved states, discs, disk browser, serial console, networking check, benchmark and help;
+  touch, trackpad, mouse and keyboard input with a keys bar, and mouse capture with the iPad pointer locked; disk images picked from the Files app; a running machine
+  is suspended when the app goes to the background and offered for resume. Interpreter only. Built and run in the
+  iOS simulator; not yet run on an iPad.
+- The App Store workflow builds the iPad app too (`platform`: macos, ipad or both) and uploads it to TestFlight, as
+  the same App Store app as the Mac one.
+
 ### Audio
 
 - HAL2 digital loopback no longer grows host memory indefinitely when transmission runs with reception
@@ -23,6 +37,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 - `iris --tui`: `c` opens the file's other settings, every key this machine reads outside its devices and the
   machine form: the PROM, NVRAM and Indigo2 EEPROM files, memory banks, `[rtc_offset]`, ports, logs, networking, NFS,
   port forwards, VNC, graphics, jitv2, debug and each machine's own keys. Long forms scroll. All machines.
+- New Machine makes the blank 4 GB disk its Disks step names (`disks/scsi1.raw` by default), and its summary says
+  so. All machines, in the Mac, iPad, Linux and Windows apps.
+- The library's warning dot updates as soon as a machine's disks change, and also marks a missing Fibre Channel
+  or NVMe image. All machines.
 - The New Machine wizard is as big as its tallest step and no bigger, and
   Cancel, Back and Continue keep their places from the first step to the last.
   They used to follow the form down the window, and the window left most of
@@ -45,6 +63,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- Host GL (`hostgl` builds) now answers on the Octane, O2, Fuel, Tezro, Origin and Onyx too. Before, only the
+  Indy and Indigo2 had it, and guest `hostgl` programs on the other machines failed with errno 22 (EINVAL).
+- On 24-bit Newport, accelerated NetBSD Xorg fills and masked copies now draw the requested colors. Indy and Indigo2.
 - IRIX 4.0.5H GL programs draw on the Indigo2 XZ: lighting, depth clears and pixel DMA work, so buttonfly, ideas,
   atlantis, insect, bongo and arena render. GR2 (Indy and Indigo2).
 - IRIX 4.0.5H on the Indigo2 XZ: gr_osview shows its bars and `getcpos`, `getgpos` and `getcolor` answer, and
@@ -77,6 +98,19 @@ hashes are given where a change is easiest to understand by reading the commit.
 - Texture filtering and mipmap level selection now match a real O2 (bilinear weights, level of detail, the blend
   between levels), and the rendering engine works in fixed point throughout. O2.
 - `re texbits` and `re texenv` vary texture filtering arithmetic for comparison with a real O2. O2.
+- IMPACT and VPro with `raster = "wgpu"` now run only on Vulkan or D3D12, as Newport does: `gpu_backend = "metal"`
+  or `"gl"` is refused, and so is `auto` resolving to either. On macOS, use `raster = "cpu"`. Indigo2, Octane, Fuel,
+  Tezro and Onyx 3000.
+- With a visible window, `raster = "wgpu"` on IMPACT and VPro needs `renderer = "wgpu"`, or an explicit
+  `[graphics] gpu_present = "readback"` for the slow path that reads every frame back (iris-gui needs the latter).
+  `gpu_present` replaces `newport_mode`, which is still read. When the window cannot present on the board's own GPU,
+  startup now fails instead of quietly reading every frame back.
+- IMPACT with `raster = "wgpu"`: a program drawing through host GL (`iris-hostgl`) now reads back only the rows of its
+  own frame each time, not the whole framebuffer. Indigo2 and Octane.
+- A GPU failure on IMPACT or VPro now stops the machine, which then refuses to start or reset, as on Newport. Before,
+  the guest kept running against a board that answered only bus errors.
+- IMPACT with `raster = "wgpu"`: a pixel read (`glReadPixels`, `XGetImage`) wider or longer than its block no longer
+  returns stale pixels for the part outside it. Indigo2 and Octane.
 
 ### Machines
 
@@ -84,9 +118,17 @@ hashes are given where a change is easiest to understand by reading the commit.
   GIO bus timeouts from raising bus errors. Indy and Indigo2.
 - IRIX 4.0.5H gets the right year (and working NFS mounts) with `[rtc_offset] years = -30`; a guest writing an
   out-of-range clock field no longer crashes iris. Indigo2.
+- The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
+  through with `hostserial` (a Spaceball, a modem) got garbage.
 
 ### Storage
 
+- Saved states, and the iPad's resume, load again for a machine whose uncompressed CHD the guest wrote to; they were
+  refused with "snapshot provenance mismatch". All machines.
+- Restoring a saved state of a stopped machine whose compressed CHD has not been converted restores it after the
+  convert question, instead of starting the machine afresh. Mac, Linux, Windows and iPad apps.
+- Answering the convert question for a compressed CHD straight away no longer does nothing when the app had not yet
+  finished reading the disk. Mac, Linux, Windows and iPad apps.
 - SCSI: a Disconnect after a selection timeout no longer raises a second timeout interrupt; IRIX 4.0.5H reset the
   bus and panicked on it. All machines with the WD33C93 (Indy, Indigo2).
 
@@ -95,10 +137,16 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The real-time clocks' calendar arithmetic is a crate of its own,
   `iris-time`, which `iris::config` re-exports; `cargo test -p iris-time`
   runs it without building the emulator. No behaviour change.
+- The GPU raster tests now pass on Windows' software renderer with Microsoft's redistributable WARP (NuGet
+  `Microsoft.Direct3D.WARP` 1.0.23, loaded with `IRIS_WARP_DLL`); CI runs them that way. `WGPU_ADAPTER_NAME`
+  picks a GPU by name on a host with more than one. Builds with `wgpu`.
+
 ### Networking
 
 - Live subnet, port-forward and capture-interface changes survive network-backend restarts, including
   guest resets. All machines using the shared network link.
+- IRIX 5.3 no longer freezes during NFS writes or other heavy transmit traffic. A packet could go out before
+  the kernel checked whether the transmitter was still running. Indy and Indigo2.
 
 ## November 2026
 
@@ -303,6 +351,12 @@ hashes are given where a change is easiest to understand by reading the commit.
   SoundFont synth, and `midi_raw` one that passes through to a host MIDI
   port (Linux `/dev/snd/midiC*D*`: a USB MIDI cable or keyboard). Tested on
   the Tezro with IRIX's `startmidi`.
+- `spaceball` gives a guest a serial Spaceball 5000 FLX made from a host USB 6DOF device (SpaceNavigator,
+  SpacePilot and the like), read directly on Linux or through spacenavd; IRIX's Spaceball support works with it.
+  Every machine with a serial port.
+- `tools/spaceball-check.py` checks a real serial Spaceball from the host (axes, keys, resets);
+  `tools/hid6dof-probe.py` shows a USB 6DOF device's ranges and buttons.
+- `log serdev.tty` traces what passes through a `hostserial` port, both ways, with the modem lines.
 - The O2's and the IOC3 machines' UARTs now run at the clock rate IRIX
   programs through their prescaler, including the half steps MIDI's 31250
   needs.

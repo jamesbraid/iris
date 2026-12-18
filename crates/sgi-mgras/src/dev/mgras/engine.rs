@@ -358,7 +358,7 @@ impl<M: HostMem> Inner<M> {
             host::DMA_CONTEXT..=0x504FF => self.hq.dma_regs[((off - host::DMA_CONTEXT) / 4) as usize] as u64,
             host::PIO_READ_HI => {
                 let rss = &mut self.core.back.rss[0];
-                let _ = rss.gpu_sync_transfer(super::wgpu::Observation::PioRead);
+                let _ = rss.gpu_sync_transfer(None, super::wgpu::Observation::PioRead);
                 let v = rss.pio_peek_hi();
                 self.core.back.run(Entry::PioAdvance);
                 v as u64
@@ -472,7 +472,7 @@ impl<M: HostMem> Hq3Sink for Core<M> {
         self.drawn();
     }
     fn dma_read_line(&mut self, line: u32) -> Vec<u8> {
-        let _ = self.back.rss[0].gpu_sync_transfer(super::wgpu::Observation::DmaRead);
+        let _ = self.back.rss[0].gpu_sync_transfer(Some(line), super::wgpu::Observation::DmaRead);
         self.back.rss[0].dma_read_line(line)
     }
     fn gl_bracket(&mut self, enter: bool) {

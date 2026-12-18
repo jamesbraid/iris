@@ -29,7 +29,7 @@ pub struct ImpactBack {
     /// The display kernel over the unit's pixel pages.
     #[cfg(feature = "scanout")]
     scanout: Option<Box<MgrasScanout>>,
-    fault: Box<SpinLock<Option<String>>>,
+    fault: Arc<crate::gpu_fault::GpuFault>,
     planes: Box<Planes>,
 }
 
@@ -47,7 +47,7 @@ impl ImpactBack {
             return Err(format!("{engines} raster engines{}", if gpu.is_some() { " on the GPU unit" } else { "" }));
         }
         let mut planes = boxed_zeroed::<Planes>();
-        let mut fault = Box::new(SpinLock::new(None));
+        let fault = crate::gpu_fault::GpuFault::new("IMPACT GPU raster");
         let mut rss = Vec::with_capacity(engines);
         for id in 0..engines {
             let mut e = Box::<Rss>::new_zeroed();
@@ -72,7 +72,7 @@ impl ImpactBack {
                 }
                 unit.attach(&planes.mem, &planes.cid, &mut planes.te);
                 rss[0].gpu = GpuLink::new(&mut unit);
-                rss[0].gpu_fault = &*fault;
+                rss[0].gpu_fault = Arc::as_ptr(&fault);
                 Some(unit)
             }
             None => None,
@@ -146,7 +146,7 @@ impl ImpactBack {
         if let Some(unit) = self.gpu.as_deref_mut() {
             unit.attach(&self.planes.mem, &self.planes.cid, &mut self.planes.te);
             self.rss[0].gpu = GpuLink::new(unit);
-            self.rss[0].gpu_fault = &*self.fault;
+            self.rss[0].gpu_fault = Arc::as_ptr(&self.fault);
         }
     }
 
@@ -238,7 +238,7 @@ impl ImpactBack {
 
     /// The first failure the GPU unit reported.
     pub fn fault(&self) -> Option<String> {
-        self.fault.lock().clone()
+        self.fault.message()
     }
 
     /// Records drawn on the GPU so far; None on the CPU.
