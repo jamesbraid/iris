@@ -73,7 +73,7 @@ struct Board {
     stride: u32,
 }
 
-use crate::wgpu::test_gpu::gpu;
+use super::test_gpu::gpu;
 
 /// Skip a test for `why`, which fails it instead under `IRIS_REQUIRE_GPU=1`.
 fn skip(why: &str) {
