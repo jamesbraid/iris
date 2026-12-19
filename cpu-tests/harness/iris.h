@@ -15,10 +15,11 @@
 #define SCC_RR0_TX_EMPTY  0x04u               /* RR0 bit 2: Tx buffer empty */
 
 /* ── Memory controller (src/dev/mc.rs: MC_BASE 0x1FA00000) ────────────────────── */
+/* A big-endian CPU finds each MC register at the odd word of its doubleword. */
 #define MC_BASE           0xBFA00000u
-#define MC_SYSID          (MC_BASE + 0x0018)  /* board revision / system id */
-#define MC_MEMCFG0        (MC_BASE + 0x00C0)  /* bank 0 in 31:16, bank 1 in 15:0 */
-#define MC_MEMCFG1        (MC_BASE + 0x00C8)  /* bank 2 in 31:16, bank 3 in 15:0 */
+#define MC_SYSID          (MC_BASE + 0x001C)  /* board revision / system id */
+#define MC_MEMCFG0        (MC_BASE + 0x00C4)  /* bank 0 in 31:16, bank 1 in 15:0 */
+#define MC_MEMCFG1        (MC_BASE + 0x00CC)  /* bank 2 in 31:16, bank 3 in 15:0 */
 
 /*
  * One MEMCFG half-word. Valid whether or not the PROM ran: POST programs these
