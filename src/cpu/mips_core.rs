@@ -2195,6 +2195,9 @@ impl MipsCore {
             12 => {
                 let old = self.cp0_status;
                 self.cp0_status = value as u32;
+                if (old ^ self.cp0_status) & STATUS_RE != 0 && self.cp0_status & STATUS_RE != 0 {
+                    crate::notice!((), "MIPS: Status.RE (user-mode reverse endian) is not modelled");
+                }
                 // Trace every change to the IP7 mask bit (Status.IM7). Linux's
                 // mips_cpu_irq_controller masks IM7 on interrupt entry
                 // (irq_ack) and unmasks on EOI; if the unmask never comes, no

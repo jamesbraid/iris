@@ -130,6 +130,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   boots big-endian, as before.
 - An MC register access at the wrong word address sets the MC's CPU error registers and, for a read, takes a bus
   error. Byte and halfword accesses to the MC no longer abort iris. Indy and Indigo2.
+- The interpreter runs a little-endian CPU on the Indy and Indigo2 when the CPU-config EEROM asks for one.
+  Big-endian guests are unchanged. `jitv2` falls back to the interpreter for it.
 
 ### Storage
 

@@ -7808,6 +7808,184 @@ mod tests {
         assert!(be(&cpu));
     }
 
+    // A little-endian image: byte `a` of the program's address space sits at
+    // `a ^ 7` of the big-endian mock, the doubleword lane rule for a byte.
+    const X: u64 = 0x1000;
+
+    fn le_executor() -> (MipsExecutor<PassthroughTlb, PassthroughCache>, Arc<MockMemory>) {
+        let (mut exec, mem) = create_executor();
+        exec.latch_byte_order(false);
+        (exec, mem)
+    }
+
+    fn le_image(mem: &MockMemory, bytes: &[u8]) {
+        for (i, b) in bytes.iter().enumerate() { mem.set_byte((X + i as u64) ^ 7, *b); }
+    }
+
+    fn le_bytes(mem: &MockMemory, len: usize) -> Vec<u8> {
+        (0..len as u64).map(|i| mem.get_byte((X + i) ^ 7)).collect()
+    }
+
+    const IMAGE: [u8; 16] = [0x81, 0x92, 0xA3, 0xB4, 0xC5, 0xD6, 0xE7, 0xF8, 0x09, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E, 0x6F, 0x70];
+
+    #[test]
+    fn little_endian_loads_and_stores_follow_the_doubleword_lanes() {
+        let (mut exec, mem) = le_executor();
+        le_image(&mem, &IMAGE);
+        exec.core.write_gpr(2, X);
+        let mut load = |op, off: u16| { assert_eq!(exec.exec(make_i(op, 2, 1, off)), EXEC_COMPLETE); exec.core.read_gpr(1) };
+        for k in 0..16usize {
+            assert_eq!(load(OP_LBU, k as u16), IMAGE[k] as u64, "lbu {k}");
+            assert_eq!(load(OP_LB, k as u16), IMAGE[k] as i8 as i64 as u64, "lb {k}");
+        }
+        for k in (0..16usize).step_by(2) {
+            let h = u16::from_le_bytes(IMAGE[k..k + 2].try_into().unwrap());
+            assert_eq!(load(OP_LHU, k as u16), h as u64, "lhu {k}");
+            assert_eq!(load(OP_LH, k as u16), h as i16 as i64 as u64, "lh {k}");
+        }
+        for k in (0..16usize).step_by(4) {
+            let w = u32::from_le_bytes(IMAGE[k..k + 4].try_into().unwrap());
+            assert_eq!(load(OP_LW, k as u16), w as i32 as i64 as u64, "lw {k}");
+            assert_eq!(load(OP_LWU, k as u16), w as u64, "lwu {k}");
+        }
+        for k in (0..16usize).step_by(8) {
+            assert_eq!(load(OP_LD, k as u16), u64::from_le_bytes(IMAGE[k..k + 8].try_into().unwrap()), "ld {k}");
+        }
+        assert_eq!(exec.debug_read(X + 4, 4).unwrap(), u32::from_le_bytes(IMAGE[4..8].try_into().unwrap()) as u64);
+        assert_eq!(exec.debug_read(X + 1, 1).unwrap(), IMAGE[1] as u64);
+
+        // Stores land where the same loads find them.
+        let v = 0x1122_3344_5566_7788u64;
+        exec.core.write_gpr(1, v);
+        let mut want = IMAGE.to_vec();
+        for (op, off, n) in [(OP_SD, 8u16, 8usize), (OP_SW, 4, 4), (OP_SH, 2, 2), (OP_SB, 1, 1)] {
+            assert_eq!(exec.exec(make_i(op, 2, 1, off)), EXEC_COMPLETE);
+            want[off as usize..off as usize + n].copy_from_slice(&v.to_le_bytes()[..n]);
+            assert_eq!(le_bytes(&mem, 16), want, "store of {n} bytes at {off}");
+        }
+    }
+
+    /// LWL, LWR, SWL, SWR, LDL, LDR, SDL and SDR move the bytes the manual
+    /// names for a little-endian CPU, at every alignment.
+    #[test]
+    fn little_endian_unaligned_accesses_move_the_named_bytes() {
+        let reg = 0xF0E1_D2C3_B4A5_9687u64;
+        for k in 0..8u64 {
+            for (op, store, size, left) in [
+                (OP_LWL, false, 4, true), (OP_LWR, false, 4, false), (OP_SWL, true, 4, true), (OP_SWR, true, 4, false),
+                (OP_LDL, false, 8, true), (OP_LDR, false, 8, false), (OP_SDL, true, 8, true), (OP_SDR, true, 8, false),
+            ] {
+                if size == 4 && k > 3 { continue; }
+                let (mut exec, mem) = le_executor();
+                le_image(&mem, &IMAGE);
+                exec.core.write_gpr(2, X + k);
+                exec.core.write_gpr(1, reg);
+                assert_eq!(exec.exec(make_i(op, 2, 1, 0)), EXEC_COMPLETE);
+
+                // Reference: the bytes from the address towards the high (left) or low (right) end of its unit.
+                let (base, b) = (k & !(size - 1), (k & (size - 1)) as usize);
+                let (base, size) = (base as usize, size as usize);
+                let span: Vec<usize> = if left { (0..=b).collect() } else { (b..size).collect() };
+                // Register byte for memory byte j of the span.
+                let rbyte = |j: usize| if left { size - 1 - b + j } else { j - b };
+                let mut want_mem = IMAGE.to_vec();
+                let mut want_reg = reg.to_le_bytes();
+                for &j in &span {
+                    if store { want_mem[base + j] = reg.to_le_bytes()[rbyte(j)]; } else { want_reg[rbyte(j)] = IMAGE[base + j]; }
+                }
+                let mut got = u64::from_le_bytes(want_reg);
+                if size == 4 { got = got as u32 as i32 as i64 as u64; }
+                if store {
+                    assert_eq!(le_bytes(&mem, 16), want_mem, "{op:#x} at offset {k}");
+                    assert_eq!(exec.core.read_gpr(1), reg);
+                } else {
+                    assert_eq!(exec.core.read_gpr(1), got, "{op:#x} at offset {k}");
+                }
+            }
+        }
+    }
+
+    /// A big-endian program stores 0x11223344 at X and 0x55667788 at X+4, and a
+    /// little-endian program then loads what the doubleword lanes put there.
+    #[test]
+    fn memory_is_doubleword_invariant_across_the_byte_order() {
+        let (mut exec, mem) = create_executor();
+        exec.core.write_gpr(2, X);
+        for (off, v) in [(0u16, 0x1122_3344u64), (4, 0x5566_7788)] {
+            exec.core.write_gpr(1, v);
+            assert_eq!(exec.exec(make_i(OP_SW, 2, 1, off)), EXEC_COMPLETE);
+        }
+        exec.latch_byte_order(false);
+        let mut load = |op, off| { assert_eq!(exec.exec(make_i(op, 2, 1, off)), EXEC_COMPLETE); exec.core.read_gpr(1) };
+        assert_eq!(load(OP_LW, 0), 0x5566_7788);
+        assert_eq!(load(OP_LW, 4), 0x1122_3344);
+        assert_eq!(load(OP_LBU, 0), 0x88);
+        assert_eq!(load(OP_LBU, 7), 0x11);
+        assert_eq!(load(OP_LHU, 0), 0x7788);
+        // A doubleword is the same bits either way.
+        assert_eq!(load(OP_LD, 0), 0x1122_3344_5566_7788);
+        assert_eq!(mem.get_word(X), 0x1122_3344);
+    }
+
+    /// A store of WR_ST to 0xbfa00000, CPUCTRL0's little-endian view, reaches the MC from a
+    /// little-endian CPU and is the wrong view from a big-endian one.
+    #[test]
+    fn the_mc_view_follows_the_cpu_byte_order_at_the_store() {
+        use crate::dev::mc::{MemoryController, CPUCTRL0_WR_ST, REG_CPUCTRL0, REG_CPU_ERROR_STAT, MC_BASE};
+        for big_endian in [false, true] {
+            let eerom = Arc::new(parking_lot::Mutex::new(crate::dev::eeprom_93c56::Eeprom93c56::new()));
+            let mc = Arc::new(MemoryController::new(eerom, true, [0; 4]));
+            let mut exec = MipsExecutor::<PassthroughTlb, PassthroughCache>::new(mc.clone() as Arc<dyn BusDevice>, PassthroughTlb::default(), &MipsCpuConfig::indy());
+            disable_jitv2(&mut exec);
+            exec.latch_byte_order(big_endian);
+            exec.core.write_gpr(2, 0xFFFF_FFFF_BFA0_0000);
+            exec.core.write_gpr(1, CPUCTRL0_WR_ST as u64);
+            exec.exec(make_i(OP_SW, 2, 1, 0));
+            let reg = |r: u32| mc.read32((MC_BASE + r + 4) as u64).data;
+            let taken = (reg(REG_CPUCTRL0) & CPUCTRL0_WR_ST != 0, reg(REG_CPU_ERROR_STAT) != 0);
+            assert_eq!(taken, if big_endian { (false, true) } else { (true, false) }, "big-endian {big_endian}");
+        }
+    }
+
+    /// A little-endian CPU fetches the other word of the doubleword: the
+    /// instruction at PC is where a big-endian CPU keeps PC ^ 4.
+    #[test]
+    fn a_little_endian_fetch_reads_the_other_word() {
+        let (mut exec, mem) = le_executor();
+        mem.set_word(0x1004, make_i(OP_ADDIU, 0, 1, 5));
+        mem.set_word(0x1000, make_i(OP_ADDIU, 0, 2, 7));
+        exec.core.pc = 0xFFFF_FFFF_8000_1000;
+        assert_eq!(exec.step_int(), EXEC_COMPLETE);
+        assert_eq!(exec.step_int(), EXEC_COMPLETE);
+        assert_eq!((exec.core.read_gpr(1), exec.core.read_gpr(2)), (5, 7));
+    }
+
+    /// BadVAddr is the address the program used, not the lane it maps to.
+    #[test]
+    fn little_endian_faults_report_the_original_address() {
+        use crate::cpu::mips_tlb::MipsTlb;
+        std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
+            let (mut exec, _mem) = create_executor_with_tlb(MipsTlb::default());
+            exec.latch_byte_order(false);
+            // ERL clear, so kuseg goes through the (empty) TLB.
+            exec.core.cp0_status &= !crate::cpu::mips_core::STATUS_ERL;
+            exec.resync_privilege_state();
+            for (op, va) in [(OP_LBU, 0x0040_2003u64), (OP_LB, 0x0040_2001), (OP_LHU, 0x0040_2006), (OP_LH, 0x0040_2002), (OP_SB, 0x0040_2005), (OP_LW, 0x0040_2004)] {
+                exec.core.write_gpr(2, va);
+                exec.core.cp0_badvaddr = 0;
+                exec.core.cp0_status &= !crate::cpu::mips_core::STATUS_EXL;
+                exec.resync_privilege_state();
+                let st = exec.exec(make_i(op, 2, 1, 0));
+                assert_ne!(st & EXEC_IS_EXCEPTION, 0, "{op:#x} misses the TLB");
+                assert_eq!(exec.core.cp0_badvaddr, va, "{op:#x} BadVAddr");
+            }
+            // An address error reports the misaligned address too.
+            exec.core.write_gpr(2, X + 1);
+            assert_eq!((exec.exec(make_i(OP_LHU, 2, 1, 0)) >> 2) & 0x1F, EXC_ADEL);
+            assert_eq!(exec.core.cp0_badvaddr, X + 1);
+        }).unwrap().join().unwrap();
+    }
+
     /// A CPU executing NOPs (zeroed mock memory) from 0x80000000 upward.
     fn nop_cpu() -> crate::cpu::mips_exec::MipsCpu<PassthroughTlb, PassthroughCache> {
         let (mut exec, _mem) = create_executor();
