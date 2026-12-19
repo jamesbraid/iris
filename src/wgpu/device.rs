@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, ReentrantMutex, RwLock};
 
 /// The window system's display connection, when iris opens a window.
 ///
@@ -35,7 +35,7 @@ pub fn set_display(display: winit::event_loop::OwnedDisplayHandle) {
 
 /// One device opens at a time: Vulkan loaders before SDK 1.4.350 walk every instance's driver list in
 /// vkGetDeviceProcAddr while another thread's vkEnumeratePhysicalDevices frees drivers from its own.
-static OPENING: Mutex<()> = Mutex::new(());
+static OPENING: ReentrantMutex<()> = ReentrantMutex::new(());
 
 /// How to open the GPU. All fields have defaults; `backend` is the only
 /// one users set.
@@ -134,6 +134,9 @@ impl fmt::Display for Caps {
 /// One GPU for the process. Boards hold an `Arc<Gpu>`; they share the
 /// queue, so work submitted by two boards is ordered by submission.
 pub struct Gpu {
+    /// Takes the open lock before the handles below drop (fields drop in order) and `_teardown_end`
+    /// gives it back after, so a device is not destroyed while another opens.
+    _teardown_begin: TeardownBegin,
     /// The instance and adapter the device came from: a window's surface
     /// for presenting has to come from the same instance, and the adapter
     /// says whether it can present to it (`src/wgpu/present.rs`).
@@ -157,6 +160,27 @@ pub struct Gpu {
     host_visible_calls: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     barriers_recorded: std::sync::atomic::AtomicU64,
+    _teardown_end: TeardownEnd,
+}
+
+/// The NVIDIA driver races vkDestroyDevice against a device open, so a `Gpu` holds `OPENING` while its
+/// handles drop; a wgpu handle that outlives its `Gpu` still destroys the device outside the lock.
+#[derive(Default)]
+struct TeardownBegin;
+#[derive(Default)]
+struct TeardownEnd;
+
+impl Drop for TeardownBegin {
+    fn drop(&mut self) {
+        std::mem::forget(OPENING.lock());
+    }
+}
+
+impl Drop for TeardownEnd {
+    fn drop(&mut self) {
+        // SAFETY: `TeardownBegin` took the lock on this thread, which drops the whole `Gpu`, and forgot its guard.
+        unsafe { OPENING.force_unlock() };
+    }
 }
 
 /// The first error on a device, which stays, and the machine's reaction to
@@ -490,19 +514,7 @@ impl Gpu {
 
     #[cfg_attr(not(feature = "present"), allow(unused_variables))]
     fn open(backends: wgpu::Backends, opts: &GpuOptions, display: Option<&Display>, fatal: Arc<dyn Fn(&str) + Send + Sync>) -> Result<Arc<Gpu>, String> {
-        // The rest of wgpu's environment applies as well: the instance flags
-        // (WGPU_DEBUG, WGPU_VALIDATION, ...) and the backend options
-        // (WGPU_GL_FENCE_BEHAVIOR, WGPU_GLES_MINOR_VERSION, WGPU_DX12_COMPILER, ...).
-        #[cfg(feature = "present")]
-        let desc = match display {
-            Some(d) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d.clone())),
-            None => wgpu::InstanceDescriptor::new_without_display_handle(),
-        };
-        #[cfg(not(feature = "present"))]
-        let desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        let mut desc = desc.with_env();
-        desc.backends = backends;
-        let instance = wgpu::Instance::new(desc);
+        let instance = shared_instance(backends, display);
         // wgpu's `WGPU_ADAPTER_NAME`: the first of this backend's adapters
         // whose name contains it (case ignored), for a host with more than
         // one GPU. wgpu's own helper panics when none matches; this fails
@@ -608,7 +620,7 @@ impl Gpu {
             host_import,
         };
         let uploads = Mutex::new(Uploads::new());
-        Ok(Arc::new(Gpu { instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, submit_gate: Arc::default(), #[cfg(test)] host_visible_calls: Default::default(), #[cfg(test)] barriers_recorded: Default::default() }))
+        Ok(Arc::new(Gpu { _teardown_begin: TeardownBegin, _teardown_end: TeardownEnd, instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, submit_gate: Arc::default(), #[cfg(test)] host_visible_calls: Default::default(), #[cfg(test)] barriers_recorded: Default::default() }))
     }
 
     /// The first asynchronous error, if any. Kernels that misbehave are
@@ -663,6 +675,7 @@ impl Gpu {
     /// callback, is shared: a loss is every board's.
     pub fn share(self: &Arc<Self>) -> Arc<Gpu> {
         Arc::new(Gpu {
+            _teardown_begin: TeardownBegin,
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),
             device: self.device.clone(),
@@ -676,6 +689,7 @@ impl Gpu {
             host_visible_calls: Default::default(),
             #[cfg(test)]
             barriers_recorded: Default::default(),
+            _teardown_end: TeardownEnd,
         })
     }
 
@@ -1104,6 +1118,32 @@ fn candidates(backend: &str) -> Result<Vec<(&'static str, wgpu::Backends)>, Stri
     })
 }
 
+/// The process's one wgpu Instance per backend set and display: each Instance made and dropped leaks
+/// glibc static TLS under the NVIDIA driver. wgpu's environment variables are read when it is first made.
+#[cfg_attr(not(feature = "present"), allow(unused_variables))]
+fn shared_instance(backends: wgpu::Backends, display: Option<&Display>) -> wgpu::Instance {
+    let key = (backends.bits(), display.is_some());
+    let mut cache = INSTANCES.lock();
+    if let Some((_, instance)) = cache.iter().find(|(k, _)| *k == key) {
+        return instance.clone();
+    }
+    #[cfg(feature = "present")]
+    let desc = match display {
+        Some(d) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d.clone())),
+        None => wgpu::InstanceDescriptor::new_without_display_handle(),
+    };
+    #[cfg(not(feature = "present"))]
+    let desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    let mut desc = desc.with_env();
+    desc.backends = backends;
+    let instance = wgpu::Instance::new(desc);
+    cache.push((key, instance.clone()));
+    instance
+}
+
+type InstanceKey = (u32, bool);
+static INSTANCES: Mutex<Vec<(InstanceKey, wgpu::Instance)>> = Mutex::new(Vec::new());
+
 #[cfg(test)]
 mod failure_tests {
     use super::*;
@@ -1240,6 +1280,87 @@ pub(crate) mod import_tests {
         assert!(polls.get() < 4001, "sleeps between polls: {} polls", polls.get());
     }
 
+    /// Opening and dropping a device over and over must keep finding the adapter: an Instance made and
+    /// dropped each time leaked glibc static TLS until the NVIDIA driver no longer loaded (26 opens).
+    #[test]
+    fn many_opens_keep_finding_the_adapter() {
+        let Some(first) = gpu(GpuOptions::default()) else { return };
+        let (name, backend) = (first.adapter.get_info().name, first.adapter.get_info().backend);
+        drop(first);
+        for i in 0..200 {
+            let g = Gpu::standalone(&GpuOptions::default()).unwrap_or_else(|e| panic!("open {i}: {e}"));
+            assert_eq!(g.adapter.get_info().name, name, "open {i}");
+        }
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            let bits = wgpu::Backends::from(backend).bits();
+            assert_eq!(INSTANCES.lock().iter().filter(|(k, _)| k.0 == bits).count(), 1, "one Instance served every open");
+        }
+    }
+
+    /// Records, as wgpu drops it with the device, whether this thread holds the open lock.
+    struct HeldAtDrop(Arc<Mutex<Vec<bool>>>);
+
+    impl Drop for HeldAtDrop {
+        fn drop(&mut self) {
+            self.0.lock().push(OPENING.is_owned_by_current_thread());
+        }
+    }
+
+    /// The held-at-drop record of `gpu`'s device, written when its last handle goes.
+    fn watch(gpu: &Gpu) -> Arc<Mutex<Vec<bool>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let held = HeldAtDrop(Arc::clone(&seen));
+        gpu.device.set_device_lost_callback(move |_, _| {
+            let _ = &held;
+        });
+        seen
+    }
+
+    /// wgpu destroys the device with the last handle, and the open lock is held for it, on the dropping
+    /// thread, from a plain drop, from a shared handle (only the last) and from another thread.
+    #[test]
+    fn the_open_lock_is_held_while_the_device_is_destroyed() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let seen = watch(&gpu);
+        drop(gpu);
+        assert_eq!(*seen.lock(), [true], "a plain drop");
+        assert!(!OPENING.is_owned_by_current_thread(), "released after a plain drop");
+
+        let gpu = Gpu::standalone(&GpuOptions::default()).unwrap();
+        let other = gpu.share();
+        let seen = watch(&gpu);
+        drop(gpu);
+        assert!(seen.lock().is_empty(), "the device outlives the first of two handles");
+        drop(other);
+        assert_eq!(*seen.lock(), [true], "the last of two handles");
+
+        let gpu = Gpu::standalone(&GpuOptions::default()).unwrap();
+        let seen = watch(&gpu);
+        let released = std::thread::spawn(move || {
+            drop(gpu);
+            !OPENING.is_owned_by_current_thread()
+        });
+        assert!(released.join().unwrap(), "released on the thread that dropped it");
+        assert_eq!(*seen.lock(), [true], "a drop on another thread");
+
+        let gpu = Gpu::standalone(&GpuOptions::default()).unwrap();
+        let outer = OPENING.lock();
+        drop(gpu);
+        assert!(OPENING.is_owned_by_current_thread(), "a drop under the lock leaves it held");
+        drop(outer);
+        assert!(!OPENING.is_owned_by_current_thread());
+    }
+
+    /// Needs no adapter: one Instance per backend set, however often it is asked for.
+    #[test]
+    fn the_instance_cache_holds_one_instance_per_backend_set() {
+        let held = |b: wgpu::Backends| INSTANCES.lock().iter().filter(|(k, _)| k.0 == b.bits()).count();
+        for b in [wgpu::Backends::VULKAN, wgpu::Backends::VULKAN, wgpu::Backends::GL] {
+            shared_instance(b, None);
+        }
+        assert_eq!((held(wgpu::Backends::VULKAN), held(wgpu::Backends::GL)), (1, 1));
+    }
+
     /// A trailing buffer runs behind the next submission's work, and an upload-only submission leaves it.
     #[test]
     fn a_trailing_buffer_follows_the_next_submission_with_work() {
@@ -1373,8 +1494,7 @@ mod policy_tests {
         if !std::env::var("SGI_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("software")) {
             return eprintln!("skipped: SGI_GPU=software is not set");
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let adapters = pollster::block_on(shared_instance(wgpu::Backends::all(), None).enumerate_adapters(wgpu::Backends::all()));
         if adapters.is_empty() || !adapters.iter().all(|a| is_software(&a.get_info())) {
             return eprintln!("skipped: the host has no adapter, or a hardware one");
         }
@@ -1398,8 +1518,7 @@ mod policy_tests {
         if std::env::var_os("SGI_GPU").is_some() {
             return eprintln!("skipped: SGI_GPU is set");
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let adapters = pollster::block_on(shared_instance(wgpu::Backends::all(), None).enumerate_adapters(wgpu::Backends::all()));
         if adapters.is_empty() || !adapters.iter().all(|a| is_software(&a.get_info())) {
             return eprintln!("skipped: the host has no adapter, or a hardware one");
         }
