@@ -126,6 +126,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
   through with `hostserial` (a Spaceball, a modem) got garbage.
 - The monitor's `ps2 key` presses Delete and Tab, for Ctrl+Alt+Delete and Ctrl+Tab.
+- The monitor's `ioc raise <0|1|map> <bit>` asserts one INT3 source, so a run can drive interrupts no device
+  raises. Indy and Indigo2.
 
 ### Storage
 

@@ -774,7 +774,7 @@ impl Device for Ioc {
     fn is_running(&self) -> bool { self.scc.is_running() }
 
     fn register_commands(&self) -> Vec<(String, String)> {
-        let mut cmds = vec![("ioc".to_string(), "IOC commands: ioc status | ioc ticks (8254 timer service: fired/acked/merged, fire-to-ack waits; each call starts a new window)".to_string())];
+        let mut cmds = vec![("ioc".to_string(), "IOC commands: ioc status | ioc ticks (8254 timer service: fired/acked/merged, fire-to-ack waits; each call starts a new window) | ioc raise <0|1|map> <bit> (assert one INT3 source: local 0, local 1 or mappable status bit, until the guest masks it)".to_string())];
         cmds.extend(self.scc.register_commands());
         cmds.extend(self.pit.register_commands());
         cmds.extend(self.ps2.register_commands());
@@ -804,8 +804,16 @@ impl Device for Ioc {
                 s.ticks_since = std::time::Instant::now();
                 return Ok(());
             }
+            if args.first().copied() == Some("raise") {
+                let (Some(group), Some(bit)) = (args.get(1), args.get(2).and_then(|b| b.parse::<u8>().ok())) else {
+                    return Err("Usage: ioc raise <0|1|map> <bit 0-7>".to_string());
+                };
+                self.state.lock().raise(group, bit)?;
+                let _ = writeln!(writer, "raised {group} {bit}");
+                return Ok(());
+            }
             if args.first().copied() != Some("status") {
-                return Err("Usage: ioc status | ioc ticks".to_string());
+                return Err("Usage: ioc status | ioc ticks | ioc raise <0|1|map> <bit>".to_string());
             }
             let s = self.state.lock();
             fn bits8(v: u8, names: &[(u8, &str)]) -> String {
@@ -1202,6 +1210,30 @@ impl IocState {
         self.map_stat &= !(val & 0x3);
     }
 
+    /// `ioc raise`: assert the source behind a status bit and leave it up, as an uncleared
+    /// device would. The timer bits latch as the 8254 does and clear through TMR_CLR.
+    fn raise(&mut self, group: &str, bit: u8) -> Result<(), String> {
+        let reg = match group {
+            "0" => StatusReg::L0,
+            "1" => StatusReg::L1,
+            "map" => StatusReg::Map,
+            _ => return Err(format!("no INT3 group {group:?}: use 0, 1 or map")),
+        };
+        if bit > 7 {
+            return Err(format!("bit {bit} is out of range 0-7"));
+        }
+        if reg == StatusReg::Map && bit < 2 {
+            self.ticks[bit as usize].fire();
+            self.map_stat |= 1 << bit;
+            self.update_interrupts();
+            return Ok(());
+        }
+        let source = IocInterrupt::ALL.iter().copied().find(|s| s.status_bit() == (reg, 1 << bit));
+        let source = source.ok_or_else(|| format!("group {group} bit {bit} has no source"))?;
+        self.set_source(source, true);
+        Ok(())
+    }
+
     /// Drive one source's status bit (and, for the fullhouse GIO slots,
     /// its EXT_IO bit), then recompute the CPU lines.
     fn set_source(&mut self, source: IocInterrupt, active: bool) {
@@ -1410,6 +1442,23 @@ mod tests {
         assert_ne!(ioc.state.lock().l0_stat & l0_regs::SCSI0, 0);
         InterruptController::set_line(&ioc, IocInterrupt::Scsi0.line(), false);
         assert_eq!(ioc.state.lock().l0_stat & l0_regs::SCSI0, 0);
+    }
+
+    /// `ioc raise` asserts the source behind a status bit and refuses a bit with none.
+    #[test]
+    fn raise_asserts_the_source_behind_a_status_bit() {
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
+        let mut s = ioc.state.lock();
+        s.raise("0", 1).unwrap();
+        s.raise("1", 5).unwrap();
+        assert_eq!((s.l0_stat, s.l1_stat), (l0_regs::SCSI0, l1_regs::AC_FAIL));
+        s.raise("map", 4).unwrap();
+        assert_ne!(s.map_stat & map_regs::KBD_MOUSE, 0);
+        s.raise("map", 0).unwrap();
+        assert_eq!((s.map_stat & 1, s.ticks[0].fired), (1, 1), "a timer bit is a latched tick");
+        s.clear_timers(1);
+        assert_eq!(s.map_stat & 1, 0);
+        assert!(s.raise("0", 7).is_err() && s.raise("1", 3).is_err() && s.raise("2", 1).is_err() && s.raise("0", 8).is_err());
     }
 
     /// Both timers feed the status bar's tick counter; a tick landing on a

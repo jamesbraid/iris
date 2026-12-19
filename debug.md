@@ -582,6 +582,7 @@ devices are [listed below](#sgi-o2-ip32).
 | `pdma dump <on\|off\|hal\|scsi\|enet\|MASK>` | PDMA trace **[DEV]** |
 | `ioc status` | IOC interrupt controller state |
 | `ioc ticks` | 8254 timer service since the last call: ticks fired, acknowledged, merged; fire-to-acknowledge waits |
+| `ioc raise <0\|1\|map> <bit>` | Assert the source behind one INT3 status bit (local 0, local 1 or mappable) until the guest masks it. The mappable timer bits latch as the 8254 does and clear through TMR_CLR. A bit with no source is refused |
 | `rtc status` / `rtc dump` | RTC registers (and any `[rtc_offset]`) / NVRAM bytes |
 | `rtc save [file]` | Save the RTC NVRAM |
 | `rtc r <offset>` / `rtc w <offset> <val>` | Read / write NVRAM bytes |
