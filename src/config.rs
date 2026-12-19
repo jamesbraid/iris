@@ -2307,6 +2307,11 @@ pub struct MachineConfig {
     #[serde(default = "default_prom")]
     pub prom: String,
 
+    /// Words stored into the Indy or Indigo2 PROM image at load, pinned to the blake3 of the
+    /// image they are for; any other image is refused.
+    #[serde(default)]
+    pub prom_patch: Option<String>,
+
     /// Path to the NVRAM file. The emulated DS1386 NVRAM is loaded from
     /// here at startup (if the file exists) and `iris-ci rtc-save` writes
     /// back to it by default. Per-config NVRAM files avoid the footgun
@@ -2778,6 +2783,7 @@ impl Default for MachineConfig {
         Self {
             schema: None,
             prom: default_prom(),
+            prom_patch: None,
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),
             banks: default_banks(),
@@ -3504,6 +3510,9 @@ impl MachineConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.prom_patch.is_some() && !matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22) {
+            return Err("prom_patch: only an Indy or an Indigo2 (IP22) takes a PROM patch".into());
+        }
         self.validate_ip27_sections()?;
         self.cpu_part()?;
         self.machine.profile.accepts_cpus(self.machine.cpus())?;
@@ -3930,6 +3939,10 @@ pub struct Cli {
     #[arg(long)]
     pub prom: Option<String>,
 
+    /// Patch the PROM image at load time from this file (Indy and Indigo2; see `prom_patch`)
+    #[arg(long, value_name = "FILE")]
+    pub prom_patch: Option<String>,
+
     /// The machine to emulate: a `[machine] profile` name such as
     /// `octane_ip30`. Overrides the config file. `--machine help` lists them.
     #[arg(long, value_name = "NAME")]
@@ -4273,6 +4286,7 @@ impl Cli {
         }
         if self.ip22 { cfg.machine.profile = MachineProfile::Indigo2Ip22; }
         if let Some(p) = &self.prom    { cfg.prom = p.clone(); }
+        if let Some(p) = &self.prom_patch { cfg.prom_patch = Some(p.clone()); }
         if let Some(p) = &self.nvram   { cfg.nvram = p.clone(); }
         if let Some(p) = &self.nveeprom { cfg.nveeprom = p.clone(); }
         if let Some(v) = self.bank0    { cfg.banks[0] = v; cfg.banks_set = true; }
@@ -5400,6 +5414,20 @@ newport_mode = \"readback\"
         let e = ip27_config("origin200_ip29", "[origin200]\nnodes = 2\n").validate().unwrap_err();
         assert!(e.contains("machine.nodes"), "{e}");
         ip27_config("origin200_ip29", "[origin200]\nnodes = 1\n").validate().unwrap();
+    }
+
+    #[test]
+    fn a_prom_patch_belongs_to_the_indy_and_the_indigo2() {
+        let with = |profile: &str| -> MachineConfig {
+            toml::from_str(&format!("prom_patch = \"patch.txt\"\n[machine]\nprofile = \"{profile}\"\n")).unwrap()
+        };
+        for ok in ["indy_ip24", "indigo2_ip22"] {
+            let cfg = with(ok);
+            assert_eq!(cfg.prom_patch.as_deref(), Some("patch.txt"));
+            cfg.validate().unwrap();
+        }
+        let e = with("o2_ip32").validate().unwrap_err();
+        assert!(e.contains("prom_patch"), "{e}");
     }
 
     #[test]

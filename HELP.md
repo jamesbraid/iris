@@ -835,6 +835,22 @@ reach it from elsewhere.
 
 ---
 
+## Patching the PROM image
+
+`prom_patch` (`--prom-patch`) stores a short list of words into the Indy or
+Indigo2 PROM image as it loads, so a program that needs the PROM changed can
+run under the stock one. The file lists words for image offsets and names the
+image they are for by its blake3. An image that hashes differently is refused
+whole, before any word is stored, and the refusal prints the hash of the image
+that loaded. Offsets must be word aligned, listed once and inside the image.
+Write only words of your own: the file is not a place for PROM bytes.
+
+```
+# comments and blank lines are ignored
+prom-blake3 <blake3 of the unpatched image, 64 hex digits>
+<image offset, hex> <big-endian word, hex>
+```
+
 ## Configuration file (`iris.toml`)
 
 `iris.toml` is read from the current working directory on startup (override
@@ -893,6 +909,7 @@ asks for a file name on the first save.
 # ── Top-level scalars (must come before any [section]) ───────────────────────
 
 prom     = "prom.bin"       # PROM image; left as is, prom.bin (or the machine's release file) if present, else the built-in one; "(embedded)" forces the built-in one
+# prom_patch = "prom-patch.txt"  # Indy, Indigo2: words stored into the PROM image at load, pinned to its blake3
 nvram    = "nvram.bin"      # DS1386 NVRAM/RTC file (Indy); the PROM's flash (O2). Use one per install.
 nveeprom = "nveeprom.bin"   # 93CS56 NVRAM EEPROM file (Indigo2 only)
 
@@ -1196,6 +1213,7 @@ iris [OPTIONS]
 Configuration
   --config <FILE>             Path to config file [default: iris.toml]
   --prom <FILE>               PROM image
+  --prom-patch <FILE>         Patch the PROM image at load time (Indy and Indigo2)
   --nvram <FILE>              NVRAM file (default: nvram.bin)
   --nveeprom <FILE>           Indigo2 NVRAM EEPROM file (default: nveeprom.bin)
   --machine <NAME>            Machine to emulate (a [machine] profile name); `help` lists them

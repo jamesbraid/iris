@@ -105,6 +105,7 @@ pub mod ohci;
 pub mod pic;
 pub mod pxbow;
 pub mod prom_image;
+pub mod prom_patch;
 pub mod timekeeper;
 pub mod widths;
 pub mod xbridge;

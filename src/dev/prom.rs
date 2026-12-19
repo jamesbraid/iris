@@ -33,9 +33,13 @@ pub struct Prom {
 
 impl Prom {
     /// The PROM for `profile`: see [`prom_image::resolve`].
-    pub fn for_profile(profile: crate::config::MachineProfile, prom: &str) -> Result<Self, String> {
+    pub fn for_profile(profile: crate::config::MachineProfile, prom: &str, patch: Option<&str>) -> Result<Self, String> {
         let loaded = prom_image::resolve(profile, prom, PROM_SIZE as usize)?;
-        Ok(Self::from_bytes(&loaded.bytes))
+        let mut bytes = loaded.bytes.to_vec();
+        if let Some(path) = patch {
+            crate::dev::prom_patch::apply_file(&mut bytes, path)?;
+        }
+        Ok(Self::from_bytes(&bytes))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Self {

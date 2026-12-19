@@ -224,7 +224,7 @@ impl Machine {
         cfg: MachineConfig,
         testdev_override: Option<Arc<crate::dev::testdev::TestDevice>>,
     ) -> Result<Self, String> {
-        let prom = Prom::for_profile(cfg.machine.profile, &cfg.prom)?;
+        let prom = Prom::for_profile(cfg.machine.profile, &cfg.prom, cfg.prom_patch.as_deref())?;
         Self::try_with_prom(cfg, testdev_override, prom)
     }
 

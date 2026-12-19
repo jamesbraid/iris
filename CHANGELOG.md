@@ -125,6 +125,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   out-of-range clock field no longer crashes iris. Indigo2.
 - The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
   through with `hostserial` (a Spaceball, a modem) got garbage.
+- `prom_patch` (`--prom-patch`) stores a short list of words into the Indy or Indigo2 PROM image at load. The
+  file names the blake3 of the image it is for; any other image is refused.
 
 ### Storage
 

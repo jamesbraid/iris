@@ -21,6 +21,10 @@ no_audio = false
 # what a PROM file holds.
 prom = "prom.bin"
 
+# Indy, Indigo2: store the words of this file into the PROM image at load. The
+# file names the blake3 of the image it is for. See HELP.md.
+# prom_patch = "prom-patch.txt"
+
 # Window scale factor. Uses logical points (macOS) / DPI-scaled pixels, so
 # scale=2 is visibly ~2× bigger than scale=1 on every display.
 # Valid: 1, 2, 3, or 4.
