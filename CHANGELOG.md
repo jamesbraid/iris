@@ -125,6 +125,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   out-of-range clock field no longer crashes iris. Indigo2.
 - The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
   through with `hostserial` (a Spaceball, a modem) got garbage.
+- A TLB or bus fault on LWL, LWR, LDL, LDR, SWL, SWR, SDL or SDR reports the effective address in BadVAddr, as the
+  R4000 does, not the aligned one. All machines.
 
 ### Storage
 
