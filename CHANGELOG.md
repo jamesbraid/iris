@@ -128,6 +128,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The Indy's and Indigo2's CPU-config EEROM, where the byte orders of the MC and CPU live, is kept in a file beside
   the NVRAM (`cpu_eerom`, `--cpu-eerom`) and read at every power-on and at a CPUCTRL0 WR_ST restart. A new file
   boots big-endian, as before.
+- An MC register access at the wrong word address sets the MC's CPU error registers and, for a read, takes a bus
+  error. Byte and halfword accesses to the MC no longer abort iris. Indy and Indigo2.
 
 ### Storage
 

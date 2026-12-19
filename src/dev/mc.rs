@@ -484,7 +484,7 @@ impl MemoryController {
         if memcfg0 == 0 {
             return false;
         }
-        self.write32((MC_BASE + REG_MEMCFG0) as u64, memcfg0) == BUS_OK
+        self.write32((MC_BASE + REG_MEMCFG0 + 4) as u64, memcfg0) == BUS_OK
     }
 
     /// Parse MEMCFG0/1 registers into 4 bank placements using the
@@ -709,7 +709,12 @@ impl BusDevice for MemoryController {
         if offset >= MC_SIZE as usize {
             return BusRead32::err();
         }
-        
+        // The even word is the other byte order's view: an ADDR error. Bus error inferred, data unknown.
+        if offset & 4 == 0 {
+            self.report_cpu_error(addr);
+            return BusRead32::err();
+        }
+
         let offset = offset & !4;
         
         // Update timers before read
@@ -809,6 +814,10 @@ impl BusDevice for MemoryController {
 
         if offset >= MC_SIZE as usize {
             return BUS_ERR;
+        }
+        if offset & 4 == 0 {
+            self.report_cpu_error(addr);
+            return BUS_OK;
         }
 
         let offset = offset & !4;
@@ -1077,28 +1086,32 @@ impl BusDevice for MemoryController {
         }
     }
 
-    // MC is a 32-bit device - 8/16-bit accesses not supported
-    fn read8(&self, _addr: u64) -> BusRead8 {
-        unimplemented!("MC does not support 8-bit reads");
+    // The MC registers are 32-bit words; what a byte or halfword access does is unknown.
+    fn read8(&self, addr: u64) -> BusRead8 {
+        crate::notice!(addr, "MC: 1-byte read at {addr:#x}: unknown");
+        BusRead8::ok(0)
     }
 
-    fn write8(&self, _addr: u64, _val: u8) -> u32 {
-        unimplemented!("MC does not support 8-bit writes");
+    fn write8(&self, addr: u64, _val: u8) -> u32 {
+        crate::notice!(addr, "MC: 1-byte write at {addr:#x}: unknown");
+        BUS_OK
     }
 
-    fn read16(&self, _addr: u64) -> BusRead16 {
-        unimplemented!("MC does not support 16-bit reads");
+    fn read16(&self, addr: u64) -> BusRead16 {
+        crate::notice!(addr, "MC: 2-byte read at {addr:#x}: unknown");
+        BusRead16::ok(0)
     }
 
-    fn write16(&self, _addr: u64, _val: u16) -> u32 {
-        unimplemented!("MC does not support 16-bit writes");
+    fn write16(&self, addr: u64, _val: u16) -> u32 {
+        crate::notice!(addr, "MC: 2-byte write at {addr:#x}: unknown");
+        BUS_OK
     }
 
-    // 64-bit access: implement by calling 32-bit ops twice
+    // A doubleword takes the register on the MC's word (SysAD 31:0) for both halves.
     fn read64(&self, addr: u64) -> BusRead64 {
-        let r_hi = self.read32(addr);
+        let r_hi = self.read32(addr | 4);
         if !r_hi.is_ok() { return BusRead64 { status: r_hi.status, data: 0 }; }
-        let r_lo = self.read32(addr + 4);
+        let r_lo = self.read32(addr | 4);
         if !r_lo.is_ok() { return BusRead64 { status: r_lo.status, data: 0 }; }
         BusRead64::ok(((r_hi.data as u64) << 32) | (r_lo.data as u64))
     }
@@ -1106,9 +1119,9 @@ impl BusDevice for MemoryController {
     fn write64(&self, addr: u64, val: u64) -> u32 {
         let hi = (val >> 32) as u32;
         let lo = val as u32;
-        let ws = self.write32(addr, hi);
+        let ws = self.write32(addr | 4, hi);
         if ws != BUS_OK { return ws; }
-        self.write32(addr + 4, lo)
+        self.write32(addr | 4, lo)
     }
 }
 
@@ -1433,15 +1446,15 @@ mod tests {
     fn sysid_matches_guinness_profile() {
         let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
         let indy = MemoryController::new(eeprom.clone(), true, [0u32; 4]);
-        let sysid = indy.read32((MC_BASE + REG_SYSID) as u64).data;
+        let sysid = indy.read32((MC_BASE + 4 + REG_SYSID) as u64).data;
         assert_eq!(sysid, 0x0000_0013, "Indy IP24 (guinness) SYSID");
-        let gio_arb = indy.read32((MC_BASE + REG_GIO64_ARB) as u64).data;
+        let gio_arb = indy.read32((MC_BASE + 4 + REG_GIO64_ARB) as u64).data;
         assert_eq!(gio_arb & 0x400, 0x400, "Indy ONE_GIO set");
 
         let fullhouse = MemoryController::new(eeprom, false, [0u32; 4]);
-        let sysid = fullhouse.read32((MC_BASE + REG_SYSID) as u64).data;
+        let sysid = fullhouse.read32((MC_BASE + 4 + REG_SYSID) as u64).data;
         assert_eq!(sysid, 0x0000_0013, "Indigo2-class (fullhouse) SYSID — Rev C on both profiles, see MAME mc.cpp");
-        let gio_arb = fullhouse.read32((MC_BASE + REG_GIO64_ARB) as u64).data;
+        let gio_arb = fullhouse.read32((MC_BASE + 4 + REG_GIO64_ARB) as u64).data;
         assert_eq!(gio_arb & 0x400, 0, "fullhouse dual GIO — ONE_GIO clear");
     }
 
@@ -1462,7 +1475,7 @@ mod tests {
         MemoryController::new_for_profile(eeprom, true, [0; 4], ip28, crate::clock::Clock::new())
     }
 
-    fn ctrl0(mc: &MemoryController) -> u32 { mc.read32((MC_BASE + REG_CPUCTRL0) as u64).data }
+    fn ctrl0(mc: &MemoryController) -> u32 { mc.read32((MC_BASE + 4 + REG_CPUCTRL0) as u64).data }
 
     #[test]
     fn eerom_word0_sets_the_mc_and_cpu_byte_orders() {
@@ -1508,32 +1521,32 @@ mod tests {
         mc.set_cpu(Arc::downgrade(&dev), false);
 
         // The stock flip's store: WR_ST with LITTLE clear. LITTLE comes back from the EEROM.
-        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_WR_ST);
+        mc.write32((MC_BASE + 4 + REG_CPUCTRL0) as u64, CPUCTRL0_WR_ST);
         assert_eq!(*spy.0.lock(), [Signal::Reset(false, false)]);
         assert_eq!(ctrl0(&mc) & CPUCTRL0_LITTLE, CPUCTRL0_LITTLE);
 
         spy.0.lock().clear();
         mc.state.lock().eeprom.lock().set_word(0, 0x7FFF);
-        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_WR_ST | CPUCTRL0_LITTLE);
+        mc.write32((MC_BASE + 4 + REG_CPUCTRL0) as u64, CPUCTRL0_WR_ST | CPUCTRL0_LITTLE);
         assert_eq!(*spy.0.lock(), [Signal::Reset(false, true)]);
         assert_eq!(ctrl0(&mc) & CPUCTRL0_LITTLE, 0);
         // Without WR_ST, LITTLE is what software writes.
-        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_LITTLE);
+        mc.write32((MC_BASE + 4 + REG_CPUCTRL0) as u64, CPUCTRL0_LITTLE);
         assert_eq!(ctrl0(&mc) & CPUCTRL0_LITTLE, CPUCTRL0_LITTLE);
 
         spy.0.lock().clear();
-        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_WRST);
+        mc.write32((MC_BASE + 4 + REG_CPUCTRL0) as u64, CPUCTRL0_WRST);
         assert!(matches!(spy.0.lock()[..], [Signal::Reset(true, _)]));
     }
 
     #[test]
     fn the_quirk_keeps_gio_timeouts_from_aborting() {
         let mc = MemoryController::new(Arc::new(Mutex::new(Eeprom93c56::new())), false, [0u32; 4]);
-        mc.write32((MC_BASE + REG_CPUCTRL1) as u64, 0x16);
+        mc.write32((MC_BASE + 4 + REG_CPUCTRL1) as u64, 0x16);
         assert!(mc.report_gio_timeout(0x1f46_a07c), "ABORT_EN aborts a timed-out read");
         mc.set_gio_timeout_aborts(false);
         assert!(!mc.report_gio_timeout(0x1f46_a07c), "the quirk keeps the read from aborting");
-        assert_eq!(mc.read32((MC_BASE + REG_CPUCTRL1) as u64).data, 0x16, "CPUCTRL1 reads back as written");
+        assert_eq!(mc.read32((MC_BASE + 4 + REG_CPUCTRL1) as u64).data, 0x16, "CPUCTRL1 reads back as written");
     }
 
     #[test]
@@ -1551,6 +1564,43 @@ mod tests {
         assert_ne!(ctrl0(&mc) & CPUCTRL0_LITTLE, 0);
     }
 
+    fn cpu_error(mc: &MemoryController) -> (u32, u32) {
+        let s = mc.state.lock();
+        (s.regs[(REG_CPU_ERROR_STAT / 4) as usize], s.regs[(REG_CPU_ERROR_ADDR / 4) as usize])
+    }
+
+    #[test]
+    fn a_register_answers_at_its_odd_word_only() {
+        let mc = mc_with_word0(0x7FFF, false);
+        let (odd, even) = ((MC_BASE + REG_CPUCTRL1 + 4) as u64, (MC_BASE + REG_CPUCTRL1) as u64);
+        assert_eq!(mc.write32(odd, 0x1234), BUS_OK);
+        assert_eq!(cpu_error(&mc).0, 0);
+        assert_eq!(mc.read32(odd).data, 0x1234);
+
+        // The other word is an error that sets ADDR and records the address.
+        let r = mc.read32(even);
+        assert_eq!((r.status, r.data), (BUS_ERR, 0));
+        assert_eq!(cpu_error(&mc), (1 << 10, even as u32));
+
+        // A write there is accepted and changes nothing.
+        mc.write32((MC_BASE + 4 + REG_CPU_ERROR_STAT) as u64, 0);
+        assert_eq!(mc.write32(even, 0x5555), BUS_OK);
+        assert_eq!(cpu_error(&mc), (1 << 10, even as u32));
+        assert_eq!(mc.read32(odd).data, 0x1234);
+    }
+
+    #[test]
+    fn doublewords_and_narrow_accesses_do_not_report_the_other_word() {
+        let mc = mc_with_word0(0x7FFF, false);
+        let reg = (MC_BASE + REG_CPUCTRL1) as u64;
+        assert_eq!(mc.write64(reg, 0x0000_0000_0000_0abc), BUS_OK);
+        assert_eq!(mc.read64(reg).data, 0x0000_0abc_0000_0abc);
+        assert_eq!(mc.read8(reg).data, 0);
+        assert_eq!(mc.write16(reg, 1), BUS_OK);
+        assert_eq!(cpu_error(&mc), (0, 0));
+        assert_eq!(mc.read32(reg + 4).data, 0xabc, "narrow accesses change nothing");
+    }
+
     #[test]
     fn test_mc_internal_access() {
         let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
@@ -1558,10 +1608,10 @@ mod tests {
 
         // Write to CPUCTRL0 (offset 0) via BusDevice
         let val = 0x12345678;
-        assert_eq!(mc.write32((MC_BASE + REG_CPUCTRL0) as u64, val), BUS_OK); // BusDevice implemented on MemoryController
+        assert_eq!(mc.write32((MC_BASE + 4 + REG_CPUCTRL0) as u64, val), BUS_OK); // BusDevice implemented on MemoryController
 
         // Read back via BusDevice
-        { let _r = mc.read32((MC_BASE + REG_CPUCTRL0) as u64); assert!(_r.is_ok(), "Failed to read CPUCTRL0"); assert_eq!(_r.data, val); }
+        { let _r = mc.read32((MC_BASE + 4 + REG_CPUCTRL0) as u64); assert!(_r.is_ok(), "Failed to read CPUCTRL0"); assert_eq!(_r.data, val); }
     }
 
     /// Phase 1.7 round-trip: a fresh MC loaded from a captured save_state must
@@ -1573,7 +1623,7 @@ mod tests {
         let src = MemoryController::new(eeprom.clone(), true, [128, 128, 0, 0]);
 
         // Mutate registers and DMA state so we're not testing all-default state.
-        let _ = src.write32((MC_BASE + REG_CPUCTRL0) as u64, 0xdead_beef);
+        let _ = src.write32((MC_BASE + 4 + REG_CPUCTRL0) as u64, 0xdead_beef);
         {
             let mut s = src.state.lock();
             s.sys_semaphore = true;
@@ -1645,7 +1695,7 @@ mod tests {
         let src = MemoryController::new(eeprom.clone(), true, [128, 128, 0, 0]);
         let h0 = MemoryController::encode_memcfg_half(LOMEM_BASE, 128).unwrap();
         let h1 = MemoryController::encode_memcfg_half(LOMEM_BASE + BANK_SIZE, 128).unwrap();
-        let _ = src.write32((MC_BASE + REG_MEMCFG0) as u64, ((h0 as u32) << 16) | h1 as u32);
+        let _ = src.write32((MC_BASE + 4 + REG_MEMCFG0) as u64, ((h0 as u32) << 16) | h1 as u32);
         let saved = src.save_state();
 
         let dst = MemoryController::new(eeprom, true, [128, 128, 0, 0]);
@@ -1668,7 +1718,7 @@ mod tests {
         mc.state.lock().last_ns = 0;
 
         mc.start();
-        let rpss = mc.read32((MC_BASE + REG_RPSS_CTR) as u64).data;
+        let rpss = mc.read32((MC_BASE + 4 + REG_RPSS_CTR) as u64).data;
         mc.stop();
 
         // The 100 s stale interval is 1.5e9 counts at 50 MHz through DIV=10
@@ -1702,7 +1752,7 @@ mod tests {
         let h0 = MemoryController::encode_memcfg_half(LOMEM_BASE, 128).unwrap();
         let h1 = MemoryController::encode_memcfg_half(LOMEM_BASE + BANK_SIZE, 128).unwrap();
         let memcfg0 = ((h0 as u32) << 16) | (h1 as u32);
-        assert_eq!(mc.write32((MC_BASE + REG_MEMCFG0) as u64, memcfg0), BUS_OK);
+        assert_eq!(mc.write32((MC_BASE + 4 + REG_MEMCFG0) as u64, memcfg0), BUS_OK);
 
         let (m0, m1) = mc.get_memcfg();
         let addrs = mc.parse_memcfg(m0, m1);
@@ -1781,7 +1831,7 @@ mod tests {
 
         assert_eq!(MemoryController::encode_memcfg_half_at(24, 0x2000_0000, 512), Some(0x7f20));
         assert_eq!(MemoryController::encode_memcfg_half_at(24, 0x4000_0000, 512), Some(0x7f40));
-        mc.write32((MC_BASE + REG_MEMCFG0) as u64, 0x7f20_7f40);
+        mc.write32((MC_BASE + 4 + REG_MEMCFG0) as u64, 0x7f20_7f40);
         let (m0, m1) = mc.get_memcfg();
         assert_eq!(m1, 0, "IP28 must leave the other banks to the PROM");
         assert_eq!(mc.parse_memcfg(m0, m1), [

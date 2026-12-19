@@ -2439,7 +2439,7 @@ mod gio32_tests {
         if !start_late {
             mc.start();
         }
-        let reg = |r: u32, v: u32| { mc.write32((crate::dev::mc::MC_BASE + r) as u64, v); };
+        let reg = |r: u32, v: u32| { mc.write32((crate::dev::mc::MC_BASE + r + 4) as u64, v); };
         for i in 0..8u32 {
             bus.mem.write8(0x2000 + i as u64, i as u8);
         }
@@ -2455,7 +2455,7 @@ mod gio32_tests {
         }
         let t = std::time::Instant::now();
         let run = loop {
-            let r = mc.read32((crate::dev::mc::MC_BASE + REG_DMA_RUN) as u64).data;
+            let r = mc.read32((crate::dev::mc::MC_BASE + REG_DMA_RUN + 4) as u64).data;
             if r & 0x40 == 0 {
                 break r;
             }

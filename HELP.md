@@ -843,6 +843,16 @@ go back to big-endian). A new file is big-endian, as IRIX expects. `WR_ST`
 reloads CPUCTRL0 `LITTLE` from word 0 as power-on does; whether the MC does is
 unknown, but a program could not flip from big-endian otherwise.
 
+Each MC register answers at one word address only: the odd one (`0x1fa00004`
+for CPUCTRL0), which is the word on the MC's half of the system bus. An access
+to the other word sets `CPU_ERROR_STAT` ADDR and `CPU_ERROR_ADDR`, as the MC
+specification says. A read then takes a bus error and returns zero (what it
+returns on hardware is unknown); a write is dropped, and iris does not raise
+the MC's error interrupt for it (whether the hardware does is inferred, not
+known). Byte and halfword accesses to the MC are logged, read as zero and
+dropped, since what the MC does with them is unknown. Doublewords read as
+the register in both halves and write it twice, as before.
+
 ## Configuration file (`iris.toml`)
 
 `iris.toml` is read from the current working directory on startup (override
