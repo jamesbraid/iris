@@ -125,6 +125,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   out-of-range clock field no longer crashes iris. Indigo2.
 - The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
   through with `hostserial` (a Spaceball, a modem) got garbage.
+- A guest that places RAM at physical address 0 reads it through KSEG0 as it does through KSEG1; the 512 KB
+  low-memory alias no longer shadows it in the CPU's cached view. Indy and Indigo2.
 
 ### Storage
 

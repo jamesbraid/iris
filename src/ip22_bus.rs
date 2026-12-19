@@ -238,6 +238,13 @@ fn apply_bank_plan(phys: &Physical, plan: &[(u32, Entry)]) {
 const MYSTERY_HOLE_BASE: u32 = 0x02080000;
 const MYSTERY_HOLE_END: u32  = 0x02090000;
 
+/// Whether the low-memory alias answers: bank 0 is where it points, and no
+/// bank was placed at 0, which hides it on the bus path as well.
+fn alias_visible(bank_addrs: &[Option<BankPlacement>; 4], alias_offset: u32) -> bool {
+    let at_zero = bank_addrs.iter().flatten().any(|&(base, _, _, _)| base == 0);
+    bank_addrs[0].is_some_and(|(base, _, _, _)| base == alias_offset) && !at_zero
+}
+
 /// What the last MEMCFG remap left behind, for the next one.
 #[derive(Default)]
 struct RemapState {
@@ -551,8 +558,7 @@ impl Ip22Bus {
         // no re-dispatch. The bus alias stays installed in the decode table as
         // the bus-path equivalent; both see identical memory.
         if let (true, Some(sp)) = (ppmem_placement_changed, phys.ppmem_space()) {
-            let bank0_mapped = bank_addrs[0].is_some_and(|(base, _, _, _)| base == self.alias_offset);
-            if bank0_mapped {
+            if alias_visible(&bank_addrs, self.alias_offset) {
                 let alias_len = (ALIAS_END - ALIAS_BASE) as u64;
                 if (banks[0].size() as u64) >= alias_len {
                     if let Err(e) = sp.map_alias(0, ALIAS_BASE as u64, alias_len) {
@@ -857,5 +863,20 @@ mod bank_plan_tests {
         assert!(entry_eq(map[(PARKED >> SLOT_SHIFT) as usize], bus.unmapped_entry()),
                 "a slot outside the windows kept pointing at a bank that moved");
         assert!(outside.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn a_bank_at_zero_hides_the_low_memory_alias() {
+        let at = |base: u32| Some((base, 0x07FF_FFFF, 0x0800_0000, 0));
+        assert!(alias_visible(&[at(LOMEM_BASE), None, None, None], LOMEM_BASE));
+        assert!(!alias_visible(&[at(LOMEM_BASE), at(0), None, None], LOMEM_BASE), "bank 1 at 0");
+        assert!(!alias_visible(&[at(0), None, None, None], LOMEM_BASE), "bank 0 not at the alias target");
+        assert!(!alias_visible(&[None, at(LOMEM_BASE), None, None], LOMEM_BASE));
+        assert!(alias_visible(&[at(HIMEM_BASE), None, None, None], HIMEM_BASE), "IP28 points the alias at himem");
     }
 }
