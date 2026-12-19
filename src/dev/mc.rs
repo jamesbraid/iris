@@ -1445,6 +1445,7 @@ impl Saveable for MemoryController {
             state.eeprom.lock().load_state_mut(e)?;
         }
 
+        self.apply_gio_order(&state);
         // Place the banks as a MEMCFG write does: a machine restored before
         // its PROM ran still has the reset decode.
         drop(dma);
@@ -1637,6 +1638,19 @@ mod tests {
         mc.state.lock().eeprom.lock().set_word(0, 0xFBFF);
         mc.power_on();
         assert_eq!(seen.lock().last(), Some(&true), "power-on latches it from the EEROM");
+    }
+
+    #[test]
+    fn a_restored_little_endian_mc_steers_the_gio_bus() {
+        let little = mc_with_word0(0xFBFF, false);
+        let saved = little.save_state();
+
+        let fresh = mc_with_word0(0x7FFF, false);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        fresh.set_gio_order_callback(Box::new(move |l| log.lock().push(l)));
+        fresh.load_state(&saved).unwrap();
+        assert_eq!(*seen.lock(), [false, true]);
     }
 
     #[test]

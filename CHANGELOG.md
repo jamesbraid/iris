@@ -134,6 +134,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   Big-endian guests are unchanged. `jitv2` falls back to the interpreter for it.
 - With the MC's little-endian bit set, accesses to HPC3, the PROM and the GIO slots are steered as the hardware
   does, so a little-endian CPU sees device registers and PROM words where it expects them. Indy and Indigo2.
+- A saved state of a little-endian Indy or Indigo2 restores little-endian.
 
 ### Storage
 

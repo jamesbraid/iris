@@ -7960,6 +7960,28 @@ mod tests {
         assert_eq!((exec.core.read_gpr(1), exec.core.read_gpr(2)), (5, 7));
     }
 
+    /// A snapshot of a little-endian CPU restores one: the fetch and the loads
+    /// run in its byte order again.
+    #[test]
+    fn a_restored_little_endian_cpu_runs_little_endian() {
+        use crate::traits::Saveable;
+        use crate::cpu::mips_exec::CpuDevice;
+        let (mut exec, _mem) = le_executor();
+        exec.core.pc = 0xFFFF_FFFF_8000_1000;
+        let saved = crate::cpu::mips_exec::MipsCpu::new(exec).save_state();
+
+        let (exec, mem) = create_executor();
+        mem.set_word(0x1004, make_i(OP_ADDIU, 0, 1, 5));
+        mem.set_word(0x1000, make_i(OP_LW, 0, 2, 0x1008));
+        mem.set_word(0x1008, 0x1111_2222);
+        mem.set_word(0x100C, 0x3333_4444);
+        let cpu = crate::cpu::mips_exec::MipsCpu::new(exec);
+        cpu.load_state(&saved).unwrap();
+        cpu.step_n_inline(2).unwrap();
+        let core = unsafe { &*cpu.core_ptr() };
+        assert_eq!((core.read_gpr(1), core.read_gpr(2)), (5, 0x3333_4444));
+    }
+
     /// BadVAddr is the address the program used, not the lane it maps to.
     #[test]
     fn little_endian_faults_report_the_original_address() {
