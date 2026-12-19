@@ -2323,6 +2323,11 @@ pub struct MachineConfig {
     #[serde(default = "default_nveeprom")]
     pub nveeprom: String,
 
+    /// File for the CPU-config EEROM on the Indy and Indigo2, which holds the
+    /// byte order. Default: `nvram` with `.cpu-eerom` appended. Delete it to reset.
+    #[serde(default)]
+    pub cpu_eerom: Option<String>,
+
     /// RAM bank sizes in MB, one per bank, up to [`MAX_BANKS`]. The profile
     /// supplies the bank count (`MachineProfile::memory_banks`); unused entries
     /// must be zero. Fuel uses two; Tezro and IP35 brick machines use eight.
@@ -2780,6 +2785,7 @@ impl Default for MachineConfig {
             prom: default_prom(),
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),
+            cpu_eerom: None,
             banks: default_banks(),
             banks_set: false,
             jitv2_threads_set: false,
@@ -3947,6 +3953,10 @@ pub struct Cli {
     #[arg(long)]
     pub nveeprom: Option<String>,
 
+    /// Path to the Indy/Indigo2 CPU-config EEROM file (default: the NVRAM path plus .cpu-eerom)
+    #[arg(long)]
+    pub cpu_eerom: Option<String>,
+
     /// RAM bank 0 size in MB (0/8/16/32/64/128; IP28 also supports 256/512)
     #[arg(long)]
     pub bank0: Option<u32>,
@@ -4275,6 +4285,7 @@ impl Cli {
         if let Some(p) = &self.prom    { cfg.prom = p.clone(); }
         if let Some(p) = &self.nvram   { cfg.nvram = p.clone(); }
         if let Some(p) = &self.nveeprom { cfg.nveeprom = p.clone(); }
+        if let Some(p) = &self.cpu_eerom { cfg.cpu_eerom = Some(p.clone()); }
         if let Some(v) = self.bank0    { cfg.banks[0] = v; cfg.banks_set = true; }
         if let Some(v) = self.bank1    { cfg.banks[1] = v; cfg.banks_set = true; }
         if let Some(v) = self.bank2    { cfg.banks[2] = v; cfg.banks_set = true; }

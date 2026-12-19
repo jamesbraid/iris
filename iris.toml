@@ -232,6 +232,7 @@ bind       = "localhost"
 # [section], if you uncomment them.
 #nvram    = "nvram.bin"
 #nveeprom = "nveeprom.bin"   # Indigo2 only
+#cpu_eerom = "nvram.bin.cpu-eerom"   # Indy and Indigo2: CPU byte order; delete to reset
 
 # Graphics: board "newport" (default), or GR2 "xz" (Indy or Indigo2) /
 # "extreme" (Indigo2); "solidimpact", "highimpact", "maximpact". The Octane

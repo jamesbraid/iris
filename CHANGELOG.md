@@ -125,6 +125,9 @@ hashes are given where a change is easiest to understand by reading the commit.
   out-of-range clock field no longer crashes iris. Indigo2.
 - The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
   through with `hostserial` (a Spaceball, a modem) got garbage.
+- The Indy's and Indigo2's CPU-config EEROM, where the byte orders of the MC and CPU live, is kept in a file beside
+  the NVRAM (`cpu_eerom`, `--cpu-eerom`) and read at every power-on and at a CPUCTRL0 WR_ST restart. A new file
+  boots big-endian, as before.
 
 ### Storage
 

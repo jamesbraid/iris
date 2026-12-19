@@ -257,6 +257,7 @@ the first `[section]`, because TOML tables continue until the next header.
 | `prom` | `"prom.bin"` | PROM path, an override: every machine has its own PROM built in (the Indy and Indigo2 chip images; the IRIX 6.5.30 media images for the O2, Octane, Origin 200/2000/Onyx2 and Fuel/Tezro), which runs when this is left at the default. `(embedded)` selects it outright. A file named here must load. At the default, a machine uses `prom.bin`, or else the file name its releases shipped under, if either is in the working directory: `070-1367-012.bin` (IP22), `070-1477-002.bin` (IP28), `ip32prom.rev4.18.bin` (O2), `IP30prom.bin` (Octane), `ip27prom.img` (Origin 200/2000, Onyx2). |
 | `nvram` | `"nvram.bin"` | DS1386 backing file on the Indy and Indigo2, its clock in `<nvram>.clock`; the PROM's environment on the O2 (its flash); the platform RTC/NVRAM store on the Octane, SN0 and IP35 machines. GUI paths are relative to the selected machine folder. |
 | `nveeprom` | `"nveeprom.bin"` | Indigo2 motherboard EEPROM file. GUI paths are relative to the selected machine folder. |
+| `cpu_eerom` | `<nvram>.cpu-eerom` | Indy and Indigo2 CPU-config EEROM file: the MC and CPU byte orders (word 0) and the secondary-cache size. Saved when the machine stops. A new file is big-endian; delete it to go back. |
 | `banks` | `[128,128,0,0]` | RAM bank sizes in MB, up to eight entries (two banks on the Fuel, eight on the Tezro and the IP35 brick machines, four elsewhere; entries beyond the profile's bank count must be 0). On the O2 each entry is a DIMM pair's kit (32, 64, 128 or 256), largest first. On the Octane each entry is a pair of DIMMs, 64, 128, 256, 512, 1024 or 2048, filled from bank 0, 8192 in all. See profile constraints below. |
 | `scale` | `1` | Standalone window scale: 1–4. GUI uses its separate vm_scale. |
 | `headless` | `false` | Suppress the standalone window and unplug the keyboard (the `keyboard` slot stays empty), so a PROM that finds none uses its serial console. Hardware is otherwise unchanged: every graphics board stays fitted, and a `none` entry at `graphics` leaves it out. Audio is independent. |
@@ -663,6 +664,7 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 | `--ip22` | Same as `--machine indigo2_ip22`. Hidden from `--help`; cannot be combined with `--machine`. |
 | `--nvram` | Path to NVRAM file (default: nvram.bin in cwd) |
 | `--nveeprom` | Path to Indigo2 motherboard EEPROM file (default: nveeprom.bin in cwd) |
+| `--cpu-eerom` | Path to the Indy/Indigo2 CPU-config EEROM file (default: the NVRAM path plus `.cpu-eerom`) |
 | `--bank0` | RAM bank 0 size in MB (0/8/16/32/64/128; IP28 also supports 256/512) |
 | `--bank1` | RAM bank 1 size in MB (0/8/16/32/64/128; IP28 also supports 256/512) |
 | `--bank2` | RAM bank 2 size in MB (0/8/16/32/64/128; IP28 also supports 256/512) |

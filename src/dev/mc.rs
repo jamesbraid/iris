@@ -1126,6 +1126,7 @@ impl Device for MemoryController {
             self.running.store(false, Ordering::SeqCst);
         }
         self.giodma.cond.notify_all();
+        self.state.lock().eeprom.lock().stop();
         let mut threads = self.threads.lock();
         for t in threads.drain(..) {
             let _ = t.join();
@@ -1533,6 +1534,21 @@ mod tests {
         mc.set_gio_timeout_aborts(false);
         assert!(!mc.report_gio_timeout(0x1f46_a07c), "the quirk keeps the read from aborting");
         assert_eq!(mc.read32((MC_BASE + REG_CPUCTRL1) as u64).data, 0x16, "CPUCTRL1 reads back as written");
+    }
+
+    #[test]
+    fn a_stopped_mc_keeps_the_eerom_in_its_file() {
+        use crate::devlog::LogModule;
+        let path = crate::test_temp::TempPath::new("mc-eerom");
+        let file = path.to_str().unwrap().to_owned();
+        let eeprom = Arc::new(Mutex::new(Eeprom93c56::with_path(LogModule::Eeprom, file.clone())));
+        eeprom.lock().set_word(0, 0xFBFF);
+        MemoryController::new(eeprom, true, [0; 4]).stop();
+
+        let reloaded = Arc::new(Mutex::new(Eeprom93c56::with_path(LogModule::Eeprom, file)));
+        let mc = MemoryController::new(reloaded, true, [0; 4]);
+        assert!(!mc.eerom_byte_order());
+        assert_ne!(ctrl0(&mc) & CPUCTRL0_LITTLE, 0);
     }
 
     #[test]

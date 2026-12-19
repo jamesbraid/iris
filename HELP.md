@@ -835,6 +835,14 @@ reach it from elsewhere.
 
 ---
 
+## Little-endian Indy and Indigo2
+
+The MC and CPU byte orders live in word 0 of the CPU-config EEROM, which
+iris keeps in a file (`cpu_eerom`, default `<nvram>.cpu-eerom`; delete it to
+go back to big-endian). A new file is big-endian, as IRIX expects. `WR_ST`
+reloads CPUCTRL0 `LITTLE` from word 0 as power-on does; whether the MC does is
+unknown, but a program could not flip from big-endian otherwise.
+
 ## Configuration file (`iris.toml`)
 
 `iris.toml` is read from the current working directory on startup (override
@@ -895,6 +903,7 @@ asks for a file name on the first save.
 prom     = "prom.bin"       # PROM image; left as is, prom.bin (or the machine's release file) if present, else the built-in one; "(embedded)" forces the built-in one
 nvram    = "nvram.bin"      # DS1386 NVRAM/RTC file (Indy); the PROM's flash (O2). Use one per install.
 nveeprom = "nveeprom.bin"   # 93CS56 NVRAM EEPROM file (Indigo2 only)
+cpu_eerom = "nvram.bin.cpu-eerom"  # CPU-config EEROM (Indy and Indigo2); default: nvram plus ".cpu-eerom"
 
 # RAM bank sizes in MB: 0 (absent), 8, 16, 32, 64, 128; IP28 also 256/512.
 # O2: the kit in each DIMM pair (32/64/128/256), largest first. Up to eight entries.
@@ -1198,6 +1207,7 @@ Configuration
   --prom <FILE>               PROM image
   --nvram <FILE>              NVRAM file (default: nvram.bin)
   --nveeprom <FILE>           Indigo2 NVRAM EEPROM file (default: nveeprom.bin)
+  --cpu-eerom <FILE>          Indy/Indigo2 CPU-config EEROM file (default: <nvram>.cpu-eerom)
   --machine <NAME>            Machine to emulate (a [machine] profile name); `help` lists them
   --ip22                      Same as --machine indigo2_ip22
   --cpu <MODEL>               A family (r4400, r5000, r10000, r12000, r14000, r16000) or a part
