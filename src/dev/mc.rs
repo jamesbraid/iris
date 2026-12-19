@@ -44,6 +44,18 @@ pub const REG_LOCK_MEMORY: u32 = 0x0108;
 pub const REG_EISA_LOCK: u32 = 0x0110;
 pub const REG_RPSS_CTR: u32 = 0x1000;
 
+/// CPUCTRL0 bits: warm restart of the R4000 (re-reads the EEROM), the MC's own
+/// little-endian bit, and the R4000 reset pin (does not).
+pub const CPUCTRL0_WR_ST: u32 = 1 << 16;
+pub const CPUCTRL0_LITTLE: u32 = 1 << 18;
+pub const CPUCTRL0_WRST: u32 = 1 << 19;
+
+/// CPU-config EEROM word 0: the MC's byte-order bit (1 = little), the R4000's
+/// EndBit (1 = big) and, inferred for a shared EEROM, the R5000's.
+pub const EEROM_W0_MC_LITTLE: u16 = 0x8000;
+pub const EEROM_W0_CPU_BE: u16 = 0x0400;
+pub const EEROM_W0_R5000_BE: u16 = 0x0010;
+
 /// The MC clock of the IP22/IP24 models (see `MemoryController::set_clock_hz`).
 pub const DEFAULT_CLOCK_HZ: u64 = 50_000_000;
 pub const REG_SEMAPHORE_0: u32 = 0x10000;
@@ -65,6 +77,8 @@ struct MemoryControllerState {
     cpu_cycle_acc: u64,
     rpss_cycle_acc: u64,
     cpu: Option<Weak<dyn Device>>,
+    /// The CPU is an R5000, whose EndBit sits elsewhere in EEROM word 0.
+    r5000: bool,
     /// The GIO DMA engine's interrupt (the IOC's MC DMA line).
     dma_irq: Option<IrqLine>,
     /// Every value written to CTRLD, oldest first, capped at
@@ -135,7 +149,7 @@ impl MemoryController {
         let regs = Self::init_registers_for(guinness, base_shift);
         let last_ns = clock.now();
 
-        Self {
+        let mc = Self {
             state: Arc::new(Mutex::new(MemoryControllerState {
                 regs,
                 eeprom,
@@ -147,6 +161,7 @@ impl MemoryController {
                 cpu_cycle_acc: 0,
                 rpss_cycle_acc: 0,
                 cpu: None,
+                r5000: false,
                 dma_irq: None,
                 ctrld_writes: Vec::new(),
                 ctrld_write_count: 0,
@@ -163,7 +178,9 @@ impl MemoryController {
             vdma_stage: Arc::new(Mutex::new(
                 vec![0u64; crate::dev::mc_vdma::VDMA_CHUNK_QWORDS].into_boxed_slice())),
             gio_aborts: Arc::new(AtomicBool::new(true)),
-        }
+        };
+        mc.latch_little(&mut mc.state.lock());
+        mc
     }
 
     fn init_registers(guinness: bool) -> Vec<u32> {
@@ -253,8 +270,36 @@ impl MemoryController {
         self.state.lock().clock_hz = hz;
     }
 
-    pub fn set_cpu(&self, cpu: Weak<dyn Device>) {
-        self.state.lock().cpu = Some(cpu);
+    pub fn set_cpu(&self, cpu: Weak<dyn Device>, r5000: bool) {
+        let mut state = self.state.lock();
+        state.cpu = Some(cpu);
+        state.r5000 = r5000;
+    }
+
+    /// Whether the CPU comes out of reset big-endian, from its EndBit in EEROM
+    /// word 0. The IP28 has no known source for it and stays big-endian.
+    pub fn eerom_byte_order(&self) -> bool {
+        self.eerom_big_endian(&self.state.lock())
+    }
+
+    fn eerom_big_endian(&self, state: &MemoryControllerState) -> bool {
+        if self.base_shift != 22 {
+            return true;
+        }
+        let w0 = state.eeprom.lock().get_data()[0];
+        let end_bit = if state.r5000 { EEROM_W0_R5000_BE } else { EEROM_W0_CPU_BE };
+        let (cpu_big, mc_little) = (w0 & end_bit != 0, w0 & EEROM_W0_MC_LITTLE != 0);
+        if cpu_big == mc_little {
+            crate::notice!(w0, "MC: EEROM word 0 ({w0:#06x}) sets the MC and CPU byte orders differently");
+        }
+        cpu_big
+    }
+
+    /// The MC reads its own byte-order bit from the EEROM at power-on, and at WR_ST.
+    fn latch_little(&self, state: &mut MemoryControllerState) {
+        let little = self.base_shift == 22 && state.eeprom.lock().get_data()[0] & EEROM_W0_MC_LITTLE != 0;
+        let reg = &mut state.regs[(REG_CPUCTRL0 / 4) as usize];
+        *reg = *reg & !CPUCTRL0_LITTLE | if little { CPUCTRL0_LITTLE } else { 0 };
     }
 
     /// Wire the GIO DMA engine's interrupt.
@@ -781,19 +826,19 @@ impl BusDevice for MemoryController {
                         let _ = tx.try_send(MachineEvent::HardReset);
                     }
                 }
-                if (val & (1 << 16)) != 0 {
+                if (val & CPUCTRL0_WR_ST) != 0 {
                     dlog_dev!(LogModule::Mc, "MC: CPUCTRL0 WR_ST (Warm Restart) requested");
                     if let Some(cpu) = &state.cpu {
                         if let Some(cpu) = cpu.upgrade() {
-                            cpu.signal(Signal::Reset(true));
+                            cpu.signal(Signal::Reset(false, self.eerom_big_endian(&state)));
                         }
                     }
                 }
-                if (val & (1 << 19)) != 0 {
+                if (val & CPUCTRL0_WRST) != 0 {
                     dlog_dev!(LogModule::Mc, "MC: CPUCTRL0 WRST (Warm Reset) requested");
                     if let Some(cpu) = &state.cpu {
                         if let Some(cpu) = cpu.upgrade() {
-                            cpu.signal(Signal::Reset(true));
+                            cpu.signal(Signal::Reset(true, true));
                         }
                     }
                 }
@@ -802,6 +847,10 @@ impl BusDevice for MemoryController {
                     dlog_dev!(LogModule::Mc, "MC: CPUCTRL0 graphics reset asserted; not modelled, no board is reset");
                 }
                 state.regs[(REG_CPUCTRL0 / 4) as usize] = val;
+                // Whether WR_ST reloads LITTLE is unknown; a little-endian PROM could not flip from big-endian otherwise.
+                if val & CPUCTRL0_WR_ST != 0 {
+                    self.latch_little(&mut state);
+                }
                 BUS_OK
             }
             REG_CPUCTRL1 => {
@@ -1284,6 +1333,7 @@ impl Resettable for MemoryController {
     fn power_on(&self) {
         let mut state = self.state.lock();
         state.regs = Self::init_registers(self.guinness);
+        self.latch_little(&mut state);
         state.sys_semaphore = false;
         state.user_semaphores = [false; 16];
         state.cpu_cycle_acc = 0;
@@ -1392,6 +1442,87 @@ mod tests {
         assert_eq!(sysid, 0x0000_0013, "Indigo2-class (fullhouse) SYSID — Rev C on both profiles, see MAME mc.cpp");
         let gio_arb = fullhouse.read32((MC_BASE + REG_GIO64_ARB) as u64).data;
         assert_eq!(gio_arb & 0x400, 0, "fullhouse dual GIO — ONE_GIO clear");
+    }
+
+    /// Records the signals the MC sends the CPU.
+    #[derive(Default)]
+    struct SpyCpu(Mutex<Vec<Signal>>);
+    impl Device for SpyCpu {
+        fn step(&self, _: u64) {}
+        fn stop(&self) {}
+        fn start(&self) {}
+        fn is_running(&self) -> bool { true }
+        fn signal(&self, signal: Signal) { self.0.lock().push(signal); }
+    }
+
+    fn mc_with_word0(w0: u16, ip28: bool) -> MemoryController {
+        let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
+        eeprom.lock().set_word(0, w0);
+        MemoryController::new_for_profile(eeprom, true, [0; 4], ip28, crate::clock::Clock::new())
+    }
+
+    fn ctrl0(mc: &MemoryController) -> u32 { mc.read32((MC_BASE + REG_CPUCTRL0) as u64).data }
+
+    #[test]
+    fn eerom_word0_sets_the_mc_and_cpu_byte_orders() {
+        let big = mc_with_word0(0x7FFF, false);
+        assert!(big.eerom_byte_order());
+        assert_eq!(ctrl0(&big) & CPUCTRL0_LITTLE, 0);
+
+        let little = mc_with_word0(0xFBFF, false);
+        assert!(!little.eerom_byte_order());
+        assert_ne!(ctrl0(&little) & CPUCTRL0_LITTLE, 0);
+
+        // The latch follows the EEROM at every power-on, not only at construction.
+        little.state.lock().eeprom.lock().set_word(0, 0x7FFF);
+        little.power_on();
+        assert_eq!(ctrl0(&little) & CPUCTRL0_LITTLE, 0);
+        little.state.lock().eeprom.lock().set_word(0, 0xFBFF);
+        little.power_on();
+        assert_ne!(ctrl0(&little) & CPUCTRL0_LITTLE, 0);
+    }
+
+    #[test]
+    fn eerom_endbit_follows_the_cpu_family_and_ip28_stays_big() {
+        let spy: Arc<dyn Device> = Arc::new(SpyCpu::default());
+        // R4000: bit 10 clear is little. R5000: bit 4 decides and bit 10 does not.
+        let mc = mc_with_word0(0x7BFF, false);
+        mc.set_cpu(Arc::downgrade(&spy), false);
+        assert!(!mc.eerom_byte_order());
+        mc.set_cpu(Arc::downgrade(&spy), true);
+        assert!(mc.eerom_byte_order());
+        mc.state.lock().eeprom.lock().set_word(0, 0x7FEF);
+        assert!(!mc.eerom_byte_order());
+
+        let ip28 = mc_with_word0(0xFBFF, true);
+        assert!(ip28.eerom_byte_order());
+        assert_eq!(ctrl0(&ip28) & CPUCTRL0_LITTLE, 0);
+    }
+
+    #[test]
+    fn wr_st_cold_restarts_the_cpu_in_the_eerom_order_and_wrst_only_pulses_reset() {
+        let spy = Arc::new(SpyCpu::default());
+        let dev: Arc<dyn Device> = spy.clone();
+        let mc = mc_with_word0(0xFBFF, false);
+        mc.set_cpu(Arc::downgrade(&dev), false);
+
+        // The stock flip's store: WR_ST with LITTLE clear. LITTLE comes back from the EEROM.
+        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_WR_ST);
+        assert_eq!(*spy.0.lock(), [Signal::Reset(false, false)]);
+        assert_eq!(ctrl0(&mc) & CPUCTRL0_LITTLE, CPUCTRL0_LITTLE);
+
+        spy.0.lock().clear();
+        mc.state.lock().eeprom.lock().set_word(0, 0x7FFF);
+        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_WR_ST | CPUCTRL0_LITTLE);
+        assert_eq!(*spy.0.lock(), [Signal::Reset(false, true)]);
+        assert_eq!(ctrl0(&mc) & CPUCTRL0_LITTLE, 0);
+        // Without WR_ST, LITTLE is what software writes.
+        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_LITTLE);
+        assert_eq!(ctrl0(&mc) & CPUCTRL0_LITTLE, CPUCTRL0_LITTLE);
+
+        spy.0.lock().clear();
+        mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_WRST);
+        assert!(matches!(spy.0.lock()[..], [Signal::Reset(true, _)]));
     }
 
     #[test]

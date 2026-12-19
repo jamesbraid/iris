@@ -276,6 +276,8 @@ impl Machine {
         if !model_has_l2 {
             eeprom_mc.lock().set_cachsz(0);
         }
+        // Big-endian MC and CPU, as the stock PROM and IRIX expect.
+        eeprom_mc.lock().set_word(0, !crate::dev::mc::EEROM_W0_MC_LITTLE);
 
         #[cfg(feature = "ci_clock")]
         let timer_manager = Arc::new(TimerManager::with_clock(crate::clock::Clock::counting()));
@@ -766,7 +768,8 @@ impl Machine {
         cpu.share_jitv2(cpu.jitv2(), world.clone(), 0, 0);
         // Connect CPU to MC and IOC for signaling
         let cpu_device: Arc<dyn Device> = cpu.clone().as_device();
-        mc.set_cpu(Arc::downgrade(&cpu_device));
+        mc.set_cpu(Arc::downgrade(&cpu_device), cfg_cpu_model.family == crate::cpu::parts::Family::R5000);
+        cpu.latch_byte_order(mc.eerom_byte_order());
         ioc.set_interrupts(cpu.interrupts_ptr());
 
         // ppmem: the CPU's cache and the JIT read RAM through a cached view of
@@ -1423,6 +1426,7 @@ impl Machine {
         self.cpu.power_on();
         self.board.phys.reset_memory();
         self.mc.power_on();
+        self.cpu.latch_byte_order(self.mc.eerom_byte_order());
         self.hpc3.ioc().power_on();
         // SCC: clears channel regs; backend socket kept alive so console survives.
         self.hpc3.ioc().scc().power_on();

@@ -526,6 +526,10 @@ const EXT_INT_MASK: u32 = crate::cpu::mips_core::CAUSE_IP7 |
 
 // Bit 63 of the interrupts word = soft-reset request. The Hub sets it too.
 pub(crate) const SOFT_RESET_BIT: u64 = 1u64 << 63;
+/// With `SOFT_RESET_BIT`: a cold reset that latches the byte order in
+/// `BIG_ENDIAN_BIT`, rather than the reset pin.
+const COLD_RESET_BIT: u64 = 1u64 << 61;
+const BIG_ENDIAN_BIT: u64 = 1u64 << 60;
 
 /// CP0 `Index` slot field, bits \[5:0\] — the only bits that select a TLB entry.
 ///
@@ -2683,6 +2687,11 @@ macro_rules! step_preamble {
             // nothing (real semantic meaning, same as a bus-busy retry) —
             // EXEC_COMPLETE is reserved for "ran fine", which this didn't.
             if pending & SOFT_RESET_BIT != 0 {
+                if pending & COLD_RESET_BIT != 0 {
+                    $self.power_on();
+                    $self.latch_byte_order(pending & BIG_ENDIAN_BIT != 0);
+                    return EXEC_RETRY;
+                }
                 $self.core.reset(true); // clears interrupts word (including bit 63)
                 // reset() rewrote cp0_status (BEV|ERL|SR) by direct field write and set
                 // pc to the KSEG1 reset vector. Without re-deriving, a soft reset taken
@@ -4090,6 +4099,33 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     pub fn set_cp0_status(&mut self, new: u32) {
         self.core.cp0_status = new;
         self.resync_privilege_state();
+    }
+
+    /// Power-on state of the CPU, its TLB and its caches.
+    fn power_on(&mut self) {
+        self.core.reset(false);
+        self.tlb.power_on();
+        self.cache.power_on();
+        self.core.in_delay_slot = false;
+        self.core.delay_slot_target = 0;
+        #[cfg(feature = "developer")]
+        self.undo_buffer.clear();
+        self.traceback = TracebackBuffer::new();
+        // breakpoints intentionally preserved — debugger state, not hardware state
+        #[cfg(feature = "developer")]
+        self.pending_memory_writes.clear();
+        // `reset()` above rewrote cp0_status by direct field write. Re-derive
+        // translate_fn/fpr accessors from it, and retire every cached translation:
+        // the reset TLB + CP0 state means all of them describe the *previous* machine.
+        // (This also covers the nanotlb and the jitv2 pcp, which the older
+        // hand-rolled `nutlb_clear()` here left live across a power-on.)
+        self.resync_privilege_state();
+    }
+
+    /// Set the byte order a reset leaves the CPU in; Config.BE reads it back.
+    pub fn latch_byte_order(&mut self, big_endian: bool) {
+        let be = 1 << CONFIG_BE;
+        self.core.cp0_config = if big_endian { self.core.cp0_config | be } else { self.core.cp0_config & !be };
     }
 
     /// Execute a single instruction (decode into scratch, then execute).
@@ -11649,8 +11685,9 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
         // doc comment) — bypasses the executor mutex to reduce latency.
         let interrupts = unsafe { &*self.interrupts_ptr };
         match signal {
-            Signal::Reset(_soft) => {
-                interrupts.fetch_or(SOFT_RESET_BIT, Ordering::SeqCst);
+            Signal::Reset(soft, big_endian) => {
+                let cold = if soft { 0 } else { COLD_RESET_BIT | if big_endian { BIG_ENDIAN_BIT } else { 0 } };
+                interrupts.fetch_or(SOFT_RESET_BIT | cold, Ordering::SeqCst);
                 #[cfg(feature = "idle-pause")]
                 crate::cpu::idle_park::wake();
             }
@@ -11679,6 +11716,8 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
 /// call here is setup, control or debug — never the instruction hot path.
 pub trait CpuDevice: Device + Resettable + Saveable + Send + Sync {
     fn as_device(self: Arc<Self>) -> Arc<dyn Device>;
+    /// Set the byte order the CPU runs in, as a reset latches it.
+    fn latch_byte_order(&self, big_endian: bool);
     fn debug_adapter(self: Arc<Self>) -> Arc<dyn crate::gdb_stub::CpuDebug>;
     /// This CPU's monitor commands; `CpuMonitor` is what the monitor talks to.
     fn monitor_commands(&self) -> Vec<(String, String)>;
@@ -11773,6 +11812,7 @@ pub trait CpuDevice: Device + Resettable + Saveable + Send + Sync {
 
 impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> CpuDevice for MipsCpu<T, C> {
     fn as_device(self: Arc<Self>) -> Arc<dyn Device> { self }
+    fn latch_byte_order(&self, big_endian: bool) { self.executor.lock().latch_byte_order(big_endian) }
     fn debug_adapter(self: Arc<Self>) -> Arc<dyn crate::gdb_stub::CpuDebug> {
         MipsCpuDebugAdapter::new(self)
     }
@@ -11850,24 +11890,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> CpuDevice for MipsCp
 
 impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Resettable for MipsCpu<T, C> {
     fn power_on(&self) {
-        let mut exec = self.executor.lock();
-        exec.core.reset(false);
-        exec.tlb.power_on();
-        exec.cache.power_on();
-        exec.core.in_delay_slot = false;
-        exec.core.delay_slot_target = 0;
-        #[cfg(feature = "developer")]
-        exec.undo_buffer.clear();
-        exec.traceback = TracebackBuffer::new();
-        // breakpoints intentionally preserved — debugger state, not hardware state
-        #[cfg(feature = "developer")]
-        exec.pending_memory_writes.clear();
-        // `reset()` above rewrote cp0_status by direct field write. Re-derive
-        // translate_fn/fpr accessors from it, and retire every cached translation:
-        // the reset TLB + CP0 state means all of them describe the *previous* machine.
-        // (This also covers the nanotlb and the jitv2 pcp, which the older
-        // hand-rolled `nutlb_clear()` here left live across a power-on.)
-        exec.resync_privilege_state();
+        self.executor.lock().power_on();
     }
 }
 

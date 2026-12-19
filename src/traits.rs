@@ -51,7 +51,9 @@ impl_bus_read!(BusRead64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Signal {
-    Reset(bool),
+    /// A reset: `(soft, big_endian)`. A cold reset (not soft) restarts the CPU
+    /// in `big_endian` byte order; a soft one keeps its order.
+    Reset(bool, bool),
     Interrupt(u32, bool),
 }
 

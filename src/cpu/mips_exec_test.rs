@@ -7778,6 +7778,36 @@ mod tests {
         (r, out)
     }
 
+    /// WR_ST is a cold reset that takes the byte order it is sent; the reset pin keeps it.
+    #[test]
+    fn a_cold_reset_latches_the_byte_order_and_a_soft_one_keeps_it() {
+        use crate::traits::{Device, Signal};
+        use crate::cpu::mips_exec::{CpuDevice, CONFIG_BE};
+        let (mut exec, _mem) = create_executor();
+        exec.core.pc = 0xffff_ffff_8000_0000;
+        let cpu = crate::cpu::mips_exec::MipsCpu::new(exec);
+        let be = |c: &crate::cpu::mips_exec::MipsCpu<PassthroughTlb, PassthroughCache>| {
+            (unsafe { &*c.core_ptr() }.cp0_config >> CONFIG_BE) & 1 == 1
+        };
+        let reset = |c: &crate::cpu::mips_exec::MipsCpu<PassthroughTlb, PassthroughCache>, sig| {
+            c.signal(sig);
+            c.step_n_inline(1).unwrap();
+        };
+        assert!(be(&cpu));
+        reset(&cpu, Signal::Reset(false, false));
+        assert!(!be(&cpu), "cold reset latches little-endian");
+        let core = unsafe { &*cpu.core_ptr() };
+        assert_eq!(core.pc, 0xffff_ffff_bfc0_0000);
+        assert_eq!(core.cp0_status & crate::cpu::mips_core::STATUS_SR, 0, "a cold reset is not a soft one");
+
+        reset(&cpu, Signal::Reset(true, true));
+        assert!(!be(&cpu), "the reset pin keeps the order");
+        assert_ne!(core.cp0_status & crate::cpu::mips_core::STATUS_SR, 0);
+
+        reset(&cpu, Signal::Reset(false, true));
+        assert!(be(&cpu));
+    }
+
     /// A CPU executing NOPs (zeroed mock memory) from 0x80000000 upward.
     fn nop_cpu() -> crate::cpu::mips_exec::MipsCpu<PassthroughTlb, PassthroughCache> {
         let (mut exec, _mem) = create_executor();
