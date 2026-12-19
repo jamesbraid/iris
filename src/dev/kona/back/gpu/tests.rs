@@ -1,9 +1,9 @@
 //! The GPU arm against the CPU arm: the same ops through `Store::apply` on both, then every word
 //! of every plane compared, straight from the GPU's planes and through the mirror after `observe`.
-//! The CPU arm is the reference. Needs a GPU or llvmpipe; each test returns at once without one.
+//! The CPU arm is the reference. Needs a GPU or llvmpipe (`SGI_GPU=software`); each test returns at
+//! once without one.
 //!
-//! `KONA_TEST_GPU` picks the device: a backend name (`vulkan`, `gl`) or `software` for the
-//! software adapter on the GL backend.
+//! `KONA_TEST_GPU` picks the backend (`vulkan`, `gl`); `SGI_GPU=software` picks the software adapter.
 
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ fn open() -> Option<Arc<Gpu>> {
     let pick = std::env::var("KONA_TEST_GPU").unwrap_or_default();
     let opts = match pick.as_str() {
         "" => GpuOptions::default(),
-        "software" => GpuOptions { backend: "gl".into(), software: true, ..Default::default() },
+        "software" => panic!("KONA_TEST_GPU=software is gone: set SGI_GPU=software, and KONA_TEST_GPU=gl for the GL backend"),
         backend => GpuOptions { backend: backend.into(), ..Default::default() },
     };
     match Gpu::new(&opts, Box::new(|why| panic!("GPU failed: {why}"))) {

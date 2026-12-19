@@ -1,6 +1,6 @@
 //! Parity of `fragment.wgsl` with the CPU raster path: each function runs over random inputs on
-//! the GPU and on the CPU, and the bits are compared. Needs a GPU (WGPU_BACKEND=gl picks Mesa's
-//! llvmpipe, vulkan the discrete card); returns early without one.
+//! the GPU and on the CPU, and the bits are compared. Needs a GPU (WGPU_BACKEND picks the backend;
+//! llvmpipe needs SGI_GPU=software); returns early without one.
 
 use std::sync::Arc;
 

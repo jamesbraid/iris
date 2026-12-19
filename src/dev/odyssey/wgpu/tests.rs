@@ -2,7 +2,7 @@
 //! triangles, shaded quads and clears through `pipe::raster`,
 //! `pipe::interp`, `pipe::fixed` and `pipe::backend` into a `Vram`, and
 //! through `GpuRaster` into its GPU memory, then both memories compared.
-//! They need a GPU (or lavapipe) and skip without one.
+//! They need a GPU (or lavapipe with `SGI_GPU=software`) and skip without one.
 
 use std::sync::Arc;
 
@@ -69,7 +69,7 @@ impl Lcg {
 }
 
 fn gpu() -> Option<Arc<Gpu>> {
-    match Gpu::standalone(&GpuOptions::default()) {
+    match Gpu::standalone(&GpuOptions { software: std::env::var("IRIS_GPU_TESTS").is_ok_and(|v| v == "software"), ..Default::default() }) {
         Ok(g) => Some(g),
         Err(e) => {
             if std::env::var("IRIS_GPU_TESTS").is_ok_and(|v| matches!(v.as_str(), "require" | "software")) { panic!("no GPU: {e}") }

@@ -12,6 +12,7 @@ mod perfetto_macros;
 
 pub mod disp;
 pub mod display;
+pub mod host_simd;
 pub mod jit;
 pub mod ffi;
 pub mod locks;

@@ -8,7 +8,7 @@
 //! interpreter's: pixel pages, clip-ID planes, and the CPU-side state
 //! (character stipple position, GL line stipple position). Several
 //! primitives go into each batch, so order within a batch is tested too.
-//! They need a GPU (or lavapipe) and skip without one. On a software
+//! They need a GPU (or lavapipe with `SGI_GPU=software`) and skip without one. On a software
 //! rasteriser they take turns, one at a time to a process; on a hardware GPU
 //! up to `HARDWARE_AT_ONCE` run side by side (a plain `cargo test` ran each
 //! of the 13 sweeps, about 80 s apiece and 1.5 GB, one after another).
@@ -74,7 +74,7 @@ impl std::ops::Deref for Held {
 
 fn gpu() -> Option<Held> {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    match Gpu::new(&GpuOptions::default(), Box::new(|_| {})) {
+    match Gpu::new(&GpuOptions { software: std::env::var("IRIS_GPU_TESTS").is_ok_and(|v| v == "software"), ..Default::default() }, Box::new(|_| {})) {
         Ok(g) => {
             eprintln!("GPU unit on {} ({:?}, {:?})", g.caps.adapter, g.caps.backend, g.caps.device_type);
             let software = g.caps.device_type == wgpu::DeviceType::Cpu;
@@ -85,7 +85,6 @@ fn gpu() -> Option<Held> {
         Err(e) => {
             if std::env::var("IRIS_GPU_TESTS").is_ok_and(|v| matches!(v.as_str(), "require" | "software")) { panic!("no GPU: {e}") }
             eprintln!("skipped (set IRIS_GPU_TESTS=require to fail instead): {e}");
-            eprintln!("skipped: {e}");
             None
         }
     }

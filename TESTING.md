@@ -74,11 +74,11 @@ buffer cache, IRIX's own tools, X on REX3), driven over `iris-ci`.
 (`src/wgpu` and the Newport, IMPACT and VPro units under `src/dev`) is checked
 against the CPU pipeline: the same primitives go through both, and the two
 board memories are compared word for word. The board tests also check the
-fault, snapshot and direct-presentation rules. They need a GPU or a software
-adapter (WARP, lavapipe). Without one they print `skipped` and pass, so set
-`IRIS_GPU_TESTS=require` when a missing adapter should fail them instead, and
-`IRIS_GPU_TESTS=software` to run the unit tests on the software adapter even
-where a hardware one exists.
+fault, snapshot and direct-presentation rules. They need a hardware GPU; a
+software adapter (WARP, lavapipe) is refused unless `SGI_GPU=software` (or
+`IRIS_GPU_TESTS=software`) opts in. Without an adapter they print `skipped`
+and pass, so set `IRIS_GPU_TESTS=require` when a missing adapter should fail
+them instead.
 
 ```sh
 IRIS_GPU_TESTS=require cargo test --features wgpu --lib -- wgpu:: gpu_fault     mgras_tests::wgpu_ odyssey::tests::present odyssey::tests::fault

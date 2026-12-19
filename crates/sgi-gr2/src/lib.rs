@@ -21,6 +21,7 @@ pub mod display;
 pub mod status;
 pub mod gfifo;
 pub mod gfx_display;
+pub mod host_simd;
 pub mod jit;
 pub mod traits;
 

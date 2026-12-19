@@ -3,7 +3,7 @@
 //! byte array, in both byte orders and in both spaces (a plain buffer and
 //! imported host memory), and the results are checked against a
 //! byte-at-a-time Rust model. The imported-memory text is checked without
-//! a GPU. Needs a GPU (or lavapipe); skips without one, and the imported
+//! a GPU. Needs a GPU (or lavapipe with `SGI_GPU=software`); skips without one, and the imported
 //! space skips where the device cannot import.
 
 use std::sync::Arc;

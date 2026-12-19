@@ -1,6 +1,6 @@
 //! End-to-end tests of the common layer on a test board: flat triangles
 //! into a u32 plane, checked word for word against a CPU rasteriser with
-//! the same arithmetic. They need a GPU (or lavapipe) and skip without
+//! the same arithmetic. They need a GPU (or lavapipe with `SGI_GPU=software`) and skip without
 //! one.
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};

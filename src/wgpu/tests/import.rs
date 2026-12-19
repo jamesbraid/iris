@@ -2,7 +2,7 @@
 //! a host buffer across several buffer slices, and the CPU reads the
 //! result straight from that buffer. They skip where the adapter cannot
 //! import host memory (`IRIS_REQUIRE_GPU=1` makes that a failure).
-//! `SGI_GPU_TEST_SOFTWARE=1` runs them on the software adapter.
+//! `SGI_GPU=software` runs them on the software adapter.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,7 +40,6 @@ fn store_value(i: u32) -> u32 { return (i * 0x85EBCA6Bu) ^ 0xC2B2AE35u; }
 fn open(host_import: bool) -> Option<Arc<Gpu>> {
     let options = GpuOptions {
         backend: "vulkan".into(),
-        software: std::env::var_os("SGI_GPU_TEST_SOFTWARE").is_some_and(|v| v == "1"),
         host_import,
         ..GpuOptions::default()
     };

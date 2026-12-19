@@ -119,7 +119,7 @@ impl IrisEngineConfig {
     }
 
     /// The GPU the shell asked for: the backend name (`auto` when NULL) and whether to
-    /// prefer a software adapter. None for `IRIS_ENGINE_GPU_NONE`.
+    /// open only a software adapter. None for `IRIS_ENGINE_GPU_NONE`.
     ///
     /// # Safety
     /// `gpu_backend` is NULL or a NUL-terminated string.
