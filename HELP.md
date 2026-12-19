@@ -863,6 +863,13 @@ all follow it; `BadVAddr` is the address the program used. Status.RE is not
 modelled and says so once. With `jitv2` a little-endian CPU runs on the
 interpreter.
 
+With CPUCTRL0 `LITTLE` set the MC steers a CPU's byte, halfword and word
+accesses to HPC3 and its devices, the boot PROM and the GIO slots onto the other
+word of the doubleword. Words then read at their own address, a byte at the
+word's low end, and the PROM's instruction words the same in either order. A
+doubleword access has its halves swapped (inferred) and says so once. A
+big-endian guest leaves the bit clear, so nothing changes for it.
+
 ## Configuration file (`iris.toml`)
 
 `iris.toml` is read from the current working directory on startup (override

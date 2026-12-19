@@ -646,6 +646,14 @@ impl Machine {
             }));
         }
 
+        // CPUCTRL0 LITTLE steers the GIO devices' cycles.
+        {
+            let board = Arc::downgrade(&board);
+            mc.set_gio_order_callback(Box::new(move |little| {
+                if let Some(board) = board.upgrade() { board.set_gio_order(little); }
+            }));
+        }
+
         // Fire initial remap using MC's boot-time MEMCFG values
         {
             let (memcfg0, memcfg1) = mc.get_memcfg();

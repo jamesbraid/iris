@@ -132,6 +132,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   error. Byte and halfword accesses to the MC no longer abort iris. Indy and Indigo2.
 - The interpreter runs a little-endian CPU on the Indy and Indigo2 when the CPU-config EEROM asks for one.
   Big-endian guests are unchanged. `jitv2` falls back to the interpreter for it.
+- With the MC's little-endian bit set, accesses to HPC3, the PROM and the GIO slots are steered as the hardware
+  does, so a little-endian CPU sees device registers and PROM words where it expects them. Indy and Indigo2.
 
 ### Storage
 
