@@ -125,6 +125,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   out-of-range clock field no longer crashes iris. Indigo2.
 - The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
   through with `hostserial` (a Spaceball, a modem) got garbage.
+- The monitor's `ps2 key` presses Delete and Tab, for Ctrl+Alt+Delete and Ctrl+Tab.
 
 ### Storage
 
