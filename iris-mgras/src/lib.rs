@@ -61,6 +61,8 @@ pub(crate) mod jit;
 mod bus_mem;
 #[cfg(feature = "wgpu")]
 pub type SharedGpu = std::sync::Arc<iris_display::wgpu::Gpu>;
+#[cfg(not(feature = "wgpu"))]
+pub type SharedGpu = std::convert::Infallible;
 pub mod hq4;
 pub mod microcode;
 mod pixmem;

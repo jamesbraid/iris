@@ -85,6 +85,8 @@ pub(crate) use iris_mem::physical;
 
 #[cfg(feature = "wgpu")]
 pub type SharedGpu = std::sync::Arc<iris_display::wgpu::Gpu>;
+#[cfg(not(feature = "wgpu"))]
+pub type SharedGpu = std::convert::Infallible;
 #[cfg(test)]
 #[path = "../../src/test_frame_pin.rs"]
 pub(crate) mod test_frame_pin;

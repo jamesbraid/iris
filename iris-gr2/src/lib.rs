@@ -47,6 +47,8 @@ pub(crate) mod jit;
 pub(crate) use iris_display::wgpu;
 #[cfg(feature = "wgpu")]
 pub type SharedGpu = std::sync::Arc<iris_display::wgpu::Gpu>;
+#[cfg(not(feature = "wgpu"))]
+pub type SharedGpu = std::convert::Infallible;
 
 pub mod bt457;
 mod debug;

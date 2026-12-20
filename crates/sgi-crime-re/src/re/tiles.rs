@@ -2,7 +2,7 @@
 //!
 //! Every tile TLB (A, B and C at 0x1000, 0x1200, 0x1400, the texture TLB
 //! at 0x1600 and the clip-ID TLB at 0x16e0) is a run of 16-bit entries,
-//! four to a 64-bit register, bit 15 valid and 14:0 the 64 KB tile. `Tiles`
+//! four to a 64-bit register, bit 15 valid (the clip-ID TLB has none) and 14:0 the 64 KB tile. `Tiles`
 //! holds them all with each valid tile's place in memory, decoded once per
 //! change of the TLB registers or of the memory decode: a primitive then
 //! finds a tile with one table read. TLB writes take effect once the pipe
@@ -23,6 +23,14 @@ use crate::ram::Ram;
 
 /// Entries from 0x1000 to the end of TLB.cid (0x1700), two bytes each.
 pub(super) const TLB_ENTRIES: usize = 0x700 / 2;
+
+/// The tile entry `e` of TLB entry `idx` names. Bit 15 marks a loaded entry,
+/// except in the clip-ID TLB, whose one loader sets no flag bit: a zero tile is unloaded there.
+#[inline(always)]
+fn entry_tile(idx: usize, e: u16) -> Option<u64> {
+    let loaded = if idx >= entry_index(super::re_reg::TLB_CID, 0) { e & 0x7fff != 0 } else { e & 0x8000 != 0 };
+    loaded.then_some((e & 0x7fff) as u64)
+}
 
 /// The entry index of entry `e` of the TLB at register offset `tlb`.
 #[inline(always)]
@@ -48,16 +56,12 @@ impl RegFile for [u32] {
     }
 
     fn tile_base<M: Ram>(&self, mem: &M, idx: usize) -> Option<usize> {
-        let e = self.tlb_entry(idx);
-        if e & 0x8000 == 0 {
-            return None;
-        }
+        let tile = entry_tile(idx, self.tlb_entry(idx))?;
         // From a one-entry cache: a primitive stays in one tile for many
         // pixels, and resolving the tile through the memory decode every
         // pixel was a fifth of the engine's time under perfly. (In the
         // memory, not a thread-local: on macOS each thread-local access is
         // a call.)
-        let tile = (e & 0x7fff) as u64;
         let key = tile | (mem.generation() << 16);
         let (k, b) = mem.tile_cache().get();
         if k == key {
@@ -155,7 +159,7 @@ impl Tiles {
         for i in 0..TLB_ENTRIES {
             let e = r.tlb_entry(i);
             self.entries[i] = e;
-            self.base[i] = if e & 0x8000 != 0 { tile_offset(mem, (e & 0x7fff) as u64).unwrap_or(usize::MAX) } else { usize::MAX };
+            self.base[i] = entry_tile(i, e).and_then(|tile| tile_offset(mem, tile)).unwrap_or(usize::MAX);
         }
     }
 }

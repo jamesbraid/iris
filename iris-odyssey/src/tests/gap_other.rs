@@ -4,7 +4,7 @@
 //! properties and the old work queue, asserted on the engine instead.
 
 use crate::board::{
-    Board, BoardSnapshot, ODSY_HEIGHT, ODSY_WIDTH,
+    Board, BoardSnapshot, ODSY_BOOT_HEIGHT, ODSY_BOOT_WIDTH, ODSY_HEIGHT, ODSY_WIDTH,
 };
 use crate::clip::ClipRect;
 use crate::consts::{
@@ -651,8 +651,8 @@ fn textured_alpha(components: u32, env: u32) -> u32 {
     {
         let o = &mut v[i * vtx::FLOATS..][..vtx::FLOATS];
         o[vtx::POSITION..][..4].copy_from_slice(&[
-            ndc(x, ODSY_WIDTH),
-            ndc(y, ODSY_HEIGHT),
+            ndc(x, ODSY_BOOT_WIDTH),
+            ndc(y, ODSY_BOOT_HEIGHT),
             0.0,
             1.0,
         ]);

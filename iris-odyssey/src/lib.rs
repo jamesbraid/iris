@@ -172,6 +172,8 @@ enum Aperture {
 
 #[cfg(feature = "wgpu")]
 pub type SharedGpu = std::sync::Arc<iris_display::wgpu::Gpu>;
+#[cfg(not(feature = "wgpu"))]
+pub type SharedGpu = std::convert::Infallible;
 
 impl Odyssey {
     /// A board of `product` (v12, v10, v8, v6) at `widget` on the Octane:

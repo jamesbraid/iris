@@ -94,6 +94,9 @@ impl Head for Gr2 {
         {
             // SAFETY: as in `capture`.
             if let Some(sc) = unsafe { &*self.scanout.get() }.as_ref() {
+                if sc.gpu().check().is_err() {
+                    return Composed::NotReady;
+                }
                 if want.gpu.is_some() && !want.readback {
                     return Composed::Gpu { frame: sc.output().clone(), width: FB_W as u32, height: FB_H as u32 };
                 }

@@ -101,7 +101,7 @@ fn status_reads_the_front_and_the_idle_board() {
     let text = ok(&v, "status");
     assert!(text.contains("identity 0xac013047"), "{text}");
     assert!(text.contains("board: v12 revision 0xa at widget 11, 128 MB"), "{text}");
-    assert!(text.contains("scanout 1280x1024"), "{text}");
+    assert!(text.contains("scanout 1920x1200"), "{text}");
     assert!(!text.contains("board busy"), "{text}");
     let text = ok(&v, "");
     assert!(text.contains("command FIFO: level 0 words"), "a bare vpro is status:\n{text}");

@@ -1389,13 +1389,23 @@ fn the_mte_clears_pages_through_linear_a_as_irix_asks() {
 /// 0xc00 tests map 1, here empty.
 #[test]
 fn the_clip_id_test_draws_where_the_mte_set_the_plane() {
+    clip_id_plane(0x8000 | 0x120);
+}
+
+/// The kernel's loader stores the tile with no flag bit, so the plane must work without it.
+#[test]
+fn a_clip_id_entry_needs_no_flag_bit() {
+    clip_id_plane(0x120);
+}
+
+fn clip_id_plane(entry: u64) {
     let ram = Arc::new(O2Memory::single(32 << 20));
     ram.write(0x0100_0000, &[0x55; 64]);
     ram.write(0x0120_0000, &[0xaa; 0x1_0000]);
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
-    re.write64(base + TLB_CID, (0x8000u64 | 0x120) << 48);
+    re.write64(base + TLB_CID, entry << 48);
     // As crmInitHW empties both maps (rows 0-3 here), then crmDrawCID.
     let mte = |fg: u32, c0: u32, c1: u32, rows: u32| {
         re.write32(base + MTE_MODE, 0x18);

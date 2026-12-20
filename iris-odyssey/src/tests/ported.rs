@@ -135,7 +135,7 @@ fn dec(s: &str) -> i32 {
 
 fn script(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/dev/odyssey/testdata/qtest")
+        .join("src/testdata/qtest")
         .join(format!("{name}.gz"));
     let mut text = String::new();
     flate2::read::GzDecoder::new(
@@ -405,7 +405,7 @@ impl Rig {
 /// Corrections to a script, rows `case<TAB>line<TAB>op<TAB>value<TAB>evidence` in `src/dev/odyssey/testdata/qtest/overrides*.tsv`:
 /// `skip` drops an assertion, `set` replaces the value a store sends, other ops replace an assertion.
 fn overrides(name: &str) -> HashMap<usize, (String, String)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dev/odyssey/testdata/qtest");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/qtest");
     let mut out = HashMap::new();
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let f = entry.file_name().to_string_lossy().into_owned();

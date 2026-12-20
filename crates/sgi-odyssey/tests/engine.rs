@@ -585,10 +585,10 @@ fn the_head_s_picture_is_copied_and_a_gpu_engine_lends_it() {
     let Ok(mut g) = VproEngine::new(cfg, None, Shared(Arc::new(Ram::default())), None) else { return };
     // Until the registers describe a frame there is none to lend; one that is lent is the board's wgpu buffer.
     if let Some(lent) = g.lend_frame(0).unwrap() {
-        assert_eq!((lent.width, lent.height), (1280, 1024));
+        assert_eq!((lent.width, lent.height), (1920, 1200));
         assert!(lent.buffer.downcast_ref::<wgpu::Buffer>().is_some());
     }
-    assert_eq!(BoardEngine::scanout(&mut g, 0, &mut px), Ok(Some((1280, 1024))), "the copy still works beside the lend");
+    assert_eq!(BoardEngine::scanout(&mut g, 0, &mut px), Ok(Some((1920, 1200))), "the copy still works beside the lend");
 }
 
 /// A shell's test of its busy-read path: the held slice keeps queued work pending, so a read that
@@ -954,8 +954,8 @@ fn a_destination_too_small_for_the_frame_is_an_error_and_not_a_fault() {
         assert!(matches!(r, Err(Fault(ref why)) if why.starts_with("compose_into:")), "{what}: {r:?}");
         assert_eq!(e.fault(), None, "{what}: the engine goes on");
     }
-    let fits = gpu.buffer("fits", 1280 * 1024 * 4, usage);
-    assert!(BoardEngine::compose_into(&mut e, 0, &fits, 1280).is_ok(), "and takes a destination that fits");
+    let fits = gpu.buffer("fits", 1920 * 1200 * 4, usage);
+    assert!(BoardEngine::compose_into(&mut e, 0, &fits, 1920).is_ok(), "and takes a destination that fits");
     assert_eq!(e.fault(), None);
 }
 
