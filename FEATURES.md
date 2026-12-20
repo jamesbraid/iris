@@ -10,7 +10,7 @@ are below the inventory.
 
 ### iris (core and standalone CLI)
 
-Source: [Cargo.toml](Cargo.toml). Default features are `tlbvmap,rexdiag,lineedit,tui,embedded-proms,http-media`.
+Source: [Cargo.toml](Cargo.toml). Default features are `tlbvmap,rexdiag,lineedit,tui,embedded-proms,http-media,wgpu`.
 Select with `cargo build --release --features <comma-separated-list>`; add
 `--no-default-features` to drop the core default bundle.
 
@@ -39,14 +39,13 @@ Select with `cargo build --release --features <comma-separated-list>`; add
 | `decode-cache` | Compatibility flag; decoded-instruction caching for the shadow model is unconditional. | — |
 | `tcache_verify` | Assert transparent-cache/RAM coherence on accesses; very slow. | `tcache` |
 | `embedded-proms` | The SGI PROMs built into the binary, each inflated when its machine starts. Without it a machine needs a `prom` file. | — |
-| `default` | Default bundle: `tlbvmap`, `rexdiag`, `lineedit`, `tui`, `embedded-proms` and `http-media`. | `tlbvmap`, `rexdiag`, `lineedit`, `tui`, `embedded-proms`, `http-media` |
-| `rex-dirty-upload` | Track conservative Newport framebuffer damage and copy/upload only dirty regions. Opt-in; the default retains the original REX3 and presentation paths. | — |
+| `default` | Default bundle: `tlbvmap`, `rexdiag`, `lineedit`, `tui`, `embedded-proms`, `http-media` and `wgpu`. | `tlbvmap`, `rexdiag`, `lineedit`, `tui`, `embedded-proms`, `http-media`, `wgpu` |
 | `rex-jit` | Cranelift compiler for Newport draw shaders; complements precompiled shaders. | `cranelift-codegen`, `cranelift-frontend`, `cranelift-jit`, `cranelift-module`, `cranelift-native` |
-| `wgpu` | Host-GPU rasterisation through the common wgpu layer (VPro, IMPACT and experimental GPU-authoritative Newport), plus wgpu window composition. Newport production activation is initially validated on Vulkan and D3D12 and fails closed without CPU fallback. Work in progress; see `clanker/plans/GPUTodo.md`. | `dep:bytemuck`, `dep:pollster`, `dep:wgpu`, `dep:ash` |
+| `wgpu` | Host-GPU rasterisation through the common wgpu layer (VPro, IMPACT and experimental GPU-authoritative Newport), plus the wgpu window (the default window; GL is the fallback). On by default. Newport production activation is initially validated on Vulkan and D3D12 and fails closed without CPU fallback. On x86-64 Windows it links Microsoft's DXC shader compiler statically (its build downloads a prebuilt, checksum-pinned library and needs Visual Studio 17.11 or later). Work in progress; see `clanker/plans/GPUTodo.md`. | `dep:bytemuck`, `dep:pollster`, `dep:wgpu`, `dep:ash` |
 | `gr4-jit` | Cranelift compiler for IMPACT (GR4) raster pipelines (RSS/TE1 shaders). | `cranelift-codegen`, `cranelift-frontend`, `cranelift-jit`, `cranelift-module`, `cranelift-native` |
 | `gr2-jit` | Cranelift compiler for GR2 (XZ / Extreme) RE3 span pipelines (SHADED / FLAT shaders). | `cranelift-codegen`, `cranelift-frontend`, `cranelift-jit`, `cranelift-module`, `cranelift-native` |
 | `crm-jit` | Cranelift compiler for the O2's (CRIME) fragment kernels not built into the binary: triangles (textured too), GL lines and points, X fills and lines, one 8x8-block kernel per pipeline. The built-in kernels need no feature. | `cranelift-codegen`, `cranelift-frontend`, `cranelift-jit`, `cranelift-module`, `cranelift-native` |
-| `gpujit` | Every graphics JIT; the recommended build. Hosts that forbid JIT code (the Mac App Store sandbox) set `IRIS_NO_JIT` at run time. | `rex-jit`, `gr4-jit`, `gr2-jit`, `crm-jit` |
+| `gpujit` | Every graphics JIT; the recommended build. Hosts that forbid JIT code (the Mac App Store sandbox) set `IRIS_GFX_JIT=0` at run time. | `rex-jit`, `gr4-jit`, `gr2-jit`, `crm-jit` |
 | `jitv2` | Experimental whole-page MIPS compiler; implies transparent caching. | `tcache`, `cranelift-codegen`, `cranelift-frontend`, `cranelift-jit`, `cranelift-module`, `cranelift-native`, `target-lexicon`, `region`, `wasmtime-jit-icache-coherence` |
 | `jitv2_opcodefusion` | Optional JIT fusion, off by default after live delay-slot failures. | `jitv2` |
 | `j2wp` | Compatibility alias for `jitv2`; no separate compiler mode. | `jitv2` |
@@ -72,7 +71,7 @@ see [iris-audio](#iris-audio) below.
 
 Source: [iris-gui/Cargo.toml](iris-gui/Cargo.toml). There is no GUI-specific
 default feature bundle. Its `iris` dependency always enables `gpujit` (the
-App Store build turns the JITs off at run time with `IRIS_NO_JIT`) and retains the core default features. GUI `--no-default-features` alone does not
+App Store build turns the JITs off at run time with `IRIS_GFX_JIT=0`) and retains the core default features. GUI `--no-default-features` alone does not
 turn off those dependency defaults.
 
 | GUI feature | Purpose | Enables |
@@ -83,7 +82,6 @@ turn off those dependency defaults.
 | `hostcall` | Enable private guest syscall services in the embedded core. | `iris/hostcall` |
 | `hostgl` | Enable hostcall and host OpenGL on macOS (CGL) and Linux (EGL) in the embedded core. | `hostcall`, `iris/hostgl` |
 | `perfetto` | Perfetto recording controls in the Debug tab. | `iris/perfetto` |
-| `rex-dirty-upload` | Enable opt-in Newport damage tracking and partial uploads in the embedded core. | `iris/rex-dirty-upload` |
 | `wgpu` | Enable experimental GPU-authoritative raster backends in the embedded core. iris-gui can host a wgpu raster (Newport, IMPACT, VPro) only with explicit `gpu_present = "readback"`; direct presentation still requires the standalone frontend. | `iris/wgpu` |
 
 Every core feature above is also selectable for the GUI via `iris/<feature>`:
@@ -109,7 +107,7 @@ makes `IRIS.app`.
 | Feature | Effect | Implies |
 |---|---|---|
 | `bundled` | Distribution UI, as for `iris-gui`. | `iris-gui-core/bundled` |
-| `appstore` | Mac App Store build: the App Sandbox's security-scoped bookmarks, the container's data folder, CHD diffs in the container, the JITs off at startup (`IRIS_NO_JIT`), and Devices > Grant a disk folder. `bundle.sh --appstore` builds it with `lightning`. | `bundled`, `iris-gui-core/appstore` |
+| `appstore` | Mac App Store build: the App Sandbox's security-scoped bookmarks, the container's data folder, CHD diffs in the container, the JITs off at startup (`IRIS_GFX_JIT=0`), and Devices > Grant a disk folder. `bundle.sh --appstore` builds it with `lightning`. | `bundled`, `iris-gui-core/appstore` |
 | `pcap` | Bridged networking, as for `iris-gui`. | `iris-gui-core/iris-pcap` |
 | `lightning`, `jitv2`, `idle-pause` | The emulator's speed features. | `iris/...` |
 | `hostgl` | Host OpenGL for IRIX programs. | `iris/hostgl`, `iris/hostcall` |
@@ -185,8 +183,8 @@ packaging still impose the host restrictions described above.
 | Profile | Selection | Settings |
 |---|---|---|
 | `dev` | `cargo build` / `cargo run` | Cargo development defaults: unoptimized, with debug information. |
-| `release` | `--release` | Optimization level 3, fat LTO, one codegen unit, abort on panic, debug level 1. |
-| `developer` | `--profile developer` | Optimization level 3 with thin LTO and 16 codegen units, so rebuilds after an edit take one to three minutes instead of about nine; runs about 4% slower than `release`. Full debug information. Enable `--features developer` separately for instrumentation. |
+| `release` | `--release` | Optimization level 3, thin LTO across the workspace crates, one codegen unit per crate (16 for `iris` itself), abort on panic, debug level 1. A rebuild after an edit takes about two and a half minutes. |
+| `developer` | `--profile developer` | Optimization level 3 with thin LTO and 16 codegen units in every crate; builds a little faster than `release` and may run a few percent slower. Full debug information. Enable `--features developer` separately for instrumentation. |
 | `profiling` | `--profile profiling` | Inherits release optimization; full debug information for profiling. |
 
 [iris-gui/build.rs](iris-gui/build.rs) reads `RELEASE_VERSION` at build time
@@ -272,7 +270,7 @@ the first `[section]`, because TOML tables continue until the next header.
 | `ci_display` | `false` | Keep host graphics window visible in CI mode. |
 | `mouse_scroll_pixels_per_line` | `40.0` | Host scrolling distance per guest PS/2 detent. |
 | `lock_aspect_ratio` | `true` | Constrain standalone window aspect ratio; false allows letterboxing. |
-| `renderer` | `gl` | What draws the window: `gl`, or `wgpu` (needs a build with the `wgpu` feature). With `wgpu` the window is presented through wgpu on the same GPU as a VPro or IMPACT whose raster unit is on the GPU, and its frames are shown without being read back. The iris-gui front end ignores it. |
+| `renderer` | `wgpu` (`gl` without the `wgpu` feature) | What draws the window: `wgpu`, or `gl`. With `wgpu` boards compose on the window's GPU, a VPro or IMPACT whose raster unit is on the GPU shares it, and frames are shown without being read back. A window that cannot get a wgpu device falls back to GL. The iris-gui front end ignores it. |
 | `vsync` | `false` | Wait for the host monitor's vertical sync when a frame is shown. Off, frames are shown at once and the guest's video timing is independent of the host monitor; on an X11 desktop with no compositor this can tear. On, a present can wait up to one host frame, which also delays the guest's vertical retrace. The iris-gui front end ignores it. |
 | `serial_log` | `unset` | Log what the guest sends on its serial console (`machine.console`). An existing file is added to, or started over with `serial_log_overwrite`. Used by CI and GUI serial capture. `-` writes to standard output (for a container's log collector). |
 | `serial_log_overwrite` | `false` | Start `serial_log` and every `log:` end of a `serial` device over each run instead of adding to them, so a script tailing the file sees only this run. `--serial-log-overwrite` sets it. |
@@ -435,7 +433,7 @@ takes; `--device [NAME:]TYPE[@SLOT][,KEY=VALUE]...` adds or replaces one from th
 | `virtio_9p` | a spare slot | `path` (required), `tag` (`"share"`), `readonly`, `owners` (`"squash"` or `"passthrough"`), `uid`, `gid`, `uid_map`, `gid_map`. Needs a Unix host; see [docs/dev/virtio-9p.md](docs/dev/virtio-9p.md). |
 | `ultra64`, `test_device` | `gio0` | The N64 development board (needs an external gopher64 peer), the bare-metal test device (`dump`, `run_config` as `time_pct=N,repeats=N,groups=MASK`; with `cheritest_dump_hook`) and the Indy's or Indigo2's second Newport head, and the Indigo2's second IMPACT. |
 | `hostserial` | a serial port, `serialN`, N the number on the machine's case (`serial1` and `serial2`; the Onyx2's MediaIO adds `serial3` and `serial4`); `at` is required | `path` (required): a host serial port such as `"/dev/ttyUSB0"`. Its rate, framing, DTR, RTS and break follow the guest; its CTS, DCD, DSR and RI are the guest's modem inputs. Linux and macOS. See the serial ports section of [HELP.md](HELP.md). |
-| `midi_synth` | a serial port, as `hostserial` | `path` (required): a General MIDI SoundFont (`.sf2`), loaded at start. `gain` (`1.0`, 0 to 16): times the synth's own level, which leaves room for many voices; the host mix clips above full scale. `backend` (the host's default): where it plays, as an `audio` entry's backend (`default`, `pulse`, `wasapi`, `coreaudio`, `null` or `file:PATH`), whatever the machine's own sound does. It plays as a stream of its own (muted by `no_audio`); with a `file:` backend, into a file beside it (`out.wav` → `out-midi.wav`); `IRIS_MIDI_CAPTURE=file.wav` also records it. |
+| `midi_synth` | a serial port, as `hostserial` | `path` (required): a General MIDI SoundFont (`.sf2`), loaded at start. `gain` (`1.0`, 0 to 16): times the synth's own level, which leaves room for many voices; the host mix clips above full scale. `backend` (the host's default): where it plays, as an `audio` entry's backend (`default`, `pulse`, `wasapi`, `coreaudio`, `null` or `file:PATH`), whatever the machine's own sound does. It plays as a stream of its own (muted by `no_audio`); with a `file:` backend, into a file beside it (`out.wav` → `out-midi.wav`); `IRIS_AUDIO_CAPTURE_MIDI=file.wav` also records it. |
 | `midi_raw` | a serial port, as `hostserial` | `path` (required): a host MIDI port. A raw MIDI device (Linux: `"/dev/snd/midiC1D0"` or `"/dev/midi1"`) passes the bytes as they are, both ways; a host serial port with a MIDI interface (`"/dev/ttyUSB0"`) is set up as `hostserial` does. |
 | `spaceball` | a serial port, as `hostserial` | A Spaceball 5000 FLX made from a host 6DOF device. `path` (`""`, the first found): a USB ID (`"046d:c626"`), a name, a Linux `hidraw` node, or `"spacenavd"` / `"spacenavd:SOCKET"` to read it through spacenavd. `gain` (`1.0`, 0 to 16): full deflection times a real Spaceball's range. `axes`: six host axes for Tx, Ty, Tz, Rx, Ry, Rz (`x` ... `rz`, `-` negates). `buttons`: the host button behind each of the 12 keys (0 for none). See [HELP.md](HELP.md#a-spaceball-from-a-usb-6dof-device). |
 | `keyboard` | the `keyboard` slot, on every machine but the Origin 200, Origin 2000 and Onyx2 | The keyboard (PS/2, or USB on the machines whose keyboard is), placed by default. `headless`, or `none` at `keyboard`, leaves the slot empty unless an entry places one. |
@@ -534,8 +532,8 @@ Omit `[nfs]` to disable the share; the default forward list is empty.
 
 | Key | Default | Values and behavior |
 |---|---|---|
-| `debug.gui_gl_capture` | `false` | GUI GL compositor capture path (IRIS_GUI_GL). |
-| `debug.no_idle` | `false` | Suppress idle parking (IRIS_NO_IDLE); useful with idle-pause builds. |
+| `debug.gui_gl_capture` | `false` | Retired; read so older configs load, and ignored. |
+| `debug.no_idle` | `false` | Suppress idle parking (IRIS_IDLE=0); useful with idle-pause builds. |
 | `debug.log` | `""` | Trace points to turn on at startup (`--log`), as for the monitor's `log`: `heart,l1d.*,-l1d.hit`. Some points need a `developer` build. Was `debug_log`, still read. |
 | `debug.startup` | `[]` | Monitor commands to run once the machine is built, before the CPU starts (`--startup`, repeatable): `["rex trace /tmp/rex.txt", "log hal2.* on"]`. A command that fails stops the start; the commands are split on spaces, so a path cannot contain one. `--startup` replaces the config's list. Not run again on a reset or a snapshot load. |
 
@@ -673,6 +671,7 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 | `--list-slots` | Print the machine's slots as a tree, their aliases, what is in each and what it takes, then exit. |
 | `--config-show` | Print the effective config as an iris.toml with only what differs from the machine's defaults, each device at its resolved slot, then exit. |
 | `--config-dump FILE` | Write that file to `FILE`, which must not exist, then exit. |
+| `--env [all]` | Print the environment variables set and the value each has, then exit; `all` lists every one iris reads (see [Environment and diagnostic controls](#environment-and-diagnostic-controls)). |
 | `--tui` | Build the configuration in a terminal UI, then run it (see [HELP.md](HELP.md#building-a-configuration-in-the-terminal)). Opens `--config FILE` when given (a new file when it does not exist); the other options change the first file it opens. Needs a terminal and the `tui` feature. |
 | `--2x` | 2× window scaling for HiDPI/4K monitors |
 | `--headless` | Suppress the standalone window (platform-specific graphics/console behavior, as `headless`; audio unaffected) |
@@ -686,7 +685,7 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 | `--cpu` | Emulated CPU: a family (`r4400`, `r5000`, `r10000`, `r12000`, `r14000`, `r16000`) or a part (`r14000_600`) the machine takes. Overrides `[machine] cpu`. |
 | `--cache MODEL` | Cache model: `auto` (default: `shadow` in a jitv2 build, else `full`), `full` or `shadow`. Overrides `[machine] cache`. The R10000 family is always `shadow`. |
 | `--raster` | VPro, IMPACT and Newport: `cpu` (default) or `wgpu`, the raster unit on the host GPU (`[graphics] raster`; needs a build with the `wgpu` feature). |
-| `--renderer` | What draws the window: `gl` (default) or `wgpu` (`renderer`; needs a build with the `wgpu` feature). |
+| `--renderer` | What draws the window: `wgpu` (default with the `wgpu` feature) or `gl` (`renderer`). |
 | `--gdb-port` | Enable GDB stub on the given TCP port (e.g. --gdb-port 1234). Connect with: target remote localhost:<port> |
 | `--monitor-port` | Monitor console port on 127.0.0.1 (default 8888). Give each iris running at once its own. |
 | `--vnc-password-file FILE` | Ask VNC viewers for the password in FILE (first 8 bytes). Without it, `IRIS_VNC_PASSWORD_FILE` or `IRIS_VNC_PASSWORD` (the password itself) in the environment is used. Sets `vnc.password_file`. |
@@ -719,7 +718,7 @@ Each prints its own usage with `--help` (or with no arguments).
 
 | Binary | Purpose |
 |---|---|
-| `iris-ci` | Client for the CI control socket: snapshots, scripted console input, file transfer, screenshots. `--socket PATH` (or `$IRIS_SOCKET`) names the socket, defaulting to iris's own (`iris.sock` in `$TMPDIR`, else `/tmp`); `--json` prints raw responses and `-q` is silent on success. See [STORAGE.md](STORAGE.md) and [TESTING.md](TESTING.md). |
+| `iris-ci` | Client for the CI control socket: snapshots, scripted console input, file transfer, screenshots. `--socket PATH` (or `$IRIS_CI_SOCKET`) names the socket, defaulting to iris's own (`iris.sock` in `$TMPDIR`, else `/tmp`); `--json` prints raw responses and `-q` is silent on success. See [STORAGE.md](STORAGE.md) and [TESTING.md](TESTING.md). |
 | `iris-bench` | Benchmark driver: `run` (in process, or another emulator with `--iris`; `--cpu` takes any part, `--cache` a cache model, `--deterministic` a repeatable run), `host`, `matrix` (CPU x engine cells), `report`, `irix` and `reference`. See [bench/README.md](bench/README.md). |
 | `iris-prom` | `cargo run -p iris-prom -- <command>`: `download` and `pack` the catalog's PROM files (`--catalog`, default `data/proms/proms.toml`), `show FILE` (kind, version, segments and banners of a PROM file) and `extract FILE` (its payload or one `--segment`, to `--out`). |
 | `mkvh` | `mkvh build <out.img> [options] <name=path> ...` writes an SGI volume header image; `mkvh dump <image>` lists one. |
@@ -758,12 +757,12 @@ it. GUI scale defaults refer to the normal load/sanitization path.
 
 ## Environment and diagnostic controls
 
-These controls are process-wide and many are read once. Set them before launch;
-monitor toggles are preferable when available. Except for the documented host
-QoS behavior and Windows crash handler, opt-in diagnostic controls are inactive
-when unset; JIT/inline-memory dispatch is normally enabled when built. Test-only
-and offline-tool controls are listed in their own table below so they are not
-mistaken for GUI settings.
+Every environment variable iris reads is declared once, in
+`iris-env/src/vars.rs`, with its kind, default and a line on what it does.
+`iris --env` prints the ones set in the environment and the value each has;
+`iris --env all` prints every one, test and replay variables included. Each
+is read once, the first time it is needed, so set them before launch;
+monitor toggles are preferable when available.
 
 | Variable | Effect / accepted value | Reader |
 |---|---|---|
@@ -849,10 +848,14 @@ mistaken for GUI settings.
 
 ### Test, replay and internal controls
 
-These are read by unit and integration tests, ignored replay and benchmark
-tests, and subprocesses the tests start. A normal run never needs them.
+Names are `IRIS_<AREA>_<WHAT>`. Flags have a default; `0`, `off`, `false`,
+`no` and an empty value turn one off, anything else turns it on (so
+`IRIS_IDLE=0` stops the idle park, where older builds took `IRIS_NO_IDLE`).
+Numbers are decimal or `0x` hex.
 
-| Variable | Effect / accepted value | Reader |
+The ones a user is most likely to want:
+
+| Variable | Default | Effect |
 |---|---|---|
 | `BENCH_MB` | Megabytes written by the ignored block-device sync benchmark (default 256). | [src/block_node_sync_bench.rs](src/block_node_sync_bench.rs) |
 | `BENCH_SECS`, `BENCH_SCENE` | Seconds per measurement, and one scene, for the ignored VPro raster and display and InfiniteReality benchmarks. | [src/dev/odyssey/raster_bench.rs](src/dev/odyssey/raster_bench.rs), [src/dev/odyssey/display_bench.rs](src/dev/odyssey/display_bench.rs), [src/dev/kona/back/bench.rs](src/dev/kona/back/bench.rs) |
@@ -910,6 +913,20 @@ tests, and subprocesses the tests start. A normal run never needs them.
 | `VPRO_SCANOUT`, `VPRO_SCANOUT_PNG` | Comma-separated VPro display captures for the ignored compose test, and a directory for its PNGs. | [src/dev/odyssey/display_bench.rs](src/dev/odyssey/display_bench.rs) |
 | `WGPU_TEST_BACKEND` | wgpu backend for the ignored common-layer GPU tests (default `auto`). | [src/wgpu/tests/mod.rs](src/wgpu/tests/mod.rs) |
 
+| `IRIS_IDLE` | on | `0` stops parking CPUs in the guest's idle loop (also `[debug] no_idle`, monitor `idle`). |
+| `IRIS_GFX_JIT` | on | `0` turns every pixel JIT off (REX3, GR2, IMPACT, the O2's compiler); the Mac App Store build does this. |
+| `IRIS_GR2_JIT`, `IRIS_MGRAS_JIT`, `IRIS_CRIME_JIT` | `async` | One board's pixel JIT: `off`, `sync` or `async`. |
+| `IRIS_JIT_DISPATCH` | on | `0` runs the interpreter only in a jitv2 build (monitor `j2 dispatch`). |
+| `IRIS_JIT_CACHE`, `IRIS_JIT_CACHE_DIR` | off, user cache dir | Keep compiled pages on disk between runs (also `[jitv2] cache`, `cache_dir`). |
+| `IRIS_EXIT_ON_POWEROFF` | on | `0` keeps the process up when the guest powers off (the GUI sets it). |
+| `IRIS_CHD_DIFF_DIR` | beside the CHD | Where writes to a compressed CHD go. |
+| `IRIS_CI_SOCKET` | the config's | The socket `iris-ci` talks to. |
+| `IRIS_VNC_PASSWORD_FILE`, `IRIS_VNC_PASSWORD` | none | The VNC password (the file is preferred). |
+| `IRIS_WGPU_ADAPTER` | first suitable | Use the GPU whose name contains this. |
+| `IRIS_HOSTGL_QOS` | `on` | macOS frame-path thread classes: `on`, `quiet` (no report), `off`. |
+| `IRIS_AUDIO_DUMP` | none | Record every sound card's output as WAV files in this directory. |
+| `IRIS_CRASH_DIAG` | on | `0` skips the crash diagnosis on a host fault. |
+
 `RUST_LOG` configures the host Rust logger (errors only when unset);
 `--log` configures device logging. Standard host variables (`HOME`,
 `XDG_CACHE_HOME`, `LOCALAPPDATA`, `TMPDIR`, `PATH`, `USER`, `DISPLAY`,
@@ -917,8 +934,7 @@ tests, and subprocesses the tests start. A normal run never needs them.
 platform paths/launch behavior, not guest hardware; `TMPDIR` also places the
 default CI socket and `--ci` overlays. Build-time metadata uses
 `IRIS_GIT_REV`, `APP_VERSION`, `APP_COMMIT` and `CARGO_MANIFEST_DIR`; GUI premiere export
-sets `IRIS_GUI_FEATURES`. `IRIS_SHADOW_CACHEOPS` is retired: use devlog `l2c`
-instead. Shell capture/packaging scripts can also have their own job variables.
+sets `IRIS_GUI_FEATURES`. Shell capture/packaging scripts can also have their own job variables.
 
 ## Build examples and diagnostic feature details
 
@@ -1085,7 +1101,7 @@ nothing until you ask for it.
 
 ```
 (monitor) j2 corpus                 # -> jitv2_corpus/pcp_<pfn>.pcp, one per page
-IRIS_CORPUS_DIR=jitv2_corpus IRIS_OPT_SPEED=1   cargo test --release --features jitv2 zz_corpus_sizes -- --nocapture
+IRIS_JIT_CORPUS_DIR=jitv2_corpus IRIS_JIT_OPT=speed   cargo test --release --features jitv2 zz_corpus_sizes -- --nocapture
 ```
 
 That compiles every entry point of every captured page and reports total
@@ -1101,7 +1117,7 @@ prints a warning if you try. See
 ### REX3 drawing and the graphics JIT (`--features rex-jit`)
 
 Every build draws through one generic REX3 draw routine that is specialised
-ahead of time into 400+ native draw functions (`src/dev/ng1/rex3_shaders.rs`, generated
+ahead of time into 400+ native draw functions (`iris-ng1/src/rex3_shaders.rs`, generated
 by `tools/gen_rex3_shaders.py` from a corpus of the DrawMode0/DrawMode1/clip
 combinations the IRIX desktop actually uses). Most desktop drawing already runs
 through one of those, with no JIT involved.
@@ -1141,7 +1157,7 @@ both full planes (16 MiB) and is attributed as compatibility traffic. The
 frontend gives that explicit operation a two-second minimum timeout. Readback
 mode is fixed at startup and is never an automatic fallback from direct mode.
 An iris-gui build with its local `wgpu` feature exposes this readback path
-through its CPU or optional GL capture renderer. iris-gui does not yet provide
+through its CPU capture renderer. iris-gui does not yet provide
 a same-device eframe wgpu presenter, so it cannot host Newport direct mode.
 
 `rex status` reports the selected mode, resolved backend and adapter,
@@ -1156,39 +1172,9 @@ both backends, and the animated Atlantis demo improved live REX3 throughput by
 respectively, on the acceptance host. The mode remains experimental and
 opt-in while that application/adapter matrix is broadened.
 
-### Newport framebuffer presentation
-
-`rex-dirty-upload` is an opt-in feature that tracks conservative 64x32 damage
-tiles independently for Newport's RGB and auxiliary planes. The refresh thread
-copies only dirty rectangles into its cached snapshot, and the GL compositor
-uploads only those rectangles to the existing source textures. The CPU
-framebuffer and the interpreter/precompiled/Cranelift raster engines remain
-authoritative.
-
-The feature is not in the default or release feature bundles. Without it, the
-compiler omits coordinate classification and tile atomics from the REX3 draw
-path and retains the original coarse dirty flag, full snapshot behavior, and
-full-plane GL uploads.
-
-```
-cargo run --release --features rex-dirty-upload
-cargo run -p iris-gui --release --features rex-dirty-upload
-```
-
-The first frame after GL texture creation uploads both complete 2048x1024
-planes. Later palette-, cursor-, topscan-, and heartbeat-only redraws can
-reuse both source textures without uploading framebuffer data. Set
-`REX3_FORCE_FULL_UPLOAD=1` to restore the previous two-full-plane upload
-behavior for comparison or fallback in a feature-enabled build.
-
-With `--features perfetto`, the raster, snapshot copy, per-plane upload,
-composition, and readback stages have independent slices and
-byte/tile/rectangle counters; see
-[docs/perfetto.md](docs/perfetto.md#newport-framebuffer-damage-and-presentation).
-
 ### IMPACT raster JIT (`--features gr4-jit`)
 
-`gr4-jit` compiles IMPACT's raster pipelines (`src/dev/mgras/rss_jit`). The
+`gr4-jit` compiles IMPACT's raster pipelines (`iris-mgras/src/rss_jit`). The
 registers that shape a primitive's pipeline reduce to a 64-bit key, and each
 key gets its own monomorphised shader. The key covers the primitive (fills,
 X lines, character stipple, transfer lines, GL triangles and GL lines),
@@ -1199,20 +1185,20 @@ coefficients reach a shader as data in a per-board context.
 
 Shaders compile on a background thread. Until a primitive's shader is ready
 the interpreter draws it. Shaders are bit-exact with the interpreter:
-`src/dev/mgras/rss_jit_tests.rs` sweeps the key space and compares whole
-boards (`GR4_JIT_SWEEP=<factor>` and `GR4_JIT_SEED=<n>` widen it). Measured
+`iris-mgras/src/rss_jit_tests.rs` sweeps the key space and compares whole
+boards (`IRIS_MGRAS_JIT_SWEEP=<factor>` and `IRIS_MGRAS_JIT_SEED=<n>` widen it). Measured
 on representative primitives, they are 2.5-6x faster than the interpreter:
 fills and transfers 5-6x, lines and text about 3x, shaded and textured
 triangles 2.5x.
 
-- `IRIS_GR4_JIT=off|async|sync` sets the starting mode (`on` is `async`,
+- `IRIS_MGRAS_JIT=off|async|sync` sets the starting mode (`on` is `async`,
   the default). `sync` compiles on first use and waits.
 - `mgras jit [on|off|sync|list]` in the monitor shows and changes it.
-- `GR4_JIT_DISASM=1` prints each shader's machine code as it compiles.
+- `IRIS_MGRAS_JIT_DISASM=1` prints each shader's machine code as it compiles.
 
 ### GR2 span JIT (`--features gr2-jit`)
 
-`gr2-jit` compiles GR2's RE3 span pipelines (`src/dev/gr2/re3_jit`), on the
+`gr2-jit` compiles GR2's RE3 span pipelines (`iris-gr2/src/re3_jit`), on the
 pattern of `gr4-jit`. On GR2 the HQ2/GE7 side walks primitives and RE3 draws
 spans, so the unit is an RE3 instruction: SHADED (every iterator steps per
 pixel, with depth, stencil and blending) and FLAT / FLAT4. The state that
@@ -1225,8 +1211,8 @@ clipped to the scissor once, not per pixel.
 
 Shaders compile on a background thread; until a span's shader is ready the
 interpreter draws it. They are bit-exact with the interpreter:
-`src/dev/gr2/re3_jit_tests.rs` sweeps the keys and compares whole boards
-(`GR2_JIT_SWEEP=<factor>`, `GR2_JIT_SEED=<n>`). Fills run about 3x faster
+`iris-gr2/src/re3_jit_tests.rs` sweeps the keys and compares whole boards
+(`IRIS_GR2_JIT_SWEEP=<factor>`, `IRIS_GR2_JIT_SEED=<n>`). Fills run about 3x faster
 (a 24-bit quad fill went from 78 to 245 Mpx/s in IRIX, Z-buffered from 58
 to 115), smooth shading 2-3x. Small triangles gain nothing: the HQ2 side
 (edge walking and span setup) bounds them, not RE3.
@@ -1234,7 +1220,7 @@ to 115), smooth shading 2-3x. Small triangles gain nothing: the HQ2 side
 - `IRIS_GR2_JIT=off|async|sync` sets the starting mode (`on` is `async`,
   the default). `sync` compiles on first use and waits.
 - `gr2 jit [on|off|sync|list]` in the monitor shows and changes it.
-- `GR2_JIT_DISASM=1` prints each shader's machine code as it compiles.
+- `IRIS_GR2_JIT_DISASM=1` prints each shader's machine code as it compiles.
 
 ### O2 fragment kernels (built in; `--features crm-jit` compiles the rest)
 
@@ -1263,7 +1249,7 @@ interpreter: `crates/sgi-crime-re/src/re/jit/tests.rs` draws random states, text
 blocks and masks with both and compares them byte for byte.
 
 The keys seen most often have kernels built into every binary, with or
-without `crm-jit` and also where `IRIS_NO_JIT` forbids compiling (the Mac
+without `crm-jit` and also where `IRIS_GFX_JIT=0` forbids compiling (the Mac
 App Store build), so they need no compiling and are ready from the first
 primitive; without a compiler, other keys draw in the interpreter. The kernels are
 written once in Rust (`native.rs`); `shapes.rs`, which
@@ -1278,15 +1264,15 @@ re jit keys /tmp/keys.txt                       # in the monitor, after running 
 tools/gen_crm_kernels.py --keep /tmp/keys.txt   # then rebuild
 ```
 
-- `IRIS_CRM_JIT=off|async|sync` sets the starting mode (`on` is `async`,
+- `IRIS_CRIME_JIT=off|async|sync` sets the starting mode (`on` is `async`,
   the default). `off` draws everything in the interpreter; `sync` compiles
   on first use and waits.
-- `IRIS_CRM_NATIVE=off` leaves the built-in kernels out, so every key is
+- `IRIS_CRIME_NATIVE=off` leaves the built-in kernels out, so every key is
   compiled, for comparing the two.
 - `re jit [on|off|sync]` in the monitor shows and changes it; `re jit keys
   FILE` adds the keys of every kernel in use to FILE.
-- `CRM_JIT_DISASM=1` prints each kernel's machine code as it compiles, and
-  `CRM_JIT_KEYS=1` its number, size and key.
+- `IRIS_CRIME_JIT_DISASM=1` prints each kernel's machine code as it compiles, and
+  `IRIS_CRIME_JIT_KEYS=1` its number, size and key.
 
 ```
 cargo run --release --features lightning,gpujit   # = lightning,rex-jit,gr4-jit,gr2-jit,crm-jit

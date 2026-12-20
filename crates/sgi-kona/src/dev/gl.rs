@@ -1,8 +1,8 @@
-#[path = "../../../../src/dev/gl/light.rs"]
+#[path = "../../../../iris-base/src/gl/light.rs"]
 pub mod light;
-#[path = "../../../../src/dev/gl/math.rs"]
+#[path = "../../../../iris-base/src/gl/math.rs"]
 pub mod math;
-#[path = "../../../../src/dev/gl/texgen.rs"]
+#[path = "../../../../iris-base/src/gl/texgen.rs"]
 pub mod texgen;
-#[path = "../../../../src/dev/gl/vertex.rs"]
+#[path = "../../../../iris-base/src/gl/vertex.rs"]
 pub mod vertex;

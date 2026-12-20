@@ -47,7 +47,7 @@ does not select a chip. The secondary cache clock and the cache tap (0xc, 0xa,
 0xb and 0x15 from the 700 MHz chip up) are not modelled; the tap appears only
 as part of the flash record's mode word. The board's table of chips, with how
 well each value is established, is in `src/ip53_machine.rs`; the parts
-themselves, with the PRId rule, are in `src/cpu/parts.rs`.
+themselves, with the PRId rule, are in `iris-cpu/src/parts.rs`.
 
 The L1 names the node board for the chip and the processor count, as
 inventories print it:
@@ -318,7 +318,11 @@ network-port reset reaches the V12 there is not known, nor is what the
 driver's write of 0x200 to the board's `+0x100c` does; iris accepts and logs
 that write and nothing depends on it.
 
-Machine snapshots are unsupported.
+Snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
+`rollback`) cover the whole machine, the V12 and any PCI cards with saved
+state included, and load only with the processor count they were taken with;
+see [snapshots](../STORAGE.md#snapshots-and-rollback). Loading one rewrites
+the `flash` and NVRAM files.
 
 ## What persists, and what the guest sees of the IO9
 

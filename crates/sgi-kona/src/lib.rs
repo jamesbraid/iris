@@ -14,9 +14,14 @@
 #![allow(dead_code, unused_imports, private_interfaces)]
 
 pub use sgi_gpu_core as wgpu;
+extern crate self as iris_display;
 
 pub mod cpu;
 pub mod dev;
+pub use dev::gl;
+pub use dev::kona::{back, defs, ident, job, stream, tables};
+pub use iris_base::state_toml;
+pub use dev::w1;
 
 pub mod config {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,9 +40,9 @@ pub mod irq;
 pub mod physical;
 pub mod traits;
 
-#[path = "../../../src/gfx_display.rs"]
+#[path = "../../../iris-display/src/gfx_display.rs"]
 pub mod gfx_display;
-#[path = "../../../src/chunk_store.rs"]
+#[path = "../../../iris-base/src/chunk_store.rs"]
 pub mod chunk_store;
 pub mod snapshot;
 pub use sgi_engine::tile_pool;

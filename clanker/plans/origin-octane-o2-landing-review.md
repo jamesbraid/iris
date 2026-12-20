@@ -73,7 +73,7 @@ below apply to the Octane, O2 and Indy/Indigo2 only.
 
 ### InfiniteReality ("KONA", Onyx2)
 
-- **Structure:** `src/dev/kona/`, about 41k lines. The front end is ported from QEMU; the back end is new.
+- **Structure:** `iris-kona/src/`, about 41k lines. The front end is ported from QEMU; the back end is new.
 - **Front end:** processor stores go into a 64K `GFifo`, and a full ring returns `BUS_BUSY`. `regs::classify` sorts each access into one of three kinds:
   - Queues: the store joins the command stream.
   - Now: served at once from the register file under the short `front` lock.
@@ -83,7 +83,7 @@ below apply to the Octane, O2 and Indy/Indigo2 only.
   - `kona-tile-N` workers share a slot ring.
   - `kona-display` composes at 60 Hz.
 - **Locks:** pipe before front. Interrupt packets go out after `front` drops.
-- **Back end:** textport, X 2D, GL transform, lighting and clipping (on the shared `src/dev/gl` core), 1/8-pixel set-up, 2D/3D/detail texture, fog, multisample, accumulation, select/feedback, queries.
+- **Back end:** textport, X 2D, GL transform, lighting and clipping (on the shared `iris-base/src/gl` core), 1/8-pixel set-up, 2D/3D/detail texture, fog, multisample, accumulation, select/feedback, queries.
 - **Shared GL core:** `38095afd` adds texgen to it. Only KONA calls texgen, so no other board's output changes.
 - **Snapshot code exists, but no machine calls it.** The change still bumps `SCHEMA_VERSION` 6→7 (see findings).
 
@@ -292,7 +292,7 @@ later one (:1029-1040).
   - If the driver enables CAUSE_LOWATER after the ring has already drained, nothing raises the cause until the next store.
   - Fix: raise it at once when INT_ENABLE sets it on an idle, empty ring.
 - **K3. The ten replay tests pass silently. Low (verified by the agent's run).**
-  - They do nothing unless `KONA_RECORDINGS` is set. They are the only end-to-end evidence (668 tests: 667 pass, 1 ignored).
+  - They do nothing unless `IRIS_KONA_RECORDINGS` is set. They are the only end-to-end evidence (668 tests: 667 pass, 1 ignored).
   - Fix: mark them `#[ignore]` with a reason, or fail when the variable is unset in CI.
 - **K4. `SCHEMA_VERSION` 6→7 (`576908a9`) invalidates every existing snapshot. Low, verified.**
   - It affects the Indy, Indigo2, Octane and O2, for a field no machine writes.

@@ -60,7 +60,7 @@ fn iris_hash(w: u32, h: u32, px: &[u32]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// iris's own pin for this scene, from `src/dev/gr2/hq2_tests.rs`.
+/// iris's own pin for this scene, from `iris-gr2/src/hq2_tests.rs`.
 const IRIS_FRAME_PIN: &str = "8522d00003541205becd1900df477acb6fdd992aab70ac125f451e5c5dca0999";
 
 fn picture(rig: &mut Rig) -> (u32, u32, Vec<u32>) {

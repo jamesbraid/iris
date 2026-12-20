@@ -17,6 +17,8 @@ wgpu = []
 header-check = ["dep:cbindgen"]
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+iris-base = { path = "../../iris-base" }
 sgi-gpu-core = { path = "../sgi-gpu-core", default-features = false }
 sgi-engine = { path = "../sgi-engine" }
 wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }

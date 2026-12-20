@@ -202,7 +202,7 @@ CPUs. The GDB stub sees CPU 0.
 | Command | Description |
 |---|---|
 | `regs` / `r` | GPRs, HI/LO, and the key CP0 registers (Status, Cause, EPC, BadVAddr) |
-| `cop0` | All CP0 registers |
+| `cop0` | All CP0 registers. Reading Count here does not count as a guest read, so it cannot change how the guest's next Compare write is timed |
 | `cop1` | FPU registers, FCSR and FIR |
 | `setreg <reg> <val>` | Set a register (`a0`, `$5`, `r5`, `pc`, `hi`, `lo`, `c0_<n>` or `c0_<name>`) |
 
@@ -324,7 +324,7 @@ take effect after `j2 flush`.
 | `j2 fallback [on\|off]` | Keep an unsupported instruction inside a region as an interpreter call instead of ending the region | `off` |
 | `j2 entrypre [on\|off]` | Check for interrupts at an externally dispatched entry word (off: not until the next instruction head, which a retried bus access never reaches); takes effect after `j2 flush` | `on` |
 | `j2 inline_mem [on\|off]` | Inline L1D loads and stores (forced off under lockstep) | `on` |
-| `j2 memhelpers [on\|off]` | Call shared memory-helper functions instead of inlining the cache probe (also `IRIS_MEM_HELPERS`). Compiled code that can call a helper is not stored in the `[jitv2] cache` | `off` |
+| `j2 memhelpers [on\|off]` | Call shared memory-helper functions instead of inlining the cache probe (also `IRIS_JIT_MEM_HELPERS`). Compiled code that can call a helper is not stored in the `[jitv2] cache` | `off` |
 | `j2 pagewb [on\|off]` | Write back dirty L1D/L2 lines covering a code page when a fetch crosses onto it (diagnostic) | `off` |
 | `j2 <alu\|fpu\|branch\|loadstore\|cop0> [on\|off]` | Enable or disable compiling one instruction category | `on` |
 | `j2 instrs [category]` | List instructions and whether each has an emitter and is enabled | — |
@@ -411,11 +411,11 @@ in the `irix-gfx-loop` skill (`clanker/skills/irix-gfx-loop/SKILL.md`).
 
 | Command | Description |
 |---|---|
-| `rex status` | All REX3 drawing registers; on the GPU raster also a `TELEMETRY` line (batches and flush reasons, copies by path and pixels, snapshot bytes, state-slot words changed per slot and command generation time with `IRIS_REX3_GPU_STATS` set, GFIFO pressure, waits) |
+| `rex status` | All REX3 drawing registers; on the GPU raster also a `TELEMETRY` line (batches and flush reasons, copies by path and pixels, snapshot bytes, state-slot words changed per slot and command generation time with `IRIS_REX_GPU_STATS` set, GFIFO pressure, waits) |
 | `rex jit <on\|off\|status\|list>` | REX3 shader JIT (`rex-jit`): switch, counters, compiled and failed shaders |
 | `rex jit <disable\|enable> <dm0> <dm1>` | Take one draw mode out of (or back into) JIT dispatch |
 | `rex trace <file> [gfifo,cpu\|all]` / `rex trace off\|flush` | Annotated register trace (`--startup "rex trace <file>"` for one before the CPU runs) |
-| `rex rec <file>[.txt]` / `rex rec mark\|off` | Replayable bus recording (`--startup "rex rec <file>"` for one from power-on); optional replay with `REX3_REPLAY=<file> cargo test -p iris --lib --features gputrace rex3_replay_file -- --ignored`, `REX3_REPLAY_ENGINE=resident` with `--features wgpu` for the GPU raster (`raster = "wgpu"`; prints its telemetry). Recording itself needs the CPU raster |
+| `rex rec <file>[.txt]` / `rex rec mark\|off` | Replayable bus recording (`--startup "rex rec <file>"` for one from power-on); optional replay with `IRIS_REX_REPLAY=<file> cargo test -p iris-ng1 --lib --features gputrace rex3_replay_file -- --ignored`, `IRIS_REX_REPLAY_ENGINE=resident` with `--features wgpu` for the GPU raster (`raster = "wgpu"`; prints its telemetry). Recording itself needs the CPU raster |
 | `rex fbdump [DIR]` | Framebuffers as files in `DIR` (default `.`) |
 | `rex cmap <on\|off>` | CMAP access trace |
 | `vc2 status` / `vc2 ramdump` | VC2 video timing and cursor state / RAM dump |
@@ -424,20 +424,9 @@ in the `irix-gfx-loop` skill (`clanker/skills/irix-gfx-loop/SKILL.md`).
 | `bt445 status` / `bt445 identity` | RAMDAC state, with the PLL's pixel clock and the video timing decoded from it and the VC2's tables / reset the palette to a linear ramp |
 | `rex SLOT ...`, `vc2 SLOT ...`, `xmap SLOT ...` and so on | With a second Newport head (a `newport` entry at `gio0`) each head answers the commands above after its slot: `rex gio0 status`, `vc2 gio0 status`. A bare command means the first head |
 | `disp status` / `disp debug <on\|off>` | Display timing and framebuffer state |
-| `disp compositor <gl\|sw>` | Switch between the GL and software compositor |
 | `display verify <on\|off>` | IMPACT and VPro boards: compose the frames a board would have left standing and compare them with the one on screen; a difference is a change the board did not see, reported on stderr with a count every 600 checks. Slows the display |
 | `log rex3 on` | In a developer build, each draw's mode, coordinates and colours, and the HOSTRW words that feed it **[DEV]** |
 | `draw debug <on\|off>` | Draw a debug overlay on the framebuffer **[DEV]** |
-
-Build with `--features rex-dirty-upload` to make Newport framebuffer snapshot
-copies and GL source-texture uploads use conservative 64x32 RGB/auxiliary
-dirty tiles. The feature is off by default. Register-only, palette, cursor,
-topscan, and heartbeat refreshes do not fabricate framebuffer damage. In a
-feature-enabled build, set `REX3_FORCE_FULL_UPLOAD=1` to restore the
-two-full-plane upload behavior for A/B debugging. A build with both
-`rex-dirty-upload` and `perfetto` exposes separate raster, copy, RGB/auxiliary
-upload, composition, and readback slices and byte/tile/rectangle counters; see
-[docs/perfetto.md](docs/perfetto.md#newport-framebuffer-damage-and-presentation).
 
 **GR2 (XZ / Extreme)**
 
@@ -478,7 +467,7 @@ upload, composition, and readback slices and byte/tile/rectangle counters; see
 | `mgras fbdump [dir]` | Planes and the screen as PNG and raw files |
 | `mgras shot <file.png>` / `mgras dump <file>` | Screenshot / the board state image that replay checkpoints hash (waits for the board to go idle) |
 | `mgras trace <file> [hq,rss,cpu,tex\|all]` / `mgras trace flush\|off` | Annotated trace (`--startup "mgras trace <file>"` for one from power-on) |
-| `mgras rec <file>` / `mgras rec mark\|off` | Replayable recording (`--startup "mgras rec <file>"` for one from power-on); replay with `MGRAS_REPLAY=<file> cargo test --release --lib mgras_replay_file` |
+| `mgras rec <file>` / `mgras rec mark\|off` | Replayable recording (`--startup "mgras rec <file>"` for one from power-on); replay with `IRIS_MGRAS_REPLAY=<file> cargo test --release -p iris-mgras --lib mgras_replay_file` |
 | `mgras tram <page> [row] [width]` | One row of texture RAM: the 32-bit texel cells of a level `width` texels wide (default 32) at `page`, as nibbles in TRAM order |
 | `rss [regs]` / `rss pix <x> <y> [w] [h]` | Raster registers (decoded IR, each engine's backlog) / raw pixels |
 
@@ -509,14 +498,14 @@ guest. `y = 0` is the top display line throughout.
 | `vpro raw <x> <y> [w] [h]` | Frame-buffer pixels' bytes as the scan-out reads them, with each pixel's window-id and overlay bytes |
 | `vpro peek <addr> [bytes]` | Board memory at an address in 16-byte units (the unit every base register uses), as hex bytes |
 | `vpro shot <file.png>` | The screen composed from board memory now, without waiting for the display thread |
-| `vpro scanout save <file>` | What the scan-out reads: the display registers, the displayed-buffer bits and the memory under the frame buffer and window-id buffer. The compose bench replays it offline (`VPRO_SCANOUT=file,... cargo test --release --lib odyssey::display_bench::compose_captures -- --ignored --nocapture`) |
+| `vpro scanout save <file>` | What the scan-out reads: the display registers, the displayed-buffer bits and the memory under the frame buffer and window-id buffer. The compose bench replays it offline (`IRIS_VPRO_SCANOUT=file,... cargo test --release -p iris-odyssey --lib display_bench::compose_captures -- --ignored --nocapture`) |
 | `vpro fbdump [dir]` | The composed screen as `screen.png`, all of board memory as `board.bin` (offset = address x 16), and `layout.txt` with the pixel mode, the scan-out registers and the display modes (default `vprodump/`) |
 | `vpro hash` | The hash of board memory a replay checkpoint takes (`golden/replay.rs`), to compare a live board with a recording |
 | `vpro unimp` | Offsets and command words the board reported as not modelled |
 | `vpro refusals [reset]` | Bus accesses answered busy, by reason, offset and width, with the longest time one access was kept retrying |
 | `vpro gpu [trace on\|off]` | With `[graphics] raster = "wgpu"`: the GPU raster unit's counters (records and batches, how the batches were submitted, bytes uploaded and read back, waits, readbacks and copies the copy kernel took) and the GPU scan-out's (frames composed, bytes read back; with `renderer = "wgpu"` frames are presented from the GPU and only screenshots, frame requests and VNC read them back); `trace on` counts readbacks by the board function that caused them from then on, shown under the counters. The same lines appear in `vpro status`. On the GPU unit the commands that read board memory (`pix`, `raw`, `peek`, `shot`, `fbdump`, `hash`, `mem` and the state commands) first read the unit's memory back into the board's copy, when the board can be quiesced |
-| `vpro trace <file> [fifo,draw,cpu,dma\|all]` / `vpro trace flush\|off` / `vpro trace` | Annotated trace (`gputrace` builds; `--startup "vpro trace <file>"` from power-on): `FIFO` lines are command words as the parser completes them, named, with their operands as words and as floats where the word carries floats, plus copy rects, pattern and matrix loads, image boxes and bursts, queries and unknown words; `DRAW` lines each assembled primitive sent to the raster unit (`draw TRIANGLES n=3 ctx=1 textured depth queued cost 96`) and each clear; `CPU` lines every bus access that is not a command store, repeats collapsed; `DMA` lines the page-table descriptors. `VPRO_REPLAY_TRACE=<file>` traces an offline replay of a `vpro rec` recording (see `src/dev/odyssey/testdata/README.md`). `flush` writes the buffer out (it is written at most twice a second otherwise); alone, the trace's state |
-| `vpro rec <file>` / `vpro rec mark\|off` / `vpro rec` | Replayable recording (record.rs; `--startup "vpro rec <file>"` from power-on): every bus store and load and the DMA reads, gzip. A start, a `mark` and `off` wait for the board to go idle and write the memory hash (`vpro hash`) into the file, so a replay can check board memory at those points; a recording started mid-session cannot reproduce the live memory and says so when replayed, but still replays deterministically. Alone, the recording's state. Replay: `VPRO_REPLAY=<file> cargo test --release --lib odyssey::golden::replay -- --nocapture` (see `src/dev/odyssey/testdata/README.md`) |
+| `vpro trace <file> [fifo,draw,cpu,dma\|all]` / `vpro trace flush\|off` / `vpro trace` | Annotated trace (`gputrace` builds; `--startup "vpro trace <file>"` from power-on): `FIFO` lines are command words as the parser completes them, named, with their operands as words and as floats where the word carries floats, plus copy rects, pattern and matrix loads, image boxes and bursts, queries and unknown words; `DRAW` lines each assembled primitive sent to the raster unit (`draw TRIANGLES n=3 ctx=1 textured depth queued cost 96`) and each clear; `CPU` lines every bus access that is not a command store, repeats collapsed; `DMA` lines the page-table descriptors. `IRIS_VPRO_REPLAY_TRACE=<file>` traces an offline replay of a `vpro rec` recording (see `iris-odyssey/src/testdata/README.md`). `flush` writes the buffer out (it is written at most twice a second otherwise); alone, the trace's state |
+| `vpro rec <file>` / `vpro rec mark\|off` / `vpro rec` | Replayable recording (record.rs; `--startup "vpro rec <file>"` from power-on): every bus store and load and the DMA reads, gzip. A start, a `mark` and `off` wait for the board to go idle and write the memory hash (`vpro hash`) into the file, so a replay can check board memory at those points; a recording started mid-session cannot reproduce the live memory and says so when replayed, but still replays deterministically. Alone, the recording's state. Replay: `IRIS_VPRO_REPLAY=<file> cargo test --release -p iris-odyssey --lib golden::replay -- --nocapture` (see `iris-odyssey/src/testdata/README.md`) |
 
 **InfiniteReality (KONA)**
 
@@ -561,7 +550,7 @@ to learn the cursor's hotspot exactly.
 | `ptr rel <dx> <dy>` | Raw relative motion, as a mouse sends it |
 | `ptr calibrate` | Pin the pointer in the top-left corner and learn the current cursor's hotspot |
 | `key <name>[+<name>...] [down\|up]` | Press a key or chord (`Return`, `F1`, `ctrl+c`, `ctrl+alt+Delete`): X keysym names, short aliases (`ctrl`, `alt`, `shift`, `enter`, `esc`, `tab`, `bs`, `del`, `pgup`), single characters, or winit names (`KeyA`) |
-| `key type <text>` | Type ASCII text on a US layout |
+| `key type <text>` | Type ASCII text on a US guest layout, independently of the host keyboard shape |
 | `key names` | Every key name `key` accepts |
 
 ### Hardware devices

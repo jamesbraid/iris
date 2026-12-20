@@ -138,6 +138,23 @@ pub trait ModuleController: Send + Sync {
     fn set_wake(&self, wake: Box<dyn Fn() + Send + Sync>);
     /// The device that starts and stops the controller's timers with the machine.
     fn device(&self) -> Arc<dyn Device>;
+    /// The controller's state for a snapshot; `None` while it keeps none, which refuses
+    /// snapshots of the machine.
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        None
+    }
+}
+
+/// A module controller as a snapshot part.
+struct ControllerState(Arc<dyn ModuleController>);
+
+impl Saveable for ControllerState {
+    fn save_state(&self) -> toml::Value {
+        self.0.saveable().map_or_else(|| toml::Value::Table(Default::default()), |c| c.save_state())
+    }
+    fn load_state(&self, v: &toml::Value) -> Result<(), String> {
+        self.0.saveable().ok_or("the module controller keeps no saved state")?.load_state(v)
+    }
 }
 
 /// Run the module controller as the board's last device, handing its outputs to the machine as
@@ -311,18 +328,19 @@ fn build_cpu(
     let module = spec.module;
     // `[clock] fixed_mhz` overrides the module's Count rate.
     let count_hz = cfg.clock.count_hz(module.part).max(1);
-    let cpu = crate::with_cpu!(module.part, true, false, C => {
-        let mut exec = crate::cpu::build::build_cpu::<C>(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp);
-        exec.set_ids(cfg.machine.prid, cfg.machine.fpu_prid);
-        Arc::new(MipsCpu::new(*exec)) as Arc<dyn CpuDevice>
+    use crate::cpu::build::{build, CpuSpec};
+    let cpu = build(CpuSpec {
+        ids: (cfg.machine.prid, cfg.machine.fpu_prid),
+        ..CpuSpec::sn(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp)
     });
-    physical.connect_cpu(&*cpu, true)?;
+    crate::cpu::connect_cpu(&physical, &*cpu, true)?;
     Ok(cpu)
 }
 
 /// Load the BaseIO card's boot flash with the I/O PROM the machine's table names, else the
-/// one built into iris (a build without `embedded-proms` leaves the flash empty).
-pub(crate) fn load_io_prom(bridge: &Bridge, cfg: &MachineConfig) -> Result<(), String> {
+/// one built into iris (a build without `embedded-proms` leaves the flash empty), and return
+/// the part it attached.
+pub(crate) fn load_io_prom(bridge: &Bridge, cfg: &MachineConfig) -> Result<Option<Arc<crate::dev::baseio_flash::BaseioFlash>>, String> {
     let table = cfg.machine.profile.table_name().unwrap_or_default();
     let configured = cfg.ip27_section().and_then(|s| s.io_prom.as_deref());
     // "(embedded)" and an unset `io_prom` both mean the built-in PROM; a named file must exist.
@@ -332,14 +350,15 @@ pub(crate) fn load_io_prom(bridge: &Bridge, cfg: &MachineConfig) -> Result<(), S
         // Unset, and not built in: leave the flash empty, as before.
         None => match crate::dev::embedded_prom::get(crate::dev::embedded_prom::EmbeddedProm::Io6) {
             Ok(built_in) => built_in,
-            Err(_) if configured.is_none() => return Ok(()),
+            Err(_) if configured.is_none() => return Ok(None),
             Err(e) => return Err(format!("machine.io_prom: {e}")),
         },
     };
     let flash = crate::dev::baseio_flash::BaseioFlash::new(&file)
         .map_err(|e| format!("machine.io_prom {}: {e}", named.unwrap_or("(embedded)")))?;
-    bridge.attach_flash(0, Arc::new(flash), crate::dev::baseio_flash::SIZE as u32);
-    Ok(())
+    let flash = Arc::new(flash);
+    bridge.attach_flash(0, flash.clone(), crate::dev::baseio_flash::SIZE as u32);
+    Ok(Some(flash))
 }
 
 /// The two ISP1040s behind the I/O board's Bridge.
@@ -404,7 +423,8 @@ pub(crate) fn pci_devices(
     let (scsi_name, name) = (cfg.machine.profile.table_name().unwrap_or_default(), cfg.machine.profile.product_name().unwrap_or_default());
     let (bus_a, bus_b) = (Isp1040::new_bus(), Isp1040::new_bus());
     let resolved = crate::topology::DevicePlacement::new(cfg)?;
-    let scratch = crate::scsi::attach_without_daynaport(cfg, scsi_name, name, &resolved, &[&bus_a, &bus_b])?;
+    let (scratch, disks) = crate::scsi::attach_without_daynaport(cfg, scsi_name, name, &resolved, &[&bus_a, &bus_b])?;
+    let disk_slots = crate::sn::IoSnapshot::scsi_targets(crate::topology::scsi_buses(&resolved.slots).into_iter().map(|b| b.1));
     let scsi = vec![Arc::new(Isp1040::new_at(0, bus_a, timers)), Arc::new(Isp1040::new_at(1, bus_b, timers))];
     for s in &scsi {
         s.set_heartbeat(heartbeat.clone());
@@ -440,6 +460,24 @@ pub(crate) fn pci_devices(
     let reset_scsi = scsi.clone();
     let disk_scsi = scsi.clone();
     let disc_changer = Some(Arc::new(crate::workstation::DiscChangers(scsi.iter().map(|c| c.clone() as _).collect())) as Arc<dyn DiscChanger>);
+    let snapshot = crate::sn::IoSnapshot {
+        refusal: controller.saveable().is_none().then(|| "its module controller has no saved state".into()),
+        // The Bridge last: its loaded registers send the node its interrupts.
+        parts: vec![
+            ("ioc3".into(), ioc3.clone() as Arc<dyn Saveable + Send + Sync>),
+            ("eth".into(), eth.clone()),
+            ("scsi0".into(), scsi[0].clone()),
+            ("scsi1".into(), scsi[1].clone()),
+            ("timekeeper".into(), timekeeper.clone()),
+            ("controller".into(), Arc::new(ControllerState(controller.clone()))),
+            ("bridge".into(), bridge.clone()),
+        ],
+        disks,
+        disk_slots,
+        vpro: Vec::new(),
+        blockers: Vec::new(),
+        cards: None,
+    };
     let reset_clock = timekeeper.clone();
     let flush = timekeeper.clone();
     let reset: Box<dyn Fn() + Send + Sync> = Box::new(move || {
@@ -469,6 +507,7 @@ pub(crate) fn pci_devices(
         fasttick: None,
         cpus: None,
         gpu_faults: Vec::new(),
+        snapshot: Some(snapshot),
     })
 }
 

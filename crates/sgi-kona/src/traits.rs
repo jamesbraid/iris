@@ -2,6 +2,8 @@
 //! is the CPU core's bus interface; the engine's host memory is
 //! `engine::PipeMemory`, which implements this.
 
+pub use iris_base::traits::CyclesPtr;
+
 pub const BUS_OK: u32 = 0;
 pub const BUS_ERR: u32 = 2;
 

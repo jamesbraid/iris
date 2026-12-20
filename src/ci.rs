@@ -453,7 +453,7 @@ fn cmd_quit(server: &CiServer, args: &Value) -> Response {
 }
 
 fn exit_after_quit(machine: &MachineSlot) {
-    // Library hosts set IRIS_NO_EXIT_ON_POWEROFF=1 so a `quit` over the CI
+    // Library hosts turn IRIS_EXIT_ON_POWEROFF off so a `quit` over the CI
     // socket does not kill the embedder. `cmd_quit` already stopped and
     // flushed the machine; this flush is a no-op unless something wrote since.
     crate::workstation::exit_process("quit", 0, || {
@@ -667,7 +667,7 @@ fn cmd_screenshot(server: &CiServer, args: &Value) -> Response {
 
     // `rgba` is 0xAABBGGRR (R in the low byte), the compositors' format;
     // see disp::save_screenshot.
-    if let Err(e) = crate::disp::write_png_words(path, &rgba_copy, width, width, height) {
+    if let Err(e) = crate::disp::save_png(path, &rgba_copy, width, height, None).map(|_| ()) {
         return Response::err(format!("screenshot: {path}: {e}"));
     }
     let rgb_len = width * height * 3;

@@ -8,7 +8,7 @@ and shows its library, but Power On panics on the emulator thread:
 
     ppmem: failed to allocate RAM bank: ... "ppmem: shm_open: Operation not permitted (os error 1)"
 
-**Cause.** `src/ppmem/map_unix.rs` `SharedMem::new` backs each RAM bank with a
+**Cause.** `iris-mem/src/ppmem/map_unix.rs` `SharedMem::new` backs each RAM bank with a
 POSIX shared-memory object (`shm_open` + immediate `shm_unlink`), so the bank
 can be mapped at several addresses (mirrors, the JIT's generation window).
 The App Sandbox allows POSIX shm only under a name that starts with an
@@ -22,7 +22,7 @@ backs the object with a Mach memory entry instead (`mach_vm_allocate`, then
 `mach_make_memory_entry_64`, then `mach_vm_map` it with `VM_FLAGS_FIXED |
 VM_FLAGS_OVERWRITE` at each address), which needs no name and no file. A
 temporary file in the container's `TMPDIR` would also have worked, but dirty
-guest RAM could then be written back to disk. `IRIS_PPMEM_BACKEND=mach` forces
+guest RAM could then be written back to disk. `IRIS_MEM_PPMEM_BACKEND=mach` forces
 the Mach path; the whole library suite passes on it (5122 tests), and IRIX 5.3
 boots, logs in and powers off in the sandboxed Mac app.
 

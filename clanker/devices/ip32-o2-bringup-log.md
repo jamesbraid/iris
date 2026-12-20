@@ -21,7 +21,7 @@ How it is put together now:
   that claim their own space and decode it, as HPC3 does on the Indigo2:
   `Mace` (`src/dev/mace.rs`: MACE's 8 MB and the PCI windows, with the
   bridge, Ethernet, ISA block, PS/2, UST, audio, serial DMA, UARTs, RTC and
-  1-Wire ID) and `CrimeSpace` (`src/dev/crime.rs`: CRIME's registers and
+  1-Wire ID) and `CrimeSpace` (`iris-crime/src.rs`: CRIME's registers and
   the rendering engine).
 - **Memory** (`src/dev/crime_mem.rs`): the banks in one ppmem object, mapped
   into a window as CRIME's bank controls decode them. The CPU's cache and
@@ -48,7 +48,7 @@ Diagnostics that remain, all off unless set (`IRIS_IP32_HOT`, `IRIS_IP32_MEC_TRA
 | variable | what it does |
 |---|---|
 | `IRIS_AUDIO_DUMP=file` | every sample each output plays, at the guest's rate, before resampling (every sound card) |
-| `IRIS_O2_AUDIO_CAPTURE=file` | what the host device is given, after rate conversion (a WAV; was raw 16-bit stereo before iris-audio) |
+| `IRIS_AUDIO_CAPTURE_MACE=file` | what the host device is given, after rate conversion (a WAV; was raw 16-bit stereo before iris-audio) |
 
 ## The assessment (2026-09-19)
 
@@ -533,7 +533,7 @@ PROM's own stack.
 This was an **IRIS bug, not an IP32 one** — shared CPU code that every guest
 runs through. The original PR draft (`pr-cache-index-store-tag.md`) is no
 longer present; the implementation and regression tests are in
-[`src/cpu/mips_cache_v2.rs`](../../src/cpu/mips_cache_v2.rs).
+[`iris-cpu/src/mips_cache_v2.rs`](../../src/cpu/mips_cache_v2.rs).
 The L2 path in the same `match` arm already got it right.
 
 ### 3. GBE has to answer

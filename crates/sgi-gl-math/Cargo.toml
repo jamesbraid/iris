@@ -8,5 +8,5 @@ publish = false
 
 # The sources are src/dev/gl in the iris crate, mounted in place by this path.
 [lib]
-path = "../../src/dev/gl/mod.rs"
+path = "../../iris-base/src/gl/mod.rs"
 doctest = false

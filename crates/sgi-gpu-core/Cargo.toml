@@ -8,14 +8,15 @@ publish = false
 
 # The sources are src/wgpu in the iris crate, mounted in place by this path.
 [lib]
-path = "../../src/wgpu/mod.rs"
+path = "../../iris-display/src/wgpu/mod.rs"
 doctest = false
 
 [features]
-# Window presentation (src/wgpu/present.rs, the display handle); iris turns it on.
+# Window presentation (iris-display/src/wgpu/present.rs, the display handle); iris turns it on.
 present = ["dep:winit"]
 
 [dependencies]
+iris-env = { path = "../../iris-env" }
 wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
@@ -33,7 +34,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "x11"] }
 
-# The Metal no-copy import test (src/wgpu/tests/metal_import.rs) names Metal's own types.
+# The Metal no-copy import test (iris-display/src/wgpu/tests/metal_import.rs) names Metal's own types.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc = "0.2"
 objc2 = "0.6"

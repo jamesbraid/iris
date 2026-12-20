@@ -698,8 +698,7 @@ impl Ice1724 {
     /// Name the card's state lock in the lock registry, which holds only a
     /// weak reference to it.
     pub fn register_locks(&self) {
-        let me = Arc::downgrade(&self.inner);
-        crate::locks::register_lock("ice1724::state", move || me.upgrade().is_some_and(|i| i.state.is_locked()));
+        crate::locks::register_mutex_fn("ice1724::state", &self.inner, |i| i.state.is_locked());
     }
 }
 
@@ -926,7 +925,7 @@ impl Inner {
             n @ (2 | 4 | 6 | 8) => n.min(MAX_HOST_CHANNELS),
             _ => 2,
         };
-        let host = crate::host_audio::open_output(&cfg, "ICE1724 audio", channels, rate, "IRIS_ICE1724_AUDIO_CAPTURE");
+        let host = crate::host_audio::open_output(&cfg, "ICE1724 audio", channels, rate, &iris_env::AUDIO_CAPTURE_ICE1724);
         crate::dlog!(LogModule::Ice1724, "ice1724: host audio {}", if host.is_some() { "open" } else { "failed to open" });
         let mut out = PcmOut::new(host);
         out.dump = crate::dev::audio_dump::AudioDump::from_env();

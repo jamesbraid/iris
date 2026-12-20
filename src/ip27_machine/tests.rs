@@ -22,7 +22,7 @@ fn bridge_on(cfg: &MachineConfig, m: &Machine<Hub, NodeFlash>, hosts: &[(usize, 
     let boards: Vec<_> = hosts.iter().map(|&(n, w)| (&m.nodes[n], w)).collect();
     let xbow = build_crossbow(&boards, 1 << baseio);
     let up = xbow.upstream(boards.iter().map(|(n, w)| n.chip.host_port(*w)).collect());
-    let bridge = build_baseio(cfg, up, &[]).unwrap();
+    let (bridge, _) = build_baseio(cfg, up, &[]).unwrap();
     xbow.serve_bridge(baseio, &bridge);
     bridge
 }
@@ -370,7 +370,7 @@ fn the_deskside_takes_an_ir2_ir2e_or_ir3_pipe_with_one_or_two_raster_managers() 
     }
     assert_eq!(MachineProfile::Onyx2Ip27.graphics_boards(), [GraphicsBoard::Ir2, GraphicsBoard::Ir2e, GraphicsBoard::Ir3]);
     for other in [MachineProfile::OctaneIp30, MachineProfile::Origin2000Ip27, MachineProfile::Origin200Ip29, MachineProfile::IndyIp24, MachineProfile::Indigo2Ip22] {
-        assert!(other.graphics_boards().iter().all(|b| b.kona().is_none()), "{other:?}");
+        assert!(other.graphics_boards().iter().all(|b| crate::dev::kona::KonaProduct::of_board(*b).is_none()), "{other:?}");
     }
     let mut cfg = MachineConfig::default();
     cfg.machine.profile = MachineProfile::Onyx2Ip27;
@@ -633,4 +633,22 @@ fn pipe_dma_rate() {
         }
         println!("pipe DMA through the Hub: {best:.1} MiB/s");
     });
+}
+
+/// One node of an Origin 2000 or an Onyx2 (no pipe), with one or two processors, saves and
+/// restores: the module controller, the Crossbow, the BaseIO flash and, on the Onyx2, the MediaIO
+/// come back with the node.
+#[test]
+fn a_restored_origin_2000_continues_from_the_saved_state() {
+    test_support::a_restored_machine_continues(ORIGIN_2000_PROFILE, 1);
+}
+
+#[test]
+fn a_restored_two_processor_origin_2000_continues_from_the_saved_state() {
+    test_support::a_restored_machine_continues(ORIGIN_2000_PROFILE, 2);
+}
+
+#[test]
+fn a_restored_onyx2_continues_from_the_saved_state() {
+    test_support::a_restored_machine_continues(ONYX2_PROFILE, 1);
 }

@@ -623,8 +623,7 @@ impl Rad1 {
     /// Name the card's state lock in the lock registry, which holds only a
     /// weak reference to it.
     pub fn register_locks(&self) {
-        let me = Arc::downgrade(&self.inner);
-        crate::locks::register_lock("rad1::state", move || me.upgrade().is_some_and(|i| i.state.is_locked()));
+        crate::locks::register_mutex_fn("rad1::state", &self.inner, |i| i.state.is_locked());
     }
 }
 
@@ -666,7 +665,7 @@ pub struct Inner {
 /// The host stream, at the analog output's power-on rate until the guest
 /// sets another.
 fn open_host_output(_card: &Inner, cfg: &AudioConfig) -> Option<Output> {
-    crate::host_audio::open_output(cfg, "Octane audio", PCM_CHANNELS, FREQ_ANALOG as u32, "IRIS_OCTANE_AUDIO_CAPTURE")
+    crate::host_audio::open_output(cfg, "Octane audio", PCM_CHANNELS, FREQ_ANALOG as u32, &iris_env::AUDIO_CAPTURE_RAD1)
 }
 
 impl Deref for Inner {

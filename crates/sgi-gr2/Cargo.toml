@@ -14,7 +14,7 @@ doctest = false
 default = ["engine-crate"]
 # Marks the files as built in this crate, not iris: the mounted whole-board tests that need iris's monitor skip.
 engine-crate = []
-# The Cranelift JIT of the RE3 span pipelines (src/dev/gr2/re3_jit); the interpreter is always built and is the reference.
+# The Cranelift JIT of the RE3 span pipelines (iris-gr2/src/re3_jit); the interpreter is always built and is the reference.
 gr2-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native"]
 # The host GPU's shared device and its loss path. The board's own `wgpu` scan-out code stays off until the engine mounts it.
 gpu = ["dep:sgi-gpu-core"]
@@ -24,6 +24,8 @@ fault-injection = ["sgi-engine/fault-injection"]
 header-check = ["dep:cbindgen"]
 
 [dependencies]
+iris-env = { path = "../../iris-env" }
+iris-base = { path = "../../iris-base" }
 sgi-engine = { path = "../sgi-engine" }
 sgi-gl-math = { path = "../sgi-gl-math" }
 sgi-gpu-core = { path = "../sgi-gpu-core", default-features = false, optional = true }

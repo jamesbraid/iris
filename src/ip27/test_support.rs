@@ -67,3 +67,17 @@ pub(crate) fn machine(cfg: &MachineConfig) -> Result<crate::sn::Machine<crate::d
         _ => crate::ip27::machine(cfg, ip27_machine::node_specs, ip27_machine::build_io),
     }
 }
+
+pub(crate) use crate::sn::tests::{counting_prom, first_difference};
+
+/// Run a one-node `profile` machine of `cpus` processors some way, save, restore into a fresh
+/// machine, and check both agree (see `sn::tests::a_restored_machine_continues`).
+pub(crate) fn a_restored_machine_continues(profile: MachineProfile, cpus: u8) {
+    big_stack(move || {
+        let dir = crate::test_temp::TempPath::dir(&format!("ip27-snapshot-{}-{cpus}", profile.name()));
+        let mut cfg = config(profile, &dir, 1);
+        cfg.machine.cpus = Some(cpus);
+        crate::dev::serial_host::tests::free_ports(&mut cfg);
+        crate::sn::tests::a_restored_machine_continues(cfg, &dir, machine, |_| {});
+    });
+}

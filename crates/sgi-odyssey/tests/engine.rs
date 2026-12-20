@@ -574,8 +574,8 @@ fn the_head_s_picture_is_copied_and_a_gpu_engine_lends_it() {
     let (mut e, _) = engine(Mode::Inline);
     assert_eq!(e.heads(), 1);
     let mut px = Vec::new();
-    assert_eq!(BoardEngine::scanout(&mut e, 0, &mut px), Ok(Some((1280, 1024))));
-    assert_eq!(px.len(), 1280 * 1024);
+    assert_eq!(BoardEngine::scanout(&mut e, 0, &mut px), Ok(Some((1920, 1200))));
+    assert_eq!(px.len(), 1920 * 1200);
     assert_eq!(BoardEngine::scanout(&mut e, 1, &mut px), Ok(None), "no second head");
     assert!(px.is_empty());
     assert!(e.lend_frame(0).unwrap().is_none(), "no GPU unit, nothing to lend");
@@ -944,12 +944,12 @@ fn scanout10_gives_the_ten_bit_colour_maps_on_the_cpu_and_the_gpu() {
 fn a_destination_too_small_for_the_frame_is_an_error_and_not_a_fault() {
     use sgi_odyssey::wgpu::{Gpu, GpuOptions};
     let (cpu, _) = engine(Mode::Inline);
-    assert_eq!((BoardEngine::frame_size(&cpu, 0), BoardEngine::frame_size(&cpu, 1)), (Some((1280, 1024)), None));
+    assert_eq!((BoardEngine::frame_size(&cpu, 0), BoardEngine::frame_size(&cpu, 1)), (Some((1920, 1200)), None));
     let loss = GpuLoss::new();
     let Ok(gpu) = Gpu::new(&GpuOptions::default(), loss.callback()) else { return };
     let mut e = VproEngine::with_gpu(config("v12", Mode::Inline), None, Shared(Arc::new(Ram::default())), None, Some(gpu.clone()), loss).unwrap();
     let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-    for (what, dst, stride) in [("too small", gpu.buffer("small", 4096, usage), 1280), ("a stride under the width", gpu.buffer("narrow", 1280 * 1024 * 4, usage), 1000), ("no storage usage", gpu.buffer("no storage", 1280 * 1024 * 4, wgpu::BufferUsages::COPY_SRC), 1280)] {
+    for (what, dst, stride) in [("too small", gpu.buffer("small", 4096, usage), 1920), ("a stride under the width", gpu.buffer("narrow", 1920 * 1200 * 4, usage), 1000), ("no storage usage", gpu.buffer("no storage", 1920 * 1200 * 4, wgpu::BufferUsages::COPY_SRC), 1920)] {
         let r = BoardEngine::compose_into(&mut e, 0, &dst, stride);
         assert!(matches!(r, Err(Fault(ref why)) if why.starts_with("compose_into:")), "{what}: {r:?}");
         assert_eq!(e.fault(), None, "{what}: the engine goes on");

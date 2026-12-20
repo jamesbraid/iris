@@ -1,6 +1,6 @@
 # VPro (Odyssey)
 
-Source: `src/dev/odyssey/`. Part of [Graphics boards](README.md).
+Source: `iris-odyssey/src/`. Part of [Graphics boards](README.md).
 
 Iris models VPro on Octane, Fuel, Tezro and the Onyx 3000 V-brick, with the
 variants restricted by each machine profile. A front-end ASIC does the
@@ -116,8 +116,8 @@ flowchart LR
   gpu -.->|GPU buffer| disp
 ```
 
-Work passes down the queues in order. `IRIS_ODSY_BACKEND=inline` keeps the
-tile workers off and stores on the raster thread; `IRIS_ODSY_SHADER=inline`
+Work passes down the queues in order. `IRIS_VPRO_BACKEND=inline` keeps the
+tile workers off and stores on the raster thread; `IRIS_VPRO_SHADER=inline`
 is a separate switch that keeps shading on the raster thread when the tile
 workers are on.
 
@@ -135,7 +135,7 @@ choices, listed at the top of that file.
 With `[graphics] raster = "wgpu"` (`--raster wgpu`; needs a build with the
 `wgpu` feature, backend from `[graphics] gpu_backend`) the raster and pool threads do not start. The
 front end appends a fixed-size record per primitive to a batch
-(`src/dev/odyssey/wgpu/`), with the state it was issued under in a slot. A batch
+(`iris-odyssey/src/wgpu/`), with the state it was issued under in a slot. A batch
 is two dispatches: a bin pass gives each screen tile a bitmask over the
 primitives, and a raster pass runs one workgroup per busy tile, which walks its
 mask in order and stores pixels itself. Board memory lives in a GPU buffer.
@@ -149,8 +149,8 @@ costs care: GPU division is not correctly rounded and compilers fuse
 multiply-adds, so the kernels divide with `div_exact` and keep products apart
 from sums. `clanker/wgpu/gpu-floats-are-not-the-hosts.md` has the rules.
 
-Two environment variables tune the kernels: `VPRO_BIN_EDGES=0` bins a triangle
-by its box instead of testing its edges per tile, and `VPRO_TILE_CACHE=1` keeps
+Two environment variables tune the kernels: `IRIS_VPRO_BIN_EDGES=0` bins a triangle
+by its box instead of testing its edges per tile, and `IRIS_VPRO_TILE_CACHE=1` keeps
 each tile's blocks in workgroup memory (off by default).
 
 ## Monitor commands and tests
@@ -163,5 +163,5 @@ report replay hashes and what is not modelled; `gpu` shows the GPU unit's
 counters. `vpro trace` (a `gputrace` build) and `vpro rec` write a trace and a
 replayable recording; `--startup "vpro trace <file>"` and `--startup "vpro rec <file>"` start
 them at power-on. `raster_bench.rs` and `display_bench.rs` are the benchmarks
-(`BENCH_SCENE`, `BENCH_SECS`), the tests are under `odyssey/tests/`, and
+(`IRIS_TEST_BENCH_SCENE`, `IRIS_TEST_BENCH_SECS`), the tests are under `odyssey/tests/`, and
 `odyssey/golden/` holds scene and replay checks.

@@ -20,7 +20,7 @@ impl MachineStatus {
         &self.refresh
     }
 
-    pub fn cycles(&self) -> crate::cpu::mips_core::CyclesPtr {
-        crate::cpu::mips_core::CyclesPtr
+    pub fn cycles(&self) -> crate::traits::CyclesPtr {
+        crate::traits::CyclesPtr::dangling()
     }
 }

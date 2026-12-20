@@ -553,14 +553,14 @@ impl Machine {
         let mgras: Option<Arc<crate::dev::mgras::Mgras>> = match board {
             Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
                 use crate::dev::ioc::IocInterrupt::{GioSgFifo, GioSgGraphics, GioSgRetrace};
-                Some(impact(kind, crate::dev::mgras::GFX_SLOT_BASE, [ioc.irq_line(GioSgFifo), ioc.irq_line(GioSgGraphics), ioc.irq_line(GioSgRetrace)])?)
+                Some(impact(kind, crate::dev::mgras::MGRAS_SLOT_GFX_BASE, [ioc.irq_line(GioSgFifo), ioc.irq_line(GioSgGraphics), ioc.irq_line(GioSgRetrace)])?)
             }
             _ => None,
         };
         let mgras_head1: Option<Arc<crate::dev::mgras::Mgras>> = match head {
             Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
                 use crate::dev::ioc::IocInterrupt::{GioS0Fifo, GioS0Graphics, GioS0Retrace};
-                Some(impact(kind, crate::dev::mgras::GFX_SLOT_EXP0_BASE, [ioc.irq_line(GioS0Fifo), ioc.irq_line(GioS0Graphics), ioc.irq_line(GioS0Retrace)])?)
+                Some(impact(kind, crate::dev::mgras::MGRAS_SLOT_EXP0_BASE, [ioc.irq_line(GioS0Fifo), ioc.irq_line(GioS0Graphics), ioc.irq_line(GioS0Retrace)])?)
             }
             _ => None,
         };
@@ -724,59 +724,44 @@ impl Machine {
         let ids = (cfg.machine.prid, cfg.machine.fpu_prid);
         // `validate` refused a ratio the part does not run at.
         let clock_ec = cfg.clock_ec().ok().flatten();
-        macro_rules! build_cpu { ($cache:ty) => {{
-        let cfg = MipsCpuConfig::for_model::<$cache>(memory.clone()).with_prid(cfg_cpu_model.prid());
-        let tlb = MipsTlb::new(cfg.tlb_entries);
-        let mut executor: MipsExecutor<MipsTlb, $cache> = MipsExecutor::new(sysad.clone(), tlb, &cfg);
-        // The MC decodes 32 physical address bits; see `MipsExecutor::phys_mask`.
-        executor.phys_mask = u32::MAX as u64;
-        executor.set_ids(ids.0, ids.1);
-        executor.set_clock_ec(clock_ec);
-        if cfg_ip28 {
-            // R10000 Config.EC (bits 12:9), the SysClk divisor the mode
-            // word latches at reset: 7 is divide by 4.
-            executor.core.cp0_config |= IP28_SYSCLK_EC << 9;
-        }
-
-        // Load default symbol maps if they exist
-        {
-            let mut symbols = executor.symbols.lock();
-            if let Ok(count) = symbols.load("prom.map") {
-                println!("Loaded {} symbols from prom.map", count);
-            }
-            if let Ok(count) = symbols.load("unix.map") {
-                println!("Loaded {} symbols from unix.map", count);
-            }
-        }
-
-        // CP0 Count runs at half the chip's clock unless the user overrode
-        // it via `[clock] fixed_mhz` or the CLI. Must happen
-        // before the core starts executing.
-        executor.core.set_count_hz(count_hz);
-
-        // Inject the shared fasttick_count Arc into the executor core before wrapping in MipsCpu.
-        // (cycles has no equivalent here — it's inline on MipsCore.hot now.)
-        executor.core.fasttick_count = fasttick_count;
-        executor.decoded_count       = decoded_count;
-        executor.uncached_fetch_count = Arc::clone(&uncached_fetch_count);
-        executor.cache.set_l1i_counters(Arc::clone(&l1i_hit_count), Arc::clone(&l1i_fetch_count));
-        // Re-sync raw pointers after Arc injection (the Arcs above replaced the ones captured in new()).
-        executor.rebind_atomic_ptrs();
-
-        // Give the core the machine's hptimer manager: CP0 Compare writes
-        // arm a one-shot on it that raises IP7 from the timer thread. Safe
-        // to hand over before the move into MipsCpu below — nothing gets
-        // armed (no raw pointer captured) until the CPU actually executes a
-        // Compare write, by which time the core sits at its final address
-        // inside the executor's Arc<Mutex<..>>.
-        executor.core.set_timer_manager(timer_manager.clone());
-
-        Arc::new(MipsCpu::new(executor)) as Arc<dyn crate::cpu::mips_exec::CpuDevice>
-        }}}
-
-        let shadow = cfg.machine.cache.is_shadow(cfg_cpu_model);
-        let cpu: Arc<dyn crate::cpu::mips_exec::CpuDevice> =
-            crate::with_cpu!(cfg_cpu_model, shadow, false, C => build_cpu!(C));
+        let timers = timer_manager.clone();
+        let cpu = crate::cpu::build::build(crate::cpu::build::CpuSpec {
+            shadow: cfg.machine.cache.is_shadow(cfg_cpu_model),
+            // The MC decodes 32 physical address bits; see `MipsExecutor::phys_mask`.
+            phys_mask: Some(u32::MAX as u64),
+            ids,
+            clock_ec,
+            core: Some(Box::new(move |core| {
+                if cfg_ip28 {
+                    // R10000 Config.EC (bits 12:9), the SysClk divisor the mode
+                    // word latches at reset: 7 is divide by 4.
+                    core.cp0_config |= IP28_SYSCLK_EC << 9;
+                }
+                // CP0 Count runs at half the chip's clock unless the user overrode
+                // it via `[clock] fixed_mhz` or the CLI. Must happen
+                // before the core starts executing.
+                core.set_count_hz(count_hz);
+                // The shared fasttick counter. (cycles has no equivalent here —
+                // it's inline on MipsCore.hot now.)
+                core.fasttick_count = fasttick_count;
+                // Give the core the machine's hptimer manager: CP0 Compare writes
+                // arm a one-shot on it that raises IP7 from the timer thread. Safe
+                // to hand over before the executor moves into MipsCpu: nothing
+                // gets armed (no raw pointer captured) until the CPU actually
+                // executes a Compare write, by which time the core sits at its
+                // final address inside the executor's Arc<Mutex<..>>.
+                core.set_timer_manager(timers);
+            })),
+            counters: Some(crate::cpu::build::CpuCounters {
+                decoded: decoded_count,
+                uncached_fetch: Arc::clone(&uncached_fetch_count),
+                l1i_hit: Arc::clone(&l1i_hit_count),
+                l1i_fetch: Arc::clone(&l1i_fetch_count),
+            }),
+            // Default symbol maps, if they exist.
+            symbol_maps: &["prom.map", "unix.map"],
+            ..crate::cpu::build::CpuSpec::new(cfg_cpu_model, sysad.clone(), memory.clone())
+        });
 
         // The developer status bar shows the CPU's Count rate.
         status.set_count_hz(cpu.count_hz_atomic());
@@ -912,7 +897,12 @@ impl Machine {
         mc.set_event_sender(event_tx.clone());
         ioc.set_event_sender(event_tx.clone());
 
-        crate::thread_affinity::init(perf);
+        crate::thread_affinity::init(crate::thread_affinity::PerfConfig {
+            thread_affinity: perf.thread_affinity,
+            cpu_core: perf.cpu_core,
+            rex3_core: perf.rex3_core,
+            refresh_core: perf.refresh_core,
+        });
 
         let machine = Self {
             memory,            cpu,
@@ -1291,7 +1281,7 @@ impl Machine {
     /// 8254 timer 0/1 interrupts when IRIX uses those instead (see
     /// `Ioc::set_clock_ticks`; the two never both run). Read a delta over wall
     /// time to get the guest's Hz, the same math the CLI status bar's
-    /// `BarStats::fasttick` uses (`src/disp.rs`).
+    /// `BarStats::fasttick` uses (`iris-display/src/status.rs`).
     pub fn fasttick_count(&self) -> Arc<AtomicU64> {
         self.cpu.fasttick_count()
     }
@@ -1983,7 +1973,7 @@ mod controller_lifetime_tests {
         assert_eq!(counted(), Some(1), "nothing has flushed yet: the second sector is only appended");
 
         // The handler would otherwise exit this test process.
-        std::env::set_var("IRIS_NO_EXIT_ON_POWEROFF", "1");
+        iris_env::EXIT_ON_POWEROFF.set(false);
         machine.register_system_controller();
         machine.event_tx.send(crate::traits::MachineEvent::PowerOff).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -2064,8 +2054,7 @@ mod production_newport_wgpu_tests {
         cfg.ci = true;
         cfg.monitor_port = Some(0);
         cfg.graphics.raster = crate::config::RasterUnit::Wgpu;
-        cfg.graphics.gpu_backend = std::env::var("REX3_RESIDENT_BACKEND")
-            .unwrap_or_else(|_| "vulkan".into());
+        cfg.graphics.gpu_backend = iris_env::REX_RESIDENT_BACKEND.get().unwrap_or("vulkan").into();
         cfg
     }
 
@@ -2541,7 +2530,7 @@ mod virtio_tests {
     fn an_indigo2_takes_a_second_impact_in_the_second_graphics_slot() {
         use crate::dev::ioc::ext_io_regs::{S0_IRQ_1, S0_RETRACE, SG_IRQ_1, SG_RETRACE};
         use crate::dev::ioc::IocInterrupt::{GioS0Retrace, GioSgRetrace};
-        use crate::dev::mgras::{GIO_ID, GFX_SLOT_EXP0_BASE};
+        use crate::dev::mgras::{GIO_ID, MGRAS_SLOT_EXP0_BASE};
         let nv = crate::test_temp::TempPath::dir("indigo2-impact-head");
         let nv_dir = nv.to_path_buf();
         std::thread::Builder::new()
@@ -2569,8 +2558,8 @@ mod virtio_tests {
 
                     // The board answers in its slot, decodes the same 1 MB there and nothing mirrors above it.
                     let phys = &m.board.phys;
-                    assert_eq!(phys.read32(GFX_SLOT_EXP0_BASE as u64).data, GIO_ID);
-                    assert_eq!(phys.read32(GFX_SLOT_EXP0_BASE as u64 + 0x10_0000).data, 0, "no mirror above 1 MB");
+                    assert_eq!(phys.read32(MGRAS_SLOT_EXP0_BASE as u64).data, GIO_ID);
+                    assert_eq!(phys.read32(MGRAS_SLOT_EXP0_BASE as u64 + 0x10_0000).data, 0, "no mirror above 1 MB");
                     assert_eq!(phys.read32(0x1F00_0000).data == GIO_ID, first != GraphicsBoard::Extreme);
 
                     // Its general interrupt reaches the slot's pending bit and not the graphics slot's.
@@ -2580,7 +2569,7 @@ mod virtio_tests {
                     const SET_FLAGS: u64 = 0x7_0008;
                     const CLEAR_FLAGS: u64 = 0x7_000C;
                     const FLAG_DONE: u32 = 1 << 16;
-                    let base = GFX_SLOT_EXP0_BASE as u64;
+                    let base = MGRAS_SLOT_EXP0_BASE as u64;
                     assert_eq!(phys.write32(base + ENABLE_SET, FLAG_DONE), crate::traits::BUS_OK);
                     assert_eq!(phys.write32(base + SET_FLAGS, FLAG_DONE), crate::traits::BUS_OK);
                     assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), SG_IRQ_1, "slot 0's bit is low");

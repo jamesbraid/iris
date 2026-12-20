@@ -526,7 +526,7 @@ jobs:
       # binary has: a positive control, so a silently-broken `nm` returning
       # nothing cannot grep "clean".
       # Do NOT try to attribute the symbol by running `nm` over rlibs in
-      # target/*/release/deps — the release profile is `lto = "fat"`, so those
+      # target/*/release/deps — the release profile uses LTO, so those
       # hold LLVM bitcode and `nm` reports "no symbols", which proves nothing.
       - name: Check for private SkyLight API symbols
         run: |
@@ -786,7 +786,9 @@ jobs:
     name: iPad (build, sign, upload)
     needs: preflight
     if: ${{ github.event.inputs.preflight_only != 'true' && (github.event.inputs.platform || 'macos') != 'macos' }}
-    runs-on: ${{ github.event.inputs.runner_image || 'macos-26' }}
+    # GitHub's macOS 27 image (Xcode 27, iOS 27 SDK). Not the runner_image input,
+    # which is for the Mac jobs.
+    runs-on: xcode-27
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5

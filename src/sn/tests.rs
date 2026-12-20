@@ -404,7 +404,7 @@ fn a_machine_starts_its_board_devices_in_order_and_stops_them_in_reverse() {
     use crate::config::{GraphicsBoard, MachineProfile};
     use crate::test_temp::TempPath;
     use crate::workstation::Workstation;
-    fn order<C: Device + Resettable + 'static, F: Device + Resettable + 'static>(m: &mut Machine<C, F>) {
+    fn order<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + NodeSnapshot + 'static>(m: &mut Machine<C, F>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         m.io.devices.insert(0, Arc::new(Marker("first", log.clone())));
         m.io.devices.push(Arc::new(Marker("last", log.clone())));
@@ -431,7 +431,7 @@ fn a_machine_starts_its_board_devices_in_order_and_stops_them_in_reverse() {
 }
 
 /// A snapshot is refused with the reason, in both directions, rather than saved from a machine
-/// whose chips and node memory have nothing to save.
+/// that cannot be restored from it yet: one of two nodes, or one whose node chips keep no state.
 #[test]
 fn a_snapshot_is_refused_with_a_reason() {
     use crate::config::MachineProfile;
@@ -440,14 +440,14 @@ fn a_snapshot_is_refused_with_a_reason() {
     let mut onyx2 = crate::ip27::test_support::config(MachineProfile::Onyx2Ip27, &dir, 2);
     onyx2.monitor_port = Some(0);
     let origin3200 = crate::ip35::test_support::config(&dir, 2);
-    fn refused<C: Device + Resettable + 'static, F: Device + Resettable + 'static>(m: &mut Machine<C, F>, product: &str) {
+    fn refused<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + NodeSnapshot + 'static>(m: &mut Machine<C, F>, product: &str, reason: &str) {
         for result in [Workstation::save_snapshot(m, "s"), Workstation::load_snapshot(m, "s")] {
             let why = result.unwrap_err();
-            assert!(why.contains(product) && why.contains("not supported yet") && why.contains("no saved state"), "{why}");
+            assert!(why.contains(product) && why.contains("not supported yet") && why.contains(reason), "{why}");
         }
     }
-    with_machine(onyx2, crate::ip27::test_support::machine, |m| refused(m, "Onyx2"));
-    with_machine(origin3200, crate::ip35::test_support::machine, |m| refused(m, "Origin 3200"));
+    with_machine(onyx2, crate::ip27::test_support::machine, |m| refused(m, "Onyx2", "more than one node"));
+    with_machine(origin3200, crate::ip35::test_support::machine, |m| refused(m, "Origin 3200", "more than one node"));
 }
 
 /// A dropped machine frees every processor and node chip, the second node numbered one so each
@@ -456,7 +456,7 @@ fn a_snapshot_is_refused_with_a_reason() {
 fn a_dropped_machine_frees_its_processors_and_nodes() {
     use crate::config::MachineProfile;
     use crate::test_temp::TempPath;
-    fn handles<C: Device + Resettable + 'static, F: Device + Resettable + 'static>(m: Machine<C, F>) -> (Vec<Weak<dyn CpuDevice>>, Vec<Weak<C>>) {
+    fn handles<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + NodeSnapshot + 'static>(m: Machine<C, F>) -> (Vec<Weak<dyn CpuDevice>>, Vec<Weak<C>>) {
         let cpus = m.cpus().map(Arc::downgrade).collect();
         let chips = m.nodes.iter().map(|n| Arc::downgrade(&n.chip)).collect();
         drop(m);
@@ -501,4 +501,106 @@ fn each_family_counts_the_timekeeper_year_from_its_own_base() {
     let year = |d: &TempPath| std::fs::read(d.join("nvram.bin")).unwrap()[0x7fff];
     let bcd = |b: u8| u32::from(b >> 4) * 10 + u32::from(b & 15);
     assert_eq!(bcd(year(&o200)) + 1970, bcd(year(&fuel)) + 1968);
+}
+
+/// A PROM stand-in that counts in `t1` and stores the count round a 4 KiB ring of cached memory
+/// at 0x1000, forever. The real PROMs first run from their caches, which a snapshot does not
+/// carry, for longer than a test can step.
+pub(crate) fn counting_prom(dir: &std::path::Path) -> String {
+    const LOOP: [u32; 8] = [
+        0x3c08_8000, // lui   t0, 0x8000
+        0x3508_1000, // ori   t0, t0, 0x1000
+        0x2529_0001, // addiu t1, t1, 1
+        0x312a_0ffc, // andi  t2, t1, 0xffc
+        0x010a_5821, // addu  t3, t0, t2
+        0xad69_0000, // sw    t1, 0(t3)
+        0x1000_fffb, // b     the addiu
+        0x0000_0000, // nop
+    ];
+    let mut prom = prom();
+    for (i, w) in LOOP.iter().enumerate() {
+        prom[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let path = dir.join("counting.bin");
+    std::fs::write(&path, prom).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// The path to the first value that differs between two states, with both values.
+pub(crate) fn first_difference(at: &str, a: &toml::Value, b: &toml::Value) -> Option<String> {
+    match (a, b) {
+        (toml::Value::Table(x), toml::Value::Table(y)) => {
+            let keys: std::collections::BTreeSet<_> = x.keys().chain(y.keys()).collect();
+            keys.into_iter().find_map(|k| match (x.get(k), y.get(k)) {
+                (Some(p), Some(q)) => first_difference(&format!("{at}.{k}"), p, q),
+                (p, q) => Some(format!("{at}.{k}: {p:?} / {q:?}")),
+            })
+        }
+        (toml::Value::Array(x), toml::Value::Array(y)) if x.len() == y.len() => {
+            x.iter().zip(y).enumerate().find_map(|(i, (p, q))| first_difference(&format!("{at}[{i}]"), p, q))
+        }
+        _ => (a != b).then(|| format!("{at}: {a} / {b}")),
+    }
+}
+
+/// Run the one-node machine `cfg` describes (built by `build`, in `dir`) on the counting PROM some
+/// way, save, restore into a fresh machine: every processor, the node's memory and back doors, the
+/// node flash and every device's state come back exactly, and both machines agree as they run on.
+/// Both machines listen, so `cfg`'s serial ports must take any free port. `prepare` does what the real PROM would have done first, such as turning memory on. Call it on
+/// a big stack.
+pub(crate) fn a_restored_machine_continues<C, F>(
+    mut cfg: MachineConfig,
+    dir: &std::path::Path,
+    build: fn(&MachineConfig) -> Result<Machine<C, F>, String>,
+    prepare: fn(&Machine<C, F>),
+)
+where
+    C: Device + Resettable + NodeSnapshot + 'static,
+    F: Device + Resettable + NodeSnapshot + 'static,
+{
+    use crate::workstation::Workstation;
+    cfg.prom = counting_prom(dir);
+    let cpus = cfg.machine.cpus.unwrap_or(1);
+    let saves = dir.join("saves");
+    let run = |m: &Machine<C, F>, n: u64| {
+        for _ in 0..4 {
+            for c in &m.node_cpus[0] {
+                c.step_n_inline(n).unwrap();
+            }
+        }
+    };
+    let ring = |m: &Machine<C, F>| m.nodes[0].chip.memory()[0].1[(0x1000 + 4 * 100) / 4];
+    let all = |m: &Machine<C, F>| {
+        let mut h = blake3::Hasher::new();
+        for (_, words) in m.nodes[0].chip.memory() {
+            // SAFETY: a byte view of the same words.
+            h.update(unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) });
+        }
+        (m.node_cpus[0].iter().map(|c| c.save_state()).collect::<Vec<_>>(), h.finalize())
+    };
+    let board = |m: &Machine<C, F>| m.capture().unwrap().state("board").unwrap().clone();
+    let mut a = build(&cfg).unwrap();
+    prepare(&a);
+    assert_eq!(a.snapshot_refusal(), None);
+    run(&a, 50_000);
+    assert_ne!(ring(&a), 0, "the loop stores its count");
+    crate::snapshot::save_in(&mut a, &saves, "s").unwrap();
+    let manifest = crate::snapshot::Snapshot::new(saves.join("s")).read_manifest().unwrap().unwrap();
+    assert_eq!(manifest.machine.as_deref(), Some(cfg.machine.profile.name()));
+    assert_eq!(manifest.cpus, usize::from(cpus));
+    assert!(saves.join("s/flash.bin").exists(), "the node flash's contents");
+    let saved = (all(&a), board(&a));
+    let mut b = build(&cfg).unwrap();
+    let snap = crate::snapshot::read(&b, &saves, "s").unwrap();
+    // As a restore does: the machine stopped, so its clock holds at the loaded reading.
+    b.stop();
+    b.apply_image(&snap.image).unwrap();
+    assert_eq!(first_difference("board", &board(&b), &saved.1), None, "the restore puts back every device");
+    assert_eq!(all(&b).1, saved.0.1, "the restore puts back memory");
+    for (n, (b, a)) in all(&b).0.iter().zip(&saved.0.0).enumerate() {
+        assert_eq!(first_difference(&format!("cpu{n}"), b, a), None, "the restore puts back each processor");
+    }
+    run(&a, 25_000);
+    run(&b, 25_000);
+    assert_eq!(all(&a), all(&b));
 }

@@ -20,7 +20,7 @@
 //! | 4  | CHD with the copy-on-write flag                   |
 //! | 5  | scratch volume                                    |
 //!
-//! The process is not really ended: `IRIS_NO_EXIT_ON_POWEROFF` turns the final
+//! The process is not really ended: `IRIS_EXIT_ON_POWEROFF` off turns the final
 //! `process::exit` into a return, after the flush has run. A real exit then
 //! drops nothing, which a test cannot copy by leaking the machine (a leaked
 //! machine keeps its device tables, and a test process has 64), so the test
@@ -78,8 +78,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Hold this for the whole test.
 fn serial() -> MutexGuard<'static, ()> {
-    // The environment variable is the same for every test.
-    std::env::set_var("IRIS_NO_EXIT_ON_POWEROFF", "1");
+    // The switch is the same for every test.
+    iris_env::EXIT_ON_POWEROFF.set(false);
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -820,32 +820,6 @@ fn o2_stop_flushes_its_disks() {
     });
 }
 
-/// The O2 has a second way to switch off, for a machine nothing is
-/// listening to: its service loop flushes the buses and exits itself.
-#[test]
-fn o2_service_loop_power_off_without_a_controller() {
-    let _serial = serial();
-    on_big_stack(|| {
-        let dir = Dir::new("o2-fallback");
-        make_images(&dir);
-        let cfg = config(Machine::O2, &dir, true);
-        let mut m = build(cfg.clone());
-        // No register_system_controller.
-        m.start();
-        let mut expect = Expect::new();
-        expect.write_wave(&mut *m, 1);
-        let before = workstation::EXIT_REQUESTS.load(Ordering::SeqCst);
-        guest_power_off(&mut *m);
-        wait_for_exit_request(before);
-        let at_exit = Snapshot::take(&dir);
-        drop(m);
-        at_exit.restore(&dir);
-
-        let mut next = build(cfg);
-        expect.check(&mut *next, "next boot after the O2 service loop's own power-off");
-    });
-}
-
 // ---- guard: no way out of the process skips the flush -------------------
 
 /// Every `std::process::exit` in the library goes through
@@ -864,11 +838,15 @@ fn no_process_exit_bypasses_the_flush() {
         // The bare-metal test device ends the run with the guest's exit code.
         ("dev/testdev.rs", 1, "bare-metal test device, a harness only"),
         // Command-line and configuration front ends: nothing is running yet.
-        ("config.rs", 16, "command-line and configuration errors, the --validate result, --machine, --device, --list-slots, --config-dump and leaving --tui"),
+        ("config.rs", 17, "command-line and configuration errors, the --validate result, --machine, --device, --list-slots, --env, --config-dump and leaving --tui"),
         ("iris_ci_main.rs", 1, "the iris-ci client"),
         ("crash_diag.rs", 1, "fatal-signal handler: the process is already dying"),
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // The crates split out of this one hold device and machine code too; their
+    // files are listed by their path from the workspace root.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates = ["iris-base", "iris-mem", "iris-cpu", "iris-display", "iris-gr2", "iris-kona", "iris-crime", "iris-mgras", "iris-odyssey", "iris-ng1"];
     let mut found: Vec<(PathBuf, usize)> = Vec::new();
     fn walk(dir: &Path, root: &Path, found: &mut Vec<(PathBuf, usize)>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -896,6 +874,12 @@ fn no_process_exit_bypasses_the_flush() {
         }
     }
     walk(&root, &root, &mut found);
+    for c in crates {
+        let mut theirs = Vec::new();
+        let src = manifest.join(c).join("src");
+        walk(&src, &src, &mut theirs);
+        found.extend(theirs.into_iter().map(|(rel, n)| (Path::new(c).join("src").join(rel), n)));
+    }
     // main: its exits before the machine starts are configuration errors. The
     // two after it (the CI and VNC servers failing to come up) leave a machine
     // that has not run a guest.

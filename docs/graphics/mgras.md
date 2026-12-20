@@ -1,6 +1,6 @@
 # IMPACT (MGRAS)
 
-Source: `src/dev/mgras/`. Part of [Graphics boards](README.md).
+Source: `iris-mgras/src/`. Part of [Graphics boards](README.md).
 
 IMPACT is the graphics board of the Indigo2 IMPACT and, behind a different host
 interface (`hq4.rs`), of the Octane. The host talks to one chip, the host
@@ -8,7 +8,7 @@ interface, in a 1 MB window (2 MB on the Octane). Commands arrive as (command, d
 go to the command processor; `0x1000` and up write raster registers, with a bit
 meaning "execute". The model does not run the uploaded microcode: `MGRAS-HQ3`
 interprets the command and GL token stream directly (`hq3.rs`, `gl.rs`), using the
-shared GL core in `src/dev/gl/` for transform, lighting and clipping.
+shared GL core in `iris-base/src/gl/` for transform, lighting and clipping.
 
 What the front end passes on is what the hardware passes: register writes. The
 second ring (`rss_fifo`) carries `(register, execute)` entries and DMA payload.
@@ -50,8 +50,8 @@ Iris models the RDRAM as pages of 36-bit words (`pixmem.rs`); a page is one scre
 one pass over the pages (`frame.rs` `compose_direct`): a span of one window ID
 at a time through that ID's mode, then the overlay and the cursor. The pixel pipeline has an interpreter and an optional
 Cranelift compiler (`rss_jit/`, cargo feature `gr4-jit`, also in `gpujit`; not
-a default feature), each tested against the other. `IRIS_GR4_JIT` sets the
-start mode (`off`, `sync` or `async`, the default); `IRIS_NO_JIT` forces it off.
+a default feature), each tested against the other. `IRIS_MGRAS_JIT` sets the
+start mode (`off`, `sync` or `async`, the default); `IRIS_GFX_JIT=0` forces it off.
 
 Producers take a `submit` lock while they push. Anyone who needs the engines
 idle (reads of drawing state, checkpoints, the monitor) takes the same lock.
@@ -87,7 +87,7 @@ which always composes.
 ## From a GL token to pixels
 
 The model does not run the geometry engines' microcode; `Gl` stands in for it
-at the level of the GL call, using the shared GL core (`src/dev/gl/`) for the
+at the level of the GL call, using the shared GL core (`iris-base/src/gl/`) for the
 math. The raster engine is handed register writes.
 
 ```mermaid
@@ -155,7 +155,7 @@ interpreter's arithmetic. Pixel pages live in a GPU buffer, with the CPU copy
 kept as a mirror for readers. Scan-out runs on the GPU too
 (`mgras/wgpu/scanout.rs`), and a frame is read back only when something
 asks for the pixels. One unit draws every scanline, so `IRIS_MGRAS_ENGINES`
-does not apply. `MGRAS_BIN_EDGES=0` makes the bin pass use primitive boxes
+does not apply. `IRIS_MGRAS_BIN_EDGES=0` makes the bin pass use primitive boxes
 instead of testing spans per tile.
 
 ## Monitor commands and tests

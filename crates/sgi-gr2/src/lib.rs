@@ -8,7 +8,7 @@
 //! iris; the shell paces the retrace and composes through `BoardEngine`.
 #![allow(dead_code, unused_imports, private_interfaces, unexpected_cfgs)]
 
-#[path = "../../../src/perfetto_macros.rs"]
+#[path = "../../../iris-base/src/perfetto_macros.rs"]
 mod perfetto_macros;
 pub use perfetto_macros::{PfBits, PfLevel, PfValue};
 
@@ -26,13 +26,17 @@ pub mod jit;
 pub mod traits;
 
 #[cfg(test)]
-#[path = "../../../src/test_board.rs"]
+#[path = "../../../iris-base/src/test_board.rs"]
 mod test_board;
 #[cfg(test)]
 #[path = "../../../src/test_frame_pin.rs"]
 mod test_frame_pin;
 
 pub mod dev;
+pub use dev::gl;
+pub use dev::gr2::Gr2Variant;
+#[cfg(test)]
+pub(crate) use dev::gr2::re3_tests;
 pub mod ffi;
 
 /// The board's handle on the host GPU (`wgpu::Gpu::share`). Without the `gpu` feature none exists.

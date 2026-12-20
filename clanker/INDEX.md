@@ -16,6 +16,10 @@ Every note in `clanker/`, by category. Paths are relative to `clanker/`.
 
 When you add, move or retire a note, update this file in the same change.
 
+**Environment variables:** [env.md](env.md) lists every one iris reads (generated from
+`iris-env/src/vars.rs`; `iris --env all` prints them with their values). There are no
+old aliases: a name not in that table is not read.
+
 
 ## cpu/
 
@@ -27,6 +31,7 @@ CPU architecture: CP0, TLB and its fast paths, caches, FPU, LL/SC, CPU models. B
 | [cached-flash-is-a-cache-with-two-cpus.md](cpu/cached-flash-is-a-cache-with-two-cpus.md) | rule | With two CPUs, cached flash reads must hold their lines: a fetch through to a chip in status mode executes `0x80808080` |
 | [cache-lines-live-in-the-cpus-view.md](cpu/cache-lines-live-in-the-cpus-view.md) | design | A valid R10000-family cache line, or R5000 primary data line, makes its page private in that CPU's own copy of ppmem's window; the uncached path and other masters keep memory. How CACHE operands translate, the limits, and how to see what is held |
 | [cache-attributes-and-fetch-alignment.md](cpu/cache-attributes-and-fetch-alignment.md) | rule | Cache attributes and fetch alignment: three hardcodings, all wrong |
+| [a-debugger-count-read-is-not-the-guests.md](cpu/a-debugger-count-read-is-not-the-guests.md) | rule | Only the guest's MFC0 may set `count_last_guest_read`; a monitor `cop0` dump or a snapshot restore that moved it made a stalled Compare write look like an ack and IP7 wait a Count wrap (issue 302) |
 | [cache-tag-index-and-check-bits.md](cpu/cache-tag-index-and-check-bits.md) | rule | Cache tags: index ops index by address; check bits are generated, not stored |
 | [config-line-size-bits-are-read-only.md](cpu/config-line-size-bits-are-read-only.md) | rule | Config IB/DB (line sizes) ignore MTC0; the Indy PROM clears them and NetBSD on an R5000 then panicked "r5k picache line size 16" |
 | [cop0-requires-kernel-or-cu0.md](cpu/cop0-requires-kernel-or-cu0.md) | rule | CP0 instructions must be gated on Kernel-or-CU0 |
@@ -61,7 +66,7 @@ CPU architecture: CP0, TLB and its fast paths, caches, FPU, LL/SC, CPU models. B
 
 ## jitv2/
 
-The MIPS JIT (`src/cpu/jitv2/`): design, Cranelift codegen, delay slots, invalidation, lockstep, measurements. Read `jit-v2-design.md` first. `jitv2/bc1/` holds the guest benchmark behind `bc1-is-an-ordinary-branch.md`.
+The MIPS JIT (`iris-cpu/src/jitv2/`): design, Cranelift codegen, delay slots, invalidation, lockstep, measurements. Read `jit-v2-design.md` first. `jitv2/bc1/` holds the guest benchmark behind `bc1-is-an-ordinary-branch.md`.
 
 | Note | Kind | Title |
 |---|---|---|
@@ -171,7 +176,7 @@ Non-graphics devices: MC/MEMCFG and RAM banks, HPC3, VDMA, EEPROMs and NVRAM, PS
 | [o2-line-stipple-repeat-and-fog-mix.md](devices/o2-line-stipple-repeat-and-fog-mix.md) | rule | O2 line stipple repeat count, carry-over only for GL lines; fog mix Fc + f8 (C - Fc) / 255; open: shaded colours dither differently from flat ones (5,5,5 and 3,3,2 near-misses) |
 | [ip32-o2-bringup-log.md](devices/ip32-o2-bringup-log.md) | history | The O2 (IP32) bring-up log: PROM, POST, CRIME/MACE/GBE, SCSI, PCI, the OSes |
 | [ip32-headless-irix-panics.md](devices/ip32-headless-irix-panics.md) | rule | O2 TLBMISS at 0xff800000 in early boot was `crmFifoWait` timing out on our host-thread RE; status polls now wait for the engine (fixed) |
-| [o2-prom-does-not-wait-for-its-mte-clear.md](devices/o2-prom-does-not-wait-for-its-mte-clear.md) | rule | O2 PROM 4.18 clears low memory with the MTE and reads RE status once without waiting; a late engine thread wiped its cookie (`SL-9600-8E>`) or its POST code. A status read now answers busy until every queued transfer is done. Issue #301's 1-in-70 serial loader was this: 0 of 400 stressed boots since. `IRIS_IP32_RE_LAG_US` opens the window on demand |
+| [o2-prom-does-not-wait-for-its-mte-clear.md](devices/o2-prom-does-not-wait-for-its-mte-clear.md) | rule | O2 PROM 4.18 clears low memory with the MTE and reads RE status once without waiting; a late engine thread wiped its cookie (`SL-9600-8E>`) or its POST code. A status read now answers busy until every queued transfer is done. Issue #301's 1-in-70 serial loader was this: 0 of 400 stressed boots since. `IRIS_CRIME_RE_LAG_US` opens the window on demand |
 | [spaceball-5000-flx-on-a-usb-adapter.md](devices/spaceball-5000-flx-on-a-usb-adapter.md) | rule | Spaceball 5000 FLX under IRIX: real device via `hostserial` (init sequence, CTS=RTS/RI=DTR, FTDI modem lag, dropouts: the device resets itself with no IRIX involved, `tools/spaceball-check.py`) and the emulated one with `tools/fake-spacenavd.py` (confidence test ignores events that leave Tx unchanged, shows Rz as RX; no stalls at line rate); from USB: Tx dither and held repeat, spacenavd forwards one device and never sends the return to centre, SpacePilot button order |
 | [ioc4-uart-clock-follows-the-pic-bus-speed.md](devices/ioc4-uart-clock-follows-the-pic-bus-speed.md) | rule | Tezro: IRIX picks the IOC4 UART clock from the PIC's reported bus speed (33 MHz → 33.33 MHz), not register 0x24; a 66.67 MHz model doubled every IRIX-set rate on ttyd3/ttyd4 |
 | [ip30-octane-bringup.md](devices/ip30-octane-bringup.md) | rule | What the Octane's PROM insists on (memory sizing, the Bridge status bit, empty slots, IOC3 bits, the one-wire parts' formats, its device tree) and what booting it through to IRIX added (cached flash lines, low-memory JIT counters, the ISP stall, HQ4 before a context switch) |
@@ -262,6 +267,7 @@ Newport (REX3): drawing semantics, HOSTRW, GFIFO, the REX3 JIT, trace and record
 | Note | Kind | Title |
 |---|---|---|
 | [irix-swaps-buffers-in-the-retrace-handler.md](rex3/irix-swaps-buffers-in-the-retrace-handler.md) | rule | From the shipped kernel modules (Newport, GR2, IMPACT): a swap request schedules, the retrace handler writes the mode and hands the buffer back; Newport's flip is an XMAP9 mode write (bit 0) that waits for BACKBUSY only, never for the graphics FIFO, which is why the emulator's fence must guard capture |
+| [check-the-flip-fence-after-copying-the-planes.md](rex3/check-the-flip-fence-after-copying-the-planes.md) | rule | A page flip during CPU capture can combine a new XMAP mode with a partially copied back buffer. |
 | [video-timing-from-vc2-and-bt445-pll.md](rex3/video-timing-from-vc2-and-bt445-pll.md) | rule | Newport refresh rate: VC2 table totals at the Bt445 PLL clock (20 MHz x M / ((N + 1) x 2^P), fitted to the `.u` format files and register read-backs); checked with `setmon -n` |
 | [cursor-drawn-3px-right-of-x-pointer.md](rex3/cursor-drawn-3px-right-of-x-pointer.md) | open | Newport draws the hardware cursor 3 px right of the X pointer (measured by corner pinning) |
 | [alphahost-fields-and-aline-alpha.md](rex3/alphahost-fields-and-aline-alpha.md) | rule | REX3 source alpha: host fields and antialiased lines |
@@ -272,7 +278,7 @@ Newport (REX3): drawing semantics, HOSTRW, GFIFO, the REX3 JIT, trace and record
 | [fastclear-packs-colorvram-in-rgb-mode.md](rex3/fastclear-packs-colorvram-in-rgb-mode.md) | rule | Fastclear packs the 24-bit COLORVRAM to 4/8/12bpp in RGB mode; Xsgi fills 8-bit TrueColor windows that way (were red ramps). At 24 bits, plane order only with RWPACKED (NetBSD); IRIX writes packed BGR |
 | [fastclear-cid-divergence.md](rex3/fastclear-cid-divergence.md) | rule | FASTCLEAR + CID checking: three code paths, two of which ignored CID — 2026-09-15 |
 | [gfifo-batching-constraints.md](rex3/gfifo-batching-constraints.md) | measure | Batching GFIFO publication: what must still be ordered |
-| [REX3 synthetic replay corpus](../src/dev/ng1/testdata/README.md) | howto | Redistributable zero-state corpus, strict CPU gate and optional hardware GPU replay |
+| [REX3 synthetic replay corpus](../iris-ng1/src/testdata/README.md) | howto | Redistributable zero-state corpus, strict CPU gate and optional hardware GPU replay |
 | [guest-synthetic-capture-and-replay-divergence.md](rex3/guest-synthetic-capture-and-replay-divergence.md) | open | Guest REX3 scanout works; five old compiled captures need recapture |
 | [host-full-block-replicates.md](rex3/host-full-block-replicates.md) | rule | A host DRAW BLOCK with STOPONY fills the whole block from HOSTRW |
 | [hostrw-batching-design.md](rex3/hostrw-batching-design.md) | design | Batched HOSTRW / VDMA — design sketch |
@@ -340,8 +346,8 @@ IMPACT (MGRAS/GR4): HQ3/GE HLE, RSS raster, pixel memory, the raster JIT. Hardwa
 | [guest-gl-benchmarks-miss-board-time.md](mgras/guest-gl-benchmarks-miss-board-time.md) | rule | Board-bound GL work slows the guest clock (and guest benchmarks lie) |
 | [header-errata.md](mgras/header-errata.md) | design | ignore/gr4 headers: known errata (fold back into the headers) |
 | [hq4-microcode-moves-eram-state.md](mgras/hq4-microcode-moves-eram-state.md) | rule | The Octane's IMPACT microcode keeps ERAM state 0x8C words higher |
-| [replay-hashing-dominates-replay-time.md](mgras/replay-hashing-dominates-replay-time.md) | rule | MGRAS_REPLAY_HASHES_OUT/_IN hash pixel memory at every checkpoint: about 130 s of a 13 s sgiquake GPU replay; time replays without them |
-| [mid-session-replays-need-the-live-drbsize.md](mgras/mid-session-replays-need-the-live-drbsize.md) | rule | A recording started mid-session lacks DRBsize; replay it with MGRAS_REPLAY_INIT=16e=<live value> or buffers wrap and alias (and the GPU unit races) |
+| [replay-hashing-dominates-replay-time.md](mgras/replay-hashing-dominates-replay-time.md) | rule | IRIS_MGRAS_REPLAY_HASHES_OUT/_IN hash pixel memory at every checkpoint: about 130 s of a 13 s sgiquake GPU replay; time replays without them |
+| [mid-session-replays-need-the-live-drbsize.md](mgras/mid-session-replays-need-the-live-drbsize.md) | rule | A recording started mid-session lacks DRBsize; replay it with IRIS_MGRAS_REPLAY_INIT=16e=<live value> or buffers wrap and alias (and the GPU unit races) |
 | [mirai-pixel-zoom-and-scissor-query.md](mgras/mirai-pixel-zoom-and-scissor-query.md) | rule | Mirai: flipped glDrawPixels and the scissor-enable readback |
 | [real-high-impact.md](mgras/real-high-impact.md) | howto | The real High IMPACT (purple) and its emulated twin: access, share, screen saver, the cloned image's network, identity bytes, GE fresh-context words, what differs |
 | [pixel-path-pixtest.md](mgras/pixel-path-pixtest.md) | howto | IMPACT pixel path: pixtest and what it settled |
@@ -459,6 +465,7 @@ The VNC server, the host input layer (`screen`/`ptr`/`key`) and pointer steering
 
 | Note | Kind | Title |
 |---|---|---|
+| [synthetic-text-uses-us-key-mapping.md](vnc/synthetic-text-uses-us-key-mapping.md) | rule | Synthetic US text uses ANSI key mapping without changing physical ISO/JIS keyboard mapping |
 | [pointer-steering-and-hotspots.md](vnc/pointer-steering-and-hotspots.md) | design | Steering the relative mouse by the hardware cursor: X's acceleration curve, hotspots from corner pinning, busy guests |
 | [frame-capture-and-damage.md](vnc/frame-capture-and-damage.md) | design | What VNC reads (rgba + frame_seq), which boards keep rgba current themselves, Newport capture and forced SW compositor, tile damage |
 
@@ -472,7 +479,7 @@ Mac App Store and sandbox constraints.
 | [mac-build-numbers-must-beat-every-upload.md](macos/mac-build-numbers-must-beat-every-upload.md) | rule | App Store version stays fixed per release (one Beta App Review) and date-shaped above the approved `20260824.1231`, with `2.0` as the name; the Mac build number is `20261129.<run>` because it must beat every earlier upload |
 | [app-nap-throttles-background-work.md](macos/app-nap-throttles-background-work.md) | rule | App Nap slowed a background CHD conversion 4x; the Mac app holds an NSProcessInfo activity while a machine runs, disks sync or a disk converts |
 | [split-view-controller-and-window-size-gotchas.md](macos/split-view-controller-and-window-size-gotchas.md) | rule | Under NSSplitViewController page constraints above 500 grow the window; the split autosave restores a stale collapse; full screen takes the sidebar out of the split (AppKit reveals a collapsed one and narrows the display) and pins the display to the pane's edges; a wizard is measured per step with `fittingSize` and pins its buttons to the bottom; the display refits from its clip view; debug builds wait for the monitor's `start` |
-| [ppmem-shm-open-is-refused-in-the-app-sandbox.md](macos/ppmem-shm-open-is-refused-in-the-app-sandbox.md) | rule | The App Sandbox refuses ppmem's POSIX shm_open; macOS falls back to Mach memory entries (`IRIS_PPMEM_BACKEND=mach` to test) |
+| [ppmem-shm-open-is-refused-in-the-app-sandbox.md](macos/ppmem-shm-open-is-refused-in-the-app-sandbox.md) | rule | The App Sandbox refuses ppmem's POSIX shm_open; macOS falls back to Mach memory entries (`IRIS_MEM_PPMEM_BACKEND=mach` to test) |
 | [core-on-ios.md](macos/core-on-ios.md) | rule | The core and the iPad shell on iOS: what is left out or replaced, how to build, drive the shell headless in a simulator (and why screenshots fail there), and why a simulator run does not prove a device works |
 | [chd-fold-needs-folder-grant-not-file-grant.md](macos/chd-fold-needs-folder-grant-not-file-grant.md) | rule | macOS App Sandbox: the CHD on-exit fold needs a *folder* grant, not a file grant |
 | [test-the-app-sandbox-locally-without-the-app-store.md](macos/test-the-app-sandbox-locally-without-the-app-store.md) | howto | Test the macOS App Sandbox locally — no App Store round-trip needed |
@@ -493,6 +500,7 @@ Snapshots, `iris-ci`, scratch volumes, round-trip tests.
 | [per-device-saveloadsave-round-trip-is-the-regression-net.md](snapshot/per-device-saveloadsave-round-trip-is-the-regression-net.md) | rule | Per-device save→load→save round-trip is the regression net |
 | [a-chd-disk-is-recorded-by-its-logical-size.md](snapshot/a-chd-disk-is-recorded-by-its-logical-size.md) | rule | A snapshot records a CHD's logical size: an uncompressed CHD's file grows as writes append hunks, so states saved on one stopped loading |
 | [shared-save-load-and-rollback.md](snapshot/shared-save-load-and-rollback.md) | design | One snapshot save, load, CI restore and rollback for every machine: machines supply six `Workstation` hooks and the shared code does the rest; what stays per machine, risks to schema 11 |
+| [sn-machine-snapshots.md](snapshot/sn-machine-snapshots.md) | design | SN machine snapshots: the `board` state and three memory lists, NodeSnapshot/IoSnapshot, what refuses (multi-node, IR pipes, PROM cache phase, IP35 presence join, USB), the deskside and IP35 parts, NAT forgets the guest MAC after save/load (open), test gotchas (idle save leaves the clock stopped), next stages |
 | [scratch-scsi-volume-sgi-vh-layout-and-irix-raw-device-gotchas.md](snapshot/scratch-scsi-volume-sgi-vh-layout-and-irix-raw-device-gotchas.md) | howto | Scratch SCSI volume - SGI VH layout and IRIX raw-device gotchas |
 | [snapshot-manifest-format-snapshottoml-schema-version1.md](snapshot/snapshot-manifest-format-snapshottoml-schema-version1.md) | history | Snapshot manifest format (snapshot.toml schema_version=1) |
 | [snapshot-v2-device-state-is-postcard-encoded-binvalue-bin.md](snapshot/snapshot-v2-device-state-is-postcard-encoded-binvalue-bin.md) | design | Snapshot v2 device state is postcard-encoded BinValue *.bin |
@@ -572,7 +580,7 @@ Running IRIX as a guest: install, network setup, shell quirks, X defaults.
 | [irix-405h-needs-gio-timeouts-off.md](irix/irix-405h-needs-gio-timeouts-off.md) | rule | IRIX 4.0.5H probes the empty second GR2 slot unprotected and panics on the GIO timeout bus error: `gio_timeout_aborts = false`; the WD33C93 Disconnect-after-timeout fix it also needed |
 | [irix-405h-ido-maint-eoe1-removes-libc-s.md](irix/irix-405h-ido-maint-eoe1-removes-libc-s.md) | rule | IDO 4.1.1's maint_eoe1 replaces 4.0.5H's eoe1.sw.lib and so deletes /lib/libc_s (4Dwm dies): deselect it; the IRIX 4 product descriptor layout |
 | [irix-405-rtc-year-from-1970.md](irix/irix-405-rtc-year-from-1970.md) | rule | IRIX 4.0.5 reads the DS1286 year from 1970 (later: 1940): `[rtc_offset] years = -30`, or time wraps to 1920 and NFS attributes of a new mount are never fetched |
-| [midi-on-a-serial-port.md](irix/midi-on-a-serial-port.md) | howto | Testing MIDI in a guest: `startmidi -p rs232` on RS-232 ports, a minimal libmd sender, checking the synth with `serial` and `IRIS_MIDI_CAPTURE` |
+| [midi-on-a-serial-port.md](irix/midi-on-a-serial-port.md) | howto | Testing MIDI in a guest: `startmidi -p rs232` on RS-232 ports, a minimal libmd sender, checking the synth with `serial` and `IRIS_AUDIO_CAPTURE_MIDI` |
 | [b9600-is-a-number-not-a-cflag-bit.md](irix/b9600-is-a-number-not-a-cflag-bit.md) | rule | IRIX 6.5's `B9600` is 9600: OR-ing it into `c_cflag` sets PARENB and HUPCL; use `cfsetospeed` |
 | [telnet-lines-are-cut-at-256.md](irix/telnet-lines-are-cut-at-256.md) | rule | A command line sent over telnet is cut at 256 characters (tty canonical mode): keep `irix-sh.py run` commands short or push a script; some images' xdm grabs the server until a console login |
 | [backgrounded-shutdown-dies-with-its-telnet-session.md](irix/backgrounded-shutdown-dies-with-its-telnet-session.md) | rule | `shutdown ... &` over irix-sh.py dies with the telnet session when the guest is busy, so it looks like a hang; run it in the foreground or under `nohup` |
@@ -588,7 +596,7 @@ Running IRIX as a guest: install, network setup, shell quirks, X defaults.
 
 ## wgpu/
 
-The host-GPU raster path (`src/wgpu`, `src/dev/<board>/wgpu`): what the kernels may assume of a GPU, and how they are held to the CPU models.
+The host-GPU raster path (`iris-display/src/wgpu`, `src/dev/<board>/wgpu`): what the kernels may assume of a GPU, and how they are held to the CPU models.
 
 | Note | Kind | Title |
 |---|---|---|
@@ -625,8 +633,9 @@ Plans, task briefs and reviews written for agents. Each states its own status; m
 
 | Note | Kind | Title |
 |---|---|---|
+| [crate-split.md](plans/crate-split.md) | plan | Splitting `iris` into crates: build-time and runtime measurements, what Gemini got wrong, iris-base and iris-mem done, Newport composes its own frame (GL compositor retired), next steps |
 | [display-refresh-common-layer.md](plans/display-refresh-common-layer.md) | plan | Issue #742: one refresh thread for all boards, guest-programmed refresh rate, vblank/compose/present callbacks, heads and host monitors, stereo (SBS, display glasses); survey of today's six display threads and of each board's timing, stereo and dual-head hardware |
-| [wgpu-ui.md](plans/wgpu-ui.md) | plan | The iris window on wgpu: a presenter in `src/wgpu`, the board's device shared, VPro frames presented with no readback, then Newport's compositor in WGSL |
+| [wgpu-ui.md](plans/wgpu-ui.md) | plan | The iris window on wgpu: a presenter in `iris-display/src/wgpu`, the board's device shared, VPro frames presented with no readback; GL compositor retired 2026-12-18, wgpu default next |
 | [cow-chd-sync-plan.md](plans/cow-chd-sync-plan.md) | plan | Plan: copy-on-write protection + "Syncing CHD file…" apply-on-shutdown |
 | [serial-peripherals.md](plans/serial-peripherals.md) | plan | Peripherals on guest serial ports: host serial passthrough, MIDI (Linux rawmidi bridge, rustysynth), Spaceball (hidraw) and Wacom (libinput) emulated from USB devices or passed through raw; interim `[midi]`/`[wacom]`/`[spaceball]` config; UART line-state plumbing and the SCC/16550 clock bugs found on the way; `[[devices]]` serial family after #871/#872 |
 | [GPUTodo.md](plans/GPUTodo.md) | plan | REX3 proper GPU mode: M0-M16 merged (#569, #750, #757, #758, #767); implementation record, backend matrix, validation gates, IMPACT/VPro/GR2 milestones M11-M16 |

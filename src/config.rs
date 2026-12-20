@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 use crate::cpu::parts::{self, Part};
-use crate::dev::kona::KonaProduct;
 use crate::devices::{BoardConfig, ConfiguredDevice, DeviceModel};
 use crate::topology::{scsi_target, DevicePlacement};
 
@@ -793,7 +792,7 @@ pub enum MachineProfile {
     /// the HPC3 board revision have to read high enough for the kernel to
     /// call the board an IP28.
     ///
-    /// Use an IMPACT board (`src/dev/mgras/`): an IP28 kernel carries no
+    /// Use an IMPACT board (`iris-mgras/src/`): an IP28 kernel carries no
     /// Newport driver, so REX3 is not an alternative for that guest.
     Indigo2Ip28,
     /// SGI O2 IP32: CRIME, MACE and GBE, with R5000/R10000/R12000. Uses the
@@ -1095,156 +1094,6 @@ impl MachineProfile {
     }
 }
 
-/// A graphics board model; its family is the device type that places it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GraphicsBoard {
-    #[default]
-    Newport,
-    /// GR2 XZ (`src/dev/gr2`): 2 GE7 on Indigo2; on Indy the XZ has 4 GE7
-    /// (the Elan's), so `xz` there is the 4-GE board. In bring-up.
-    Xz,
-    /// GR2 Elan (4 GE7): the late Indigo2 XZ, which SGI sold as XZ and hinv names GR3-Elan. An Indy's XZ
-    /// is already this board.
-    Elan,
-    /// GR2 Extreme (8 GE7) (`src/dev/gr2`). In bring-up.
-    Extreme,
-    /// Solid IMPACT (1 GE11, 1 RE4).
-    SolidImpact,
-    /// High IMPACT (2 GE11, 1 RE4).
-    HighImpact,
-    /// Maximum IMPACT (2 GE11, 2 RE4).
-    MaxImpact,
-    V6,
-    V8,
-    /// VPro V10 (BUZZ B, 32 MB): on the Octane it gives the machine the Octane2's Crossbow and Bridge.
-    V10,
-    /// VPro V12 (BUZZ B, 128 MB), as the V10.
-    V12,
-    Ir2,
-    /// InfiniteReality2E: GE16-4, RM9, 64 MB texture.
-    Ir2e,
-    Ir3,
-}
-
-impl GraphicsBoard {
-    pub const ALL: [Self; 14] = [
-        Self::Newport,
-        Self::Xz,
-        Self::Elan,
-        Self::Extreme,
-        Self::SolidImpact,
-        Self::HighImpact,
-        Self::MaxImpact,
-        Self::V6, Self::V8, Self::V10, Self::V12,
-        Self::Ir2, Self::Ir2e, Self::Ir3,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Newport => "Newport (XL)",
-            Self::Xz => "GR2 XZ",
-            Self::Elan => "GR2 Elan",
-            Self::Extreme => "GR2 Extreme",
-            Self::SolidImpact => "IMPACT Solid",
-            Self::HighImpact => "IMPACT High",
-            Self::MaxImpact => "IMPACT Maximum",
-            Self::V6 => "VPro V6",
-            Self::V8 => "VPro V8",
-            Self::V10 => "VPro V10",
-            Self::V12 => "VPro V12",
-            Self::Ir2 => "InfiniteReality2",
-            Self::Ir2e => "InfiniteReality2E",
-            Self::Ir3 => "InfiniteReality3",
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Newport => "newport",
-            Self::Xz => "xz",
-            Self::Elan => "elan",
-            Self::Extreme => "extreme",
-            Self::SolidImpact => "solid",
-            Self::HighImpact => "high",
-            Self::MaxImpact => "max",
-            Self::V6 => "v6",
-            Self::V8 => "v8",
-            Self::V10 => "v10",
-            Self::V12 => "v12",
-            Self::Ir2 => "ir2",
-            Self::Ir2e => "ir2e",
-            Self::Ir3 => "ir3",
-        }
-    }
-
-    pub fn family(self) -> &'static str {
-        match self {
-            Self::Newport => "newport",
-            Self::Xz | Self::Elan | Self::Extreme => "express",
-            Self::SolidImpact | Self::HighImpact | Self::MaxImpact => "impact",
-            Self::V6 | Self::V8 | Self::V10 | Self::V12 => "vpro",
-            Self::Ir2 | Self::Ir2e | Self::Ir3 => "kona",
-        }
-    }
-
-    pub fn is_impact(self) -> bool {
-        matches!(self, Self::SolidImpact | Self::HighImpact | Self::MaxImpact)
-    }
-
-    /// The VPro boards (`src/dev/odyssey`).
-    pub fn is_vpro(self) -> bool {
-        matches!(self, Self::V6 | Self::V8 | Self::V10 | Self::V12)
-    }
-
-    pub fn kona(self) -> Option<KonaProduct> {
-        match self {
-            Self::Ir2 => Some(KonaProduct::Ir2),
-            Self::Ir2e => Some(KonaProduct::Ir2e),
-            Self::Ir3 => Some(KonaProduct::Ir3),
-            _ => None,
-        }
-    }
-}
-
-impl std::str::FromStr for GraphicsBoard {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let lower = s.trim().to_ascii_lowercase();
-        let key = match lower.as_str() {
-            "solidimpact" => "solid",
-            "highimpact" => "high",
-            "maximpact" => "max",
-            k => k,
-        };
-        Self::ALL.into_iter().find(|b| b.as_str() == key).ok_or_else(|| format!("unknown graphics model \"{s}\""))
-    }
-}
-
-impl Serialize for GraphicsBoard {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for GraphicsBoard {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        s.parse::<GraphicsBoard>().map_err(serde::de::Error::custom)
-    }
-}
-
-impl std::fmt::Display for GraphicsBoard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
-    }
-}
 
 /// Deprecated `[impact]` section: the IMPACT slot population of the Indigo2
 /// preview, replaced by an `impact` device entry. Kept so configs written before the change still load;
@@ -1309,33 +1158,20 @@ pub struct GraphicsSection {
     pub windows: ScreenWindows,
 }
 
-/// What draws the host window (`renderer`, `--renderer`).
+/// What draws the host window (`renderer`, `--renderer`). `wgpu` in a build
+/// with the `wgpu` feature, `gl` otherwise; a window that cannot get a wgpu
+/// device falls back to GL by itself.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum UiRenderer {
-    #[default]
+    #[cfg_attr(not(feature = "wgpu"), default)]
     Gl,
+    #[cfg_attr(feature = "wgpu", default)]
     Wgpu,
 }
 
-/// Where a board's raster unit runs (`[graphics] raster`, `--raster`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum RasterUnit {
-    #[default]
-    Cpu,
-    Wgpu,
-}
 
-/// How a GPU-authoritative wgpu framebuffer reaches the window (`[graphics]
-/// gpu_present`, `--gpu-present`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum WgpuPresent {
-    #[default]
-    Direct,
-    Readback,
-}
+pub use crate::gfx_display::{GraphicsBoard, RasterUnit, WgpuPresent};
 
 impl GraphicsSection {
     /// `threads`, or the board's `default` when unset.
@@ -1770,16 +1606,16 @@ impl Default for O2Section {
     }
 }
 
-/// Misc debug/capture runtime tuning (`[debug]` section). Applied to process
-/// env at Start. These knobs are independent of any particular JIT engine —
-/// gui_gl_capture picks iris-gui's framebuffer capture renderer, no_idle
-/// disables the interpreter's idle-park path, and `log` turns trace points on
-/// from startup (see `devlog`) — see their respective `IRIS_*` env var readers.
+/// Misc debug/capture runtime tuning (`[debug]` section). Handed to the
+/// `iris_env` registry at Start. These knobs are independent of any particular JIT engine —
+/// no_idle disables the interpreter's idle-park path, and `log` turns trace points on
+/// from startup (see `devlog`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DebugConfig {
-    /// iris-gui only: use GlCompositor capture path (IRIS_GUI_GL=1).
-    #[serde(default)]
+    /// Retired: iris-gui's GL capture path is gone (every board now hands
+    /// over a finished frame). Still read, so older configs load; ignored.
+    #[serde(default, skip_serializing)]
     pub gui_gl_capture: bool,
     #[serde(default)]
     pub no_idle: bool,
@@ -1803,62 +1639,28 @@ impl Default for DebugConfig {
 }
 
 impl DebugConfig {
-    /// Apply to current process environment (CLI and iris-gui before Machine::new).
-    /// Publish enabled/nonempty `[debug]` values into the environment.
-    /// Default false/blank values preserve variables the caller already set;
-    /// explicit nonempty values overwrite the corresponding variable.
-    ///
-    /// A caller who sets `IRIS_NO_IDLE` or `IRIS_GUI_GL` keeps it when the
-    /// corresponding config value is false; an enabled setting publishes `1`.
+    /// Hand `[debug]` to the `iris_env` registry (the CLI and iris-gui call
+    /// this before `Machine::new`). `no_idle = true` turns `IRIS_IDLE` off;
+    /// `false` means the config does not mention it, so whatever the
+    /// environment says stands (`IRIS_IDLE=0 iris --config foo.toml` still
+    /// never parks).
     pub fn apply_env(&self) {
-        set_or_remove_env("IRIS_NO_IDLE", if self.no_idle { "1" } else { "" });
-        set_or_remove_env("IRIS_GUI_GL", if self.gui_gl_capture { "1" } else { "" });
+        if self.no_idle {
+            iris_env::IDLE.set(false);
+        }
     }
 }
 
-/// Publish nonempty config values; preserve existing env values for blank config.
-///
-/// An empty config value means "the config does not mention this", which is
-/// not the same as "unset it": an existing variable is left alone regardless
-/// of who originally set it. A nonempty config value replaces it.
-fn set_or_remove_env(key: &str, val: &str) {
-    if std::env::var_os(key).is_some() && val.is_empty() {
-        return;
-    }
-    if val.is_empty() {
-        std::env::remove_var(key);
-    } else {
-        std::env::set_var(key, val);
-    }
-}
-
-/// Where jitv2 compiles a region it has just found hot.
-///
-/// - `async`: on the compile pool's threads, while the CPU keeps interpreting
-///   the page until the compiled code is published. Fastest wall clock, but
-///   when a region switches from interpreted to compiled depends on thread
-///   timing, so no two runs execute the same host code.
-/// - `sync`: on the CPU thread, at the instruction that asked for it, and the
-///   compiled code runs at once. Slower to warm up, and the same every run.
-///   One CPU only: several share the pool's threads.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, clap::ValueEnum)]
-#[serde(rename_all = "snake_case")]
-#[clap(rename_all = "lower")]
-pub enum JitCompile {
-    #[default]
-    Async,
-    Sync,
-}
+pub use iris_cpu::JitCompile;
 
 /// jitv2 compile-pool tuning (`[jitv2]` section): the compile-pool thread
 /// count, fixed at process startup, never changed at runtime — see
 /// `CompileQueue::set_thread_count`'s own doc comment for why — plus the
-/// persistent on-disk code cache (`src/cpu/jitv2/pcache.rs`), applied to the
-/// process environment at `Start` the same way `DebugConfig` applies
-/// `[debug]` (see `Jitv2Config::apply_env`). `cache`/`cache_dir` used to be
-/// the undocumented `IRIS_JIT_CACHE`/`IRIS_JIT_CACHE_DIR` env vars; those
-/// still work when config is false/blank. Explicit enabled/nonempty config
-/// values replace them, as with `[debug]`.
+/// persistent on-disk code cache (`iris-cpu/src/jitv2/pcache.rs`), handed to
+/// the `iris_env` registry at `Start` the same way `DebugConfig` hands over
+/// `[debug]` (see `Jitv2Config::apply_env`). `cache`/`cache_dir` are also the
+/// `IRIS_JIT_CACHE`/`IRIS_JIT_CACHE_DIR` environment variables, which still
+/// work when the config is false/blank; enabled/nonempty config values win.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Jitv2Config {
@@ -1920,7 +1722,7 @@ pub fn host_parallelism() -> usize {
 /// budget. They are the ones waiting for the compiles: a guest CPU that
 /// reaches a page with no compiled code does not block, it keeps running
 /// the interpreter until the pool publishes the page (see the dispatch
-/// gate in `src/cpu/mips_exec.rs`). The measured boot profile left the
+/// gate in `iris-cpu/src/mips_exec.rs`). The measured boot profile left the
 /// workers under half busy each while the guest's own threads ran at a
 /// quarter of a CPU — so the host had room to spare during exactly the
 /// phase the pool exists for, and a rule that also reserved the guest's
@@ -1950,12 +1752,26 @@ impl Default for Jitv2Config {
 }
 
 impl Jitv2Config {
-    /// Apply to current process environment (CLI and iris-gui before
-    /// Machine::new). False/blank config preserves existing environment values;
-    /// enabled/nonempty config replaces them, as in `DebugConfig::apply_env`.
+    /// Hand `[jitv2] cache` and `cache_dir` to the `iris_env` registry (the
+    /// CLI and iris-gui call this before `Machine::new`). `cache = true` turns
+    /// `IRIS_JIT_CACHE` on and a non-empty `cache_dir` sets
+    /// `IRIS_JIT_CACHE_DIR`; false and blank leave the environment's values
+    /// alone, as in `DebugConfig::apply_env`. The directory can only be given
+    /// before the cache first looks it up; a later one is reported and ignored.
     pub fn apply_env(&self) {
-        set_or_remove_env("IRIS_JIT_CACHE", if self.cache { "1" } else { "" });
-        set_or_remove_env("IRIS_JIT_CACHE_DIR", &self.cache_dir);
+        if self.cache {
+            iris_env::JIT_CACHE.set(true);
+        }
+        if !self.cache_dir.is_empty()
+            && !iris_env::JIT_CACHE_DIR.set_first(self.cache_dir.as_str())
+            && iris_env::JIT_CACHE_DIR.get() != Some(self.cache_dir.as_str())
+        {
+            eprintln!(
+                "iris: [jitv2] cache_dir = {:?} comes too late, the cache already uses {:?}",
+                self.cache_dir,
+                iris_env::JIT_CACHE_DIR.get().unwrap_or("the default directory")
+            );
+        }
     }
 }
 
@@ -2486,11 +2302,11 @@ pub struct MachineConfig {
     #[serde(default = "default_lock_aspect_ratio")]
     pub lock_aspect_ratio: bool,
 
-    /// What draws the window: `gl` (default) or `wgpu` (the host GPU
-    /// through wgpu, on the same device as a board drawing there, so a
-    /// VPro frame composed on the GPU is presented without a readback;
-    /// needs a build with the `wgpu` feature). The iris-gui front end has
-    /// its own window and ignores this.
+    /// What draws the window: `wgpu` (the default in builds with the `wgpu`
+    /// feature: the host GPU through wgpu, where boards compose their frames
+    /// with no readback) or `gl` (the fallback, and the default without
+    /// the feature). A window that cannot get a wgpu device draws with GL.
+    /// The iris-gui front end has its own window and ignores this.
     #[serde(default)]
     pub renderer: UiRenderer,
     /// Wait for the host display's vertical sync when a frame is shown.
@@ -2686,7 +2502,7 @@ fn ci_socket_in(dir: &std::path::Path) -> String {
 pub fn default_ci_socket_hint(path: &str) -> Option<&'static str> {
     (path == default_ci_socket() && !ci_socket_is_tcp(path)).then_some(
         "that is the default socket, in $TMPDIR (else /tmp); iris must run with the same \
-         TMPDIR, or give both the path (--ci-socket to iris, --socket or $IRIS_SOCKET here)")
+         TMPDIR, or give both the path (--ci-socket to iris, --socket or $IRIS_CI_SOCKET here)")
 }
 
 /// True when `ci_socket` is a TCP `host:port` address (Windows CI default).
@@ -3667,7 +3483,7 @@ impl MachineConfig {
                 if board.is_none() {
                     return Err("the Onyx 3000 needs a graphics board: the Origin 3200 is the machine without one".into());
                 }
-                if let Some(product) = board.and_then(GraphicsBoard::kona) {
+                if let Some(product) = board.and_then(crate::dev::kona::KonaProduct::of_board) {
                     product.spec().check_host(crate::dev::kona::KonaHost::Onyx3000)?;
                 }
             }
@@ -4134,6 +3950,12 @@ pub struct Cli {
     #[arg(long = "list-net-interfaces", default_value_t = false)]
     pub list_net_interfaces: bool,
 
+    /// Print the IRIS_* environment variables that are set, with the values in
+    /// effect (the config file's `[debug]` and `[jitv2]` settings applied),
+    /// then exit. `--env all` lists every variable iris reads.
+    #[arg(long = "env", value_name = "all", num_args = 0..=1, value_parser = ["all"])]
+    pub env: Option<Option<String>>,
+
     /// Disable deferred SCSI status interrupts (default: enabled for OpenBSD/NetBSD compatibility).
     #[arg(long = "no-scsi-deferred-int", default_value_t = false)]
     pub no_scsi_deferred_int: bool,
@@ -4169,7 +3991,7 @@ pub struct Cli {
     #[arg(long = "gpu-present", alias = "newport-mode", value_name = "MODE")]
     pub gpu_present: Option<WgpuPresent>,
 
-    /// What draws the window: `gl` (default) or `wgpu` (needs a build with the `wgpu` feature).
+    /// What draws the window: `wgpu` (default in builds with the `wgpu` feature) or `gl`.
     #[arg(long = "renderer", value_name = "RENDERER")]
     pub renderer: Option<UiRenderer>,
 
@@ -4509,6 +4331,12 @@ pub fn load_config() -> (MachineConfig, u32) {
     if let Some(line) = cfg.old_keys_warning().filter(|_| !cli.config_show && cli.config_dump.is_none()) {
         eprintln!("{line}");
     }
+    if let Some(all) = &cli.env {
+        cfg.debug.apply_env();
+        cfg.jitv2.apply_env();
+        print!("{}", iris_env::listing(all.is_some()));
+        std::process::exit(0);
+    }
     if cli.list_slots {
         anstream::print!("{}", crate::tree::render(&cfg, crate::tree::Look::stdout(), false).expect("resolve_slots checked every slot"));
         std::process::exit(0);
@@ -4597,6 +4425,7 @@ mod export_tests {
     fn newport_resident_wgpu_raster_requires_the_feature_and_direct_renderer() {
         let mut cfg = MachineConfig::default();
         cfg.graphics.raster = RasterUnit::Wgpu;
+        cfg.renderer = UiRenderer::Gl;
         let error = cfg.validate().unwrap_err();
         if cfg!(feature = "wgpu") {
             assert!(error.contains("renderer = \"wgpu\""), "{error}");
@@ -4648,6 +4477,15 @@ mod export_tests {
     }
 
     #[test]
+    fn the_window_draws_with_wgpu_when_the_build_has_it() {
+        let expected = if cfg!(feature = "wgpu") { UiRenderer::Wgpu } else { UiRenderer::Gl };
+        assert_eq!(MachineConfig::default().renderer, expected);
+        let cfg: MachineConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.renderer, expected);
+        MachineConfig::default().validate().expect("the default renderer is valid in this build");
+    }
+
+    #[test]
     fn newport_mode_is_still_read_as_gpu_present() {
         let cfg: MachineConfig = toml::from_str("[graphics]
 raster = \"wgpu\"
@@ -4680,6 +4518,7 @@ newport_mode = \"readback\"
             let mut cfg = MachineConfig::default();
             cfg.set_graphics(Some(crate::devices::BoardConfig::new(board)));
             cfg.graphics.raster = RasterUnit::Wgpu;
+            cfg.renderer = UiRenderer::Gl;
             let error = cfg.validate_gpu_raster_gate().unwrap_err();
             if !cfg!(feature = "wgpu") {
                 assert!(error.contains("wgpu feature"), "{error}");
@@ -5770,7 +5609,7 @@ mod ci_socket_tests {
     #[test]
     fn a_tmpdir_in_the_environment_moves_the_default_socket() {
         const NAME: &str = "config::ci_socket_tests::a_tmpdir_in_the_environment_moves_the_default_socket";
-        if std::env::var_os("IRIS_TEST_PRINT_CI_SOCKET").is_some() {
+        if iris_env::TEST_PRINT_CI_SOCKET.on() {
             println!("SOCKET={}", default_ci_socket());
             return;
         }
@@ -5778,7 +5617,7 @@ mod ci_socket_tests {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
             .env("TMPDIR", dir)
-            .env("IRIS_TEST_PRINT_CI_SOCKET", "1")
+            .env(iris_env::TEST_PRINT_CI_SOCKET.name, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -5802,36 +5641,51 @@ mod ci_socket_tests {
 
 #[cfg(test)]
 mod apply_env_tests {
-    use super::set_or_remove_env;
+    use super::{DebugConfig, Jitv2Config};
 
-    /// Keys unique to this test, so nothing here races another test's
-    /// environment — `std::env` is process-global and the suite runs
-    /// threaded.
-    const EXTERNAL: &str = "IRIS_TEST_APPLY_ENV_EXTERNAL";
-    const OURS: &str = "IRIS_TEST_APPLY_ENV_OURS";
-
+    /// A config that does not mention a setting leaves the registry alone:
+    /// `IRIS_IDLE=0 iris --config foo.toml` must not park because the file
+    /// says nothing about `no_idle`.
     #[test]
-    fn an_empty_config_value_does_not_clobber_the_caller_s_environment() {
-        std::env::set_var(EXTERNAL, "l2c");
-        set_or_remove_env(EXTERNAL, "");
-        assert_eq!(
-            std::env::var(EXTERNAL).ok().as_deref(),
-            Some("l2c"),
-            "a config that does not mention the key must leave the caller's value alone: \
-             `IRIS_NO_IDLE=1 iris --config foo.toml` used to silently delete itself",
-        );
-        std::env::remove_var(EXTERNAL);
+    fn a_config_that_says_nothing_changes_nothing() {
+        let (idle, cache, dir) = (iris_env::IDLE.on(), iris_env::JIT_CACHE.on(), iris_env::JIT_CACHE_DIR.get());
+        DebugConfig { no_idle: false, ..DebugConfig::default() }.apply_env();
+        Jitv2Config { cache: false, cache_dir: String::new(), ..Jitv2Config::default() }.apply_env();
+        assert_eq!(iris_env::IDLE.on(), idle);
+        assert_eq!(iris_env::JIT_CACHE.on(), cache);
+        assert_eq!(iris_env::JIT_CACHE_DIR.get(), dir);
     }
 
+    /// `no_idle`, `cache` and `cache_dir` reach the registry. They are
+    /// process-wide and would turn the idle park off and the code cache on
+    /// for every other test here, so this runs itself again as a child.
     #[test]
-    fn a_config_value_still_wins_over_nothing_and_still_clears_itself() {
-        std::env::remove_var(OURS);
-        set_or_remove_env(OURS, "mips");
-        assert_eq!(std::env::var(OURS).ok().as_deref(), Some("mips"));
-        // Nothing external set it, so an empty config value clears it.
-        std::env::remove_var(OURS);
-        set_or_remove_env(OURS, "");
-        assert!(std::env::var_os(OURS).is_none());
+    fn config_values_reach_the_registry() {
+        const CHILD: &str = "IRIS_APPLY_ENV_TESTS_CHILD";
+        const NAME: &str = "config::apply_env_tests::config_values_reach_the_registry";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env_remove(iris_env::IDLE.name)
+                .env_remove(iris_env::JIT_CACHE.name)
+                .env_remove(iris_env::JIT_CACHE_DIR.name)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        assert!(iris_env::IDLE.on() && !iris_env::JIT_CACHE.on());
+        DebugConfig { no_idle: true, ..DebugConfig::default() }.apply_env();
+        Jitv2Config { cache: true, cache_dir: "/nonexistent/iris-jit-cache".into(), ..Jitv2Config::default() }.apply_env();
+        assert!(!iris_env::IDLE.on(), "no_idle turns the idle park off");
+        assert!(iris_env::JIT_CACHE.on(), "cache turns the code cache on");
+        assert_eq!(iris_env::JIT_CACHE_DIR.get(), Some("/nonexistent/iris-jit-cache"));
     }
 }
 

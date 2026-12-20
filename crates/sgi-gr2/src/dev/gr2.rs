@@ -3,33 +3,33 @@
 //! chips' arithmetic. Not here: iris's machine side (`mod.rs`: bus traits, display thread, monitor commands,
 //! snapshot) and its tests of those.
 
-#[path = "../../../../src/dev/gr2/board.rs"]
+#[path = "../../../../iris-gr2/src/board.rs"]
 mod board;
 pub use board::*;
-#[path = "../../../../src/dev/gr2/variant.rs"]
+#[path = "../../../../iris-gr2/src/variant.rs"]
 pub(crate) mod variant;
 pub use variant::Gr2Variant;
-#[path = "../../../../src/dev/gr2/bt457.rs"]
+#[path = "../../../../iris-gr2/src/bt457.rs"]
 pub mod bt457;
 mod debug;
-#[path = "../../../../src/dev/gr2/ge7.rs"]
+#[path = "../../../../iris-gr2/src/ge7.rs"]
 pub mod ge7;
-#[path = "../../../../src/dev/gr2/gr2comp.rs"]
+#[path = "../../../../iris-gr2/src/gr2comp.rs"]
 pub mod gr2comp;
-#[path = "../../../../src/dev/gr2/hq2.rs"]
+#[path = "../../../../iris-gr2/src/hq2.rs"]
 pub mod hq2;
-#[path = "../../../../src/dev/gr2/microcode.rs"]
+#[path = "../../../../iris-gr2/src/microcode.rs"]
 pub mod microcode;
-#[path = "../../../../src/dev/gr2/re3.rs"]
+#[path = "../../../../iris-gr2/src/re3.rs"]
 pub mod re3;
-#[path = "../../../../src/dev/gr2/rows.rs"]
+#[path = "../../../../iris-gr2/src/rows.rs"]
 pub mod rows;
 #[cfg(feature = "gr2-jit")]
-#[path = "../../../../src/dev/gr2/re3_jit/mod.rs"]
+#[path = "../../../../iris-gr2/src/re3_jit/mod.rs"]
 pub mod re3_jit;
-#[path = "../../../../src/dev/gr2/vc1.rs"]
+#[path = "../../../../iris-gr2/src/vc1.rs"]
 pub mod vc1;
-#[path = "../../../../src/dev/gr2/xmap5.rs"]
+#[path = "../../../../iris-gr2/src/xmap5.rs"]
 pub mod xmap5;
 
 pub mod display;
@@ -37,16 +37,16 @@ pub mod engine;
 mod state;
 
 #[cfg(test)]
-#[path = "../../../../src/dev/gr2/re3_tests.rs"]
-mod re3_tests;
+#[path = "../../../../iris-gr2/src/re3_tests.rs"]
+pub(crate) mod re3_tests;
 #[cfg(test)]
-#[path = "../../../../src/dev/gr2/hq2_tests.rs"]
+#[path = "../../../../iris-gr2/src/hq2_tests.rs"]
 mod hq2_tests;
 #[cfg(test)]
-#[path = "../../../../src/dev/gr2/re3_scenes.rs"]
+#[path = "../../../../iris-gr2/src/re3_scenes.rs"]
 mod re3_scenes;
 #[cfg(all(test, feature = "gr2-jit"))]
-#[path = "../../../../src/dev/gr2/re3_jit_tests.rs"]
+#[path = "../../../../iris-gr2/src/re3_jit_tests.rs"]
 mod re3_jit_tests;
 
 use std::sync::atomic::Ordering;

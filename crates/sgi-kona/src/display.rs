@@ -1,7 +1,7 @@
 //! The part of iris's `display` the board names: the head it hands the refresh thread, and the frame
 //! types it answers with. The thread that would drive it is iris's; here a head only holds its screen.
 
-#[path = "../../../src/display/timing.rs"]
+#[path = "../../../iris-display/src/display/timing.rs"]
 mod timing;
 
 pub use timing::VideoTiming;
@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
-use crate::disp::Rex3Screen;
+use crate::disp::Screen;
 use crate::gfx_display::DisplayStop;
 use crate::status::MachineStatus;
 
@@ -18,10 +18,11 @@ pub trait Renderer: Send {
     fn stop(&mut self) {}
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Want {
     pub readback: bool,
-    pub gpu: bool,
+    #[cfg(feature = "wgpu")]
+    pub gpu: Option<Arc<crate::wgpu::Gpu>>,
 }
 
 pub enum Composed {
@@ -37,7 +38,7 @@ pub trait Head: Send + Sync {
     fn changed(&self) -> bool {
         false
     }
-    fn compose(&self, screen: &mut Rex3Screen, want: Want) -> Composed;
+    fn compose(&self, screen: &mut Screen, want: Want) -> Composed;
 }
 
 pub struct Refresh;
@@ -45,7 +46,7 @@ pub struct Refresh;
 impl Refresh {
     pub fn head(&self, _status: Arc<MachineStatus>) -> Arc<HeadHandle> {
         Arc::new(HeadHandle {
-            screen: Mutex::new(Rex3Screen::new()),
+            screen: Mutex::new(Screen::new()),
             renderer: Mutex::new(None),
             stop: DisplayStop::default(),
         })
@@ -53,13 +54,13 @@ impl Refresh {
 }
 
 pub struct HeadHandle {
-    screen: Mutex<Rex3Screen>,
+    screen: Mutex<Screen>,
     renderer: Mutex<Option<Box<dyn Renderer>>>,
     stop: DisplayStop,
 }
 
 impl HeadHandle {
-    pub fn screen(&self) -> &Mutex<Rex3Screen> {
+    pub fn screen(&self) -> &Mutex<Screen> {
         &self.screen
     }
     pub fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> {

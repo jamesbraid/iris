@@ -1,7 +1,7 @@
 # The VPro (Odyssey) model — architecture review after the merge
 
 **Status:** review, 2026-11-02. **Range:** `c11cb062..bf5f78b9` (six commits
-by James Braid, 2026-10-29 to 2026-11-02), `src/dev/odyssey/` 38,826 lines
+by James Braid, 2026-10-29 to 2026-11-02), `iris-odyssey/src/` 38,826 lines
 in 39 source files, 293 unit tests, plus `golden/` (2,405 lines) and
 `testdata/`. **Origin:** a port of `hw/misc/sgi-odyssey.c` and the shared
 `hw/display/sgi/` code in jamesbraid/qemu-sgi-origami; every file header
@@ -101,7 +101,7 @@ not as a crash; the `vpro dirty` counter is the diagnostic.
 | Monitor commands | `vpro refusals`, `vpro dirty` only | `mgras status|hq|gl|ge|ucode|vc3|xmap|cmap|dac|pix|stats|jit|fbdump|shot|dump|trace|rec`, `rss regs|pix` | `gr2 status|hq|ge|shram|ucode|vc1|xmap|clut|dac|pix|trace`, `re3 regs|pix` | `rex status|jit|debug|cmap|trace`, `vc2`, `xmap`, `cmap`, `bt445` |
 | Perfetto | `VPro cfifo level`, `VPro irq`, `VPro display/capture/present`, `slice`/`drain`, `raster slice`/`raster wait`, `dma descriptor` | yes | yes | yes |
 | Recording | `vpro rec <file>` or `--startup "vpro rec <file>"` for power-on; gzip; W/R/B/b records (bus stores, non-repeated loads, DMA reads) | `mgras rec <file>|mark|off` from the monitor, or `--startup "mgras rec <file>"`; W/R/M/m/F records | `.rec` via monitor | `.rec` via monitor |
-| Replay test | `odyssey::golden::replay`, hashes every 500,000 records, `VPRO_REPLAY_OUT` PNG | `mgras_replay_file`, `MGRAS_REPLAY_TRACE` annotated trace, `mgras_rebaseline_file` | yes | yes |
+| Replay test | `odyssey::golden::replay`, hashes every 500,000 records, `IRIS_VPRO_REPLAY_OUT` PNG | `mgras_replay_file`, `IRIS_MGRAS_REPLAY_TRACE` annotated trace, `mgras_rebaseline_file` | yes | yes |
 | Draw-level goldens | 78 scenes through `Board::gl_draw`, bit-exact hashes with a per-scene tolerance mode, PNGs in `testdata/golden/frames/`; vertex goldens for 6 matrix and 6 light setups | power-on replay goldens | pixel checks in `irix-gfx-loop` | pixel checks |
 | Benchmarks | `raster_bench` (fill rate per scene, `BENCH_FILL=table|dynamic|off`), `display_bench` (resolve) | sweep benches in `rss_jit_tests` | re3 bench | gfifo bench |
 | Interactive dump | none | `fbdump`, `shot`, `dump` | `pix` | screenshot via CI socket |
@@ -140,7 +140,7 @@ Worth copying to IMPACT and GR2.
 
 ## 4. T&L: overlap with GR2 and MGRAS
 
-The three boards share `src/dev/gl/` (1,169 lines: `math.rs` matrices,
+The three boards share `iris-base/src/gl/` (1,169 lines: `math.rs` matrices,
 `vertex.rs` clip planes, polygon clipping, viewport mapping; `light.rs`
 the OpenGL 1.1 lighting equation and fog). The VPro uses it for:
 

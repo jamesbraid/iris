@@ -6,7 +6,7 @@ the graphics slot at widget 8. Two nodes are joined by the direct cable. The
 machine runs on the IOC3's first serial port. With no graphics entry
 the graphics slot holds a test widget that answers its
 identification word and nothing else; a `kona` entry with `model = "ir2"`, `"ir2e"` or `"ir3"` puts an
-InfiniteReality2, 2E or 3 pipe there (the 3 is inferred), with `raster_managers` one or two (`src/dev/kona`), whose
+InfiniteReality2, 2E or 3 pipe there (the 3 is inferred), with `raster_managers` one or two (`iris-kona/src`), whose
 window is the machine's display. Its `flash` names a file that keeps the
 pipe's flash EEPROM between runs.
 
@@ -52,5 +52,7 @@ A disk installed on an Onyx2 boots; the machine cannot install without a pipe.
 - The pipe's interrupt packets and DMA reach the Hub at the widget the guest
   programs into it (widget 9 with two nodes, 10 with one), behind that
   widget's Crossbow link.
-- Snapshots are not supported. The pipe can save its own state, but the Hubs
-  and node memory cannot yet.
+- Snapshots cover a one-node Onyx2 without a pipe, as on the
+  [Origin 2000](origin2000-ip27.md). With a pipe, or two nodes, a save or load
+  is refused: the pipe can save its own state, but it is not yet part of the
+  machine's snapshot.

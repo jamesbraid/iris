@@ -6,8 +6,15 @@
 #![allow(dead_code, unused_imports, private_interfaces)]
 
 pub use sgi_gpu_core as wgpu;
+extern crate self as iris_display;
+extern crate self as iris_base;
+pub use dev::gl;
+pub use dev::bayer as rgb_pack;
+pub use dev::mgras::{fixed, pixmem, plain, rss, te1};
+#[path = "../../../iris-display/src/vc2.rs"]
+pub mod vc2;
 
-#[path = "../../../src/perfetto_macros.rs"]
+#[path = "../../../iris-base/src/perfetto_macros.rs"]
 mod perfetto_macros;
 
 pub mod disp;
@@ -18,11 +25,14 @@ pub mod ffi;
 pub mod locks;
 pub mod dev;
 
-#[path = "../../../src/gpu_fault.rs"]
+#[path = "../../../iris-base/src/gpu_fault.rs"]
 pub mod gpu_fault;
 
+pub mod gfx_display {
+    pub use crate::config::GraphicsBoard;
+}
+
 /// Stand-ins for the parts of iris the mounted whole-board tests name.
-#[cfg(test)]
 pub mod config {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum GraphicsBoard {

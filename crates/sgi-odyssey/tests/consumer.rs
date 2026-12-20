@@ -12,7 +12,7 @@ use sgi_odyssey::dev::odyssey::pipe::state::{BackendWords, FragmentWords, Raster
 use sgi_odyssey::dev::odyssey::view::DestViews;
 use sgi_odyssey::wgpu::{Gpu, GpuOptions};
 
-/// `tri_smooth` in `src/dev/odyssey/testdata/golden/scenes.tsv`.
+/// `tri_smooth` in `iris-odyssey/src/testdata/golden/scenes.tsv`.
 const GOLDEN: &str = "0abd15e373a57d0f63ce5f038e4a478731820db6e44f9bacf3ca8525c6a9cae3";
 
 /// 32 MB: the screen's planes end at 0x1a00000 (the overlay at 21 MB).

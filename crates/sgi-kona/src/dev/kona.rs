@@ -2,31 +2,31 @@
 //! interface front end, the token layer and what it drives. The board
 //! (`mod.rs`: the thread, the ring, the bus) and its tests stay with iris.
 
-#[path = "../../../../src/dev/kona/defs.rs"]
+#[path = "../../../../iris-kona/src/defs.rs"]
 pub mod defs;
-#[path = "../../../../src/dev/kona/dma.rs"]
+#[path = "../../../../iris-kona/src/dma.rs"]
 pub mod dma;
-#[path = "../../../../src/dev/kona/flash.rs"]
+#[path = "../../../../iris-kona/src/flash.rs"]
 pub mod flash;
-#[path = "../../../../src/dev/kona/frame.rs"]
+#[path = "../../../../iris-kona/src/frame.rs"]
 pub mod frame;
-#[path = "../../../../src/dev/kona/front.rs"]
+#[path = "../../../../iris-kona/src/front.rs"]
 pub mod front;
-#[path = "../../../../src/dev/kona/handle.rs"]
+#[path = "../../../../iris-kona/src/handle.rs"]
 pub mod handle;
-#[path = "../../../../src/dev/kona/ident.rs"]
+#[path = "../../../../iris-kona/src/ident.rs"]
 pub mod ident;
-#[path = "../../../../src/dev/kona/job.rs"]
+#[path = "../../../../iris-kona/src/job.rs"]
 pub mod job;
-#[path = "../../../../src/dev/kona/pipe.rs"]
+#[path = "../../../../iris-kona/src/pipe.rs"]
 pub mod pipe;
-#[path = "../../../../src/dev/kona/regs.rs"]
+#[path = "../../../../iris-kona/src/regs.rs"]
 pub mod regs;
-#[path = "../../../../src/dev/kona/stream.rs"]
+#[path = "../../../../iris-kona/src/stream.rs"]
 pub mod stream;
-#[path = "../../../../src/dev/kona/tables.rs"]
+#[path = "../../../../iris-kona/src/tables.rs"]
 pub mod tables;
-#[path = "../../../../src/dev/kona/back/mod.rs"]
+#[path = "../../../../iris-kona/src/back/mod.rs"]
 pub mod back;
 
 pub mod api;

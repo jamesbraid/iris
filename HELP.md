@@ -727,12 +727,15 @@ standalone `iris` window if you need them.
 
 The window is freely resizable. At 1× and 2× scale the display is rendered with nearest-neighbour pixel-perfect sampling; at all other sizes trilinear filtering with mipmaps is used. `lock_aspect_ratio = false` in `iris.toml` allows free resizing with letterboxing. When the guest changes video mode (PROM, then IRIX during boot) the window snaps to the new resolution times the configured `scale` / `--2x`.
 
-`renderer = "wgpu"` (or `--renderer wgpu`, in a build with the `wgpu`
-feature) draws the window through wgpu instead of OpenGL, with the same scaling
-rules. With a VPro or IMPACT whose raster unit is on the GPU
-(`raster = "wgpu"`) the window shares that GPU, and each frame goes from the
-board's memory to the screen without passing through main memory; screenshots
-and VNC still read frames back when they ask for them.
+The window draws through wgpu (`renderer = "wgpu"`, the default in builds with
+the `wgpu` feature, which is on by default). If the host has no usable wgpu
+device, the window falls back to OpenGL by itself and says so on the console;
+`renderer = "gl"` (or `--renderer gl`) asks for OpenGL from the start. Both
+follow the same scaling rules. With wgpu, Newport composes its screen on the
+window's GPU, and a VPro or IMPACT whose raster unit is on the GPU
+(`raster = "wgpu"`) shares that GPU, so each frame goes from the board's memory
+to the screen without passing through main memory; screenshots and VNC still
+read frames back when they ask for them.
 
 Newport can also select the experimental GPU-authoritative raster with
 `[graphics] raster = "wgpu"`. Screenshots, CI capture and VNC read the
@@ -810,10 +813,8 @@ it, and a port already in use is reported rather than failing the start.
 
 What you see is the guest's screen, without the window's status bar. Only
 the parts of the screen that change are sent, so an idle desktop costs next
-to nothing. With CPU-raster Newport, the window uses the software compositor while a
-viewer is connected (`disp compositor gl` is refused) and switches back when
-the last one leaves. Direct resident Newport instead captures composed GPU
-output while viewers are connected; it does not refresh the raw CPU plane
+to nothing. Direct resident Newport (`raster = "wgpu"`) captures its composed
+GPU output while viewers are connected; it does not refresh the raw CPU plane
 shadows.
 
 **The mouse.** The guest's mouse sends movements, not positions, and IRIX
@@ -905,7 +906,7 @@ headless = false            # no window, no keyboard; hardware otherwise unchang
 no_audio = false            # no sound device output (graphics unaffected)
 lock_aspect_ratio = true    # false = free resize with letterboxing
 vsync = false               # true = wait for the host monitor's vertical sync
-# renderer = "gl"           # "wgpu": draw the window through wgpu (builds with the wgpu feature)
+# renderer = "wgpu"         # "gl": draw the window with OpenGL (default without the wgpu feature)
 mouse_scroll_pixels_per_line = 40
 
 nat_subnet = "192.168.0.0/24"   # gateway .1, guest .2
@@ -1094,8 +1095,7 @@ cache = false               # reuse compiled pages across runs (opt-in)
 # cache_dir = ""            # blank: platform user cache directory / iris/jitv2
 
 [debug]
-no_idle = false             # disable idle park (idle-pause builds); IRIS_NO_IDLE
-gui_gl_capture = false      # iris-gui GL capture path; IRIS_GUI_GL
+no_idle = false             # disable idle park (idle-pause builds); IRIS_IDLE=0
 # log = "scsi,l1d.*,-l1d.hit"  # trace points to turn on at startup, as for the monitor's log
 ```
 
@@ -1218,7 +1218,7 @@ Storage
 
 Display and audio
   --2x                        2× window scaling
-  --renderer <RENDERER>       gl (default) or wgpu (builds with the wgpu feature)
+  --renderer <RENDERER>       wgpu (default with the wgpu feature) or gl
   --raster <UNIT>             VPro, IMPACT: cpu (default) or wgpu
   --keyboard <LAYOUT>         Host keyboard: ansi (default), iso or jis
   --headless                  No window, no keyboard; hardware otherwise unchanged
@@ -1404,10 +1404,14 @@ device state, and RAM stored as content-addressed chunks under `saves/.cas/`.
 A snapshot refuses to load onto a different CPU model or host architecture. See
 [snapshot coverage](STORAGE.md#snapshots-and-rollback) and `clanker/snapshot/`.
 
-The Indy, Indigo2, O2 and Octane have snapshots. An Octane snapshot is
-refused with two processors or virtio-serial: the stop does not yet bring both
-processors to one recorded instruction boundary, and virtio-serial does not
-save its queues. IMPACT and VPro V6/V8/V10/V12 board state and graphics memory
+The Indy, Indigo2, O2, Octane, Origin 200, Fuel, Tezro, and a one-node Origin
+2000, Onyx2, Origin 3200 or Onyx 3000 without an InfiniteReality pipe have
+snapshots. A snapshot loads only with the processor count it was taken with.
+Loading an Origin 200, Origin 2000, Onyx2, Fuel, Tezro, Origin 3200 or Onyx
+3000 snapshot rewrites its node flash, controller store (where there is one)
+and NVRAM files. A save
+is refused while the PROM still runs from processor cache, early in power-on. An Octane with virtio-serial is refused:
+virtio-serial does not save its queues. IMPACT and VPro V6/V8/V10/V12 board state and graphics memory
 are included. XZ and Extreme snapshots include the complete GR2 command,
 drawing, display, VRAM and Z/stencil state. Loading an Octane snapshot writes
 its boot flash and NVRAM over the configured flash and NVRAM files, so a PROM

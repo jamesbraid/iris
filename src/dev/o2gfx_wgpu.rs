@@ -8,7 +8,11 @@ use std::sync::Arc;
 use crate::dev::crime_mem::O2Memory;
 use crate::dev::o2gfx::{Gbe, ScanRegs};
 use crate::traits::{BusDevice, BUS_OK};
-use crate::wgpu::{defines, storage_layout, Fragment, Gpu, Scanout, ScanoutPipeline, ScanoutShaders};
+macro_rules! defines {
+    ($($name:ident),* $(,)?) => { [$((stringify!($name), $name as u32)),*] };
+}
+
+use crate::wgpu::{storage_layout, Fragment, Gpu, Scanout, ScanoutPipeline, ScanoutShaders};
 
 const SCANOUT: Fragment = Fragment::new("o2_scanout.wgsl", include_str!("o2gfx_wgpu/scanout.wgsl"));
 

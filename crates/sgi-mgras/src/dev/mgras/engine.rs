@@ -385,7 +385,7 @@ impl<M: HostMem> Inner<M> {
 
 impl<M: HostMem> Core<M> {
     fn rss_write(&mut self, r: u32, val: u32, exec: bool) {
-        let drb = r == rss::reg::MGRAS_PP1_DRB_SIZE;
+        let drb = r == rss::reg::DRBSIZE;
         let was = if drb { self.back.reg(r) } else { 0 };
         if self.back.run(Entry::Write { reg: r, val, exec }) {
             self.drawn();
@@ -476,9 +476,9 @@ impl<M: HostMem> Hq3Sink for Core<M> {
         self.back.rss[0].dma_read_line(line)
     }
     fn gl_bracket(&mut self, enter: bool) {
-        let was = self.back.reg(rss::reg::MGRAS_PP1_DRB_SIZE);
+        let was = self.back.reg(rss::reg::DRBSIZE);
         self.back.run(if enter { Entry::GlEnter } else { Entry::GlLeave });
-        if self.back.reg(rss::reg::MGRAS_PP1_DRB_SIZE) != was {
+        if self.back.reg(rss::reg::DRBSIZE) != was {
             self.out.damage_all();
         }
     }

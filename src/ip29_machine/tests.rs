@@ -172,3 +172,13 @@ fn the_origin_200_controller_grants_from_the_start_and_survives_a_reset() {
     assert_eq!(console.drain_guest(), b"x", "the line being typed was echoed, so the command mode held");
     assert!(grants(), "processor 0's arbitration grant stopped after a machine reset");
 }
+
+#[test]
+fn a_restored_origin_200_continues_from_the_saved_state() {
+    test_support::a_restored_machine_continues(MachineProfile::Origin200Ip29, 1);
+}
+
+#[test]
+fn a_restored_two_processor_origin_200_continues_from_the_saved_state() {
+    test_support::a_restored_machine_continues(MachineProfile::Origin200Ip29, 2);
+}

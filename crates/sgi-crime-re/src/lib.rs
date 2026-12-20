@@ -3,7 +3,7 @@
 
 // Mounted whole, as the sibling crates do; the engine uses part of it.
 #[allow(dead_code)]
-#[path = "../../../src/gfifo.rs"]
+#[path = "../../../iris-base/src/gfifo.rs"]
 mod gfifo;
 pub mod host_simd;
 pub mod ram;

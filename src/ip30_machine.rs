@@ -585,7 +585,7 @@ impl OctaneMachine {
         let cpus: Vec<Arc<dyn CpuDevice>> = (0..cpu_count)
             .map(|id| {
                 let (sysad, cached, tm, fasttick) = (phys.phys.clone(), flash_lines[id as usize].clone(), &timer_manager, ticks[id as usize].clone());
-                crate::with_cpu!(part, true, false, C => Self::build_cpu::<C>(id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, (cfg.machine.prid, cfg.machine.fpu_prid), part.prid()))
+                Self::build_cpu(part, id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, (cfg.machine.prid, cfg.machine.fpu_prid))
             })
             .collect();
         let cpu = cpus[0].clone();
@@ -819,7 +819,8 @@ impl OctaneMachine {
 
     /// An Octane's processor `id` of `cpu_count` over cache type `C`.
     #[allow(clippy::too_many_arguments)]
-    fn build_cpu<C>(
+    fn build_cpu(
+        part: &'static crate::cpu::parts::Part,
         id: u8,
         cpu_count: u8,
         memory: Arc<crate::memory_map::MemoryMap>,
@@ -829,34 +830,31 @@ impl OctaneMachine {
         count_hz: u64,
         fasttick: Arc<AtomicU64>,
         ids: (Option<u32>, Option<u32>),
-        prid: u32,
-    ) -> Arc<dyn CpuDevice>
-    where
-        C: crate::cpu::mips_cache_v2::CpuModel + MipsCache + From<Arc<dyn BusDevice>> + 'static,
-        MipsCpu<MipsTlb, C>: CpuDevice,
-    {
-        let cfg = MipsCpuConfig::for_model::<C>(memory).with_prid(prid);
-        let tlb = MipsTlb::new(cfg.tlb_entries);
-        let mut exec: MipsExecutor<MipsTlb, C> = MipsExecutor::new(sysad, tlb, &cfg);
-        exec.set_ids(ids.0, ids.1);
-        // Cached accesses see the PROM's dirty flash lines; see `CachedFlashLines`.
-        exec.cache = C::from(cached as Arc<dyn BusDevice>);
-        exec.core.set_timer_manager(tm.clone());
-        exec.core.set_count_hz(count_hz);
-        exec.core.fasttick_count = fasttick;
-        // IRIX zeroes Count and arms Compare a few instructions later; see
-        // `MipsCore::count_write_samples`.
-        exec.core.count_write_samples = true;
-        // The R10000 drives 40 physical address bits; HEART decodes them all.
-        // EntryLo bits 33:32 are physical 39:38; a guest that keeps software
-        // flags there clears them with FrameMask, so no narrowing is needed.
-        exec.phys_mask = (1 << 40) - 1;
-        exec.core.cpu_id = id;
-        exec.core.smp = cpu_count > 1;
-        exec.batch_hook = Some(Box::new(move |exec: &mut MipsExecutor<MipsTlb, C>| {
-            LAST_PC[id as usize].store(exec.core.pc, Ordering::Relaxed);
-        }));
-        Arc::new(MipsCpu::new(exec))
+    ) -> Arc<dyn CpuDevice> {
+        let tm = tm.clone();
+        crate::cpu::build::build(crate::cpu::build::CpuSpec {
+            ids,
+            // The R10000 drives 40 physical address bits; HEART decodes them all.
+            // EntryLo bits 33:32 are physical 39:38; a guest that keeps software
+            // flags there clears them with FrameMask, so no narrowing is needed.
+            phys_mask: Some((1 << 40) - 1),
+            core: Some(Box::new(move |core| {
+                core.set_timer_manager(tm);
+                core.set_count_hz(count_hz);
+                core.fasttick_count = fasttick;
+                // IRIX zeroes Count and arms Compare a few instructions later; see
+                // `MipsCore::count_write_samples`.
+                core.count_write_samples = true;
+                core.cpu_id = id;
+                core.smp = cpu_count > 1;
+            })),
+            // Cached accesses see the PROM's dirty flash lines; see `CachedFlashLines`.
+            cache_bus: Some(cached as Arc<dyn BusDevice>),
+            batch_hook: Some(Box::new(move |exec| {
+                LAST_PC[id as usize].store(exec.core().pc, Ordering::Relaxed);
+            })),
+            ..crate::cpu::build::CpuSpec::new(part, sysad, memory)
+        })
     }
 
     /// The devices with threads or time of their own, in start order; stop
@@ -1005,7 +1003,7 @@ impl OctaneMachine {
 }
 
 // Snapshots of the Octane, in the O2's format: a manifest naming the
-// machine, the CPU and the board's devices as postcard tables, all RAM as
+// machine, each CPU (`cpu`, `cpu1`) and the board's devices as postcard tables, all RAM as
 // one chunk list in the shared store, the boot flash's bytes, and each SCSI
 // controller's copy-on-write overlays. Written to `saves/<name>/` under the
 // current directory, like the other machines' snapshots.
@@ -1015,18 +1013,20 @@ impl OctaneMachine {
 // state in the devices is saved relative to the stop, so the guest's clocks
 // resume where they stopped.
 //
-// Not supported, and refused with the reason: two processors (the stop does
-// not yet bring both to a common instruction boundary that a snapshot can
-// record). In a jitv2 build, putting memory back bumps every page's generation,
-// so code compiled from the memory before the load is not run.
+// With two processors each thread exits at its own instruction boundary, one
+// after the other; memory is read only once both have. That is a state the
+// machine could have reached with the second processor running a little
+// longer, as processors that share nothing but memory and HEART do. Neither
+// keeps a request of the host's: the saved Cause holds only the guest's lines,
+// and HEART's load puts back each processor's interrupt levels and the holds
+// of its disable bits. A snapshot loads only with the processor count it was
+// taken with. In a jitv2 build, putting memory back bumps every page's
+// generation, so code compiled from the memory before the load is not run.
 
-/// Why an Octane with this configuration cannot be saved, when it cannot.
-fn snapshot_refusal_for(_impact: bool, _vpro: bool, cpus: usize) -> Option<String> {
-    if cpus > 1 {
-        return Some("snapshots of a two-processor Octane are not supported yet: \
-            the stop does not bring both processors to one recorded instruction boundary".into());
-    }
-    None
+/// The state a snapshot keeps processor `n` in: `cpu` for the first, as a
+/// one-processor snapshot always had it, then `cpu1`.
+fn cpu_state(n: usize) -> String {
+    if n == 0 { "cpu".into() } else { format!("cpu{n}") }
 }
 
 /// The state a snapshot keeps a board's metadata in. A lone board in slot B keeps `kind`, the name it always had; any
@@ -1195,7 +1195,7 @@ impl Workstation for OctaneMachine {
     fn fasttick_count(&self) -> Arc<AtomicU64> {
         self.cpus[0].fasttick_count()
     }
-    fn cpu_counters(&self) -> Vec<(crate::cpu::mips_core::CyclesPtr, Arc<AtomicU64>)> {
+    fn cpu_counters(&self) -> Vec<(crate::traits::CyclesPtr, Arc<AtomicU64>)> {
         self.cpus.iter().map(|c| (c.cycles_ptr(), c.fasttick_count())).collect()
     }
     fn get_ci_serial(&self) -> Option<Arc<crate::dev::serial_host::CiSerialBackend>> {
@@ -1210,12 +1210,13 @@ impl Workstation for OctaneMachine {
         self
     }
     fn snapshot_refusal(&self) -> Option<String> {
-        snapshot_refusal_for(!self.gfx.is_empty(), !self.vpro.is_empty(), self.cpus.len()).or_else(|| self.cards.snapshot_blocker())
+        self.cards.snapshot_blocker()
     }
     fn snapshot_layout(&self) -> crate::snapshot::Layout {
         use crate::snapshot::BoardList;
         let cpu = &self.cpus[0];
-        let mut states = vec!["cpu".to_string(), "octane".into()];
+        let mut states: Vec<String> = (0..self.cpus.len()).map(cpu_state).collect();
+        states.push("octane".into());
         states.extend((!self.cards.is_empty()).then(|| "cards".to_string()));
         let impact = self.gfx.iter().map(|(at, _)| (board_state("impact", at, self.gfx.len()), BoardList::Impact));
         let vpro = self.vpro.iter().map(|(at, _)| (board_state("vpro", at, self.vpro.len()), BoardList::Vpro));
@@ -1225,6 +1226,7 @@ impl Workstation for OctaneMachine {
             slots: self.cards.manifest(),
             nvram: Some(self.nvram_path.clone()),
             cpu: (cpu.model_name().into(), cpu.cache_kind().into()),
+            cpus: self.cpus.len(),
             states,
             files: vec![("flash.bin".into(), self.flash.size())],
             memory: vec![self.ram.bank_words().iter().map(|b| b.len()).sum()],
@@ -1234,7 +1236,8 @@ impl Workstation for OctaneMachine {
     }
     fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> {
         use crate::snapshot::{Board, BoardList};
-        let mut states = vec![("cpu".to_string(), self.cpus[0].save_state()), ("octane".into(), self.save_board())];
+        let mut states: Vec<_> = self.cpus.iter().enumerate().map(|(n, c)| (cpu_state(n), c.save_state())).collect();
+        states.push(("octane".into(), self.save_board()));
         if !self.cards.is_empty() {
             states.push(("cards".into(), self.cards.save_state()));
         }
@@ -1250,7 +1253,10 @@ impl Workstation for OctaneMachine {
     }
     fn apply_image(&mut self, image: &crate::snapshot::Image) -> Result<(), String> {
         self.power_on_all();
-        self.cpus[0].load_state(image.state("cpu")?).map_err(|e| format!("cpu: {e}"))?;
+        for (n, c) in self.cpus.iter().enumerate() {
+            let name = cpu_state(n);
+            c.load_state(image.state(&name)?).map_err(|e| format!("{name}: {e}"))?;
+        }
         self.flash.restore_contents(image.file("flash.bin")?)?;
         self.ram.restore_bank_words(&image.memory[0].1)?;
         let none = toml::Value::Table(Default::default());
@@ -1538,10 +1544,10 @@ mod snapshot_tests {
     use crate::workstation::Workstation;
     use crate::cpu::mips_exec::CpuStateDigest;
 
-    /// The stock PROM: the file `IRIS_IP30_PROM` names (to try another release), else the
+    /// The stock PROM: the file `IRIS_TEST_IP30_PROM` names (to try another release), else the
     /// PROM built into iris.
     fn prom() -> String {
-        std::env::var("IRIS_IP30_PROM").unwrap_or_else(|_| "(embedded)".into())
+        iris_env::TEST_IP30_PROM.get().unwrap_or("(embedded)").into()
     }
 
     /// A test's own directory, removed when the test ends, failed or not.
@@ -1723,6 +1729,48 @@ mod snapshot_tests {
             a.cpus[0].step_n_inline(1_000_000).unwrap();
             b.cpus[0].step_n_inline(1_000_000).unwrap();
             assert_eq!(digest(&a), digest(&b));
+        }).unwrap().join().unwrap();
+    }
+
+    /// Two processors: run both some way, interleaved, save, restore into a
+    /// fresh two-processor machine. Each processor and memory come back
+    /// exactly, the two machines agree as both run on, and a one-processor
+    /// Octane refuses the snapshot before it is touched.
+    #[cfg(feature = "embedded-proms")]
+    #[test]
+    fn a_restored_two_processor_octane_continues_from_the_saved_state() {
+        let prom = prom();
+        std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            let dir = scratch("continue-smp");
+            let two = |cfg: &mut MachineConfig| cfg.machine.cpus = Some(2);
+            let run = |m: &OctaneMachine, n: u64| {
+                for _ in 0..4 {
+                    for c in &m.cpus {
+                        c.step_n_inline(n).unwrap();
+                    }
+                }
+            };
+            let all = |m: &OctaneMachine| (m.cpus.iter().map(|c| c.save_state()).collect::<Vec<_>>(), digest(m).1);
+            let mut a = machine_with(&prom, &dir, two);
+            assert_eq!(a.cpus.len(), 2);
+            run(&a, 500_000);
+            crate::snapshot::save_in(&mut a, &dir.join("saves"), "smp").unwrap();
+            let manifest = crate::snapshot::Snapshot::new(dir.join("saves/smp")).read_manifest().unwrap().unwrap();
+            assert_eq!(manifest.cpus, 2);
+            assert!(dir.join("saves/smp/cpu1.bin").exists(), "the second processor has its own state");
+            let saved = all(&a);
+            assert_ne!(saved.0[0], saved.0[1], "the two processors are in different places");
+            let mut b = machine_with(&prom, &dir, two);
+            let snap = crate::snapshot::read(&b, &dir.join("saves"), "smp").unwrap();
+            b.apply_image(&snap.image).unwrap();
+            assert_eq!(all(&b), saved, "the restore puts back both processors and memory");
+            run(&a, 250_000);
+            run(&b, 250_000);
+            assert_eq!(all(&a), all(&b));
+
+            let one = machine(&prom, &dir);
+            let e = crate::snapshot::read(&one, &dir.join("saves"), "smp").err().expect("a one-processor Octane refuses it");
+            assert!(e.contains("cpus = 2"), "{e}");
         }).unwrap().join().unwrap();
     }
 
@@ -2104,13 +2152,9 @@ mod snapshot_tests {
     /// building a machine for each: every Octane a test builds holds one of
     /// the process's 64 device-map tables until the process ends.)
     #[test]
-    fn each_refused_case_gives_its_reason() {
-        assert_eq!(snapshot_refusal_for(false, false, 1), None);
-        assert_eq!(snapshot_refusal_for(true, false, 1), None);
-        assert_eq!(snapshot_refusal_for(false, true, 1), None);
-        assert!(snapshot_refusal_for(false, false, 2)
-            .unwrap()
-            .contains("two-processor"));
+    fn each_processor_has_its_own_state() {
+        assert_eq!(cpu_state(0), "cpu", "the first keeps the one-processor name");
+        assert_eq!(cpu_state(1), "cpu1");
     }
 
     /// The Octane wrapper and its IMPACT pipeline return to the saved point.
@@ -2126,7 +2170,7 @@ mod snapshot_tests {
             let board = gfx.mgras().clone();
             board.start_engines();
             let rss = |reg: u32, value: u32, exec: bool| {
-                let addr = crate::dev::mgras::GFX_SLOT_BASE as u64
+                let addr = crate::dev::mgras::MGRAS_SLOT_GFX_BASE as u64
                     + 0x7C000 + 4 * reg as u64 + if exec { 0x1000 } else { 0 };
                 loop {
                     let status = board.write32(addr, value);

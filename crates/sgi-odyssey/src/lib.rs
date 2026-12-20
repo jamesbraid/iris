@@ -10,8 +10,9 @@
 #![allow(dead_code, unused_imports, private_interfaces)]
 
 pub use sgi_gpu_core as wgpu;
+extern crate self as iris_display;
 
-#[path = "../../../src/perfetto_macros.rs"]
+#[path = "../../../iris-base/src/perfetto_macros.rs"]
 mod perfetto_macros;
 pub use perfetto_macros::{PfBits, PfLevel, PfValue};
 
@@ -21,7 +22,7 @@ pub mod host_simd;
 pub mod ffi;
 pub mod gfifo;
 pub mod gfx_display;
-#[path = "../../../src/gpu_fault.rs"]
+#[path = "../../../iris-base/src/gpu_fault.rs"]
 pub mod gpu_fault;
 pub mod ip30;
 pub mod irq;
@@ -31,10 +32,13 @@ pub mod retrace;
 pub mod snapshot;
 pub mod traits;
 
-#[path = "../../../src/trace_writer.rs"]
+#[path = "../../../iris-base/src/trace_writer.rs"]
 pub mod trace_writer;
-#[path = "../../../src/trace_sink.rs"]
+#[path = "../../../iris-base/src/trace_sink.rs"]
 pub mod trace_sink;
 pub use sgi_engine::tile_pool;
 
 pub mod dev;
+pub use dev::w1;
+pub use iris_base::{select_pattern, state_toml, widget};
+pub use dev::odyssey::{board, consts, field, gl, pipe, view, vram};

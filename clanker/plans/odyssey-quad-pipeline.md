@@ -23,7 +23,7 @@ moves to integers and the quads to SIMD lanes.
 The workload is Quake 1's `timedemo demo1` on the 6.5.30 guest at
 `ignore/ip30-ody` (1280x1024, textured, depth tested), recorded as
 `ignore/recordings/quake1-timedemo.rec` (81.8 M records, 165 checkpoints
-in `src/dev/odyssey/testdata/replay/quake1-timedemo.hashes`, blessed at
+in `iris-odyssey/src/testdata/replay/quake1-timedemo.hashes`, blessed at
 the pre-rewrite model). Quake 2 and TyrQuake are installed in the same
 guest under `/usr/games/`.
 
@@ -56,7 +56,7 @@ guest under `/usr/games/`.
   every state block (settle groups), so no state is in flight behind a
   primitive on the real board either.
 
-## The state, by stage (`src/dev/odyssey/pipe/state.rs`)
+## The state, by stage (`iris-odyssey/src/pipe/state.rs`)
 
 Each record holds the words themselves; accessors decode the established
 fields (`ignore/odsy/docs/tokens.md`, `words.md`) and nothing more. A
@@ -125,7 +125,7 @@ job is built today (`gl_draw`), so they travel with the job.
    place; quads the raster thread shades itself go in already shaded.
    Drains at every `raster_wait`, completion, non-draw job and (for now)
    early-z mode change; none when the queue runs dry (aec14e3c).
-   `IRIS_ODSY_SHADER=inline` / `IRIS_ODSY_BACKEND=inline` fold the stages
+   `IRIS_VPRO_SHADER=inline` / `IRIS_VPRO_BACKEND=inline` fold the stages
    back into the raster thread. Replaced 2026-11-04 by a worker pool, then
    by screen tiles with one owner each (`clanker/odyssey/screen-tiles.md`):
    about 4.6x the three stages on the Quake replay.

@@ -1,6 +1,6 @@
 # Express (GR2)
 
-Source: `src/dev/gr2/`. Part of [Graphics boards](README.md).
+Source: `iris-gr2/src/`. Part of [Graphics boards](README.md).
 Paths are relative to that directory unless they start with another one.
 
 The machines these boards ship in, and how to select them, are in
@@ -73,7 +73,7 @@ commands run through `Hq2Engine::execute` (`hq2.rs`). GL tokens run through
 staged and pushed in batches.
 
 The GL side (`gl.rs`, `gl_light.rs`) keeps the GL state, assembles primitives,
-transforms and clips them through the shared GL core (`src/dev/gl/`), and emits
+transforms and clips them through the shared GL core (`iris-base/src/gl/`), and emits
 RE3 spans. RE3 has a blend stage (Elan Graphics Technical Report: established). Iris blends in its RE3 span routine through a private encoding of it (`RE3_OP_SET_BLENDER`, `RE3_OP_SET_ALPHA`; inferred), and the blend rounding is unknown. The board has no alpha test. The guest's GL library rasterizes alpha-tested primitives on the CPU and sends the surviving fragments, which Iris draws through `gl_fragment`.
 
 The RE3 thread (`re3_loop`) applies register writes in order. A DRAW_TRIGGER write runs
@@ -116,7 +116,7 @@ The file header calls it generic and unoptimised.
 The span JIT (`re3_jit/`) compiles the same pipeline per shape. It is not in the
 default build: `gr2-jit` is a separate feature. The mode comes from `IRIS_GR2_JIT`
 (`off`, `sync` or `async`; `0`, `1` and `on` also work). It defaults to `async`, and `off` in unit tests.
-`IRIS_NO_JIT` forces it off.
+`IRIS_GFX_JIT=0` forces it off.
 
 - The key is `SpanKey` (`re3_jit/key.rs`). It names the instruction (SMOOTH, FLAT_5
   or FLAT_20), the pixel format and dither, the raster op, the pattern mode, the WID
@@ -187,7 +187,7 @@ Tracing slows the pipeline, as the header says.
 - `hq2_tests.rs`: tests of the HQ2 and GL path. Some replay captured HQ2 FIFO
   streams from `testdata/glprim_*.trace`. `bench_gl_smooth_triangles` is an
   ignored benchmark. `gr2_replay_file` is an ignored tool that replays a HQ2
-  stream from `$GR2_REPLAY` and dumps the frame buffer.
+  stream from `$IRIS_GR2_REPLAY` and dumps the frame buffer.
 - `re3_tests.rs`: tests of the raster engine.
 - `re3_jit_tests.rs`: tests of the span JIT, with the ignored benchmark
   `bench_interpreter_vs_jit`.

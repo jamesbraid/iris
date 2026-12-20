@@ -3,7 +3,7 @@
 Status, 2026-12-15: rebased onto upstream main `3ec0f7dd` (after
 v2026.12.12). Phase 0 done. Phase 1 done except Newport's own fault latch
 (see "Phase 1 results"). Phase 2: the IMPACT transfer-read bug fixed,
-`IRIS_GPU_TESTS` and the CI job written. The job has lavapipe and, since
+`IRIS_TEST_GPU` and the CI job written. The job has lavapipe and, since
 the redistributable WARP 1.0.23 passes every test, WARP again. The branch has
 not been pushed, so the job has never run on a runner; that is the next step.
 New in phase 2: GPU coverage for Newport's RGB24 RWPACKED decode (see
@@ -19,9 +19,9 @@ below are folded in.
 
 | Board | GPU raster | Framebuffer owner in wgpu mode | Backend gate | Direct present (`iris`) | Direct present (iris-gui) | End-to-end guest measurement |
 |---|---|---|---|---|---|---|
-| Newport (REX3) | `src/dev/ng1/wgpu/` (resident) | GPU; CPU sees only attributed readback | Vulkan, D3D12 only (`src/wgpu/gate.rs`) | yes, default | no; `gpu_present = "readback"` only | Atlantis, Showcase, desktop (TESTING.md) |
-| IMPACT (MGRAS) | `src/dev/mgras/wgpu/` | GPU pages plus a CPU mirror for readers | Vulkan, D3D12 only (`src/wgpu/gate.rs`) | yes (`renderer = "wgpu"`) | no; `gpu_present = "readback"` only | none; parity tests only |
-| VPro (Odyssey) | `src/dev/odyssey/wgpu/` | GPU at every framebuffer boundary (M13) | Vulkan, D3D12 only (`src/wgpu/gate.rs`) | yes (`wgpu-ui.md`) | no; `gpu_present = "readback"` only | none; parity tests and replay only |
+| Newport (REX3) | `iris-ng1/src/wgpu/` (resident) | GPU; CPU sees only attributed readback | Vulkan, D3D12 only (`iris-display/src/wgpu/gate.rs`) | yes, default | no; `gpu_present = "readback"` only | Atlantis, Showcase, desktop (TESTING.md) |
+| IMPACT (MGRAS) | `iris-mgras/src/wgpu/` | GPU pages plus a CPU mirror for readers | Vulkan, D3D12 only (`iris-display/src/wgpu/gate.rs`) | yes (`renderer = "wgpu"`) | no; `gpu_present = "readback"` only | none; parity tests only |
+| VPro (Odyssey) | `iris-odyssey/src/wgpu/` | GPU at every framebuffer boundary (M13) | Vulkan, D3D12 only (`iris-display/src/wgpu/gate.rs`) | yes (`wgpu-ui.md`) | no; `gpu_present = "readback"` only | none; parity tests and replay only |
 | Express (GR2) | none; `gr2-jit` (M16 no-go) | CPU | n/a | no | no | span benchmarks only |
 | O2 (CRIME/GBE) | none; binned multithreaded CPU raster with built-in and `crm-jit` kernels (`d2388417`) | guest RAM | n/a | no | no | Quake replay, desktop (CPU raster) |
 | InfiniteReality (KONA) | none | CPU pixel store | n/a | no | no | none |
@@ -37,7 +37,7 @@ Facts behind the gaps:
   app (`iris-gui/frontends/uikit`, upstream `7453c95c`) is Metal-only and
   builds `iris` without `wgpu`, so no GPU raster reaches it. Until phase 4
   admits Metal, the iPad (and the Mac) draw every board on the CPU.
-- `src/wgpu/device.rs` requests the adapter's own buffer limits. Lower
+- `iris-display/src/wgpu/device.rs` requests the adapter's own buffer limits. Lower
   limits on integrated or software adapters are untested against full
   Newport planes and 128 MiB VPro boards.
 - IMPACT restore breadth left open in M12: guest context eviction, a
@@ -73,8 +73,8 @@ What the 35 upstream commits up to `3ec0f7dd` change for this plan:
 - **iPad app** (`7453c95c`, interpreter only, no `wgpu`): see "Facts behind
   the gaps". Phase 3's shell list does not include UIKit until phase 4
   admits Metal.
-- **Unchanged by upstream**: `src/wgpu/`, `src/dev/mgras/wgpu/`,
-  `src/dev/odyssey/wgpu/` and the CI workflow. The rebase conflicts were all
+- **Unchanged by upstream**: `iris-display/src/wgpu/`, `iris-mgras/src/wgpu/`,
+  `iris-odyssey/src/wgpu/` and the CI workflow. The rebase conflicts were all
   in configuration and docs (`config.rs`, `main.rs`'s iOS `cfg` around the
   window, `ip30_machine.rs`'s board threads, `FEATURES.md`, `CHANGELOG.md`).
 
@@ -110,6 +110,21 @@ Then:
   readers use it and what keeps it current, and count its sync bytes the way
   Newport and VPro count theirs.
 
+  Status 2026-12-19: kept, as a readback target only. With the unit every
+  drawing path is a record (the host GL composite became store records), the
+  scan-out composes on the GPU, and nothing on the CPU writes the planes
+  (`write_pix`/`write_cid` are test-only now, for seeding the unit). The mirror is written
+  only by `sync`/`sync_box`, for these readers: guest DMA and PIO pixel reads
+  (`gpu_sync_transfer`, the read's box only), snapshots, state hashes,
+  `mgras shot`/fbdump and test validation; each counts its bytes under its
+  `Observation`. glCopyPixels and glCopyTexImage cannot stay on the GPU: the
+  driver round-trips them through host memory (a read DMA, then a draw or a
+  texture load from RAM), so the guest sees the bytes. TRAM's one writer is
+  the CPU texture loader (its data come from host DMA); dirty 16 KiB pages go
+  up before the next textured batch, and glGetTexImage reads the CPU copy,
+  which is authoritative. Dropping the mirror would only save memory: the
+  readers would then read the box into a scratch buffer instead.
+
 Done when the board table above has no "none" in the backend column and
 every row passes the same lifecycle test list.
 
@@ -117,7 +132,7 @@ every row passes the same lifecycle test list.
 
 Decisions (user): Newport's fault policy for all three boards; per-frame
 readback only by explicit opt-in; no Metal override (no macOS host to test);
-the gate lives in `src/wgpu/gate.rs`.
+the gate lives in `iris-display/src/wgpu/gate.rs`.
 
 The contract as it now stands:
 
@@ -156,14 +171,12 @@ Done since (2026-12-01):
   (`core/src/model/handle.rs`: refused before the capture renderer goes in).
   The window learns `gpu_present` from `main.rs`.
 
-- IMPACT host GL composite syncs only its rows: `Mgras::composite` and
-  `composite_index` call `mirror_sync_screen_rows`, a `sync_box` over the
-  displayed buffers' full-width rows that `gpu_upload_screen_rows` sends
-  back (`screen_rows` gives both the same box). Test
-  `wgpu_host_composite_syncs_only_its_rows`: GPU drawing beside the frame
-  in its rows survives the upload; drawing elsewhere stays marked.
+- IMPACT host GL composite syncs only its rows (superseded 2026-12-19:
+  the composite is now drawn on the unit as store records, with no
+  readback and no page upload; `clanker/plans/wgpu-raster.md`, test
+  `wgpu_host_composite_is_drawn_on_the_gpu`).
 - IMPACT uploads split by cause (`wgpu::Upload`: planes, transfer, TRAM,
-  composite; `upload_counts`, printed by `mgras stats`). Staged transfer
+  composite (the staged frame pixels since 2026-12-19); `upload_counts`, printed by `mgras stats`). Staged transfer
   pixels were not counted at all before.
 
 Open in phase 1:
@@ -180,19 +193,19 @@ Closed into phase 2 (2026-12-01):
   for DMA, None for PIO's `rd_line`) and syncs the block's rows through that
   line across the transfer's columns. The drawing itself always matched.
 - Silent skips: every GPU test opens its device through
-  `src/wgpu/test_gpu.rs` (`gpu`, `or_skip`), including the IMPACT board
+  `iris-display/src/wgpu/test_gpu.rs` (`gpu`, `or_skip`), including the IMPACT board
   tests, which used to panic with no adapter (`record::tests::gpu_board`).
 
 ### 2. GPU tests in CI
 
-Progress (2026-12-01): `IRIS_GPU_TESTS=require` turns a no-adapter skip
+Progress (2026-12-01): `IRIS_TEST_GPU=require` turns a no-adapter skip
 into a failure; `software` also asks the unit tests for wgpu's fallback
 adapter. `.github/workflows/rust.yml` job `gpu`: lavapipe on ready pull
 requests and main, Metal (unit tests only, not gating) on main;
 `cargo check --features wgpu` now runs on Linux too. Not yet run on a
 runner: nothing in the job gates. Lavapipe gates once it has passed there.
 
-WARP on this host (`IRIS_GPU_TESTS=software WGPU_BACKEND=dx12`, debug test
+WARP on this host (`IRIS_TEST_GPU=software WGPU_BACKEND=dx12`, debug test
 binary, one test per process, 2026-12-01):
 
 - IMPACT unit (`mgras/wgpu/tests.rs`): 10 of 13 kill the process inside
@@ -215,7 +228,7 @@ the job).
 
 WARP again, 2026-12-15, with the redistributable WARP 1.0.23 (NuGet
 `Microsoft.Direct3D.WARP`, released 2026-12-01, the first build licensed to
-ship with applications). That NuGet build is loaded with `IRIS_WARP_DLL` (by
+ship with applications). That NuGet build is loaded with `IRIS_WGPU_WARP_DLL` (by
 full path, before the first instance; D3D12 then reports driver `1.0.23.0`
 instead of the system's `10.0.26100.10248`). Each test ran in its own
 process, with `RUST_MIN_STACK=67108864`:
@@ -241,8 +254,8 @@ process, with `RUST_MIN_STACK=67108864`:
 So the WARP leg is back (2026-12-15), pinned to the NuGet build. On
 `windows-latest` the job downloads `Microsoft.Direct3D.WARP` 1.0.23 (checked
 by SHA-256), unpacks it under `RUNNER_TEMP` (outside the test binary's
-directory), and sets `IRIS_WARP_DLL`, `WGPU_ADAPTER_NAME=Microsoft Basic
-Render Driver` (so the boards' `auto` opens WARP too), `IRIS_GPU_TESTS=software`,
+directory), and sets `IRIS_WGPU_WARP_DLL`, `IRIS_WGPU_ADAPTER=Microsoft Basic
+Render Driver` (so the boards' `auto` opens WARP too), `IRIS_TEST_GPU=software`,
 `WGPU_BACKEND=dx12` and `RUST_MIN_STACK=8388608`. The DLL loads only if it is
 newer than the runner's own WARP. Should it not load, D3D12 falls back to
 the runner's WARP without an error, so a last step fails the job unless every
@@ -285,7 +298,7 @@ valid in iris-gui and the FEATURES.md and iris-gui-README.md caveats go.
 ### 4. Hardware and OS matrix (gates any default change)
 
 Done 2026-12-15 on this host's AMD Radeon integrated GPU (driver
-32.0.21042.62, picked with `WGPU_ADAPTER_NAME=amd`), Vulkan and D3D12 each:
+32.0.21042.62, picked with `IRIS_WGPU_ADAPTER=amd`), Vulkan and D3D12 each:
 the `wgpu::` units (69), the board set (13), Newport's resident (24) and
 direct scan-out (10) hardware tests all pass. On the RTX 5070 the same sets
 pass on the rebased tree. A guest workload on the iGPU has not been run.

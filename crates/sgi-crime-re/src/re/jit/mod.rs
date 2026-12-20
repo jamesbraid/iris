@@ -372,7 +372,7 @@ impl Default for SCtx {
 
 /// Fill a version's state context from registers `r` (whose render-state
 /// words are the version's) and the engine's tile tables.
-pub(in crate::re) fn fill_sctx(r: &super::tiles::PipeRegs, s: &mut SCtx) {
+pub(crate) fn fill_sctx(r: &super::tiles::PipeRegs, s: &mut SCtx) {
     use super::re_reg::*;
     let g = |off: u32| r[(off / 4) as usize];
     let bytes = |v: u32| [v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
@@ -429,7 +429,7 @@ pub(crate) fn lane_masks(lanes: u32, n: u32) -> [u32; 4] {
 
 /// The output stage's key: draw mode `dm`, LogicOp `logic`, destination
 /// word `bd` and BufMode `dmode`, the pixel where `nar` puts it.
-pub(in crate::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: super::pipe::Narrow) -> OutKey {
+pub(crate) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: super::pipe::Narrow) -> OutKey {
     use super::draw;
     let lanes = (dm >> 3) & 0xf;
     OutKey {
@@ -450,7 +450,7 @@ pub(in crate::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: supe
 /// `jit_parts`), the render state's at `sat` (filled once per version),
 /// counted; None where no kernel covers it or it is still compiling, or
 /// there is nowhere to build a context.
-pub(in crate::re) fn compile_for(layout: Layout, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
+pub(crate) fn compile_for(layout: Layout, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
     if at.is_null() || sat.is_null() {
         return None;
     }
