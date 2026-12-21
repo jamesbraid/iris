@@ -185,6 +185,7 @@ and empty are off, anything else on. Numbers are decimal or `0x` hex.
 | `IRIS_CRIME_REPLAY_HALF` | text | O2 replay: lo or hi half of a double-pix window |
 | `IRIS_CRIME_REPLAY_LOW` | flag (off) | O2 replay: the low buffer |
 | `IRIS_CRIME_REPLAY_PNG` | text | O2 replay: write the final screen here |
+| `IRIS_CRIME_REPLAY_PPM` | text | O2 replay (sgi-crime-re): write the final screen here as a binary PPM |
 | `IRIS_CRIME_REPLAY_PRELOAD` | text | O2 replay: memory to load first |
 | `IRIS_CRIME_REPLAY_PRELOAD_EVERY` | number | O2 replay: reload it every this many entries |
 | `IRIS_CRIME_REPLAY_PX` | text | O2 replay: print this pixel |

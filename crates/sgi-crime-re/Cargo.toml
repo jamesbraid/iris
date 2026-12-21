@@ -19,6 +19,7 @@ jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-mo
 testing = []
 
 [dependencies]
+iris-env = { path = "../../iris-env" }
 crossbeam-utils = "0.8"
 crossbeam-queue = "0.3"
 cranelift-codegen = { version = "0.134", optional = true }
