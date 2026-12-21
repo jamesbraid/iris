@@ -563,7 +563,7 @@ fn a_plane_pixel_reaches_the_display_without_its_alpha() {
 fn the_display_channel_size_sets_the_scanout_mode() {
     let (mut s, _) = board("v12");
     let size = |s: &Board| (s.scanout_mode().width, s.scanout_mode().height);
-    assert_eq!(size(&s), (1920, 1200));
+    assert_eq!(size(&s), (1280, 1024));
 
     backend(&mut s, 0x3000_0000 | 0x2802 << 14 | 5);
     for w in [1280, 720, 0, 0, 0] {
@@ -604,7 +604,7 @@ fn the_display_channel_size_sets_the_scanout_mode() {
 
     backend_entry(&mut s, ODSY_CHANNEL_HEIGHT, 720);
     s.reset();
-    assert_eq!(size(&s), (1920, 1200));
+    assert_eq!(size(&s), (1280, 1024));
 }
 
 /// A reset clears the framebuffer along with the registers.

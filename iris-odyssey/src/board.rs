@@ -1020,8 +1020,8 @@ impl Board {
         self.prim.restart_armed = false;
         // The clip box, which is always the scissor: the whole window until
         // the client sends one.
-        self.gl_clip_box[0] = clip::BOX_FIELD_MASK & (ODSY_WIDTH - 1);
-        self.gl_clip_box[1] = clip::BOX_FIELD_MASK & (ODSY_HEIGHT - 1);
+        self.gl_clip_box[0] = clip::BOX_FIELD_MASK & (ODSY_BOOT_WIDTH - 1);
+        self.gl_clip_box[1] = clip::BOX_FIELD_MASK & (ODSY_BOOT_HEIGHT - 1);
         self.gl_fog = [0; 6];
         self.gl_matrix_slot = gl_cmd::SLOT_MODELVIEW;
         self.geom.modelview = [0; 16];
@@ -1282,7 +1282,7 @@ impl Board {
         }
 
         // Setting the mode restarts the retrace at the mode's rate.
-        self.set_scanout_size(ODSY_WIDTH, ODSY_HEIGHT);
+        self.set_scanout_size(ODSY_BOOT_WIDTH, ODSY_BOOT_HEIGHT);
         Ok(())
     }
 
@@ -1310,8 +1310,8 @@ impl Board {
         self.stream.poly_marks.fill(0);
         // Back to the boot size, and restart the phase.
         let mode = self.scanout_mode();
-        if mode.width != ODSY_WIDTH || mode.height != ODSY_HEIGHT {
-            self.set_scanout_size(ODSY_WIDTH, ODSY_HEIGHT);
+        if mode.width != ODSY_BOOT_WIDTH || mode.height != ODSY_BOOT_HEIGHT {
+            self.set_scanout_size(ODSY_BOOT_WIDTH, ODSY_BOOT_HEIGHT);
         }
         self.display.restart_retrace();
     }
