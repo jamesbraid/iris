@@ -37,6 +37,8 @@
 mod compiler;
 #[cfg(feature = "jit")]
 mod kernels;
+#[cfg(all(feature = "jit", target_os = "macos"))]
+mod mapjit;
 #[macro_use]
 mod native;
 mod shapes;

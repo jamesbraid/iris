@@ -461,6 +461,30 @@ fn paints<const PLAIN: bool>(kind: Kind) {
     assert!(t.changed.0 > t.compared / 2, "too few blocks drew: {:?} of {}", t.changed, t.compared);
 }
 
+/// One kernel compiled and run, for a signed hardened-runtime binary that may
+/// execute only `MAP_JIT` memory: the first call kills the process otherwise.
+#[cfg(feature = "jit")]
+#[test]
+fn one_compiled_kernel_runs() {
+    let mut t = Bench::<false>::new(1);
+    while t.compared == 0 {
+        let mut regs = random_regs(&mut t.rng, false);
+        regs[(DRAWMODE / 4) as usize] &= !draw::GL;
+        let p = PipeRegs::new(&regs, Arc::new(Tiles::build(&regs, &t.win)));
+        let Some(dst) = t.re.buf(&p, p[(BUFMODE_DST / 4) as usize], "dst") else { continue };
+        let f = line::PaintFrag::new(&p, dst);
+        let mut ctx = super::Ctx::default();
+        let key = f.jit_parts(&p, &mut ctx).unwrap();
+        let mut sctx = super::SCtx::default();
+        super::fill_sctx(&p, &mut sctx);
+        let j = kernel_for::<false>(Kind::Cranelift, key, sctx, ctx);
+        let b = t.random_block();
+        let co = block_base(&p, &t.win, dst, &b).unwrap();
+        t.compare(&format!("{key:?}"), &j, &b, co, 0, b.fg, &mut |win| f.block(&p, win, &b));
+    }
+    assert!(super::store().summary().0 > 0, "the kernel was not compiled");
+}
+
 /// Interpreter and kernel on full blocks for a few common pipelines:
 /// `cargo test --release --features crm-jit kernel_speed -- --ignored --nocapture`.
 #[cfg(feature = "jit")]
