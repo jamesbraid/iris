@@ -93,17 +93,41 @@ impl Default for Screen {
 }
 
 /// Write `data`, tightly packed 8-bit `color` rows of `w` x `h`, as a PNG. It is
-/// written to a temporary name and renamed, so a reader never sees half a file.
+/// written to a temporary name and renamed once `finish` has flushed it, so a
+/// reader never sees half a file and a failed write leaves the old file alone.
 pub fn write_png(path: &std::path::Path, w: u32, h: u32, color: png::ColorType, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    {
+    let tmp = std::path::PathBuf::from(tmp);
+    let written = (|| -> std::io::Result<()> {
         let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&tmp)?), w, h);
         enc.set_color(color);
         enc.set_depth(png::BitDepth::Eight);
-        enc.write_header()?.write_image_data(data)?;
+        let mut out = enc.write_header()?;
+        out.write_image_data(data)?;
+        out.finish()?;
+        Ok(())
+    })()
+    .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    written
+}
+
+/// Write `w` x `h` words from `px`, rows `stride` words apart, as an RGB PNG.
+/// Each word is `0xAABBGGRR`: red is the low byte.
+pub fn write_png_words(path: impl AsRef<std::path::Path>, px: &[u32], stride: usize, w: usize, h: usize) -> std::io::Result<()> {
+    if h > 0 && px.len() < (h - 1) * stride + w {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} words is too few for {w}x{h}", px.len())));
+    }
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for &p in &px[y * stride..y * stride + w] {
+            rgb.extend_from_slice(&[p as u8, (p >> 8) as u8, (p >> 16) as u8]);
+        }
+    }
+    write_png(path.as_ref(), w as u32, h as u32, png::ColorType::Rgb, &rgb)
 }
 
 /// Save the composited rgba buffer as a PNG file.
@@ -137,4 +161,18 @@ pub fn save_png(path: &str, px: &[u32], w: usize, h: usize, crop: Option<(usize,
     write_png(std::path::Path::new(path), cw as u32, ch as u32, png::ColorType::Rgb, &rgb)
         .map_err(|e| format!("{path}: {e}"))?;
     Ok((cw, ch))
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::*;
+
+    /// A frame with too few words is refused, not sliced, and leaves nothing behind.
+    #[test]
+    fn too_few_words_are_an_error_not_a_panic() {
+        let path = std::env::temp_dir().join(format!("iris-display-png-{}.png", std::process::id()));
+        let err = write_png_words(&path, &[0; 6], 4, 3, 2).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!path.exists());
+    }
 }
