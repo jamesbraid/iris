@@ -3,8 +3,8 @@
 
 use sgi_engine::fuzz::progress;
 use sgi_engine::{BoardEngine, HostMem, MemFault, Swap};
-use sgi_mgras::dev::mgras::engine::{Board, Config, MgrasEngine, Mode};
-use sgi_mgras::dev::mgras::hq3::host;
+use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
+use crate::hq3::host;
 
 struct Noise(u64);
 

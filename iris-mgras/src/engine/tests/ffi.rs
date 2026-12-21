@@ -2,14 +2,14 @@
 //! `sgi_mgras_*`, a state saved and loaded through it, and the pixels
 //! checked against the Rust interface on the same words.
 
-mod support;
+use super::support;
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::null_mut;
 
-use sgi_mgras::dev::mgras::engine::{Mode, Region};
-use sgi_mgras::dev::mgras::pixmem::Kind;
-use sgi_mgras::ffi::*;
+use crate::engine::engine::{Mode, Region};
+use crate::pixmem::Kind;
+use crate::engine::ffi::*;
 use sgi_engine::ffi::*;
 use sgi_engine::{BoardEngine, Chunk, Event, Fault, Idle, Pump, Read, Refused, StallOn, StateSink, StateSource, VecSource, Write};
 use support::*;
@@ -279,7 +279,7 @@ fn a_c_shell_replays_a_recording_and_saves_it() {
             }
         }
         drive(&mut c);
-        let drb = get(&mut c, sgi_mgras::dev::mgras::hq3::host::RASTER + 4 * 0x16E, 32) as u32;
+        let drb = get(&mut c, crate::hq3::host::RASTER + 4 * 0x16E, 32) as u32;
         let page = 0x240;
         let pixels = window(c.h, drb, page);
         assert!(pixels.iter().any(|&p| p != 0), "the sphere window is empty");
@@ -287,7 +287,7 @@ fn a_c_shell_replays_a_recording_and_saves_it() {
         // The same words through the Rust interface.
         let mut r = Player::new(config(&rep.head, Mode::Inline, None), Drive::Each);
         rep.cmds.iter().for_each(|cmd| r.apply(cmd));
-        let b = sgi_mgras::dev::mgras::pixmem::Buffer::new(page, Kind::Wide, drb);
+        let b = crate::pixmem::Buffer::new(page, Kind::Wide, drb);
         let want: Vec<u64> = (820..=930).flat_map(|y| (90..=230).map(move |x| (x, y))).map(|(x, y)| r.e.pixel(&b, x, y)).collect();
         assert_eq!(pixels, want, "mode {mode}: the C ABI stored other words");
 

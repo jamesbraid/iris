@@ -2,12 +2,12 @@
 //! words, with one log line for the failures rather than the compiler's dump.
 #![cfg(feature = "gr4-jit")]
 
-mod support;
+use super::support;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use sgi_mgras::dev::mgras::engine::Mode;
-use sgi_mgras::dev::mgras::rss_jit::{MODE_OFF, MODE_SYNC};
+use crate::engine::engine::Mode;
+use crate::rss_jit::{MODE_OFF, MODE_SYNC};
 use support::*;
 
 static WARNS: AtomicU32 = AtomicU32::new(0);

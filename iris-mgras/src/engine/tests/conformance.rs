@@ -1,10 +1,10 @@
 //! The shared `sgi_engine` clauses (`sgi_engine::conformance`) run on the IMPACT engine, inline and
 //! with its raster thread.
 
-use sgi_mgras::dev::mgras::engine::{Board, Config, MgrasEngine, Mode, Region};
-use sgi_mgras::dev::mgras::hq3::host;
-use sgi_mgras::dev::mgras::pixmem::{Buffer, Kind};
-use sgi_mgras::display::Rect;
+use crate::engine::engine::{Board, Config, MgrasEngine, Mode, Region};
+use crate::hq3::host;
+use crate::pixmem::{Buffer, Kind};
+use iris_display::display::Rect;
 use sgi_engine::conformance::Subject;
 use sgi_engine::{HostMem, MemFault, Swap};
 
@@ -65,11 +65,11 @@ impl Subject for Impact {
 }
 
 mod inline {
-    sgi_engine::conformance_tests!(super::Impact(sgi_mgras::dev::mgras::engine::Mode::Inline));
+    sgi_engine::conformance_tests!(super::Impact(crate::engine::engine::Mode::Inline));
 }
 
 mod threaded {
-    sgi_engine::conformance_tests!(super::Impact(sgi_mgras::dev::mgras::engine::Mode::Threaded));
+    sgi_engine::conformance_tests!(super::Impact(crate::engine::engine::Mode::Threaded));
 }
 
 /// A GPU unit's loss, reported on any thread, posts `GpuLost` with the adapter's text, faults the

@@ -1,11 +1,11 @@
 //! What the engine answers before the guest has asked it anything: the GE
 //! revision the kernel reads at 0x028004 ahead of its first GE query.
 
-mod support;
+use super::support;
 
 use sgi_engine::{BoardEngine, Read};
-use sgi_mgras::dev::mgras::engine::Mode;
-use sgi_mgras::dev::mgras::hq3::host;
+use crate::engine::engine::Mode;
+use crate::hq3::host;
 use support::*;
 
 fn lo<E: BoardEngine>(e: &mut E) -> Read {

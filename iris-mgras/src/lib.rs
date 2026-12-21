@@ -52,6 +52,8 @@ mod fixed;
 mod debug;
 mod disp;
 mod frame;
+#[cfg(feature = "engine")]
+pub mod engine;
 mod ge11;
 mod gl;
 mod hostmem;

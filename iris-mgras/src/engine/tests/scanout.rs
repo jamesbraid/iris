@@ -2,13 +2,13 @@
 //! the size, the generation, the CPU frame, a saved engine's frame, and (when
 //! a GPU is there) the same frame lent and composed into a caller's buffer.
 
-mod support;
+use super::support;
 
 use std::sync::Arc;
 
 use sgi_engine::{BoardEngine, Event, FrameWords, Refused, VecSource, Write, DAMAGE_ANY};
-use sgi_mgras::dev::mgras::engine::{Board, Config, MgrasEngine, Mode, Scan, DAMAGE_DISPLAY};
-use sgi_mgras::wgpu::{Gpu, GpuOptions};
+use crate::engine::engine::{Board, Config, MgrasEngine, Mode, Scan, DAMAGE_DISPLAY};
+use iris_display::wgpu::{Gpu, GpuOptions};
 use support::*;
 
 /// A store to the display bus: `width` bytes of `data` to select `crs` of device `dev`.
@@ -90,7 +90,7 @@ fn the_display_bus_answers_while_work_is_queued() {
     cfg.queue_ops = 64;
     let mut e = MgrasEngine::new(cfg, Mem::default(), None, None).unwrap();
     for i in 0..8 {
-        e.write(sgi_mgras::dev::mgras::hq3::host::RASTER + 0x40, 32, i);
+        e.write(crate::hq3::host::RASTER + 0x40, 32, i);
     }
     assert!(!e.access_waits(0x60000 + 6 * 0x400 + (2 << 7), 32, false));
     cmap(&mut e, 0x123, 0x445566);
@@ -208,7 +208,7 @@ fn without_a_gpu_unit_there_is_nothing_to_lend() {
 /// (or where it declines) the slot keeps the engine's scratch register, and the device survives a reset.
 #[test]
 fn a_shell_device_on_the_display_bus_answers_the_slots_the_engine_has_none_for() {
-    use sgi_mgras::dev::mgras::display::BusSlave;
+    use crate::engine::display::BusSlave;
     struct Board44 {
         stores: Arc<parking_lot::Mutex<Vec<(u32, u32, u32, u32)>>>,
     }
@@ -260,7 +260,7 @@ fn a_shell_device_on_the_display_bus_answers_the_slots_the_engine_has_none_for()
 #[test]
 fn scanout_does_not_wait_for_the_queued_work() {
     use sgi_engine::Read;
-    use sgi_mgras::dev::mgras::hq3::host;
+    use crate::hq3::host;
     let mut cfg = Config::new(Board::High, Mode::Inline);
     cfg.queue_ops = 64;
     let mut e = MgrasEngine::new(cfg, Mem::default(), None, None).unwrap();
@@ -282,7 +282,7 @@ fn scanout_does_not_wait_for_the_queued_work() {
 #[test]
 fn a_gpu_compose_does_not_wait_for_the_queued_work() {
     use sgi_engine::Read;
-    use sgi_mgras::dev::mgras::hq3::host;
+    use crate::hq3::host;
     let Some(gpu) = gpu() else { return };
     let mut cfg = Config::new(Board::High, Mode::Inline);
     cfg.queue_ops = 64;

@@ -8,11 +8,11 @@
 //! in the gr4 reverse-engineering repository. Every register value is what the
 //! diagnostic writes, a software expectation, not a measurement of a board.
 
-mod support;
+use super::support;
 
-use sgi_mgras::dev::mgras::engine::{Board, MgrasEngine, Mode};
-use sgi_mgras::dev::mgras::pixmem::{Buffer, Kind};
-use sgi_mgras::wgpu::{Gpu, GpuOptions};
+use crate::engine::engine::{Board, MgrasEngine, Mode};
+use crate::pixmem::{Buffer, Kind};
+use iris_display::wgpu::{Gpu, GpuOptions};
 use std::sync::Arc;
 use sgi_engine::BoardEngine;
 use support::*;
@@ -199,7 +199,7 @@ fn paths(w: &[u32], rows: u32, cols: u32, gpu: Option<&Arc<Gpu>>) -> Vec<(&'stat
     let mut out = vec![("interpreter", readback(Board::High, Mode::Inline, None, w, rows, cols))];
     out.push(("threaded", readback(Board::High, Mode::Threaded, None, w, rows, cols)));
     #[cfg(feature = "gr4-jit")]
-    out.push(("JIT", readback(Board::High, Mode::Inline, Some(sgi_mgras::dev::mgras::rss_jit::MODE_SYNC), w, rows, cols)));
+    out.push(("JIT", readback(Board::High, Mode::Inline, Some(crate::rss_jit::MODE_SYNC), w, rows, cols)));
     if let Some(g) = gpu {
         out.push(("GPU", readback_on(Board::High, Mode::Inline, None, Some(g), w, rows, cols)));
     }

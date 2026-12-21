@@ -9,16 +9,20 @@ publish = false
 # Each mirrors the `iris` feature of the same name; `iris` turns them on with
 # its own (the pf_* macros are judged in the calling crate).
 [features]
+engine = ["dep:sgi-engine", "scanout"]
+header-check = ["engine", "dep:cbindgen"]
 scanout = ["wgpu"]
 perfetto = ["iris-base/perfetto", "iris-display/perfetto"]
 gputrace = []
-gr4-jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "iris-base/gr4-jit"]
+gr4-jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "iris-base/gr4-jit", "dep:sgi-engine"]
 wgpu = ["dep:wgpu", "dep:bytemuck", "iris-display/wgpu"]
 # `ImpactScreen` answers host OpenGL's display queries (iris-hostgl).
 hostgl = ["dep:iris-hostcall"]
 test-support = ["iris-base/test-support", "iris-display/test-support"]
 
 [dependencies]
+sgi-engine = { path = "../crates/sgi-engine", optional = true }
+cbindgen = { version = "0.29", optional = true, default-features = false }
 log = "0.4"
 iris-env = { path = "../iris-env" }
 iris-base = { path = "../iris-base" }
@@ -39,5 +43,7 @@ cranelift-jit      = { version = "0.134", optional = true }
 cranelift-module   = { version = "0.134", optional = true }
 
 [dev-dependencies]
+sgi-engine = { path = "../crates/sgi-engine", features = ["conformance"] }
+blake3 = "1"
 iris-base = { path = "../iris-base", features = ["test-support"] }
 iris-display = { path = "../iris-display", features = ["test-support"] }

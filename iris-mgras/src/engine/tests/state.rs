@@ -2,9 +2,9 @@
 //! saved, and loaded into a fresh engine carries on to the same words as the
 //! one that never stopped.
 
-mod support;
+use super::support;
 
-use sgi_mgras::dev::mgras::engine::{Board, Mode};
+use crate::engine::engine::{Board, Mode};
 use sgi_engine::{BoardEngine, Chunk, Refused, VecSource};
 use support::*;
 

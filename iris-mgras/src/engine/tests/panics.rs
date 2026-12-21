@@ -7,9 +7,9 @@
 use std::ffi::{c_int, c_void, CStr};
 use std::ptr::null_mut;
 
-use sgi_mgras::dev::mgras::engine::{Board, Config, MgrasEngine, Mode};
-use sgi_mgras::dev::mgras::hq3::host;
-use sgi_mgras::ffi::*;
+use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
+use crate::hq3::host;
+use crate::engine::ffi::*;
 use parking_lot::Mutex;
 use sgi_engine::ffi::*;
 use sgi_engine::inject::{arm, Point};

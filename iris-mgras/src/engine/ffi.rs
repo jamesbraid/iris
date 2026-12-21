@@ -11,12 +11,12 @@ use sgi_engine::ffi::{build, call, host_parts, read_config, CMem, IrisEngine, Ir
 use sgi_engine::inject::Point;
 use sgi_engine::{BoardEngine, GpuLoss};
 
-use crate::dev::mgras::engine::{Board, Config, MgrasEngine, Mode, Region, Scan, ScanSource};
-use crate::dev::mgras::gl;
-use crate::dev::mgras::pixmem::{Buffer, Kind};
-use crate::dev::mgras::rss;
+use super::engine::{Board, Config, MgrasEngine, Mode, Region, Scan, ScanSource};
+use crate::gl;
+use crate::pixmem::{Buffer, Kind};
+use crate::rss;
 use crate::display::Rect;
-use crate::wgpu::{Gpu, GpuOptions};
+use iris_display::wgpu::{Gpu, GpuOptions};
 
 /// `IrisEngineDamage::store` of a mark the display bus posts for the cursor alone.
 pub const IRIS_MGRAS_DAMAGE_DISPLAY: u64 = 0x20000;
@@ -117,7 +117,7 @@ unsafe fn new_with(cfg: *const IrisMgrasConfig, host: *const IrisEngineHost, giv
         }
         #[cfg(feature = "gr4-jit")]
         {
-            use crate::dev::mgras::rss_jit::{MODE_ASYNC, MODE_OFF, MODE_SYNC};
+            use crate::rss_jit::{MODE_ASYNC, MODE_OFF, MODE_SYNC};
             config.jit = match c.jit {
                 0 => Some(MODE_OFF),
                 1 => Some(MODE_SYNC),
@@ -237,7 +237,7 @@ pub unsafe extern "C" fn sgi_mgras_set_display_bus(
     }
     // SAFETY: the caller's contract: the callbacks may be called from any thread the engine's calls come from.
     unsafe impl Send for Callbacks {}
-    impl crate::dev::mgras::display::BusSlave for Callbacks {
+    impl crate::engine::display::BusSlave for Callbacks {
         fn read(&mut self, dev: u32, crs: u32, width: u32) -> Option<u32> {
             let f = self.read?;
             let mut data = 0u32;
@@ -249,7 +249,7 @@ pub unsafe extern "C" fn sgi_mgras_set_display_bus(
     }
     unsafe {
         call::<MgrasEngine<CMem>, _>(h, Point::Flags, IRIS_ENGINE_FAULT, |e| {
-            e.set_display_bus((read.is_some() || write.is_some()).then(|| Box::new(Callbacks { user, read, write }) as Box<dyn crate::dev::mgras::display::BusSlave>));
+            e.set_display_bus((read.is_some() || write.is_some()).then(|| Box::new(Callbacks { user, read, write }) as Box<dyn crate::engine::display::BusSlave>));
             IRIS_ENGINE_OK
         })
     }

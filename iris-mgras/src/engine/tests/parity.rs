@@ -4,9 +4,9 @@
 //! values read back, the notes and the damage must be identical, so a
 //! result never depends on host scheduling.
 
-mod support;
+use super::support;
 
-use sgi_mgras::dev::mgras::engine::Mode;
+use crate::engine::engine::Mode;
 use support::*;
 
 /// The recordings that draw: the hash must differ from an engine that drew nothing.
@@ -40,7 +40,7 @@ fn inline_and_threaded_store_the_same_words() {
 #[cfg(feature = "gr4-jit")]
 #[test]
 fn the_jit_stores_the_interpreters_words() {
-    use sgi_mgras::dev::mgras::rss_jit::{MODE_OFF, MODE_SYNC};
+    use crate::rss_jit::{MODE_OFF, MODE_SYNC};
     for name in ["gl-swap-tmesh-sphere", "gl-texture-rgba4-quad", "root-icon"] {
         let rep = parse(REPLAYS.iter().find(|r| r.0 == name).unwrap().1);
         let off = play(&rep, Mode::Inline, Some(MODE_OFF), Drive::Each);

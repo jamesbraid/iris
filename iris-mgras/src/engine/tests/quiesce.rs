@@ -2,13 +2,13 @@
 //! reads answer `Busy` while queued work could change them, status values
 //! never wait, the pump never runs work, and quiescence drains and parks.
 
-mod support;
+use super::support;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use sgi_mgras::dev::mgras::engine::{Board, Config, MgrasEngine, Mode};
-use sgi_mgras::dev::mgras::hq3::host;
+use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
+use crate::hq3::host;
 use sgi_engine::{BoardEngine, Event, Idle, Read, Refused, Write};
 use support::*;
 

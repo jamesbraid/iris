@@ -42,20 +42,20 @@ use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::back::ImpactBack;
-use super::dcb::Dcb;
+use crate::dcb::Dcb;
 use super::display::{self, Change, Display};
-use super::frame::{self, Frame};
-use super::hostmem::{Fault as DmaFault, HostMem as DmaMem};
-use super::hq3::{host, Hq3Board, Hq3Engine, Hq3Regs, Hq3Sink, Hq3Stats};
-use super::pixmem::{Buffer, Kind, PAGE_WORDS};
-use super::plain::boxed_zeroed;
-use super::quirks::Hq4Quirks;
-use super::rss::{self, Entry, Rss};
-use super::te1::Te1;
-use crate::display::{Mark, Rect};
+use crate::frame::{self, Frame};
+use crate::hostmem::{Fault as DmaFault, HostMem as DmaMem};
+use crate::hq3::{host, Hq3Board, Hq3Engine, Hq3Regs, Hq3Sink, Hq3Stats};
+use crate::pixmem::{Buffer, Kind, PAGE_WORDS};
+use crate::plain::boxed_zeroed;
+use crate::quirks::Hq4Quirks;
+use crate::rss::{self, Entry, Rss};
+use crate::te1::Te1;
+use iris_display::display::{Mark, Rect};
 use sgi_engine::inject::{hit, Point};
 use sgi_engine::{BoardEngine, Chunk, Event, Fault, FrameWords, HeadTiming, HostMem, Idle, LentFrame, Outbox, Pump, Read, Refused, StateSink, StateSource, Swap, Write, DAMAGE_ANY};
-use crate::wgpu::Gpu;
+use iris_display::wgpu::Gpu;
 
 /// The boards that share this engine; they differ in the geometry engine
 /// and raster engine count.
@@ -153,7 +153,7 @@ const BATCH_MAX: usize = 4096;
 /// Distinct damage marks waiting before they degrade to "anything".
 const DAMAGE_MAX: usize = 16;
 /// The store of the display bus's cursor damage mark (`sgi_mgras.h`); a drawing store is a page pointer, below bit 17.
-pub const DAMAGE_DISPLAY: u64 = crate::ffi::IRIS_MGRAS_DAMAGE_DISPLAY;
+pub const DAMAGE_DISPLAY: u64 = super::ffi::IRIS_MGRAS_DAMAGE_DISPLAY;
 
 /// The registers the shell reads without waiting: the HQ flags and the
 /// enables that gate them. The worker sets flags too.
@@ -309,7 +309,7 @@ impl<M: HostMem> Inner<M> {
             hq.kick_starts_read = true;
             hq.board = Some(Box::new(Hq4Quirks) as Box<dyn Hq3Board>);
         }
-        let mut back = ImpactBack::with_engines(gpu, if cfg.board == Board::Max && gpu.is_none() { 2 } else { 1 })?;
+        let back = ImpactBack::with_engines(gpu, if cfg.board == Board::Max && gpu.is_none() { 2 } else { 1 })?;
         #[cfg(feature = "gr4-jit")]
         if let Some(m) = cfg.jit {
             for r in &mut back.rss {
@@ -358,7 +358,7 @@ impl<M: HostMem> Inner<M> {
             host::DMA_CONTEXT..=0x504FF => self.hq.dma_regs[((off - host::DMA_CONTEXT) / 4) as usize] as u64,
             host::PIO_READ_HI => {
                 let rss = &mut self.core.back.rss[0];
-                let _ = rss.gpu_sync_transfer(None, super::wgpu::Observation::PioRead);
+                let _ = rss.gpu_sync_transfer(None, crate::wgpu::Observation::PioRead);
                 let v = rss.pio_peek_hi();
                 self.core.back.run(Entry::PioAdvance);
                 v as u64
@@ -472,7 +472,7 @@ impl<M: HostMem> Hq3Sink for Core<M> {
         self.drawn();
     }
     fn dma_read_line(&mut self, line: u32) -> Vec<u8> {
-        let _ = self.back.rss[0].gpu_sync_transfer(Some(line), super::wgpu::Observation::DmaRead);
+        let _ = self.back.rss[0].gpu_sync_transfer(Some(line), crate::wgpu::Observation::DmaRead);
         self.back.rss[0].dma_read_line(line)
     }
     fn gl_bracket(&mut self, enter: bool) {
@@ -539,7 +539,7 @@ impl<M: HostMem> Inner<M> {
             r.gpu_flush();
             r.gpu_sync(
                 #[cfg(feature = "wgpu")]
-                super::wgpu::Observation::Snapshot,
+                crate::wgpu::Observation::Snapshot,
             )
             .map_err(bad)?;
         }
@@ -620,8 +620,8 @@ impl<M: HostMem> Inner<M> {
                 return Err(bad(format!("clip-ID chunk {i} runs past the plane")));
             }
         }
-        if dcb.len() != std::mem::size_of::<super::dcb::Dcb>() {
-            return Err(bad(format!("display bus state is {} bytes, expected {}", dcb.len(), std::mem::size_of::<super::dcb::Dcb>())));
+        if dcb.len() != std::mem::size_of::<crate::dcb::Dcb>() {
+            return Err(bad(format!("display bus state is {} bytes, expected {}", dcb.len(), std::mem::size_of::<crate::dcb::Dcb>())));
         }
         // SAFETY: the length was checked and `Hq3Regs` is plain numeric state.
         unsafe { std::ptr::copy_nonoverlapping(front.as_ptr(), (&mut *self.core.regs as *mut Hq3Regs).cast::<u8>(), front.len()) };
@@ -758,7 +758,7 @@ impl<M: HostMem> MgrasEngine<M> {
         };
         // The mode's size bounds every frame: a bad destination is an error of the call, with the engine and the device untouched.
         let (w, h) = self.display.lock().size();
-        crate::wgpu::Scanout::check_into(w, h, dst, stride_words).map_err(|why| Fault(format!("compose_into: {why}")))?;
+        iris_display::wgpu::Scanout::check_into(w, h, dst, stride_words).map_err(|why| Fault(format!("compose_into: {why}")))?;
         if let Some(f) = self.fault() {
             return Err(Fault(f));
         }
@@ -1021,7 +1021,7 @@ impl<M: HostMem> MgrasEngine<M> {
         let (buffer, row) = {
             let inner = self.sh.inner.lock();
             let display = self.display.lock();
-            let (main, _) = super::frame::scanout_buffers(&inner.core.back.rss[0], display.dcb());
+            let (main, _) = crate::frame::scanout_buffers(&inner.core.back.rss[0], display.dcb());
             (main, h - 1 - y as u32)
         };
         let _ = self.observe(&Region { buffer, rect: Rect::new(x as i32, row as i32, x as i32, row as i32) });
@@ -1188,7 +1188,7 @@ impl<M: HostMem> BoardEngine for MgrasEngine<M> {
                     let before = d.timing().map(|t| t.1);
                     let change = d.write(off, bits, val);
                     let moved = d.timing().is_some_and(|t| Some(t.1) != before);
-                    (change, moved && d.dcb().dac.register(super::dcb::DAC_PLL_CONTROL) & 4 != 0)
+                    (change, moved && d.dcb().dac.register(crate::dcb::DAC_PLL_CONTROL) & 4 != 0)
                 };
                 if unknown_clock {
                     // The files disagree on bit 2: most fit halving at 33 MHz, the 30i/25i video formats 32 MHz unhalved.

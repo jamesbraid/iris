@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::ThreadId;
 
-use sgi_mgras::dev::mgras::engine::{Board, Config, MgrasEngine, Mode};
-use sgi_mgras::dev::mgras::hq3::host;
+use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
+use crate::hq3::host;
 use sgi_engine::{BoardEngine, Event, HostMem, Idle, MemFault, Read, Swap, Write};
 use parking_lot::Mutex;
 
@@ -318,7 +318,7 @@ pub fn config(rep_head: &str, mode: Mode, jit: Option<u32>) -> Config {
     cfg.queue_ops = 4096;
     #[cfg(feature = "gr4-jit")]
     {
-        cfg.jit = jit.or(Some(sgi_mgras::dev::mgras::rss_jit::MODE_OFF));
+        cfg.jit = jit.or(Some(crate::rss_jit::MODE_OFF));
     }
     #[cfg(not(feature = "gr4-jit"))]
     let _ = jit;
@@ -331,7 +331,7 @@ impl Player {
     }
 
     /// As `new`, drawing on `gpu`.
-    pub fn on(cfg: Config, drive: Drive, gpu: Option<&Arc<sgi_mgras::wgpu::Gpu>>) -> Player {
+    pub fn on(cfg: Config, drive: Drive, gpu: Option<&Arc<iris_display::wgpu::Gpu>>) -> Player {
         let mem = Mem::default();
         let e = MgrasEngine::new(cfg, mem.clone(), gpu, None).expect("engine");
         Player { e, mem, front: Front::new(), reads: Vec::new(), notes: Vec::new(), damage: BTreeMap::new(), drive, bus_faults: Vec::new(), fresh: Vec::new() }

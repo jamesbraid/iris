@@ -4,8 +4,8 @@
 
 use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
 use sgi_engine::{BoardEngine, HostMem, MemFault, Swap, Write};
-use sgi_mgras::dev::mgras::engine::{Board, Config, MgrasEngine, Mode};
-use sgi_mgras::dev::mgras::hq3::host;
+use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
+use crate::hq3::host;
 
 #[global_allocator]
 static MEMORY: LimitAlloc = LimitAlloc::new(3 << 30);

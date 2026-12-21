@@ -1,10 +1,10 @@
 //! A compose of only the rows the damage marks name shows what a compose of the whole frame does.
 
-mod support;
+use super::support;
 
 use sgi_engine::{BoardEngine, Mark, Write, DAMAGE_ANY};
-use sgi_mgras::dev::mgras::engine::{Mode, Scan, ScanSource, DAMAGE_DISPLAY};
-use sgi_mgras::dev::mgras::hq3::host;
+use crate::engine::engine::{Mode, Scan, ScanSource, DAMAGE_DISPLAY};
+use crate::hq3::host;
 use support::*;
 
 /// Steps of a recording taken as one frame.

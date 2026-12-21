@@ -4,12 +4,12 @@
 //! the recording's artefact, and a flag read taken before the queued work
 //! has run is a read that did not wait, as a guest's poll does.
 
-mod support;
+use super::support;
 
 use sgi_engine::{BoardEngine, Read};
-use sgi_mgras::dev::mgras::back::ImpactBack;
-use sgi_mgras::dev::mgras::engine::Mode;
-use sgi_mgras::dev::mgras::hq3::host;
+use crate::engine::back::ImpactBack;
+use crate::engine::engine::Mode;
+use crate::hq3::host;
 use support::*;
 
 /// The driver's rectangle fill, steps 1 to 6 of the page, over (10, 10)-(13, 13).
@@ -39,7 +39,7 @@ fn a_flag_read_before_the_queued_query_ran_lacks_its_flag() {
     let mut seen = false;
     for c in &rep.cmds {
         if let Cmd::Read { off: 0x020010, .. } = c {
-            let flags = |e: &mut sgi_mgras::dev::mgras::engine::MgrasEngine<Mem>| match e.read(host::SET_FLAGS, 32) {
+            let flags = |e: &mut crate::engine::engine::MgrasEngine<Mem>| match e.read(host::SET_FLAGS, 32) {
                 Read::Value(v) => v as u32,
                 other => panic!("{other:?}"),
             };

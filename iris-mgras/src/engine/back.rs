@@ -9,15 +9,15 @@
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
-use super::dcb::Dcb;
-use super::pixmem::Buffer;
-use super::plain::boxed_zeroed;
-use super::rss::{Entry, Planes, Rss};
+use crate::dcb::Dcb;
+use crate::pixmem::Buffer;
+use crate::plain::boxed_zeroed;
+use crate::rss::{Entry, Planes, Rss};
 #[cfg(feature = "scanout")]
-use super::wgpu::scanout::MgrasScanout;
-use super::wgpu::{GpuLink, GpuRaster, Observation};
-use crate::locks::SpinLock;
-use crate::wgpu::Gpu;
+use crate::wgpu::scanout::MgrasScanout;
+use crate::wgpu::{GpuLink, GpuRaster, Observation};
+use iris_base::locks::SpinLock;
+use iris_display::wgpu::Gpu;
 
 /// The raster engines of one board over their pixel planes: one, or the
 /// Maximum Impact's two, which one thread steps entry by entry.

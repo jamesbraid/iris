@@ -5,12 +5,12 @@
 //! It has a lock of its own so the shell's bus accesses never wait for the
 //! raster worker; the worker never touches it.
 
-use super::dcb::{Dcb, Txn, DEV_CMAP0, DEV_CMAP1, DEV_CMAP_ALL, DEV_DAC, DEV_VC3, DEV_XMAP, VC3_CONTROL, VC3_CONTROL_DISPLAY, VC3_CURRENT_LINE, VC3_CURSOR_X, VC3_CURSOR_X_LATCH, VC3_SRAM_POINTER};
-use super::frame::{self, Frame};
-use super::plain::boxed_zeroed;
-use super::rss::Rss;
-use super::engine::Board;
-use crate::display::Rect;
+use crate::dcb::{Dcb, Txn, DEV_CMAP0, DEV_CMAP1, DEV_CMAP_ALL, DEV_DAC, DEV_VC3, DEV_XMAP, VC3_CONTROL, VC3_CONTROL_DISPLAY, VC3_CURRENT_LINE, VC3_CURSOR_X, VC3_CURSOR_X_LATCH, VC3_SRAM_POINTER};
+use crate::frame::{self, Frame};
+use crate::plain::boxed_zeroed;
+use crate::rss::Rss;
+use crate::engine::Board;
+use iris_display::display::Rect;
 
 /// The bus's slot window, and the control registers after it.
 pub const DCB_FIRST: u32 = 0x60000;

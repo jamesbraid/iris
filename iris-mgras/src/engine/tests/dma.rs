@@ -3,10 +3,10 @@
 //! over one of 8-byte entries on another node, as the Origin 2000 and
 //! Onyx2 kernels build them.
 
-mod support;
+use super::support;
 
 use sgi_engine::BoardEngine;
-use sgi_mgras::dev::mgras::engine::{Board, Config, Mode, MgrasEngine};
+use crate::engine::engine::{Board, Config, Mode, MgrasEngine};
 use support::*;
 
 /// One command-FIFO packet: header (command, payload bytes), then the payload.

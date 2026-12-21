@@ -8,13 +8,13 @@
 //! real High IMPACT (`real_high_impact_lines.txt`), at the tolerances
 //! `real_board_lines` allows.
 
-use sgi_mgras::dev::mgras::back::ImpactBack;
-use sgi_mgras::dev::mgras::pixmem::{Buffer, Kind};
-use sgi_mgras::dev::mgras::rss::reg;
-use sgi_mgras::wgpu::{Gpu, GpuOptions};
+use crate::engine::back::ImpactBack;
+use crate::pixmem::{Buffer, Kind};
+use crate::rss::reg;
+use iris_display::wgpu::{Gpu, GpuOptions};
 
 const STREAMS: &str = include_str!("lines.streams");
-const REAL: &str = include_str!("../../../iris-mgras/src/testdata/real_high_impact_lines.txt");
+const REAL: &str = include_str!("../../testdata/real_high_impact_lines.txt");
 
 /// The window's size and the page the X server's layout draws into.
 const W: usize = 64;

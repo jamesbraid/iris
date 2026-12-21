@@ -5,10 +5,10 @@
 //! here against the engine's pixel memory: the engine's framebuffer runs
 //! bottom-up, so the old plane's row y is the engine's row 1023 - y.
 
-mod support;
+use super::support;
 
-use sgi_mgras::dev::mgras::engine::Mode;
-use sgi_mgras::dev::mgras::pixmem::{Buffer, Kind};
+use crate::engine::engine::Mode;
+use crate::pixmem::{Buffer, Kind};
 use support::*;
 
 /// QEMU's own copies of the recordings, in data/qemu, which carry the fixes the

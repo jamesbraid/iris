@@ -3263,6 +3263,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "cbindgen",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
@@ -3277,6 +3278,7 @@ dependencies = [
  "png",
  "postcard",
  "serde",
+ "sgi-engine",
  "toml 1.1.2+spec-1.1.0",
  "wgpu",
 ]
@@ -5991,23 +5993,8 @@ dependencies = [
 name = "sgi-mgras"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "bytemuck",
- "cbindgen",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "crossbeam-utils",
- "iris-env",
- "log",
- "parking_lot",
- "postcard",
- "serde",
- "sgi-engine",
- "sgi-gpu-core",
- "wgpu",
+ "iris-display",
+ "iris-mgras",
 ]
 
 [[package]]
