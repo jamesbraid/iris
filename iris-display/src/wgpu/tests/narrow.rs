@@ -2,7 +2,7 @@
 //! invocation (`imp_store16x2`, `imp_store8x4`), checked against a
 //! byte-array model on imported memory in both byte orders, and a timing
 //! of them against 32-bit stores. Needs a GPU that can import host memory;
-//! skips without one (`IRIS_REQUIRE_GPU=1` makes that a failure).
+//! skips without one (`IRIS_TEST_GPU=require` makes that a failure).
 
 use std::time::Instant;
 

@@ -139,7 +139,7 @@ fn gpu() -> Option<Arc<Gpu>> {
     match Gpu::new(&GpuOptions::default(), Box::new(|m| panic!("GPU failed: {m}"))) {
         Ok(g) => Some(g),
         Err(e) => {
-            assert!(std::env::var_os("IRIS_REQUIRE_GPU").is_none(), "no GPU: {e}");
+            assert!(!iris_env::test_gpu_required(), "no GPU: {e}");
             eprintln!("skipped: {e}");
             None
         }

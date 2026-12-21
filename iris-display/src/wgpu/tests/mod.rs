@@ -75,9 +75,9 @@ struct Board {
 
 use super::test_gpu::gpu;
 
-/// Skip a test for `why`, which fails it instead under `IRIS_REQUIRE_GPU=1`.
+/// Skip a test for `why`, which fails it instead when `IRIS_TEST_GPU` requires a GPU.
 fn skip(why: &str) {
-    if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
+    if super::test_gpu::required() {
         panic!("{why}");
     }
     eprintln!("skipped: {why}");
@@ -459,7 +459,7 @@ fn counted() -> Option<(Arc<Gpu>, Arc<std::sync::atomic::AtomicUsize>)> {
     match Gpu::new(&GpuOptions::default(), Box::new(move |_| { seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); })) {
         Ok(g) => Some((g, calls)),
         Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") { panic!("no GPU: {e}") }
+            if super::test_gpu::required() { panic!("no GPU: {e}") }
             eprintln!("skipped: {e}");
             None
         }

@@ -1170,12 +1170,12 @@ mod failure_tests {
 pub(crate) mod import_tests {
     use super::*;
 
-    /// None when there is no GPU, unless `IRIS_REQUIRE_GPU=1`, which fails instead.
+    /// None when there is no GPU, unless `IRIS_TEST_GPU` requires one, which fails instead.
     pub(crate) fn gpu(opts: GpuOptions) -> Option<Arc<Gpu>> {
         match Gpu::standalone(&opts) {
             Ok(g) => Some(g),
             Err(e) => {
-                if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
+                if super::super::test_gpu::required() {
                     panic!("no GPU: {e}");
                 }
                 eprintln!("skipped: {e}");

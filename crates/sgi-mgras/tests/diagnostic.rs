@@ -175,7 +175,7 @@ fn the_triangles_have_the_stored_row_counts() {
     }
 }
 
-/// A GPU unit, or None (the tests then skip that path; `IRIS_REQUIRE_GPU=1`
+/// A GPU unit, or None (the tests then skip that path; `IRIS_TEST_GPU=require`
 /// makes a missing one an error).
 fn gpu() -> Option<Arc<Gpu>> {
     match Gpu::new(&GpuOptions::default(), Box::new(|m| panic!("GPU failed: {m}"))) {
@@ -184,7 +184,7 @@ fn gpu() -> Option<Arc<Gpu>> {
             Some(g)
         }
         Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
+            if iris_env::test_gpu_required() {
                 panic!("no GPU: {e}");
             }
             eprintln!("skipped the GPU path: {e}");

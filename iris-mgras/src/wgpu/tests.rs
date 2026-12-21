@@ -74,7 +74,7 @@ impl std::ops::Deref for Held {
 
 fn gpu() -> Option<Held> {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    match Gpu::new(&GpuOptions { software: std::env::var("IRIS_GPU_TESTS").is_ok_and(|v| v == "software"), ..Default::default() }, Box::new(|_| {})) {
+    match Gpu::new(&GpuOptions { software: iris_env::TEST_GPU.is("software"), ..Default::default() }, Box::new(|_| {})) {
         Ok(g) => {
             eprintln!("GPU unit on {} ({:?}, {:?})", g.caps.adapter, g.caps.backend, g.caps.device_type);
             let software = g.caps.device_type == wgpu::DeviceType::Cpu;
@@ -83,8 +83,8 @@ fn gpu() -> Option<Held> {
             Some(Held { gpu: g, _turn: turn, _slot: slot })
         }
         Err(e) => {
-            if std::env::var("IRIS_TEST_GPU").is_ok_and(|v| matches!(v.as_str(), "require" | "software")) { panic!("no GPU: {e}") }
-            eprintln!("skipped (set IRIS_GPU_TESTS=require to fail instead): {e}");
+            if iris_env::test_gpu_required() { panic!("no GPU: {e}") }
+            eprintln!("skipped (set IRIS_TEST_GPU=require to fail instead): {e}");
             None
         }
     }
