@@ -35,6 +35,8 @@ mod test_frame_pin;
 pub mod dev;
 pub use dev::gl;
 pub use dev::gr2::Gr2Variant;
+// The mounted RE3 JIT names the raster as `crate::re3`, as in iris-gr2.
+pub use dev::gr2::re3;
 #[cfg(test)]
 pub(crate) use dev::gr2::re3_tests;
 pub mod ffi;
