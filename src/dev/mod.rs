@@ -7,7 +7,6 @@
 
 pub mod aic7880;
 pub mod audio_dump;
-pub mod bayer;
 // The O2's CRIME (CPU interface, memory, rendering engine) and GBE live in
 // `crime/`; their old module paths stay valid.
 pub use crime::{gfx as o2gfx, mem as crime_mem, trace as o2gfx_trace, ust as mace_ust};
