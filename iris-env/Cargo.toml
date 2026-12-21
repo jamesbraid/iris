@@ -9,3 +9,8 @@ publish = false
 # No dependencies, so every crate can read its variables here, iris-hostgl and
 # iris-audio included, and `cargo test -p iris-env` is a second.
 [dependencies]
+
+[features]
+default = []
+# Every variable reads as unset, so a host's IRIS_* vars cannot steer a guest.
+no-reads = []

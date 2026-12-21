@@ -5938,6 +5938,7 @@ name = "sgi-gpu-core"
 version = "0.1.0"
 dependencies = [
  "iris-display",
+ "iris-env",
 ]
 
 [[package]]
@@ -5946,6 +5947,7 @@ version = "0.1.0"
 dependencies = [
  "cbindgen",
  "iris-display",
+ "iris-env",
  "iris-gr2",
 ]
 
@@ -5955,6 +5957,7 @@ version = "0.1.0"
 dependencies = [
  "cbindgen",
  "iris-display",
+ "iris-env",
  "iris-kona",
 ]
 
@@ -5964,6 +5967,7 @@ version = "0.1.0"
 dependencies = [
  "cbindgen",
  "iris-display",
+ "iris-env",
  "iris-mgras",
 ]
 
@@ -5973,6 +5977,7 @@ version = "0.1.0"
 dependencies = [
  "cbindgen",
  "iris-display",
+ "iris-env",
  "iris-odyssey",
 ]
 

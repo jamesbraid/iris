@@ -14,6 +14,7 @@ doctest = false
 cbindgen = { version = "0.29", optional = true, default-features = false }
 iris-mgras = { path = "../../iris-mgras", features = ["engine"] }
 iris-display = { path = "../../iris-display", features = ["wgpu"] }
+iris-env = { path = "../../iris-env", features = ["no-reads"] }
 
 [features]
 default = []

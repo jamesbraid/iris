@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 iris-display = { path = "../../iris-display", features = ["wgpu"] }
+iris-env = { path = "../../iris-env", features = ["no-reads"] }
 
 [features]
 default = []
