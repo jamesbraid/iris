@@ -3201,7 +3201,6 @@ impl Rex3 {
                 // Test hook: parks with the entry peeked and nothing applied.
                 #[cfg(test)]
                 self.test_hold_point();
-                self.fb_dirty.store(true, Ordering::Relaxed);
 
                 if !is_busy {
                     self.gfxbusy.store(true, Ordering::Relaxed);
