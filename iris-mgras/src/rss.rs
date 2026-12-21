@@ -4736,7 +4736,7 @@ mod tests {
 
     /// ns a pixel of `dma_write_line` for `BENCH_W`-pixel lines (720) into a 486-row block in a GL window's state,
     /// each line sent to `BENCH_ENGINES` raster engines (1; 2 is a Maximum Impact, each storing its own rows),
-    /// `BENCH_RUNS` runs of a 720x486 image a format (`BENCH_CASE` picks formats by name). Also prints a hash of
+    /// `BENCH_RUNS` runs of a 720x486 image a format (`IRIS_TEST_BENCH_CASE` picks formats by name). Also prints a hash of
     /// the planes. Run with `--ignored --nocapture`.
     #[test]
     #[ignore]
@@ -4761,7 +4761,7 @@ mod tests {
                 (seed >> 24) as u8
             })
             .collect();
-        let only = std::env::var("BENCH_CASE").unwrap_or_default();
+        let only = iris_env::TEST_BENCH_CASE.get().unwrap_or_default();
         let cases = [("rgba8 rgb_order", 0xC0_0080u32), ("rgba8 abgr", 0x80), ("rgb8", 0x70), ("rgba16 rgb_order", 0xC0_0081)];
         for (name, xfrmode) in cases.into_iter().filter(|c| c.0.contains(&only)) {
             let line = &bytes[..w * bytes_per_pixel(xfrmode) as usize];

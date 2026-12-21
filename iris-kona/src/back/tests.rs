@@ -2714,7 +2714,7 @@ fn the_sample_mask_and_alpha_to_mask_thin_the_coverage() {
     command(&mut b, Grammar::Gl, SET_MULTISAMPLE_PATTERN, &[0x80a3]);
 }
 
-/// ms a frame of glDrawPixels of a `BENCH_W` x `BENCH_H` (720 x 486) image, `BENCH_CASE` rgba8, rgb8, rgba16 or rgb10a2
+/// ms a frame of glDrawPixels of a `BENCH_W` x `BENCH_H` (720 x 486) image, `IRIS_TEST_BENCH_CASE` rgba8, rgb8, rgba16 or rgb10a2
 /// (all by default), `BENCH_FRAMES` a run (0: build only), `BENCH_RUNS` runs, `BENCH_THREADS` tile workers (2),
 /// `BENCH_OVER` (1: SRC_ALPHA, ONE_MINUS_SRC_ALPHA, the blend the plain path takes) and `BENCH_GENERAL` (1: SRC_ALPHA, ONE,
 /// a blend that keeps the general path); the far corner is checked.
@@ -2724,7 +2724,7 @@ fn bench_draw_pixels() {
     use crate::defs::pixel::*;
     let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (w, h, runs, frames) = (env("BENCH_W", 720), env("BENCH_H", 486), env("BENCH_RUNS", 5), env("BENCH_FRAMES", 4));
-    let only = std::env::var("BENCH_CASE").unwrap_or_default();
+    let only = iris_env::TEST_BENCH_CASE.get().unwrap_or_default();
     let cases: [(&str, u32, u32, usize); 4] = [("rgba8", FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 1), ("rgb8", FORMAT_RGB, TYPE_UNSIGNED_BYTE, 0), ("rgba16", FORMAT_RGBA, TYPE_UNSIGNED_SHORT, 2), ("rgb10a2", FORMAT_RGBA, TYPE_10_10_10_2, 1)];
     for (name, format, ty, words) in cases.into_iter().filter(|c| c.0.contains(&only)) {
         let cfg = KonaConfig { managed: (w.max(1280), h.max(1024)), threads: env("BENCH_THREADS", 2) as usize, ..KonaConfig::default() };

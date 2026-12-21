@@ -260,15 +260,15 @@ fn compose_and_present_timings() {
     println!("frame: composed and presented in {ms:.3} ms");
 }
 
-/// ms a frame of snapshot and compose of `BENCH_SCENE` (mixed) at `BENCH_W` x `BENCH_H`, `BENCH_FRAMES` a run
+/// ms a frame of snapshot and compose of `IRIS_TEST_BENCH_SCENE` (mixed) at `BENCH_W` x `BENCH_H`, `BENCH_FRAMES` a run
 /// (0: build only), `BENCH_RUNS` runs, `BENCH_WIDE=1` for the ten-bit colour maps.
 #[test]
 #[ignore = "benchmark"]
 fn compose_frames() {
     let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (runs, frames, wide) = (env("BENCH_RUNS", 5), env("BENCH_FRAMES", 8), env("BENCH_WIDE", 0) != 0);
-    let name = std::env::var("BENCH_SCENE").unwrap_or_else(|_| "mixed".into());
-    let scene = SCENES.iter().find(|s| s.1 == name).expect("BENCH_SCENE").0;
+    let name = iris_env::TEST_BENCH_SCENE.get().unwrap_or("mixed");
+    let scene = SCENES.iter().find(|s| s.1 == name).expect("IRIS_TEST_BENCH_SCENE").0;
     let s = scene_board(scene);
     let regs = s.regs().read();
     let displayed = s.front.lock().displayed_buffer;
