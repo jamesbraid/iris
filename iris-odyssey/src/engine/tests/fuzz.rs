@@ -5,7 +5,7 @@
 
 use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
 use sgi_engine::{BoardEngine, HostMem, MemFault, Swap, Write};
-use sgi_odyssey::dev::odyssey::engine::{Config, Mode, VproEngine};
+use crate::engine::{Config, Mode, VproEngine};
 
 #[global_allocator]
 static MEMORY: LimitAlloc = LimitAlloc::new(3 << 30);

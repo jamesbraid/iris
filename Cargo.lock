@@ -3314,6 +3314,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "cbindgen",
  "crossbeam-queue",
  "crossbeam-utils",
  "fearless_simd",
@@ -3322,10 +3323,12 @@ dependencies = [
  "iris-display",
  "iris-env",
  "iris-mem",
+ "log",
  "parking_lot",
  "png",
  "postcard",
  "serde",
+ "sgi-engine",
  "toml 1.1.2+spec-1.1.0",
  "wgpu",
 ]
@@ -6011,24 +6014,8 @@ dependencies = [
 name = "sgi-odyssey"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "bytemuck",
- "cbindgen",
- "crossbeam-queue",
- "crossbeam-utils",
- "fearless_simd",
- "flate2",
- "iris-base",
- "iris-env",
- "log",
- "parking_lot",
- "postcard",
- "serde",
- "sgi-engine",
- "sgi-gpu-core",
- "sgi-odyssey",
- "toml 1.1.2+spec-1.1.0",
- "wgpu",
+ "iris-display",
+ "iris-odyssey",
 ]
 
 [[package]]

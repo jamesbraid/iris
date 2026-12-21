@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use sgi_odyssey::dev::odyssey::engine::{memory_bytes, Config, Mode, VproEngine};
+use crate::engine::{memory_bytes, Config, Mode, VproEngine};
 use parking_lot::{Condvar, Mutex};
 use sgi_engine::*;
 
@@ -777,7 +777,7 @@ fn a_composer_shows_the_engines_frame_beside_the_engine() {
 /// the shell and moves the generation, and the next compose has the CPU's store. Needs a GPU adapter.
 #[test]
 fn a_gpu_compose_does_not_wait_for_a_held_slice() {
-    use sgi_odyssey::wgpu::{Gpu, GpuOptions};
+    use iris_display::wgpu::{Gpu, GpuOptions};
     let bytes = memory_bytes("v12").unwrap() as usize;
     let mut buf = vec![0u64; bytes / 8];
     let lent = unsafe { Lent::new(buf.as_mut_ptr().cast(), bytes) }.unwrap();
@@ -864,7 +864,7 @@ fn scanout10_gives_the_ten_bit_colour_maps_on_the_cpu_and_the_gpu() {
         let mut cfg = config("v12", Mode::Inline);
         cfg.gpu = gpu.then(|| "auto".into());
         let loss = GpuLoss::new();
-        let adapter = if gpu { sgi_odyssey::wgpu::Gpu::new(&sgi_odyssey::wgpu::GpuOptions::default(), loss.callback()).ok() } else { None };
+        let adapter = if gpu { iris_display::wgpu::Gpu::new(&iris_display::wgpu::GpuOptions::default(), loss.callback()).ok() } else { None };
         let made = match &adapter {
             Some(g) => VproEngine::with_gpu(cfg, Some(lent), Shared(Arc::new(Ram::default())), None, Some(g.clone()), loss),
             None => VproEngine::new(cfg, Some(lent), Shared(Arc::new(Ram::default())), None),
@@ -942,7 +942,7 @@ fn scanout10_gives_the_ten_bit_colour_maps_on_the_cpu_and_the_gpu() {
 /// the call, not a fault: the GPU unit and the engine go on (it stopped the machine before). Needs an adapter.
 #[test]
 fn a_destination_too_small_for_the_frame_is_an_error_and_not_a_fault() {
-    use sgi_odyssey::wgpu::{Gpu, GpuOptions};
+    use iris_display::wgpu::{Gpu, GpuOptions};
     let (cpu, _) = engine(Mode::Inline);
     assert_eq!((BoardEngine::frame_size(&cpu, 0), BoardEngine::frame_size(&cpu, 1)), (Some((1920, 1200)), None));
     let loss = GpuLoss::new();

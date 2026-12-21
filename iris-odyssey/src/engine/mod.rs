@@ -42,10 +42,18 @@ use super::gpu_unit::{fail_gpu, Observation};
 use super::consts::{reset_pulse, ODSY_RESET_CONTROL};
 use super::mmio::{access_waits, command_store, fifo_port, level_word, BoardGuard, BoardLocks};
 use super::reader::{DisplayShared, ScanoutReader};
-use crate::retrace::RetraceClock;
+use self::retrace::RetraceClock;
+
+pub mod back;
+pub mod ffi;
+#[allow(dead_code)]
+mod retrace;
+
+#[cfg(test)]
+mod tests;
 use super::state::ODYSSEY_SNAPSHOT_VERSION;
 use super::vram::{VramPtr, DIRTY_BLOCK_SHIFT};
-use crate::traits::{BusDevice, BusRead8, BUS_ERR, BUS_OK};
+use iris_base::traits::{BusDevice, BusRead8, BUS_ERR, BUS_OK};
 
 const _: () = assert!(DIRTY_BLOCK == 1 << DIRTY_BLOCK_SHIFT);
 
@@ -259,7 +267,7 @@ impl VproEngine {
         let loss = GpuLoss::new();
         #[cfg(feature = "wgpu")]
         let gpu = match &config.gpu {
-            Some(backend) => Some(crate::wgpu::Gpu::new(&crate::wgpu::GpuOptions { backend: backend.clone(), ..Default::default() }, loss.callback())?),
+            Some(backend) => Some(iris_display::wgpu::Gpu::new(&iris_display::wgpu::GpuOptions { backend: backend.clone(), ..Default::default() }, loss.callback())?),
             None => None,
         };
         #[cfg(not(feature = "wgpu"))]
@@ -269,7 +277,7 @@ impl VproEngine {
 
     /// As `new`, with the GPU unit the caller opened (`config.gpu` is not read). `loss` is the
     /// target of that unit's device-loss callback (`GpuLoss::callback`).
-    pub fn with_gpu<M: HostMem>(config: Config, lent: Option<Lent>, mem: M, notify: Option<Box<dyn Fn() + Send + Sync>>, gpu: Option<Arc<crate::wgpu::Gpu>>, loss: Arc<GpuLoss>) -> Result<Self, String> {
+    pub fn with_gpu<M: HostMem>(config: Config, lent: Option<Lent>, mem: M, notify: Option<Box<dyn Fn() + Send + Sync>>, gpu: Option<Arc<iris_display::wgpu::Gpu>>, loss: Arc<GpuLoss>) -> Result<Self, String> {
         let region = lent.map(|l| (l.as_ptr(), l.len()));
         // SAFETY: `Lent`'s contract: aligned, valid until the engine drops,
         // and touched by nothing but the engine and the shell's `cpu_wrote` protocol.
@@ -459,7 +467,7 @@ impl VproEngine {
         self.locks.front.lock().displayed_buffer
     }
 
-    pub fn shared(&self) -> &Arc<DisplayShared> {
+    pub(crate) fn shared(&self) -> &Arc<DisplayShared> {
         &self.locks.shared
     }
 
@@ -544,7 +552,7 @@ impl VproEngine {
         // The destination is checked against the mode's size, which no frame exceeds, before the board
         // or the device is touched: an error of the call, not a fault.
         if let Some((w, h)) = BoardEngine::frame_size(self, 0) {
-            crate::wgpu::Scanout::check_into(w, h, dst, stride_words).map_err(|why| Fault(format!("compose_into: {why}")))?;
+            iris_display::wgpu::Scanout::check_into(w, h, dst, stride_words).map_err(|why| Fault(format!("compose_into: {why}")))?;
         }
         self.tick_if_idle()?;
         let r = &mut self.reader;

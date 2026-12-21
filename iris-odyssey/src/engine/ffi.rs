@@ -9,10 +9,10 @@ use sgi_engine::ffi::{build, call, host_parts, read_config, IrisEngine, IrisEngi
 use sgi_engine::inject::Point;
 use sgi_engine::{BoardEngine, GpuLoss, Rect};
 
-use crate::dev::odyssey::board::Params;
-use crate::dev::odyssey::dma::DmaCounts;
-use crate::dev::odyssey::engine::{memory_bytes_for, Composer, Config, Mode, VproEngine};
-use crate::wgpu::{Gpu, GpuOptions};
+use crate::board::Params;
+use crate::dma::DmaCounts;
+use super::{memory_bytes_for, Composer, Config, Mode, VproEngine};
+use iris_display::wgpu::{Gpu, GpuOptions};
 
 /// The VPro configuration: the shared part, then the board's.
 #[repr(C)]

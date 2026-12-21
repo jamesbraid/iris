@@ -5,12 +5,12 @@
 //! the back end for that scene (captured from `Board::draw_prim`), and the
 //! hash is the one iris keeps in `testdata/golden/scenes.tsv`.
 
-use sgi_odyssey::dev::odyssey::assembly::{Prim, XfState, TRIANGLES};
-use sgi_odyssey::dev::odyssey::back::{Clear, DepthMap, VproBack};
-use sgi_odyssey::dev::odyssey::clip::ClipRect;
-use sgi_odyssey::dev::odyssey::pipe::state::{BackendWords, FragmentWords, RasterWords, ShaderWords};
-use sgi_odyssey::dev::odyssey::view::DestViews;
-use sgi_odyssey::wgpu::{Gpu, GpuOptions};
+use crate::assembly::{Prim, XfState, TRIANGLES};
+use crate::engine::back::{Clear, DepthMap, VproBack};
+use crate::clip::ClipRect;
+use crate::pipe::state::{BackendWords, FragmentWords, RasterWords, ShaderWords};
+use crate::view::DestViews;
+use iris_display::wgpu::{Gpu, GpuOptions};
 
 /// `tri_smooth` in `iris-odyssey/src/testdata/golden/scenes.tsv`.
 const GOLDEN: &str = "0abd15e373a57d0f63ce5f038e4a478731820db6e44f9bacf3ca8525c6a9cae3";

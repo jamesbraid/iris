@@ -2,45 +2,24 @@
 name = "sgi-odyssey"
 version = "0.1.0"
 edition = "2021"
-description = "Iris's VPro (Odyssey) raster back end, CPU and GPU, without the board"
+description = "Headless VPro (Odyssey) engine and C ABI facade over iris-odyssey"
+license = "BSD-3-Clause"
 publish = false
 
 [lib]
-# The tests inside the mounted files drive the whole board and stay with iris.
 test = false
 doctest = false
 
 [dependencies]
-iris-env = { path = "../../iris-env" }
-iris-base = { path = "../../iris-base" }
-sgi-engine = { path = "../sgi-engine" }
-sgi-gpu-core = { path = "../sgi-gpu-core", default-features = false }
-wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }
-bytemuck = { version = "1", features = ["derive"] }
-parking_lot = "0.12"
-fearless_simd = "0.4.1"
-log = "0.4"
-serde = { version = "1.0.228", features = ["derive"] }
-postcard = { version = "1", features = ["alloc"] }
-crossbeam-queue = "0.3"
-crossbeam-utils = "0.8"
-blake3 = "1"
-toml = "1.0.3"
-flate2 = "1"
-cbindgen = { version = "0.29", optional = true, default-features = false }
+iris-odyssey = { path = "../../iris-odyssey", features = ["engine"] }
+iris-display = { path = "../../iris-display", features = ["wgpu"] }
 
 [features]
-default = ["wgpu"]
-wgpu = ["scanout"]
-scanout = []
-# A shell's test can hold the board's next slice open, to test its busy-read path.
-test-hold = []
-# `tools/check-header`: cbindgen compares the C header with src/ffi.rs.
-header-check = ["dep:cbindgen", "test-hold"]
-
-[dev-dependencies]
-sgi-engine = { path = "../sgi-engine", features = ["conformance", "fault-injection"] }
-sgi-odyssey = { path = ".", features = ["test-hold"] }
+default = []
+wgpu = []
+scanout = ["iris-odyssey/scanout"]
+test-hold = ["iris-odyssey/test-hold"]
+header-check = ["iris-odyssey/header-check"]
 
 [[example]]
 name = "cbindgen_header"

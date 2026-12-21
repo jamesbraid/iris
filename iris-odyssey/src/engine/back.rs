@@ -9,23 +9,23 @@
 
 use std::sync::Arc;
 
-use super::clip::ClipRect;
-use super::consts::{write, ODSY_DEPTH24_MAX, ODSY_ID_COMPARE_ENABLE, ODSY_ID_COMPARE_MASK_SHIFT};
-use super::gpu_unit::{GpuFault, Observation, Slot};
-use super::pipe::backend::{pack_rgba8, quantise8, ClearDraw, DestMem};
-use super::pipe::setup::{self, LiveDraw, Transform};
-use super::pipe::state::{FragmentWords, RasterWords};
-use super::pipe::texture::{Latch, TexRegs, Unit};
-use super::pipe::PipeDraw;
-use super::assembly::{Prim, XfState};
-use super::view::DestViews;
-use super::vram::{Vram, VramPtr};
-use super::wgpu::GpuRaster;
-use crate::wgpu::Gpu;
+use crate::clip::ClipRect;
+use crate::consts::{write, ODSY_DEPTH24_MAX, ODSY_ID_COMPARE_ENABLE, ODSY_ID_COMPARE_MASK_SHIFT};
+use crate::gpu_unit::{GpuFault, Observation, Slot};
+use crate::pipe::backend::{pack_rgba8, quantise8, ClearDraw, DestMem};
+use crate::pipe::setup::{self, LiveDraw, Transform};
+use crate::pipe::state::{FragmentWords, RasterWords};
+use crate::pipe::texture::{Latch, TexRegs, Unit};
+use crate::pipe::PipeDraw;
+use crate::assembly::{Prim, XfState};
+use crate::view::DestViews;
+use crate::vram::{Vram, VramPtr};
+use crate::wgpu::GpuRaster;
+use iris_display::wgpu::Gpu;
 
 
 /// The plane the GPU's batch grid covers, per axis (the board's own).
-pub const PLANE_SPAN: u32 = super::wgpu::PLANE_SPAN;
+pub const PLANE_SPAN: u32 = crate::wgpu::PLANE_SPAN;
 
 /// What the transform side hands a draw besides the matrices.
 #[derive(Clone, Copy, Debug)]
@@ -99,7 +99,7 @@ impl VproBack {
 
     /// Board memory as the CPU sees it. Current only after `sync` when
     /// the GPU draws.
-    pub fn memory(&mut self) -> VramPtr {
+    pub(crate) fn memory(&mut self) -> VramPtr {
         self.vram.ptr()
     }
 

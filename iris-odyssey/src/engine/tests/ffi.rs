@@ -4,8 +4,8 @@
 use std::ffi::{c_int, c_void, CString};
 use std::ptr::{null, null_mut};
 
-use sgi_odyssey::dev::odyssey::engine::memory_bytes;
-use sgi_odyssey::ffi::*;
+use crate::engine::memory_bytes;
+use crate::engine::ffi::*;
 use sgi_engine::ffi::*;
 
 unsafe extern "C" fn ram_read(_: *mut c_void, _: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
@@ -204,7 +204,7 @@ fn the_cursor_accessor_answers_the_registers_and_refuses_a_null_out() {
 #[test]
 fn an_engine_built_on_the_shells_device_has_a_gpu_unit_on_it() {
     let loss = sgi_engine::GpuLoss::new();
-    let Ok(gpu) = sgi_odyssey::wgpu::Gpu::new(&sgi_odyssey::wgpu::GpuOptions::default(), loss.callback()) else { return };
+    let Ok(gpu) = iris_display::wgpu::Gpu::new(&iris_display::wgpu::GpuOptions::default(), loss.callback()) else { return };
     let v12 = CString::new("v12").unwrap();
     let h = unsafe { new_on(&config(v12.as_ptr(), 0), &host(), gpu, loss) };
     assert!(!h.is_null());

@@ -1,6 +1,6 @@
 //! The engine's retrace clock: one retrace each frame, phase anchored where the caller says.
 
-use sgi_odyssey::retrace::RetraceClock;
+use crate::engine::retrace::RetraceClock;
 
 /// The clock paces the frame period, 10 ms here, whatever the mode's fields.
 #[test]

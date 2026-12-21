@@ -1,7 +1,7 @@
 //! The shared `sgi_engine` clauses (`sgi_engine::conformance`) run on the VPro engine, inline and
 //! with its own thread.
 
-use sgi_odyssey::dev::odyssey::engine::{Config, Mode, VproEngine};
+use crate::engine::{Config, Mode, VproEngine};
 use sgi_engine::conformance::Subject;
 use sgi_engine::{BoardEngine, HostMem, MemFault, Rect, Swap, Write};
 
@@ -102,9 +102,9 @@ impl Subject for Vpro {
 }
 
 mod inline {
-    sgi_engine::conformance_tests!(super::Vpro(sgi_odyssey::dev::odyssey::engine::Mode::Inline));
+    sgi_engine::conformance_tests!(super::Vpro(crate::engine::Mode::Inline));
 }
 
 mod threaded {
-    sgi_engine::conformance_tests!(super::Vpro(sgi_odyssey::dev::odyssey::engine::Mode::Threaded));
+    sgi_engine::conformance_tests!(super::Vpro(crate::engine::Mode::Threaded));
 }
