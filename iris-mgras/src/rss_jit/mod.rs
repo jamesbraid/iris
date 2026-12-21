@@ -329,7 +329,7 @@ fn common(rss: &mut Rss) -> PipeKey {
     let mut c = std::mem::take(&mut rss.jit_ctx.common);
     let pp1 = rss.reg(reg::PP1FILLMODE);
     let field = rss::draw_buffer(pp1);
-    let drbsize = rss.reg(reg::DRBSIZE);
+    let drbsize = rss.reg(reg::MGRAS_PP1_DRB_SIZE);
     let b = rss.target();
     c.tgt = [Target::default(); 2];
     c.tgt[0] = target(rss, b, rss::draws_b(field));
@@ -437,9 +437,9 @@ fn gl_common(rss: &mut Rss, mut k: PipeKey) -> PipeKey {
         eq: ((bf >> rss::BLEND_EQ_SHIFT) & 7) as u8,
     });
     c.blend_c = rss.blend_constant();
-    let m1 = rss.reg(te_reg::TEXMODE1);
+    let m1 = rss.reg(te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST);
     if m1 & te1::TEXMODE1_ENABLE != 0 {
-        let m2 = rss.reg(te_reg::TEXMODE2);
+        let m2 = rss.reg(te_reg::MGRAS_TE1_TEXTURE_MODE_DRAWN);
         k.tex = Some(Tex {
             env: ((m1 >> 1) & 3) as u8,
             nc: ((m1 >> 3) & 3) as u8 + 1,
@@ -470,7 +470,7 @@ fn gl_common(rss: &mut Rss, mut k: PipeKey) -> PipeKey {
             }
         }
         let e = super::fixed::field12;
-        let (rg, b) = (rss.reg(te_reg::TXENV_RG), rss.reg(te_reg::TXENV_B));
+        let (rg, b) = (rss.reg(te_reg::MGRAS_RE4_TEXENV_RG), rss.reg(te_reg::MGRAS_RE4_TEXENV_B));
         c.env_c = [e(rg), e(rg >> 12), e(b)];
         c.env_a = e(b >> 12);
     }

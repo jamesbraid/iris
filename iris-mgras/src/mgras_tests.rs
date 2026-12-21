@@ -29,7 +29,7 @@ const FILLMODE: u32 = 0x110;
 const CONFIG: u32 = 0x112;
 const XYWIN: u32 = 0x115;
 const DRBPOINTERS: u32 = 0x16D;
-const DRBSIZE: u32 = 0x16E;
+const MGRAS_PP1_DRB_SIZE: u32 = 0x16E;
 const XFRSIZE: u32 = 0x153;
 const XFRMODE: u32 = 0x159;
 const PP1FILLMODE: u32 = 0x161;
@@ -61,7 +61,7 @@ fn x_server(m: &Mgras) {
     direct_rss(m, CONFIG, 0xCAC, false);
     direct_rss(m, XYWIN, 1023 << 16, false);
     // The PROM's 1280x1024 layout: draw into the main buffer at page 0x240.
-    direct_rss(m, DRBSIZE, 0x31E, false);
+    direct_rss(m, MGRAS_PP1_DRB_SIZE, 0x31E, false);
     direct_rss(m, DRBPOINTERS, 0x240, false);
     // A colour-index window's buffer A, planes 11:0 (the X server's CI8
     // windows write through 0xFF; colour index takes no other planes, see
@@ -248,7 +248,7 @@ fn wgpu_device_loss_closes_the_board_and_reaches_the_machine() {
     direct_rss(&m, FILL_COLOR_R, 0x21, false);
     block(&m, 45, 55, 45, 55);
     assert_eq!(m.fb_pixel(45, 55), 0x21);
-    let base = crate::MGRAS_SLOT_GFX_BASE as u64;
+    let base = crate::GFX_SLOT_BASE as u64;
     assert_eq!(m.read32(base).status, BUS_OK);
 
     block(&m, 46, 55, 46, 55);
@@ -3151,7 +3151,7 @@ fn gl_read_pixels_from_the_read_drawable() {
         let _sub = m.submit.lock();
         m.wait_idle();
         let rss = unsafe { &mut *m.rss.get() };
-        let size = rss.reg(super::rss::reg::DRBSIZE);
+        let size = rss.reg(super::rss::reg::MGRAS_PP1_DRB_SIZE);
         let a = super::pixmem::Buffer::new(0x120, super::pixmem::Kind::Wide, size);
         let b = super::pixmem::Buffer::new(0x160, super::pixmem::Kind::Wide, size);
         // Rows count from the bottom. Window pixel (30, 40) of a drawable

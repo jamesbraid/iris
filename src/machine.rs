@@ -553,14 +553,14 @@ impl Machine {
         let mgras: Option<Arc<crate::dev::mgras::Mgras>> = match board {
             Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
                 use crate::dev::ioc::IocInterrupt::{GioSgFifo, GioSgGraphics, GioSgRetrace};
-                Some(impact(kind, crate::dev::mgras::MGRAS_SLOT_GFX_BASE, [ioc.irq_line(GioSgFifo), ioc.irq_line(GioSgGraphics), ioc.irq_line(GioSgRetrace)])?)
+                Some(impact(kind, crate::dev::mgras::GFX_SLOT_BASE, [ioc.irq_line(GioSgFifo), ioc.irq_line(GioSgGraphics), ioc.irq_line(GioSgRetrace)])?)
             }
             _ => None,
         };
         let mgras_head1: Option<Arc<crate::dev::mgras::Mgras>> = match head {
             Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
                 use crate::dev::ioc::IocInterrupt::{GioS0Fifo, GioS0Graphics, GioS0Retrace};
-                Some(impact(kind, crate::dev::mgras::MGRAS_SLOT_EXP0_BASE, [ioc.irq_line(GioS0Fifo), ioc.irq_line(GioS0Graphics), ioc.irq_line(GioS0Retrace)])?)
+                Some(impact(kind, crate::dev::mgras::GFX_SLOT_EXP0_BASE, [ioc.irq_line(GioS0Fifo), ioc.irq_line(GioS0Graphics), ioc.irq_line(GioS0Retrace)])?)
             }
             _ => None,
         };
@@ -2530,7 +2530,7 @@ mod virtio_tests {
     fn an_indigo2_takes_a_second_impact_in_the_second_graphics_slot() {
         use crate::dev::ioc::ext_io_regs::{S0_IRQ_1, S0_RETRACE, SG_IRQ_1, SG_RETRACE};
         use crate::dev::ioc::IocInterrupt::{GioS0Retrace, GioSgRetrace};
-        use crate::dev::mgras::{GIO_ID, MGRAS_SLOT_EXP0_BASE};
+        use crate::dev::mgras::{GIO_ID, GFX_SLOT_EXP0_BASE};
         let nv = crate::test_temp::TempPath::dir("indigo2-impact-head");
         let nv_dir = nv.to_path_buf();
         std::thread::Builder::new()
@@ -2558,8 +2558,8 @@ mod virtio_tests {
 
                     // The board answers in its slot, decodes the same 1 MB there and nothing mirrors above it.
                     let phys = &m.board.phys;
-                    assert_eq!(phys.read32(MGRAS_SLOT_EXP0_BASE as u64).data, GIO_ID);
-                    assert_eq!(phys.read32(MGRAS_SLOT_EXP0_BASE as u64 + 0x10_0000).data, 0, "no mirror above 1 MB");
+                    assert_eq!(phys.read32(GFX_SLOT_EXP0_BASE as u64).data, GIO_ID);
+                    assert_eq!(phys.read32(GFX_SLOT_EXP0_BASE as u64 + 0x10_0000).data, 0, "no mirror above 1 MB");
                     assert_eq!(phys.read32(0x1F00_0000).data == GIO_ID, first != GraphicsBoard::Extreme);
 
                     // Its general interrupt reaches the slot's pending bit and not the graphics slot's.
@@ -2569,7 +2569,7 @@ mod virtio_tests {
                     const SET_FLAGS: u64 = 0x7_0008;
                     const CLEAR_FLAGS: u64 = 0x7_000C;
                     const FLAG_DONE: u32 = 1 << 16;
-                    let base = MGRAS_SLOT_EXP0_BASE as u64;
+                    let base = GFX_SLOT_EXP0_BASE as u64;
                     assert_eq!(phys.write32(base + ENABLE_SET, FLAG_DONE), crate::traits::BUS_OK);
                     assert_eq!(phys.write32(base + SET_FLAGS, FLAG_DONE), crate::traits::BUS_OK);
                     assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), SG_IRQ_1, "slot 0's bit is low");

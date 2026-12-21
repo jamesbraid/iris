@@ -105,7 +105,7 @@ pub mod reg {
     /// Page pointer of the buffer drawn into (bits 9:0).
     pub const DRBPOINTERS: u32 = 0x16D;
     /// Tiles per row: bits 5:2 for 36-bit buffers, 1:0 for the overlay.
-    pub const DRBSIZE: u32 = 0x16E;
+    pub const MGRAS_PP1_DRB_SIZE: u32 = 0x16E;
     pub const MGRAS_PP1_DEPTH_MODE: u32 = 0x168;
     pub const MGRAS_PP1_BLEND_FACTOR: u32 = 0x165;
     pub const MGRAS_PP1_BLEND_COLOR_RG: u32 = 0x16B;
@@ -1135,7 +1135,7 @@ pub struct RssStats {
 /// keeps loaded across batches (it reloads them only when another context
 /// may have used the TE), and the model-private ones from 0x3F0.
 fn gl_keeps(r: usize) -> bool {
-    r >= 0x3F0 || r == te_reg::TXADDR as usize || crate::te1::CONTEXT_REGS.contains(&(r as u32))
+    r >= 0x3F0 || r == te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX as usize || crate::te1::CONTEXT_REGS.contains(&(r as u32))
 }
 
 /// PP1 depth_mode, as our GE11 HLE uses it (the real layout is not known; SGI's
@@ -1511,7 +1511,7 @@ impl Rss {
     /// Registers kept common because this model has one TE1/TRAM shared by
     /// both RE4s instead of one texture subsystem per engine.
     pub fn uses_shared_texture_state(r: u32) -> bool {
-        matches!(r, reg::XFRCONTROL | reg::XFRSIZE | reg::XFRMODE | te_reg::TXADDR)
+        matches!(r, reg::XFRCONTROL | reg::XFRSIZE | reg::XFRMODE | te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX)
             || super::te1::CONTEXT_REGS.contains(&r)
             || super::te1::TABLE_REGS.contains(&r)
     }
@@ -1836,10 +1836,10 @@ impl Rss {
                 let size = self.regs[reg::XFRSIZE as usize];
                 self.te_read = [read as u32, size & 0xFFFF, size >> 16];
             }
-            te_reg::TXMIPMAP | te_reg::TXBORDER | te_reg::DETAILSCALE => {
-                let i = self.regs[te_reg::TXADDR as usize];
+            te_reg::MGRAS_TE1_TEXTURE_MIPMAP_LEVELS | te_reg::MGRAS_TE1_TEXTURE_BORDER_BLOCK | te_reg::MGRAS_TE1_DETAILSCALE => {
+                let i = self.regs[te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX as usize];
                 self.te_write(false, |te, _| te.table_write(r, i, val));
-                self.regs[te_reg::TXADDR as usize] = i.wrapping_add(1);
+                self.regs[te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX as usize] = i.wrapping_add(1);
             }
             _ => {}
         }
@@ -2006,7 +2006,7 @@ impl Rss {
         f(b, self.planes_drawn(b, draws_b(field)), rect);
         if draws_a_and_b(field) {
             if let Some(p) = self.second_buffer() {
-                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::DRBSIZE));
+                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
                 f(b2, self.planes_drawn(b2, true), rect);
             }
         }
@@ -2030,7 +2030,7 @@ impl Rss {
             Some(b) if kind == Kind::Wide && draws_b(draw_buffer(pp1)) && !rgb12_pair(pp1) && !ci_pixtype(pp1) => b,
             _ => drb,
         };
-        Buffer::new(ptr, kind, self.reg(reg::DRBSIZE))
+        Buffer::new(ptr, kind, self.reg(reg::MGRAS_PP1_DRB_SIZE))
     }
 
     /// DRBpointers' second buffer page (bits 19:10), if any.
@@ -2057,7 +2057,7 @@ impl Rss {
         self.put_in(b, x, y, v, draws_b(field));
         if draws_a_and_b(field) && !(b.kind == Kind::Wide && (rgb12_pair(self.reg(reg::PP1FILLMODE)) || ci_pixtype(self.reg(reg::PP1FILLMODE)))) {
             if let Some(p) = self.second_buffer() {
-                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::DRBSIZE));
+                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
                 // The 12-bit X visuals can give A and B the same page.
                 // Applying an XOR twice there would erase the drawing.
                 if b2 != b {
@@ -2143,7 +2143,7 @@ impl Rss {
         self.put_in36(b, x, y, v, draws_b(field));
         if draws_a_and_b(field) {
             if let Some(p) = self.second_buffer() {
-                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::DRBSIZE));
+                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
                 if b2 != b {
                     self.put_in36(b2, x, y, v, true);
                 }
@@ -2166,7 +2166,7 @@ impl Rss {
             READ_B if !rgb12_pair(pp1) && !ci_pixtype(pp1) => (self.second_buffer().unwrap_or(drb), Kind::Wide),
             _ => (drb, Kind::Wide),
         };
-        Buffer::new(ptr, kind, self.reg(reg::DRBSIZE))
+        Buffer::new(ptr, kind, self.reg(reg::MGRAS_PP1_DRB_SIZE))
     }
 
     /// The read source's word at (x, y), undecoded.
@@ -2524,7 +2524,7 @@ impl Rss {
             [fix64(self, 0x068), dzx, dze - n1 * dzx]
         };
         // Texture: S/W, T/W and 1/W, the same plane rule at 2^32 (te1.rs).
-        let texture = self.reg(te_reg::TEXMODE1) & TEXMODE1_ENABLE != 0;
+        let texture = self.reg(te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST) & TEXMODE1_ENABLE != 0;
         let fixt = |r: &Self, n: u32| ((r.reg(n) as u64) << 32 | r.reg(n + 1) as u64) as i64 as f64 / ITER_ONE;
         let tplane = |r: &Self, c: u32, de: u32, dx: u32| -> [f64; 3] {
             let dx_reg = fixt(r, dx);
@@ -2536,9 +2536,9 @@ impl Rss {
             [fixt(r, c), dx, de - n1 * dx]
         };
         let tplanes = [
-            tplane(self, te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, te_reg::DSWE, te_reg::DSWX),
-            tplane(self, te_reg::TW, te_reg::DTWE, te_reg::DTWX),
-            tplane(self, te_reg::WI, te_reg::DWIE, te_reg::DWIX),
+            tplane(self, te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_EDGE_STEP_UPPER, te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_X_STEP_UPPER),
+            tplane(self, te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_EDGE_STEP_UPPER, te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_X_STEP_UPPER),
+            tplane(self, te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_EDGE_STEP_UPPER, te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_X_STEP_UPPER),
         ];
         if texture {
             if let Some((want, have)) = self.te.stale(&self.regs) {
@@ -2606,12 +2606,12 @@ impl Rss {
             fixed::deriv(dy(d[0], s), y, n, smp.ls),
             fixed::deriv(dy(d[1], t), y, n, smp.lt),
         );
-        let mode1 = self.reg(te_reg::TEXMODE1);
+        let mode1 = self.reg(te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST);
         let mut texel = smp.sample(&self.te, s, t, lambda);
         if mode1 & te1::TEXMODE1_LUT != 0 {
             texel = te1::tex_lut(mode1, &self.tex_lut, texel);
         }
-        tex_env(mode1, self.reg(te_reg::TXENV_RG), self.reg(te_reg::TXENV_B), rgba, texel)
+        tex_env(mode1, self.reg(te_reg::MGRAS_RE4_TEXENV_RG), self.reg(te_reg::MGRAS_RE4_TEXENV_B), rgba, texel)
     }
 
     /// Fog applied to a fragment whose fog depth (`fog_pair_offset`) is
@@ -2717,7 +2717,7 @@ impl Rss {
             }
             if let Some((y0, y1)) = draw(self) {
                 let pp1 = self.reg(reg::PP1FILLMODE);
-                let drbsize = self.reg(reg::DRBSIZE);
+                let drbsize = self.reg(reg::MGRAS_PP1_DRB_SIZE);
                 let mut bufs = vec![self.target(), Buffer::new(ZST_PAGE, Kind::Wide, drbsize)];
                 if draws_a_and_b(draw_buffer(pp1)) && !rgb12_pair(pp1) && !ci_pixtype(pp1) {
                     bufs.extend(self.second_buffer().map(|p| Buffer::new(p, Kind::Wide, drbsize)));
@@ -2826,7 +2826,7 @@ impl Rss {
         // pixel in the edge step registers.
         let fix64t = |r: &Self, n: u32| ((r.reg(n) as u64) << 32 | r.reg(n + 1) as u64) as i64 as f64 / ITER_ONE;
         let q = |c: u32, d: u32| [fix64t(self, c), fix64t(self, d)];
-        let tq = [q(te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, te_reg::DSWE), q(te_reg::TW, te_reg::DTWE), q(te_reg::WI, te_reg::DWIE)];
+        let tq = [q(te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_EDGE_STEP_UPPER), q(te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_EDGE_STEP_UPPER), q(te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_EDGE_STEP_UPPER)];
         let xmajor = (x1 - x0).abs() >= (y1 - y0).abs();
         let (a0, a1, b0, b1) = if xmajor { (x0, x1, y0, y1) } else { (y0, y1, x0, x1) };
         if a0 == a1 {
@@ -2896,7 +2896,7 @@ impl Rss {
             xmajor: xmajor as u32,
             pattern: self.reg(reg::LINE_STIPPLE) & 0xFFFF,
             repeat: (self.reg(reg::MGRAS_RE4_LINE_STIPPLE_REPEAT) & 0xFF) + 1,
-            tex: (self.reg(te_reg::TEXMODE1) & TEXMODE1_ENABLE != 0) as u32,
+            tex: (self.reg(te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST) & TEXMODE1_ENABLE != 0) as u32,
             fog: (self.reg(reg::FOG_ON) != 0) as u32,
             stipple: (self.reg(reg::FILLMODE) & FILL_LINE_STIPPLE != 0) as u32,
         })
@@ -2927,7 +2927,7 @@ impl Rss {
         self.fragment_color(b, ux, uy, rgba, pp1, draws_b(draw_buffer(pp1)));
         if draws_a_and_b(draw_buffer(pp1)) && !rgb12_pair(pp1) && !ci_pixtype(pp1) {
             if let Some(p) = self.second_buffer() {
-                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::DRBSIZE));
+                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
                 if b2 != b {
                     self.fragment_color(b2, ux, uy, rgba, pp1, true);
                 }
@@ -2943,7 +2943,7 @@ impl Rss {
         let st = self.reg(reg::MGRAS_PP1_STENCIL_MODE);
         let zm = self.reg(reg::MGRAS_PP1_DEPTH_MODE);
         let (sten, ztest) = (st & TEST_ENABLE != 0, zm & ZMODE_TEST != 0);
-        let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, self.reg(reg::DRBSIZE));
+        let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
         if sten || ztest {
             let zst = self.mem.get(&zbuf, ux, uy);
             let s_old = ((zst >> 24) & 0xFF) as u32;
@@ -3238,7 +3238,7 @@ impl Rss {
             if x.format == DEPTH_FORMAT {
                 // Depth into the depth buffer, its stencil kept.
                 if self.visible(fx, fy) {
-                    let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, self.reg(reg::DRBSIZE));
+                    let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
                     let old = self.mem.get(&zbuf, fx as u32, fy as u32);
                     self.mem.put(&zbuf, fx as u32, fy as u32, (old & !0xFF_FFFF) | from_host(x.format, v) as u64);
                 }
@@ -3268,7 +3268,7 @@ impl Rss {
         let (mut bufs, mut n) = ([(b, planes(draws_b(field))); 2], 1);
         if draws_a_and_b(field) {
             if let Some(p) = self.second_buffer() {
-                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::DRBSIZE));
+                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
                 if b2 != b {
                     (bufs[1], n) = ((b2, planes(true)), 2);
                 }
@@ -3406,7 +3406,7 @@ impl Rss {
         self.fragment_color(b, ux, uy, rgba, pp1, draws_b(draw_buffer(pp1)));
         if draws_a_and_b(draw_buffer(pp1)) && !rgb12_pair(pp1) && !ci_pixtype(pp1) {
             if let Some(p) = self.second_buffer() {
-                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::DRBSIZE));
+                let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
                 if b2 != b {
                     self.fragment_color(b2, ux, uy, rgba, pp1, true);
                 }
@@ -3417,7 +3417,7 @@ impl Rss {
     /// Stencil indices (the transfer's low byte a pixel) into the ZST
     /// buffer's top byte, through the stencil write mask.
     fn put_stencil_line(&mut self, x: &Xfer, line: u32, bytes: &[u8]) {
-        let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, self.reg(reg::DRBSIZE));
+        let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, self.reg(reg::MGRAS_PP1_DRB_SIZE));
         let wmask = ((self.reg(reg::MGRAS_PP1_STENCIL_MASK) >> 8) & 0xFF) as u64;
         for (k, px) in bytes.chunks(x.bpp as usize).enumerate().take(x.width as usize) {
             let (fx, fy) = self.block_px(&x.block, k as i32, line as i32);
@@ -3763,7 +3763,7 @@ mod tests {
         let mut r = Rss::new_boxed();
         r.write(reg::CONFIG, 0xCAC, false);
         r.write(reg::XYWIN, 1023 << 16, false);
-        r.write(reg::DRBSIZE, 0x31E, false);
+        r.write(reg::MGRAS_PP1_DRB_SIZE, 0x31E, false);
         r.write(reg::DRBPOINTERS, 0x240, false);
         // A colour-index window's buffer A, planes 11:0 (the X server's CI8
         // windows write through 0xFF; colour index takes no other planes,
@@ -3970,7 +3970,7 @@ mod tests {
             (reg::MGRAS_PP1_ALPHA_TEST_MODE, 7),
             (reg::MGRAS_PP1_STENCIL_MODE, 7),
             (reg::MGRAS_PP1_STENCIL_MASK, 0xFFFF),
-            (crate::te1::reg::TEXMODE1, 0x40440),
+            (crate::te1::reg::MGRAS_RE4_TEXTURE_MODE_FIRST, 0x40440),
             (reg::PP1FILLMODE, 0x0C00_8404),
             (reg::COLORMASKLSBSA, 0xFFF000),
             (reg::COLORMASKLSBSB, 0xFFF000),
@@ -3996,7 +3996,7 @@ mod tests {
         r.write(reg::DRBPOINTERS, (r.reg(reg::DRBPOINTERS) & !0xF_FFFF) | b_page << 10 | a, false);
         let ci = (r.reg(reg::PP1FILLMODE) & !((0x7F << 14) | 0x700)) | 0x600;
         let word = |r: &Rss, page: u32| {
-            let buf = Buffer::new(page, Kind::Wide, r.reg(reg::DRBSIZE));
+            let buf = Buffer::new(page, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
             r.mem.get(&buf, 10, (SCREEN_H - 1 - 5) as u32) as u32
         };
         r.write(reg::FILLMODE, FILL_FAST, false);
@@ -4034,7 +4034,7 @@ mod tests {
         r.write(reg::COLORMASKLSBSA, u32::MAX, false);
         r.write(reg::COLORMASKLSBSB, u32::MAX, false);
         let read = |r: &Rss, page: u32, x: u32, y: u32| {
-            let buf = Buffer::new(page, Kind::Wide, r.reg(reg::DRBSIZE));
+            let buf = Buffer::new(page, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
             r.mem.get(&buf, x, (SCREEN_H - 1 - y as usize) as u32) as u32 & 0xFF
         };
         r.write(reg::FILLMODE, FILL_FAST, false);
@@ -4058,8 +4058,8 @@ mod tests {
         let a = 0x240;
         let b = 0x140;
         r.write(reg::DRBPOINTERS, a | b << 10, false);
-        let ba = Buffer::new(a, Kind::Wide, r.reg(reg::DRBSIZE));
-        let bb = Buffer::new(b, Kind::Wide, r.reg(reg::DRBSIZE));
+        let ba = Buffer::new(a, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
+        let bb = Buffer::new(b, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
         r.mem.put(&ba, 10, 1018, 0x123456);
         r.mem.put(&bb, 10, 1018, 0x654321);
         r.write(reg::FILLMODE, 2 << 22, false);
@@ -4080,7 +4080,7 @@ mod tests {
         let mut r = x_server();
         let a = 0x240;
         r.write(reg::DRBPOINTERS, a | a << 10, false);
-        let ba = Buffer::new(a, Kind::Wide, r.reg(reg::DRBSIZE));
+        let ba = Buffer::new(a, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
         r.mem.put(&ba, 10, 1018, 0x4433_2211);
         r.write(reg::FILLMODE, 2 << 22, false);
         r.write(reg::XFRSIZE, 1 << 16 | 1, false);
@@ -4099,7 +4099,7 @@ mod tests {
     fn readback_bytes_are_stable_for_every_format() {
         let mut r = x_server();
         r.write(reg::DRBPOINTERS, 0x240 | 0x240 << 10, false);
-        let buf = Buffer::new(0x240, Kind::Wide, r.reg(reg::DRBSIZE));
+        let buf = Buffer::new(0x240, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         for y in 0..3u32 {
             for x in 0..5u32 {
@@ -4220,7 +4220,7 @@ mod tests {
         fill(&mut r, 1, 0xFFF, [0xF00, 0, 0]);
         fill(&mut r, 2, 0xFFF000, [0, 0, 0xF00]);
         assert_eq!(px(&r, 10, 5), 0xF00_00F, "B blue high, A red low");
-        let page_b = Buffer::new(0x140, Kind::Wide, r.reg(reg::DRBSIZE));
+        let page_b = Buffer::new(0x140, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
         assert_eq!(r.mem.get(&page_b, 10, (SCREEN_H - 1 - 5) as u32), 0, "the second page is not B");
         let y = (SCREEN_H - 1 - 5) as i32;
         assert_eq!(r.get(10, y), 0xFF, "read field 0: A");
@@ -4336,8 +4336,8 @@ mod tests {
         r.write(reg::PP1FILLMODE, 0x0C00_C204, false);
         r.write(reg::COLORMASKLSBSA, 0xFF, false);
         r.write(reg::COLORMASKLSBSB, 0xFF_0000, false);
-        let a = Buffer::new(0x240, Kind::Wide, r.reg(reg::DRBSIZE));
-        let b = Buffer::new(0x140, Kind::Wide, r.reg(reg::DRBSIZE));
+        let a = Buffer::new(0x240, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
+        let b = Buffer::new(0x140, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
         r.mem.put(&a, 10, 1018, 0x123456);
         r.mem.put(&b, 10, 1018, 0x654321);
         r.gl_fragment(10, 5, [fixed::colour(1.0); 4], 0);
@@ -4496,7 +4496,7 @@ mod tests {
     #[test]
     fn transfers_take_the_raster_depth() {
         let mut r = x_server();
-        let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, r.reg(reg::DRBSIZE));
+        let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
         let fy = (SCREEN_H - 1 - 7) as u32;
         let zat = |r: &Rss, x: u32| r.mem.get(&zbuf, x, fy) & 0xFF_FFFF;
         for (pp1, mask, near, far, a, b) in [
@@ -4828,7 +4828,7 @@ mod tests {
             let v = px.iter().fold(0u64, |a, &b| (a << 8) | b as u64);
             if x.format == DEPTH_FORMAT {
                 if r.visible(fx, fy) {
-                    let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, r.reg(reg::DRBSIZE));
+                    let zbuf = Buffer::new(ZST_PAGE, Kind::Wide, r.reg(reg::MGRAS_PP1_DRB_SIZE));
                     let old = r.mem.get(&zbuf, fx as u32, fy as u32);
                     r.mem.put(&zbuf, fx as u32, fy as u32, (old & !0xFF_FFFF) | from_host(x.format, v) as u64);
                 }
@@ -4933,7 +4933,7 @@ mod tests {
                 (reg::COLORMASKLSBSB, masks[rng.below(4) as usize]),
                 (reg::COLORMASKMSBS, [0, 0xF, 0xFF][rng.below(3) as usize]),
                 (reg::DRBPOINTERS, 0x240 | b_page << 10),
-                (reg::DRBSIZE, [0x31E, 0x9000_025A][rng.below(2) as usize]),
+                (reg::MGRAS_PP1_DRB_SIZE, [0x31E, 0x9000_025A][rng.below(2) as usize]),
                 (reg::CONFIG, [0xCAC, 0xCA4][rng.below(2) as usize]),
                 (reg::XYWIN, (120 + rng.below(60) as u32) << 16 | (rng.range(-30, 100) as u16 as u32)),
                 (reg::CLIP_MODE, clip_mode),
@@ -5026,7 +5026,7 @@ mod tests {
     }
 
     fn pair_drb(e: &[Box<Rss>; 2]) -> [u32; 2] {
-        [e[0].reg(reg::DRBSIZE), e[1].reg(reg::DRBSIZE)]
+        [e[0].reg(reg::MGRAS_PP1_DRB_SIZE), e[1].reg(reg::MGRAS_PP1_DRB_SIZE)]
     }
 
     /// The kernel selects engine 0, engine 1, then all (4) by writing 0x112 and writes the
@@ -5036,7 +5036,7 @@ mod tests {
         let mut e = engine_pair();
         for (sel, val) in [(0, 0x111), (1, 0x222), (4, 0x25E)] {
             pair_write(&mut e, reg::CONFIG, sel);
-            pair_write(&mut e, reg::DRBSIZE, val);
+            pair_write(&mut e, reg::MGRAS_PP1_DRB_SIZE, val);
         }
         assert_eq!(pair_drb(&e), [0x25E, 0x25E]);
     }
@@ -5045,10 +5045,10 @@ mod tests {
     fn a_selected_engine_alone_takes_the_write() {
         let mut e = engine_pair();
         pair_write(&mut e, reg::CONFIG, 1);
-        pair_write(&mut e, reg::DRBSIZE, 0x1E);
+        pair_write(&mut e, reg::MGRAS_PP1_DRB_SIZE, 0x1E);
         assert_eq!(pair_drb(&e), [0, 0x1E], "engine 1 selected");
         pair_write(&mut e, reg::CONFIG, 0);
-        pair_write(&mut e, reg::DRBSIZE, 0x3E);
+        pair_write(&mut e, reg::MGRAS_PP1_DRB_SIZE, 0x3E);
         assert_eq!(pair_drb(&e), [0x3E, 0x1E], "engine 0 selected");
     }
 
@@ -5060,7 +5060,7 @@ mod tests {
             if let Some(c) = cfg {
                 pair_write(&mut e, reg::CONFIG, c);
             }
-            pair_write(&mut e, reg::DRBSIZE, 0x5E);
+            pair_write(&mut e, reg::MGRAS_PP1_DRB_SIZE, 0x5E);
             assert_eq!(pair_drb(&e), [0x5E, 0x5E], "CONFIG {cfg:x?}");
         }
     }

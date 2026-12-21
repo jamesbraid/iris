@@ -216,18 +216,18 @@ fn convert(conv: u32, bytes: u32, data: &[u32]) -> Vec<u32> {
 /// Command FIFO command numbers.
 mod cmd {
     /// Command-processor token: schedule a buffer swap for the next retrace.
-    pub const CP_SCHEDULE_SWAP: u32 = 0x37;
+    pub const MGRAS_HQ3_CFIFO_CMD_SCHEDULE_SWAP: u32 = 0x37;
     /// Command-processor token: return the state word at a GE address
     /// (the library's return-mode call with the address and 1, 1: glGet*, glIsEnabled, and glFinish,
     /// which is a glGetBooleanv(GL_DITHER) round trip). The host clears
     /// FLAG_GE_DATA, sends this, polls for the flag, then reads the answer
     /// at GE_READBACK_LO.
-    pub const CP_RETURN_MODE: u32 = 0xA2;
+    pub const MGRAS_HQ3_CFIFO_CMD_QUERY: u32 = 0xA2;
     /// Command-processor token: wait for the pipeline, then return the
     /// state word at the argument's GE address (same readback protocol as
     /// cfifo_cmd_query). Native IRIS GL getcolor() and clear() request address
     /// 4: the current index as a float, not the address itself.
-    pub const CP_SPIN_AND_RETURN: u32 = 0xA1;
+    pub const MGRAS_HQ3_CFIFO_CMD_SPIN_AND_RETURN: u32 = 0xA1;
     /// Kernel token (the window clip validation, current context): a GL window's
     /// raster state, 15 words: origin, window mode, PP1 window mode (the
     /// kernel stores them as one doubleword, window mode high),
@@ -246,13 +246,13 @@ mod cmd {
     /// cfifo_cmd_ge_memory_write_end, the second half to S, cfifo_cmd_ge_memory_write_end. Nothing
     /// selects the GE; the kernel's offset says GE1's read output runs a
     /// word late.
-    pub const CP_ERAM_WRITE: u32 = 0x0FD;
-    pub const CP_ERAM_WRITE_AT: u32 = 0x0FB;
-    pub const CP_ERAM_WRITE_END: u32 = 0x0FA;
-    pub const CP_ERAM_READ: u32 = 0x0FC;
+    pub const MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_CHUNK: u32 = 0x0FD;
+    pub const MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_ADDR: u32 = 0x0FB;
+    pub const MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_END: u32 = 0x0FA;
+    pub const MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_READ: u32 = 0x0FC;
     /// Kernel, switching to its own context: skip the next GE save.
     pub const TOKEN_0F4: u32 = 0x0F4;
-    pub const CP_WINDOW: u32 = 0xE4;
+    pub const MGRAS_HQ3_CFIFO_CMD_WINDOW_CLIP_PACKET: u32 = 0xE4;
     pub const SET_DONE_FLAG: u32 = 0xE04;
     pub const RASTER_BASE: u32 = 0x1000;
     pub const RASTER_EXECUTE: u32 = 0x400;
@@ -970,13 +970,13 @@ impl Hq3Engine {
     /// ranges `min << 16 | max`, the buffer page pointers, and the PP1
     /// window mode (the clip ID to match).
     #[allow(clippy::too_many_arguments)]
-    fn apply_window(&mut self, origin: u32, mode: u32, masks: [[u32; 2]; 4], drb: u32, pp1winmode: u32, read_origin: u32, read_drb: u32, sink: &mut dyn Hq3Sink) {
+    fn apply_window(&mut self, origin: u32, mode: u32, masks: [[u32; 2]; 4], drb: u32, window_mode: u32, read_origin: u32, read_drb: u32, sink: &mut dyn Hq3Sink) {
         if sink.tracing() {
             sink.trace(format!(
-                "GL window: origin {origin:#x} mode {mode:#x} masks {masks:x?} DRBpointers {drb:#x} pp1winmode {pp1winmode:#x} read origin {read_origin:#x} DRB {read_drb:#x}"
+                "GL window: origin {origin:#x} mode {mode:#x} masks {masks:x?} DRBpointers {drb:#x} window_mode {window_mode:#x} read origin {read_origin:#x} DRB {read_drb:#x}"
             ));
         }
-        self.gl.window = super::gl::Window { valid: 1, origin, mode, masks, drb, pp1winmode, read_origin, read_drb };
+        self.gl.window = super::gl::Window { valid: 1, origin, mode, masks, drb, window_mode, read_origin, read_drb };
     }
 
     /// The current context's GL state and the parked contexts, for the
@@ -1262,7 +1262,7 @@ impl Hq3Engine {
                     _ => {}
                 }
             }
-        } else if cmd == cmd::CP_SCHEDULE_SWAP {
+        } else if cmd == cmd::MGRAS_HQ3_CFIFO_CMD_SCHEDULE_SWAP {
             // No retrace wait: the swap is reported as soon as the frame
             // before it is drawn. The GE's front and back trade places for
             // the drawing that follows.
@@ -1279,12 +1279,12 @@ impl Hq3Engine {
             self.stats.cp_tokens[cmd as usize] += 1;
             sink.swapped(self.stats.swaps);
             sink.set_flags(host::FLAG_CP0);
-        } else if cmd == cmd::CP_WINDOW && data.len() >= 12 {
+        } else if cmd == cmd::MGRAS_HQ3_CFIFO_CMD_WINDOW_CLIP_PACKET && data.len() >= 12 {
             self.stats.cp_tokens[cmd as usize] += 1;
             let d = data;
             let masks = [[d[9], d[10]], [d[7], d[8]], [d[5], d[6]], [d[3], d[4]]];
             self.apply_window(d[0], d[1], masks, d[11], d[2], d.get(13).copied().unwrap_or(0), d.get(14).copied().unwrap_or(0), sink);
-        } else if matches!(cmd, cmd::CP_ERAM_WRITE | cmd::CP_ERAM_WRITE_AT | cmd::CP_ERAM_WRITE_END | cmd::CP_ERAM_READ) {
+        } else if matches!(cmd, cmd::MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_CHUNK | cmd::MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_ADDR | cmd::MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_END | cmd::MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_READ) {
             self.stats.cp_tokens[cmd as usize] += 1;
             self.eram_pass_through(cmd, data, sink);
         } else if cmd == cmd::TOKEN_0F4 {
@@ -1292,14 +1292,14 @@ impl Hq3Engine {
             // state, so the next switch away need not save it.
             self.stats.cp_tokens[cmd as usize] += 1;
             self.nosave_next = true;
-        } else if cmd == cmd::CP_SPIN_AND_RETURN {
+        } else if cmd == cmd::MGRAS_HQ3_CFIFO_CMD_SPIN_AND_RETURN {
             self.stats.cp_tokens[cmd as usize] += 1;
             self.gl.end_raster(sink);
             let addr = data.first().copied().unwrap_or(0);
             let v = sink.readback_probe(addr).or_else(|| self.ge_state(addr)).unwrap_or(addr);
             self.ge_return = Some([0, v]);
             sink.set_flags(host::FLAG_GE_DATA);
-        } else if cmd == cmd::CP_RETURN_MODE {
+        } else if cmd == cmd::MGRAS_HQ3_CFIFO_CMD_QUERY {
             self.stats.cp_tokens[cmd as usize] += 1;
             // Addresses the GE HLE knows answer from its state; others read
             // 0 and are reported once each, so the layout can be mapped.
@@ -1321,7 +1321,7 @@ impl Hq3Engine {
                     sink.trace(format!("  converted ({conv:#x}): {:?}", floats.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>()));
                 }
                 self.gl.token(cmd, &floats, sink)
-            } else if matches!(cmd, super::gl::tok::MGRAS_HQ3_CFIFO_CMD_GE_STATE_BLOCK | super::gl::tok::INIT_PIXEL_STATE_ERAM) {
+            } else if matches!(cmd, super::gl::tok::MGRAS_HQ3_CFIFO_CMD_GE_STATE_BLOCK | super::gl::tok::MGRAS_HQ3_CFIFO_CMD_INIT_PIXEL_STATE_BLOCK) {
                 let data = self.canonical_pixel_state(data);
                 self.gl.token(cmd, &data, sink)
             } else {
@@ -1438,8 +1438,8 @@ impl Hq3Engine {
     fn eram_pass_through(&mut self, cmd: u32, data: &[u32], sink: &mut dyn Hq3Sink) {
         let arg = |i: usize| data.get(i).copied().unwrap_or(0) as usize;
         match cmd {
-            cmd::CP_ERAM_WRITE => self.eram_in = Some(Vec::with_capacity(arg(0))),
-            cmd::CP_ERAM_WRITE_AT => {
+            cmd::MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_CHUNK => self.eram_in = Some(Vec::with_capacity(arg(0))),
+            cmd::MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_ADDR => {
                 let (addr, n) = (arg(0), arg(1));
                 let ge = *self.eram_write_ge.get_or_insert_with(|| {
                     let ge = (self.ges > 1 && self.eram_write_ge0 == Some(addr)) as usize;
@@ -1453,7 +1453,7 @@ impl Hq3Engine {
                     sink.trace(format!("ERAM write GE{ge} {n} words at {addr:#x} ({} came)", buf.len()));
                 }
             }
-            cmd::CP_ERAM_WRITE_END => {
+            cmd::MGRAS_HQ3_CFIFO_CMD_GE_MEMORY_WRITE_END => {
                 self.eram_in = None;
                 self.eram_write_ge = None;
             }
@@ -1869,7 +1869,7 @@ fn describe_cmd(port: usize, pixel: bool, cmd: u32, data: &[u32]) -> String {
             let n = (c & 0x7F) as usize;
             format!("{p} dma[{n:#x}] {} = {}", dma_reg_name(n), words(data))
         }
-        cmd::CP_SCHEDULE_SWAP => format!("{p} CP CFIFO_CMD_SCHEDULE_SWAP {}", words(data)),
+        cmd::MGRAS_HQ3_CFIFO_CMD_SCHEDULE_SWAP => format!("{p} CP CFIFO_CMD_SCHEDULE_SWAP {}", words(data)),
         c if c < cmd::TOKEN_LIMIT => format!("{p} CP {} [{c:#x}] ({} words) {}", token_name(c).unwrap_or("token"), data.len(), words(data)),
         c => format!("{p} command {c:#x} ({} words) {}", data.len(), words(data)),
     }

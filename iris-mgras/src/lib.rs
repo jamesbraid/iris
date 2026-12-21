@@ -116,10 +116,10 @@ pub use hq3::Hq3Board;
 use rss::{Entry, Rss};
 
 /// The graphics slot the board decodes.
-pub const MGRAS_SLOT_GFX_BASE: u32 = 0x1F00_0000;
-pub const MGRAS_SLOT_SIZE: u32 = 0x0040_0000;
+pub const GFX_SLOT_BASE: u32 = 0x1F00_0000;
+pub const GFX_SLOT_SIZE: u32 = 0x0040_0000;
 /// The Indigo2's second GIO graphics slot, a 2 MB window the board decodes the same 1 MB of.
-pub const MGRAS_SLOT_EXP0_BASE: u32 = 0x1F40_0000;
+pub const GFX_SLOT_EXP0_BASE: u32 = 0x1F40_0000;
 /// The board's register window within the slot.
 const MAP_SIZE: u32 = 0x10_0000;
 
@@ -645,10 +645,10 @@ impl Mgras {
         status: Arc<crate::status::MachineStatus>,
         gpu: Option<crate::SharedGpu>,
     ) -> Result<Arc<Self>, String> {
-        Self::with_raster_at(board, MGRAS_SLOT_GFX_BASE, irqs, status, gpu)
+        Self::with_raster_at(board, GFX_SLOT_BASE, irqs, status, gpu)
     }
 
-    /// `with_raster` for a board whose window starts at `base`, `MGRAS_SLOT_GFX_BASE` or `MGRAS_SLOT_EXP0_BASE`.
+    /// `with_raster` for a board whose window starts at `base`, `GFX_SLOT_BASE` or `GFX_SLOT_EXP0_BASE`.
     pub fn with_raster_at(
         board: GraphicsBoard,
         base: u32,

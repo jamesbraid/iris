@@ -108,7 +108,7 @@ pub fn common_regs(rng: &mut Rng, regs: &mut Regs, gl: bool) {
     regs.push((reg::PP1FILLMODE, pp1));
     regs.push((reg::DRBPOINTERS, drb));
     // Tiles per row, and sometimes two raster engines (Maximum Impact).
-    regs.push((reg::DRBSIZE, (rng.chance(0.3) as u32) << 6 | (rng.range(1, 3) as u32) << 2 | rng.range(1, 2) as u32));
+    regs.push((reg::MGRAS_PP1_DRB_SIZE, (rng.chance(0.3) as u32) << 6 | (rng.range(1, 3) as u32) << 2 | rng.range(1, 2) as u32));
     let mask = |rng: &mut Rng| {
         let r = rng.u32();
         rng.pick(&[0xFF_FFFFu32, u32::MAX, 0xFFF, 0xFF, 0, r])
@@ -177,34 +177,34 @@ pub fn gl_regs(rng: &mut Rng, regs: &mut Regs, tex_bias: f64) {
     // Texture colour tables (bits 15:13) on some.
     let lut = if rng.chance(0.4) { (rng.below(8) as u32) << super::te1::TEXMODE1_LUT_SHIFT } else { 0 };
     let m1 = (rng.u32() & 0xFFE) | tex_on as u32 | lut;
-    regs.push((te::TEXMODE1, m1));
+    regs.push((te::MGRAS_RE4_TEXTURE_MODE_FIRST, m1));
     regs.push((reg::INDIRECT_ADDR, super::te1::TEX_LUT_DEV));
     for _ in 0..super::te1::TEX_LUT_LEN {
         regs.push((reg::INDIRECT_DATA, rng.u32() & 0xFF));
     }
     // Detail textures (bit 9) on a quarter of them: the JIT declines them.
     let detail = rng.chance(0.25);
-    regs.push((te::TEXMODE2, rng.u32() & 0xFFDFF | (detail as u32) << 9));
+    regs.push((te::MGRAS_TE1_TEXTURE_MODE_DRAWN, rng.u32() & 0xFFDFF | (detail as u32) << 9));
     let dlevel = (rng.below(5) as u32 + 2) << 16;
-    regs.push((te::TXSIZE, rng.range(0, 9) as u32 | (rng.range(0, 9) as u32) << 4 | dlevel));
+    regs.push((te::MGRAS_TE1_TEXTURE_SIZE, rng.range(0, 9) as u32 | (rng.range(0, 9) as u32) << 4 | dlevel));
     let last = { let opts = [0u32, 15, 31, rng.below(32) as u32]; rng.pick(&opts) };
-    regs.push((te::TXLOD, { let opts = [0u32, 1, 3, 7, 15, rng.u32() & 0xF]; rng.pick(&opts) } | last << 11));
-    regs.push((te::TXDETAIL, rng.u32() & 0xFF));
-    regs.push((te::TXADDR, 0));
+    regs.push((te::MGRAS_TE1_TEXTURE_LOD, { let opts = [0u32, 1, 3, 7, 15, rng.u32() & 0xF]; rng.pick(&opts) } | last << 11));
+    regs.push((te::MGRAS_TE1_TEXTURE_DETAIL_BLOCK, rng.u32() & 0xFF));
+    regs.push((te::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX, 0));
     for _ in 0..32 {
-        regs.push((te::DETAILSCALE, rng.u32() & 0x1F));
+        regs.push((te::MGRAS_TE1_DETAILSCALE, rng.u32() & 0x1F));
     }
-    regs.push((te::TXBCOLOR_RG, rng.u32()));
-    regs.push((te::TXBCOLOR_BA, rng.u32()));
-    regs.push((te::TXENV_RG, rng.u32()));
-    regs.push((te::TXENV_B, rng.u32()));
-    regs.push((te::TXADDR, 0));
+    regs.push((te::MGRAS_TE1_TEXTURE_BORDER_COLOR_RG, rng.u32()));
+    regs.push((te::MGRAS_TE1_TEXTURE_BORDER_COLOR_BA, rng.u32()));
+    regs.push((te::MGRAS_RE4_TEXENV_RG, rng.u32()));
+    regs.push((te::MGRAS_RE4_TEXENV_B, rng.u32()));
+    regs.push((te::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX, 0));
     for _ in 0..16 {
-        regs.push((te::TXMIPMAP, rng.u32() & 0x1FF));
+        regs.push((te::MGRAS_TE1_TEXTURE_MIPMAP_LEVELS, rng.u32() & 0x1FF));
     }
-    regs.push((te::TXADDR, 0));
+    regs.push((te::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX, 0));
     for _ in 0..16 {
-        regs.push((te::TXBORDER, rng.u32() & 0x1FF));
+        regs.push((te::MGRAS_TE1_TEXTURE_BORDER_BLOCK, rng.u32() & 0x1FF));
     }
     regs.push((reg::FOG_ON, rng.chance(0.35) as u32));
     regs.push((reg::FOG_RG, rng.u32()));
@@ -252,13 +252,13 @@ pub fn plane_regs(rng: &mut Rng, regs: &mut Regs) {
     };
     let scale = 10f64.powf(rng.f(-3.5, -0.3));
     let (s, t) = (rng.f(-1.5, 2.5), rng.f(-1.5, 2.5));
-    hilo(regs, te::WI, (w * one) as i64);
+    hilo(regs, te::MGRAS_TE1_TEXTURE_ONE_OVER_W_UPPER, (w * one) as i64);
     hilo(regs, te::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, (s * w * one) as i64);
-    hilo(regs, te::TW, (t * w * one) as i64);
-    for r in [te::DSWE, te::DTWE, te::DSWX, te::DTWX, te::DSWY, te::DTWY] {
+    hilo(regs, te::MGRAS_TE1_TEXTURE_T_OVER_W_UPPER, (t * w * one) as i64);
+    for r in [te::MGRAS_TE1_TEXTURE_S_OVER_W_EDGE_STEP_UPPER, te::MGRAS_TE1_TEXTURE_T_OVER_W_EDGE_STEP_UPPER, te::MGRAS_TE1_TEXTURE_S_OVER_W_X_STEP_UPPER, te::MGRAS_TE1_TEXTURE_T_OVER_W_X_STEP_UPPER, te::MGRAS_TE1_TEXTURE_S_OVER_W_Y_STEP_UPPER, te::MGRAS_TE1_TEXTURE_T_OVER_W_Y_STEP_UPPER] {
         hilo(regs, r, (rng.f(-1.0, 1.0) * scale * one) as i64);
     }
-    for r in [te::DWIE, te::DWIX, te::DWIY] {
+    for r in [te::MGRAS_TE1_TEXTURE_ONE_OVER_W_EDGE_STEP_UPPER, te::MGRAS_TE1_TEXTURE_ONE_OVER_W_X_STEP_UPPER, te::MGRAS_TE1_TEXTURE_ONE_OVER_W_Y_STEP_UPPER] {
         hilo(regs, r, (rng.f(-1.0, 1.0) * scale * 0.2 * one) as i64);
     }
 }

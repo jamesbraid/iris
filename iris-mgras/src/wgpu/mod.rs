@@ -274,7 +274,7 @@ impl Slot {
             (SL_LSBB, reg::COLORMASKLSBSB),
             (SL_MSBS, reg::COLORMASKMSBS),
             (SL_DRB, reg::DRBPOINTERS),
-            (SL_DRBSIZE, reg::DRBSIZE),
+            (SL_DRBSIZE, reg::MGRAS_PP1_DRB_SIZE),
             (SL_XYWIN, reg::XYWIN),
             (SL_CONFIG, reg::CONFIG),
             (SL_CLIPMODE, reg::CLIP_MODE),
@@ -297,9 +297,9 @@ impl Slot {
             w[SL_CLIP + 2 * n + 1] = r.reg(reg::CLIP_Y + 2 * n as u32);
         }
         if tex {
-            w[SL_TM1] = r.reg(te_reg::TEXMODE1);
-            w[SL_TXENVRG] = r.reg(te_reg::TXENV_RG);
-            w[SL_TXENVB] = r.reg(te_reg::TXENV_B);
+            w[SL_TM1] = r.reg(te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST);
+            w[SL_TXENVRG] = r.reg(te_reg::MGRAS_RE4_TEXENV_RG);
+            w[SL_TXENVB] = r.reg(te_reg::MGRAS_RE4_TEXENV_B);
             let smp = r.sampler();
             w[SL_MODE2] = smp.mode2;
             w[SL_LS] = smp.ls;

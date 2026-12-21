@@ -78,17 +78,17 @@ pub(super) mod tok {
     pub const VERTEX4F: u32 = 0x000;
     /// Context set-up for an RGB visual, or a colour-index one (one word:
     /// 8 or 12, presumably the index bits).
-    pub const INIT_RGB: u32 = 0x009;
+    pub const MGRAS_HQ3_CFIFO_CMD_INIT_RGB_CONTEXT: u32 = 0x009;
     pub const MGRAS_HQ3_CFIFO_CMD_INIT_COLOR_INDEX_CONTEXT: u32 = 0x00A;
-    pub const INIT_FORMAT_VALUES: u32 = 0x09A;
+    pub const MGRAS_HQ3_CFIFO_CMD_INIT_FORMAT_VALUES: u32 = 0x09A;
     /// glClearIndex.
     pub const CLEAR_INDEX: u32 = 0x0BD;
     /// glRasterPos (object x, y [, z [, w]]).
     pub const RASTER_POS4F: u32 = 0x038;
     /// glRasterPos / glBitmap raster position update (floats dx, dy).
-    pub const UPDATE_RASTER_POS: u32 = 0x0D6;
+    pub const MGRAS_HQ3_CFIFO_CMD_UPDATE_RASTER_POS: u32 = 0x0D6;
     /// Latch raster position attributes to current attributes.
-    pub const LOAD_RASTER_POS_INFO: u32 = 0x0D7;
+    pub const MGRAS_HQ3_CFIFO_CMD_LOAD_RASTER_POS_INFO: u32 = 0x0D7;
     /// glIndexMask.
     pub const INDEX_MASK: u32 = 0x03D;
     /// glTexCoord (s [, t [, r [, q]]]).
@@ -105,20 +105,20 @@ pub(super) mod tok {
     /// around glDrawPixels, glCopyPixels, glTexImage and glCopyTexImage):
     /// the GE keeps the texture mode aside and draws the operation
     /// untextured.
-    pub const SAVE_TEXMODE: u32 = 0x0E9;
-    pub const RESTORE_TEXMODE: u32 = 0x0EA;
+    pub const MGRAS_HQ3_CFIFO_CMD_SAVE_TEXTURE_MODE: u32 = 0x0E9;
+    pub const MGRAS_HQ3_CFIFO_CMD_RESTORE_TEXTURE_MODE: u32 = 0x0EA;
     /// A texture load's lookup table: none (the texture manager's load routine sends this
     /// where it would send the TL table), and the end of each sub-load
     /// (after every token_08d of the load).
-    pub const TL_NO_TABLE: u32 = 0x09B;
-    pub const TL_SUBLOAD_END: u32 = 0x09C;
+    pub const MGRAS_HQ3_CFIFO_CMD_TEXTURE_LOAD: u32 = 0x09B;
+    pub const MGRAS_HQ3_CFIFO_CMD_TEXTURE_LOAD_END: u32 = 0x09C;
     /// GE pixel state (ERAM) writes: [?, ?, bytes, address, 0, 2, count,
     /// values]; the layout token_080 also has.
-    pub const INIT_PIXEL_STATE_ERAM: u32 = 0x0CD;
+    pub const MGRAS_HQ3_CFIFO_CMD_INIT_PIXEL_STATE_BLOCK: u32 = 0x0CD;
     /// One register written through an indexed GE shadow table: [index
     /// shadow, table shadow, register, value] (texture_mipmap_levels, texture_border_block and
     /// detailscale, indexed by texture_level_table_index).
-    pub const RSS_REG_SHADOW_IDX: u32 = 0x0EC;
+    pub const MGRAS_HQ3_CFIFO_CMD_DETAIL_TEXTURE_FUNC: u32 = 0x0EC;
     /// The context's TRAM base page (TE1 TXBASE): the kernel's texture
     /// space allocator gives each process a run of pages and sends this
     /// when it places or moves it (0 around its own saves and restores).
@@ -137,13 +137,13 @@ pub(super) mod tok {
     /// glGetTexImage: [width, height, s and t offsets (floats, 0.5: texel
     /// centres), transfer mode, the raster interface start word]; the host
     /// starts the read itself (raster interface register 5).
-    pub const READ_TEXTURE: u32 = 0x0F0;
+    pub const MGRAS_HQ3_CFIFO_CMD_READ_TEXTURE: u32 = 0x0F0;
     /// The texture manager's save/restore of TRAM pages (its read
     /// / load halves): a raw read of the sampler's level [rows,
     /// xfrmode, 0x400D], and the GE set up for texels by host DMA [?, ?,
     /// ?, GE routine].
-    pub const READ_TEXTURE_RAW: u32 = 0x0E5;
-    pub const WRITE_DMAGESETUP: u32 = 0x09D;
+    pub const MGRAS_HQ3_TOKEN_TEX_READ_SETUP: u32 = 0x0E5;
+    pub const MGRAS_HQ3_TOKEN_CLIENT_GE_DMA_SETUP: u32 = 0x09D;
     /// glPointSize (float).
     pub const POINT_SIZE: u32 = 0x04D;
     pub const TOKEN_076: u32 = 0x076;
@@ -151,30 +151,30 @@ pub(super) mod tok {
     /// move (floats), data words; the rows follow as FIFO pixel data.
     pub const BITMAP: u32 = 0x094;
     /// Large glBitmap images: header, row batches, then raster advance.
-    pub const GENERAL_BITMAP: u32 = 0x091;
+    pub const MGRAS_HQ3_CFIFO_CMD_GENERAL_BITMAP: u32 = 0x091;
     pub const TOKEN_090: u32 = 0x090;
     pub const TOKEN_092: u32 = 0x092;
     /// glDrawPixels through the GE's pixel path (libGLcore
     /// pixel send path), 8 words: data words per row, two skips, the
     /// pixel-state counts, rows (provisional), the GE routine (0x49D0 for
     /// host to raster), flags; the rows follow as FIFO pixel data.
-    pub const SEND_PIXELS: u32 = 0x08D;
+    pub const MGRAS_HQ3_CFIFO_CMD_SEND_PIXELS: u32 = 0x08D;
     /// A write of GE pixel-path state (libGLcore): words 3 the GE address,
     /// 6 the count, then the values. Address 0x192 holds 1 / pixel zoom
     /// (1.0 in mandel, 1/6 in snoop at zoom 6).
     pub const MGRAS_HQ3_CFIFO_CMD_GE_STATE_BLOCK: u32 = 0x080;
     /// glReadPixels into host memory (libGLcore GetPixels*): 1 word; the
-    /// read block comes from RSS_REG_SHADOW, the host DMA follows.
-    pub const GET_PIXELS: u32 = 0x0DB;
+    /// read block comes from cfifo_cmd_raster_triples, the host DMA follows.
+    pub const MGRAS_HQ3_CFIFO_CMD_GET_PIXELS: u32 = 0x0DB;
     /// glReadBuffer: 3 words, the read selectors before and after an odd
     /// number of swaps (see `Gl::read_selector`), then the GL enum (0x404
     /// front, 0x405 back).
     pub const READ_BUFFER: u32 = 0x044;
     /// End of a pixel operation: the raster registers saved by token_0d2
     /// come back.
-    pub const RESTORE_RSS: u32 = 0x0D3;
+    pub const MGRAS_HQ3_CFIFO_CMD_RESTORE_RASTER_STATE: u32 = 0x0D3;
     /// Start of a pixel operation (libGLcore's raster-state save sequence, 5 words).
-    pub const SAVE_RSS: u32 = 0x0D2;
+    pub const MGRAS_HQ3_CFIFO_CMD_SAVE_RASTER_STATE: u32 = 0x0D2;
     /// glNormal3f (other forms through the HQ's conversion field).
     pub const NORMAL: u32 = 0x007;
     pub const LIGHTING_ON: u32 = 0x00D;
@@ -225,13 +225,13 @@ pub(super) mod tok {
     /// Kernel token (MgrasValidateBanks, at every swap and window
     /// validation): the bank GL draws into from now on, the window's then
     /// the read drawable's (see `Gl::set_draw_bank`).
-    pub const VALIDATE_BANKS: u32 = 0x098;
+    pub const MGRAS_HQ3_CFIFO_CMD_VALIDATE_BANKS: u32 = 0x098;
     /// IRIS GL through IGLOO (libGLcore mgras_igloo.c): swaptmesh,
     /// lmcolor(LMC_COLOR) on / off, n3f (a normal, 3 floats).
     pub const SWAPTMESH: u32 = 0x0DC;
     pub const LMC_COLOR_ON: u32 = 0x0DD;
     pub const LMC_COLOR_OFF: u32 = 0x0DE;
-    pub const IRIS_NORMAL: u32 = 0x0DF;
+    pub const MGRAS_HQ3_CFIFO_CMD_NORMAL_3F: u32 = 0x0DF;
     pub const COLOR4F: u32 = 0x002;
     pub const CLEAR: u32 = 0x015;
     pub const BEGIN_POINTS: u32 = 0x016;
@@ -269,7 +269,7 @@ pub(super) mod tok {
     /// buffer).
     pub const CLEAR_DEPTH_BUFFER: u32 = 0x04A;
     pub const CLEAR_STENCIL_BUFFER: u32 = 0x04C;
-    pub const LOAD_POLYGON_STIPPLE: u32 = 0x04E;
+    pub const MGRAS_HQ3_TOKEN_CLIENT_POLYGON_STIPPLE_LOAD: u32 = 0x04E;
     pub const FRONT_FACE: u32 = 0x056;
     /// glEnable / glDisable, 1 / 0 (3 / 0 for dither).
     pub const ALPHA_TEST: u32 = 0x064;
@@ -292,7 +292,7 @@ pub(super) mod tok {
     pub const LINE_STIPPLE_ON: u32 = 0x06A;
     pub const LOGIC_OP_ON: u32 = 0x06B;
     pub const POLYGON_STIPPLE_ON: u32 = 0x06D;
-    pub const SCISSOR_TEST: u32 = 0x06E;
+    pub const MGRAS_HQ3_CFIFO_CMD_SCISSOR_TEST_ENABLE: u32 = 0x06E;
     pub const STENCIL_TEST: u32 = 0x06F;
     /// glEnable / glDisable(GL_CULL_FACE), no data.
     pub const CULL_ON: u32 = 0x072;
@@ -313,9 +313,9 @@ pub(super) mod tok {
     pub const POP_NAME: u32 = 0x0C6;
     pub const PUSH_NAME: u32 = 0x0C7;
     pub const RENDER_MODE: u32 = 0x0C9;
-    pub const SELECT_MODE: u32 = 0x0CB;
+    pub const MGRAS_HQ3_CFIFO_CMD_SELECT_ENTER: u32 = 0x0CB;
     pub const SELECT_NEXT: u32 = 0x061;
-    pub const SELECT_DONE: u32 = 0x062;
+    pub const MGRAS_HQ3_CFIFO_CMD_RESULT_END: u32 = 0x062;
 }
 
 /// Primitive kinds, BEGIN_* minus BEGIN_POINTS (GL_POINTS .. GL_POLYGON).
@@ -336,11 +336,11 @@ mod prim {
 
 /// Raster registers the GE writes.
 mod re {
-    pub const TRI_X0: u32 = 0x000;
-    pub const TRI_X2: u32 = 0x002;
-    pub const TRI_YMID: u32 = 0x004;
-    pub const TRI_DXDY0: u32 = 0x006;
-    pub const TRI_DXDY1: u32 = 0x008;
+    pub const MGRAS_RE4_TRI_X_MAJOR: u32 = 0x000;
+    pub const MGRAS_RE4_TRI_X_LOWER: u32 = 0x002;
+    pub const MGRAS_RE4_TRI_Y_MID: u32 = 0x004;
+    pub const MGRAS_RE4_TRI_SLOPE_MAJOR_HI: u32 = 0x006;
+    pub const MGRAS_RE4_TRI_SLOPE_UPPER_HI: u32 = 0x008;
     pub const MGRAS_RE4_TRI_SLOPE_LOWER_HI: u32 = 0x00A;
     pub const MGRAS_RE4_AALINE_X_START: u32 = 0x00C;
     pub const IR: u32 = 0x013;
@@ -351,18 +351,18 @@ mod re {
     pub const XFRCONTROL: u32 = 0x102;
     pub const XFRMODE: u32 = 0x159;
     pub const RED: u32 = 0x05C;
-    pub const DRE: u32 = 0x060;
-    pub const Z: u32 = 0x068;
+    pub const MGRAS_RE4_COLOR_RED_EDGE: u32 = 0x060;
+    pub const MGRAS_RE4_DEPTH_HI: u32 = 0x068;
     pub const FILLMODE: u32 = 0x110;
     pub const XYWIN: u32 = 0x115;
     pub const MGRAS_RE4_AALINE_CONFIG: u32 = 0x146;
-    pub const SCRMSK1X: u32 = 0x147;
-    pub const WINMODE: u32 = 0x14F;
+    pub const MGRAS_RE4_SCREEN_MASK1_X: u32 = 0x147;
+    pub const MGRAS_RE4_WINDOW_MODE: u32 = 0x14F;
     pub const MGRAS_PP1_WINDOW_MODE: u32 = 0x17B;
-    pub const LSPAT: u32 = 0x15A;
+    pub const MGRAS_RE4_LINE_STIPPLE_PATTERN: u32 = 0x15A;
     pub const MGRAS_RE4_LINE_STIPPLE_REPEAT: u32 = 0x15B;
-    pub const DEVICE_ADDR: u32 = 0x15C;
-    pub const DEVICE_DATA: u32 = 0x15D;
+    pub const MGRAS_RE4_DEVICE_ADDR: u32 = 0x15C;
+    pub const MGRAS_RE4_DEVICE_DATA: u32 = 0x15D;
     pub const PP1FILLMODE: u32 = 0x161;
     pub const COLORMASKMSBS: u32 = 0x162;
     pub const COLORMASKLSBSA: u32 = 0x163;
@@ -428,9 +428,9 @@ pub struct Window {
     pub drb: u32,
     /// PP1 window mode: the origin's low bits and the clip ID the window's
     /// pixels must carry (see rss.rs `cid_match`).
-    pub pp1winmode: u32,
+    pub window_mode: u32,
     /// The read drawable (glXMakeCurrentReadSGI): its origin and DRB
-    /// pointers, as the context image's words 14-15 and CP_WINDOW's words
+    /// pointers, as the context image's words 14-15 and MGRAS_HQ3_CFIFO_CMD_WINDOW_CLIP_PACKET's words
     /// 13-14 give them. Both 0: the drawable drawn into (the kernel repeats
     /// the window there when the two are one).
     pub read_origin: u32,
@@ -610,10 +610,10 @@ pub struct Gl {
     read_sel: [u32; 2],
     read_sel_known: u32,
     /// The bank the read drawable draws into, as the kernel names it with
-    /// the draw bank (VALIDATE_BANKS' second word, a context image's word
+    /// the draw bank (MGRAS_HQ3_CFIFO_CMD_VALIDATE_BANKS' second word, a context image's word
     /// 17); `banks_known` covers both.
     read_bank: u32,
-    /// Between SAVE_RSS and RESTORE_RSS: a GL pixel operation, whose
+    /// Between MGRAS_HQ3_CFIFO_CMD_SAVE_RASTER_STATE and MGRAS_HQ3_CFIFO_CMD_RESTORE_RASTER_STATE: a GL pixel operation, whose
     /// register lists belong inside the raster bracket. 2 denotes a
     /// framebuffer read, whose DMA bytes need GE component ordering.
     pub pixel_op: u32,
@@ -794,7 +794,7 @@ impl Gl {
              draw buffer bits {:#x}, swapped {}, read selectors {:?} (sent {}) read bank {}, colour mask {:#x}\n  \
              viewport x {}..{} y {}..{}, scissor {} {:?}\n  \
              colour {:?}, clear colour {:?}, lighting {} (lights {:#x}), depth test {}",
-            w.valid, w.origin, w.mode, w.pp1winmode, w.drb, w.masks, w.read_origin, w.read_drb, self.draw_bits, self.swapped,
+            w.valid, w.origin, w.mode, w.window_mode, w.drb, w.masks, w.read_origin, w.read_drb, self.draw_bits, self.swapped,
             self.read_sel, self.read_sel_known, self.read_bank, self.color_mask,
             self.vp.x0, self.vp.x1, self.vp.y0, self.vp.y1, self.scissor_test, self.scissor,
             self.color, self.clear_color, self.lt.on, self.lights_on, self.depth_test)
@@ -1077,7 +1077,7 @@ impl Gl {
         let w0 = d.first().copied().unwrap_or(0);
         let on = (w0 != 0) as u32;
         match cmd {
-            tok::SELECT_MODE => {
+            tok::MGRAS_HQ3_CFIFO_CMD_SELECT_ENTER => {
                 self.sel.on = 1;
                 self.sel.depth = 0;
                 self.sel.hit = 0;
@@ -1110,7 +1110,7 @@ impl Gl {
                 self.sel.depth = self.sel.depth.saturating_sub(1);
             }
             tok::SELECT_NEXT => self.sel.second = 1,
-            tok::SELECT_DONE => {
+            tok::MGRAS_HQ3_CFIFO_CMD_RESULT_END => {
                 self.sel.len = 0;
                 self.sel.second = 0;
             }
@@ -1181,7 +1181,7 @@ impl Gl {
                     self.unlit = 1;
                 }
             }
-            tok::NORMAL | tok::IRIS_NORMAL => {
+            tok::NORMAL | tok::MGRAS_HQ3_CFIFO_CMD_NORMAL_3F => {
                 let a = args_f32(d);
                 self.normal = [a[0], a[1], a[2]];
                 self.unlit = 0;
@@ -1304,7 +1304,7 @@ impl Gl {
             tok::STENCIL_MASK => self.set_state(|g| g.st_wmask = w0 & 0xFF, sink),
             tok::COLOR_MASK => self.set_state(|g| g.color_mask = w0 & 0xF, sink),
             tok::DITHER => self.dither = on,
-            tok::SCISSOR_TEST => self.scissor_test = on,
+            tok::MGRAS_HQ3_CFIFO_CMD_SCISSOR_TEST_ENABLE => self.scissor_test = on,
             tok::SCISSOR if d.len() >= 4 => self.scissor = [d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32],
             tok::CULL_ON => self.cull = 1,
             tok::CULL_OFF => self.cull = 0,
@@ -1322,13 +1322,13 @@ impl Gl {
             tok::LINE_STIPPLE_ON => self.set_state(|g| g.line_stipple = on, sink),
             tok::LINE_STIPPLE if d.len() >= 2 => self.set_state(|g| (g.line_repeat, g.line_pattern) = (w0 & 0xFF, d[1] & 0xFFFF), sink),
             tok::POLYGON_STIPPLE_ON => self.set_state(|g| g.poly_stipple = on, sink),
-            tok::LOAD_POLYGON_STIPPLE if d.len() >= 32 => {
+            tok::MGRAS_HQ3_TOKEN_CLIENT_POLYGON_STIPPLE_LOAD if d.len() >= 32 => {
                 let mut rows = [0u32; 32];
                 rows.copy_from_slice(&d[..32]);
                 self.set_state(|g| g.stipple_rows = rows, sink);
             }
             tok::FLUSH => self.end_raster(sink),
-            tok::VALIDATE_BANKS => self.set_draw_bank(w0, d.get(1).copied().unwrap_or(w0), sink),
+            tok::MGRAS_HQ3_CFIFO_CMD_VALIDATE_BANKS => self.set_draw_bank(w0, d.get(1).copied().unwrap_or(w0), sink),
             tok::DRAW_BUFFER => {
                 self.end_raster(sink);
                 self.draw_bits = w0;
@@ -1346,8 +1346,8 @@ impl Gl {
                 self.end_raster(sink);
             }
             tok::VERTEX4F => self.vertex(args_f32(d), sink),
-            tok::INIT_FORMAT_VALUES => self.set_state(|g| g.pixel_format = PIXEL_FORMAT_SENT | w0 & 0x2700, sink),
-            tok::INIT_RGB => self.ci = 0,
+            tok::MGRAS_HQ3_CFIFO_CMD_INIT_FORMAT_VALUES => self.set_state(|g| g.pixel_format = PIXEL_FORMAT_SENT | w0 & 0x2700, sink),
+            tok::MGRAS_HQ3_CFIFO_CMD_INIT_RGB_CONTEXT => self.ci = 0,
             tok::MGRAS_HQ3_CFIFO_CMD_INIT_COLOR_INDEX_CONTEXT => self.ci = 1,
             tok::CLEAR_INDEX => self.clear_index = if w0 >> 16 == 0 { w0 } else { f32::from_bits(w0) as u32 },
             tok::RASTER_POS4F => {
@@ -1365,12 +1365,12 @@ impl Gl {
                 self.q.raster_color = w.c;
                 self.q.raster_tex = math::xform(self.tex.get(), self.texcoord);
             }
-            tok::UPDATE_RASTER_POS => {
+            tok::MGRAS_HQ3_CFIFO_CMD_UPDATE_RASTER_POS => {
                 let a = args_f32(d);
                 self.raster[0] += a[0];
                 self.raster[1] += a[1];
             }
-            tok::LOAD_RASTER_POS_INFO => {
+            tok::MGRAS_HQ3_CFIFO_CMD_LOAD_RASTER_POS_INFO => {
                 self.color = self.raster_color;
                 if self.ci != 0 { self.current_index = self.color[0] * 4095.0; }
                 // The depth glDrawPixels / glCopyPixels fragments take
@@ -1387,11 +1387,11 @@ impl Gl {
                 self.read_sel_known = (d.len() >= 3) as u32;
                 self.read_sel = [w0 & 7, d.get(1).copied().unwrap_or(0) & 7];
             }
-            tok::SAVE_RSS => {
+            tok::MGRAS_HQ3_CFIFO_CMD_SAVE_RASTER_STATE => {
                 self.pixel_op = 1;
                 self.pixel_planes = d.get(3).copied().unwrap_or(0);
             }
-            tok::READ_TEXTURE if d.len() >= 5 => {
+            tok::MGRAS_HQ3_CFIFO_CMD_READ_TEXTURE if d.len() >= 5 => {
                 if sink.tracing_tex() {
                     sink.trace(format!("TEX read {}x{} page {:#x} xfrmode {:#x}", d[0], d[1], self.te_tables[0][0], d[4]));
                 }
@@ -1403,9 +1403,9 @@ impl Gl {
             }
             // TRAM saved raw: the level the sampler points at (64 texels of
             // 32 bits a row from its page), byte for byte.
-            tok::READ_TEXTURE_RAW if d.len() >= 3 => {
+            tok::MGRAS_HQ3_TOKEN_TEX_READ_SETUP if d.len() >= 3 => {
                 self.begin_raster(sink);
-                let size = self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::TXSIZE).unwrap_or(0)];
+                let size = self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::MGRAS_TE1_TEXTURE_SIZE).unwrap_or(0)];
                 if sink.tracing_tex() {
                     sink.trace(format!(
                         "TEX save {} rows x {} page {:#x} texture_size {size:#x} xfrmode {:#x}",
@@ -1420,7 +1420,7 @@ impl Gl {
             }
             // TRAM restored: the texels of the 0xDA8 rectangle come by host
             // DMA as they were saved.
-            tok::WRITE_DMAGESETUP if d.len() >= 4 && d[3] == SEND_PIXELS_TEXTURE => {
+            tok::MGRAS_HQ3_TOKEN_CLIENT_GE_DMA_SETUP if d.len() >= 4 && d[3] == SEND_PIXELS_TEXTURE => {
                 // Rows of the transfer mode's texels (RGB 3 bytes, RGBA 4).
                 let (w, h) = (self.tl_rect[2], self.tl_rect[3]);
                 let words = (w * te1::Te1::read_texel_bytes(self.xfrmode)).div_ceil(4);
@@ -1433,14 +1433,14 @@ impl Gl {
             // changes: 0xDA8 rectangle 780 x 490, CI 16 bits a pixel, one
             // DMA line of 0xBA9F0 bytes, start 0xA7). The 0xDA8 transfer
             // size gives the rows and their width in transfer mode pixels.
-            tok::WRITE_DMAGESETUP if d.len() >= 4 && d[3] == SEND_PIXELS_DRAW => {
+            tok::MGRAS_HQ3_TOKEN_CLIENT_GE_DMA_SETUP if d.len() >= 4 && d[3] == SEND_PIXELS_DRAW => {
                 let xs = self.tl_rect[4];
                 let (w, h) = (xs & 0xFFFF, xs >> 16);
                 let words = (w * super::rss::bytes_per_pixel(self.xfrmode)).div_ceil(4);
                 self.send_pixels = [words, 0, 0, h, 0, 1, SEND_PIXELS_DRAW, 0];
                 self.send_pixels_pending = 1;
             }
-            tok::RESTORE_RSS => {
+            tok::MGRAS_HQ3_CFIFO_CMD_RESTORE_RASTER_STATE => {
                 if self.tex_reading != 0 {
                     self.tex_reading = 0;
                     sink.rss_write(re::XFRCONTROL, 0, false);
@@ -1453,8 +1453,8 @@ impl Gl {
                 self.pixel_op = 0;
                 self.end_raster(sink);
             }
-            tok::GET_PIXELS => self.get_pixels(w0 & 2 != 0, sink),
-            tok::MGRAS_HQ3_CFIFO_CMD_GE_STATE_BLOCK | tok::INIT_PIXEL_STATE_ERAM if d.len() >= 7 => {
+            tok::MGRAS_HQ3_CFIFO_CMD_GET_PIXELS => self.get_pixels(w0 & 2 != 0, sink),
+            tok::MGRAS_HQ3_CFIFO_CMD_GE_STATE_BLOCK | tok::MGRAS_HQ3_CFIFO_CMD_INIT_PIXEL_STATE_BLOCK if d.len() >= 7 => {
                 self.pixel_state_block(d);
             }
             tok::TEX_COORD => self.texcoord = args_f32(d),
@@ -1465,10 +1465,10 @@ impl Gl {
             tok::POINT_SMOOTH => self.point_smooth = on,
             // Our pixel paths never texture, which is what the bracket
             // asks the GE for; the texture state itself stays as it was.
-            tok::SAVE_TEXMODE | tok::RESTORE_TEXMODE => {}
+            tok::MGRAS_HQ3_CFIFO_CMD_SAVE_TEXTURE_MODE | tok::MGRAS_HQ3_CFIFO_CMD_RESTORE_TEXTURE_MODE => {}
             // The TE load path here needs neither (an absent table is the
             // identity; each token_08d is a whole sub-load).
-            tok::TL_NO_TABLE | tok::TL_SUBLOAD_END => {}
+            tok::MGRAS_HQ3_CFIFO_CMD_TEXTURE_LOAD | tok::MGRAS_HQ3_CFIFO_CMD_TEXTURE_LOAD_END => {}
             tok::TEX_GENIV if d.len() >= 3 && d[0].wrapping_sub(0x2000) < 4 && d[1] == 0x2500 => {
                 self.texgen_mode[(d[0] - 0x2000) as usize] = match d[2] {
                     0x2401 => 0,
@@ -1499,16 +1499,16 @@ impl Gl {
             tok::TOKEN_00B | tok::MGRAS_HQ3_CFIFO_CMD_TEXTURE_OFF => {
                 self.tex_on = (cmd == tok::TOKEN_00B) as u32;
                 if self.raster_loaded != 0 {
-                    sink.rss_write(te_reg::TEXMODE1, self.texture_mode_first(), false);
+                    sink.rss_write(te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST, self.texture_mode_first(), false);
                 }
             }
-            tok::RSS_REG_SHADOW_IDX if d.len() >= 4 => {
+            tok::MGRAS_HQ3_CFIFO_CMD_DETAIL_TEXTURE_FUNC if d.len() >= 4 => {
                 self.te_write(d[2] & 0x3FF, d[3], sink);
             }
             tok::TOKEN_0EB if !d.is_empty() => {
-                self.te_write(te_reg::TXBASE, d[0], sink);
+                self.te_write(te_reg::MGRAS_TE1_REG_F186, d[0], sink);
             }
-            tok::SEND_PIXELS if d.len() >= 8 => {
+            tok::MGRAS_HQ3_CFIFO_CMD_SEND_PIXELS if d.len() >= 8 => {
                 self.send_pixels.copy_from_slice(&d[..8]);
                 self.send_pixels_pending = 1;
             }
@@ -1518,7 +1518,7 @@ impl Gl {
                 self.bitmap_row = 0;
                 self.bitmap_pending = 1;
             }
-            tok::GENERAL_BITMAP if d.len() >= 5 => {
+            tok::MGRAS_HQ3_CFIFO_CMD_GENERAL_BITMAP if d.len() >= 5 => {
                 self.bitmap = [d[0], d[1], d[2], d[3], d[4], 0, 0, 0];
                 self.bitmap_general = 1;
                 self.bitmap_row = 0;
@@ -2036,20 +2036,20 @@ impl Gl {
         let fixc = |c: f32| (c as f64 * 0xFF_F000 as f64) as i32 as u32;
         for k in 0..4 {
             sink.rss_write(re::RED + k as u32, fixc(a.c[k]), false);
-            sink.rss_write(re::DRE + 2 * k as u32, fixc((b.c[k] - a.c[k]) / len), false);
+            sink.rss_write(re::MGRAS_RE4_COLOR_RED_EDGE + 2 * k as u32, fixc((b.c[k] - a.c[k]) / len), false);
         }
         let z64 = |v: f64| (v * 4096.0) as i64 as u64;
         let (z, dz) = (z64(a.z as f64), z64((b.z as f64 - a.z as f64) / len as f64));
-        sink.rss_write(re::Z, (z >> 32) as u32, false);
-        sink.rss_write(re::Z + 1, z as u32, false);
-        sink.rss_write(re::Z + 4, (dz >> 32) as u32, false);
-        sink.rss_write(re::Z + 5, dz as u32, false);
+        sink.rss_write(re::MGRAS_RE4_DEPTH_HI, (z >> 32) as u32, false);
+        sink.rss_write(re::MGRAS_RE4_DEPTH_HI + 1, z as u32, false);
+        sink.rss_write(re::MGRAS_RE4_DEPTH_HI + 4, (dz >> 32) as u32, false);
+        sink.rss_write(re::MGRAS_RE4_DEPTH_HI + 5, dz as u32, false);
         if self.texturing() {
             // S/W, T/W, Q/W at the start and their steps per pixel along
             // the major axis (in the edge step registers).
             let [qa, qb] = normalised_q([tex_q(&a), tex_q(&b)]);
             for k in 0..3 {
-                let (r, dr) = [(te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, te_reg::DSWE), (te_reg::TW, te_reg::DTWE), (te_reg::WI, te_reg::DWIE)][k];
+                let (r, dr) = [(te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_EDGE_STEP_UPPER), (te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_EDGE_STEP_UPPER), (te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_UPPER, te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_EDGE_STEP_UPPER)][k];
                 put64(sink, r, qa[k] * te1::ITER_ONE);
                 put64(sink, dr, (qb[k] - qa[k]) / len as f64 * te1::ITER_ONE);
             }
@@ -2753,11 +2753,11 @@ impl Gl {
         sink.rss_write(re::COLORMASKLSBSA, lsb, false);
         sink.rss_write(re::COLORMASKLSBSB, lsb, false);
         sink.rss_write(re::COLORMASKMSBS, msb, false);
-        sink.rss_write(re::LSPAT, self.line_pattern, false);
+        sink.rss_write(re::MGRAS_RE4_LINE_STIPPLE_PATTERN, self.line_pattern, false);
         if self.poly_stipple != 0 {
             for (i, row) in self.stipple_rows.iter().enumerate() {
-                sink.rss_write(re::DEVICE_ADDR, super::rss::POLY_STIPPLE_RAM + i as u32, false);
-                sink.rss_write(re::DEVICE_DATA, *row, false);
+                sink.rss_write(re::MGRAS_RE4_DEVICE_ADDR, super::rss::POLY_STIPPLE_RAM + i as u32, false);
+                sink.rss_write(re::MGRAS_RE4_DEVICE_DATA, *row, false);
             }
         }
     }
@@ -2899,11 +2899,11 @@ impl Gl {
         if w.valid != 0 {
             sink.rss_write(re::XYWIN, w.origin, false);
             for (n, [x, y]) in w.masks.iter().enumerate() {
-                sink.rss_write(re::SCRMSK1X + 2 * n as u32, *x, false);
-                sink.rss_write(re::SCRMSK1X + 2 * n as u32 + 1, *y, false);
+                sink.rss_write(re::MGRAS_RE4_SCREEN_MASK1_X + 2 * n as u32, *x, false);
+                sink.rss_write(re::MGRAS_RE4_SCREEN_MASK1_X + 2 * n as u32 + 1, *y, false);
             }
-            sink.rss_write(re::WINMODE, w.mode, false);
-            sink.rss_write(super::rss::reg::MGRAS_PP1_WINDOW_MODE, w.pp1winmode, false);
+            sink.rss_write(re::MGRAS_RE4_WINDOW_MODE, w.mode, false);
+            sink.rss_write(super::rss::reg::MGRAS_PP1_WINDOW_MODE, w.window_mode, false);
             sink.rss_write(re::DRBPOINTERS, self.draw_pointers(), false);
         }
         self.fill_loaded = 0;
@@ -3156,17 +3156,17 @@ impl Gl {
         let x1 = cw.x + dxdy1 * dy;
         let x2 = bw.x + dxdy2 * (bw.y + 0.5 - ymid);
         let pos = |f: f32| (f + POS_BIAS).to_bits();
-        sink.rss_write(re::TRI_YMID, pos(bw.y + 0.5), false);
-        sink.rss_write(re::TRI_YMID + 1, pos(aw.y + 0.5), false);
-        for (reg, s) in [(re::TRI_DXDY0, dxdy0), (re::TRI_DXDY1, dxdy1), (re::MGRAS_RE4_TRI_SLOPE_LOWER_HI, dxdy2)] {
+        sink.rss_write(re::MGRAS_RE4_TRI_Y_MID, pos(bw.y + 0.5), false);
+        sink.rss_write(re::MGRAS_RE4_TRI_Y_MID + 1, pos(aw.y + 0.5), false);
+        for (reg, s) in [(re::MGRAS_RE4_TRI_SLOPE_MAJOR_HI, dxdy0), (re::MGRAS_RE4_TRI_SLOPE_UPPER_HI, dxdy1), (re::MGRAS_RE4_TRI_SLOPE_LOWER_HI, dxdy2)] {
             let f = (s as f64 * (1u64 << 24) as f64) as i64 as u64;
             sink.rss_write(reg, (f >> 32) as u32, false);
             sink.rss_write(reg + 1, f as u32, false);
         }
-        sink.rss_write(re::TRI_X0, pos(x0), false);
-        sink.rss_write(re::TRI_X0 + 1, pos(x1), false);
-        sink.rss_write(re::TRI_X2, pos(x2), false);
-        sink.rss_write(re::TRI_X2 + 1, pos(cw.y + 0.5), false);
+        sink.rss_write(re::MGRAS_RE4_TRI_X_MAJOR, pos(x0), false);
+        sink.rss_write(re::MGRAS_RE4_TRI_X_MAJOR + 1, pos(x1), false);
+        sink.rss_write(re::MGRAS_RE4_TRI_X_LOWER, pos(x2), false);
+        sink.rss_write(re::MGRAS_RE4_TRI_X_LOWER + 1, pos(cw.y + 0.5), false);
         // Colour: start value at the first pixel, steps along the span and
         // down the major edge.
         let dx_x = (if ltor { x0.ceil() } else { x0.floor() }) - cw.x + 0.5;
@@ -3190,8 +3190,8 @@ impl Gl {
                 }
             };
             sink.rss_write(re::RED + k as u32, fixc(start), false);
-            sink.rss_write(re::DRE + 2 * k as u32, fixc(color_red_edge), false);
-            sink.rss_write(re::DRE + 2 * k as u32 + 1, fixc(color_red_span), false);
+            sink.rss_write(re::MGRAS_RE4_COLOR_RED_EDGE + 2 * k as u32, fixc(color_red_edge), false);
+            sink.rss_write(re::MGRAS_RE4_COLOR_RED_EDGE + 2 * k as u32 + 1, fixc(color_red_span), false);
         }
         // Fog is looked up from the window depth: its plane too.
         if self.depth_test != 0 || self.fog_per_pixel() {
@@ -3209,8 +3209,8 @@ impl Gl {
             }
             for (k, val) in [z, dzx_out, dze].into_iter().enumerate() {
                 let f = (val * 4096.0) as i64 as u64;
-                sink.rss_write(re::Z + 2 * k as u32, (f >> 32) as u32, false);
-                sink.rss_write(re::Z + 2 * k as u32 + 1, f as u32, false);
+                sink.rss_write(re::MGRAS_RE4_DEPTH_HI + 2 * k as u32, (f >> 32) as u32, false);
+                sink.rss_write(re::MGRAS_RE4_DEPTH_HI + 2 * k as u32 + 1, f as u32, false);
             }
         }
         self.fog_state(sink);
@@ -3237,10 +3237,10 @@ impl Gl {
             let put = |r: u32, v: f64, sink: &mut dyn Hq3Sink| put64(sink, r, v * te1::ITER_ONE);
             let [s, t, w] = planes;
             for (r, v) in [
-                (te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, s[0]), (te_reg::TW, t[0]), (te_reg::WI, w[0]),
-                (te_reg::DWIE, w[2]), (te_reg::DWIX, w[1]), (te_reg::DWIY, w[3]),
-                (te_reg::DSWE, s[2]), (te_reg::DTWE, t[2]), (te_reg::DSWX, s[1]),
-                (te_reg::DTWX, t[1]), (te_reg::DSWY, s[3]), (te_reg::DTWY, t[3]),
+                (te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_UPPER, s[0]), (te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_UPPER, t[0]), (te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_UPPER, w[0]),
+                (te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_EDGE_STEP_UPPER, w[2]), (te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_X_STEP_UPPER, w[1]), (te_reg::MGRAS_TE1_TEXTURE_ONE_OVER_W_Y_STEP_UPPER, w[3]),
+                (te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_EDGE_STEP_UPPER, s[2]), (te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_EDGE_STEP_UPPER, t[2]), (te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_X_STEP_UPPER, s[1]),
+                (te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_X_STEP_UPPER, t[1]), (te_reg::MGRAS_TE1_TEXTURE_S_OVER_W_Y_STEP_UPPER, s[3]), (te_reg::MGRAS_TE1_TEXTURE_T_OVER_W_Y_STEP_UPPER, t[3]),
             ] {
                 put(r, v, sink);
             }
@@ -3377,16 +3377,16 @@ impl Gl {
         // The driver's texture placement, for following libGLcore's TRAM
         // bookkeeping over a long run (`mgras trace <file> tex`).
         if sink.tracing_tex()
-            && matches!(r, te_reg::TXSIZE | te_reg::TXADDR | te_reg::TXMIPMAP | te_reg::TL_ADDR | te_reg::TL_SPEC | te_reg::TL_MIPMAP)
+            && matches!(r, te_reg::MGRAS_TE1_TEXTURE_SIZE | te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX | te_reg::MGRAS_TE1_TEXTURE_MIPMAP_LEVELS | te_reg::MGRAS_TE1_TEXTURE_LOADER_INDEX | te_reg::MGRAS_TE1_TEXTURE_LOADER_LEVEL_SPEC | te_reg::MGRAS_TE1_TEXTURE_LOADER_MIPMAP_BLOCK)
         {
             let idx = match r {
-                te_reg::TXMIPMAP => format!(" [{}]", self.te_index),
-                te_reg::TL_MIPMAP => format!(" [{}]", self.te[te1::CONTEXT_REGS.iter().position(|&c| c == te_reg::TL_ADDR).unwrap_or(0)]),
+                te_reg::MGRAS_TE1_TEXTURE_MIPMAP_LEVELS => format!(" [{}]", self.te_index),
+                te_reg::MGRAS_TE1_TEXTURE_LOADER_MIPMAP_BLOCK => format!(" [{}]", self.te[te1::CONTEXT_REGS.iter().position(|&c| c == te_reg::MGRAS_TE1_TEXTURE_LOADER_INDEX).unwrap_or(0)]),
                 _ => String::new(),
             };
             sink.trace(format!("TEX reg {r:#05x}{idx} = {v:#x}"));
         }
-        if r == re::DEVICE_ADDR || r == re::DEVICE_DATA {
+        if r == re::MGRAS_RE4_DEVICE_ADDR || r == re::MGRAS_RE4_DEVICE_DATA {
             // The raster engine's device space (the texture colour tables,
             // `te1::TEX_LUT_DEV`, among it) is board state, not context
             // state: RE4 RAM the kernel's context switch does not save.
@@ -3395,7 +3395,7 @@ impl Gl {
             // advancing the address itself.
             sink.rss_write(r, v, false);
             return true;
-        } else if r == te_reg::TXADDR {
+        } else if r == te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX {
             self.te_index = v;
         } else if let Some(i) = te1::CONTEXT_REGS.iter().position(|&x| x == r) {
             self.te[i] = v;
@@ -3406,7 +3406,7 @@ impl Gl {
             return false;
         }
         if self.raster_loaded != 0 {
-            sink.rss_write(r, if r == te_reg::TEXMODE1 { self.texture_mode_first() } else { v }, false);
+            sink.rss_write(r, if r == te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST { self.texture_mode_first() } else { v }, false);
         } else {
             self.te_dirty = 1;
         }
@@ -3417,7 +3417,7 @@ impl Gl {
     /// another context may have used the TE, else texture_mode_first alone).
     fn load_te(&mut self, sink: &mut dyn Hq3Sink) {
         if self.te_dirty == 0 {
-            sink.rss_write(te_reg::TEXMODE1, self.texture_mode_first(), false);
+            sink.rss_write(te_reg::MGRAS_RE4_TEXTURE_MODE_FIRST, self.texture_mode_first(), false);
             return;
         }
         self.te_dirty = 0;
@@ -3425,12 +3425,12 @@ impl Gl {
             sink.rss_write(r, if i == 0 { self.texture_mode_first() } else { self.te[i] }, false);
         }
         for (k, &r) in te1::TABLE_REGS.iter().enumerate() {
-            sink.rss_write(te_reg::TXADDR, 0, false);
+            sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX, 0, false);
             for &v in &self.te_tables[k] {
                 sink.rss_write(r, v, false);
             }
         }
-        sink.rss_write(te_reg::TXADDR, self.te_index, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LEVEL_TABLE_INDEX, self.te_index, false);
     }
 
     /// A texture image (token_08d routine 0x511A): the texels to the
@@ -3498,16 +3498,16 @@ impl Gl {
             (1, false)
         };
         let n_ext = (bpt / comp).clamp(1, 4);
-        let texture_loader_mode = self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::TL_MODE).unwrap_or(0)];
+        let texture_loader_mode = self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::MGRAS_TE1_TEXTURE_LOADER_MODE).unwrap_or(0)];
         let nc = ((texture_loader_mode >> 1) & 3) as usize + 1;
         let alpha_class = !raw && (self.te[0] >> 9) & 7 == 1;
         if sink.tracing_tex() {
-            let spec = self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::TL_SPEC).unwrap_or(0)];
+            let spec = self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::MGRAS_TE1_TEXTURE_LOADER_LEVEL_SPEC).unwrap_or(0)];
             sink.trace(format!(
                 "TEX load rect {:?} dest {:?} scale {scale} elem {} hdr {:x?} bytes {} pitch {pitch} bpt {bpt} n_ext {n_ext} \
                  texture_loader_mode {texture_loader_mode:#x} texture_loader_level_spec {spec:#x} texture_mode_first {:#x} texture_loader_mipmap_block {:#x}",
                 self.tl_rect.map(|v| v as i32), self.tl_dest, self.tl_elem, &self.send_pixels[..6], bytes.len(), self.te[0],
-                self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::TL_MIPMAP).unwrap_or(0)]
+                self.te[te1::CONTEXT_REGS.iter().position(|&r| r == te_reg::MGRAS_TE1_TEXTURE_LOADER_MIPMAP_BLOCK).unwrap_or(0)]
             ));
         }
         self.begin_raster(sink);
@@ -3517,20 +3517,20 @@ impl Gl {
             // earlier load since the batch began may have left its own
             // page in the TE (traced: TyrQuake's lightmap loads to page 7,
             // then its warp copy to 0x37 landed on the lightmaps).
-            for r in [te_reg::TL_MODE, te_reg::TL_SPEC, te_reg::TL_MIPMAP, te_reg::TL_BORDER] {
+            for r in [te_reg::MGRAS_TE1_TEXTURE_LOADER_MODE, te_reg::MGRAS_TE1_TEXTURE_LOADER_LEVEL_SPEC, te_reg::MGRAS_TE1_TEXTURE_LOADER_MIPMAP_BLOCK, te_reg::MGRAS_TE1_TEXTURE_LOADER_BORDER_BLOCK] {
                 if let Some(i) = te1::CONTEXT_REGS.iter().position(|&c| c == r) {
                     sink.rss_write(r, self.te[i], false);
                 }
             }
         } else {
-            sink.rss_write(te_reg::TL_MIPMAP, self.tl_dest[3], false);
-            sink.rss_write(te_reg::TL_BORDER, self.tl_dest[4], false);
+            sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_MIPMAP_BLOCK, self.tl_dest[3], false);
+            sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_BORDER_BLOCK, self.tl_dest[4], false);
         }
-        sink.rss_write(te_reg::TL_ADDR, 0, false);
-        sink.rss_write(te_reg::TL_S_SIZE, w as u32, false);
-        sink.rss_write(te_reg::TL_T_SIZE, h as u32, false);
-        sink.rss_write(te_reg::TL_S_LEFT, s0, false);
-        sink.rss_write(te_reg::TL_T_BOTTOM, t0, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_INDEX, 0, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_WIDTH, w as u32, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_HEIGHT, h as u32, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_LEFT, s0, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_BOTTOM, t0, false);
         sink.rss_write(re::XFRSIZE, (h as u32) << 16 | w as u32, false);
         sink.rss_write(re::XFRCONTROL, TE_LOAD_START, false);
         // Byte components taken as they come: a TRAM restore (the texture
@@ -3645,13 +3645,13 @@ impl Gl {
     /// Texture rows (4 bytes a texel) into the level the loader points at.
     fn tex_load_lines(&mut self, lines: &[Vec<u8>], s0: u32, t0: u32, w: usize, h: usize, sink: &mut dyn Hq3Sink) {
         self.begin_raster(sink);
-        sink.rss_write(te_reg::TL_MIPMAP, self.tl_dest[3], false);
-        sink.rss_write(te_reg::TL_BORDER, self.tl_dest[4], false);
-        sink.rss_write(te_reg::TL_ADDR, 0, false);
-        sink.rss_write(te_reg::TL_S_SIZE, w as u32, false);
-        sink.rss_write(te_reg::TL_T_SIZE, h as u32, false);
-        sink.rss_write(te_reg::TL_S_LEFT, s0, false);
-        sink.rss_write(te_reg::TL_T_BOTTOM, t0, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_MIPMAP_BLOCK, self.tl_dest[3], false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_BORDER_BLOCK, self.tl_dest[4], false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_INDEX, 0, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_WIDTH, w as u32, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_HEIGHT, h as u32, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_LEFT, s0, false);
+        sink.rss_write(te_reg::MGRAS_TE1_TEXTURE_LOADER_COPY_BOTTOM, t0, false);
         sink.rss_write(re::XFRSIZE, (h as u32) << 16 | w as u32, false);
         sink.rss_write(re::XFRCONTROL, TE_LOAD_START, false);
         for (row, line) in lines.iter().enumerate() {
