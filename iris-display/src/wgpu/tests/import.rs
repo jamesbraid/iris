@@ -1,7 +1,7 @@
 //! Imported host memory end to end: kernels store and load whole words in
 //! a host buffer across several buffer slices, and the CPU reads the
 //! result straight from that buffer. They skip where the adapter cannot
-//! import host memory (`IRIS_REQUIRE_GPU=1` makes that a failure).
+//! import host memory (`IRIS_TEST_GPU=require` makes that a failure).
 //! `SGI_GPU=software` runs them on the software adapter.
 
 use std::sync::Arc;

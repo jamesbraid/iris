@@ -874,7 +874,7 @@ fn scanout10_gives_the_ten_bit_colour_maps_on_the_cpu_and_the_gpu() {
             Ok(e) => e,
             Err(why) => {
                 assert!(gpu, "the CPU engine: {why:?}");
-                assert!(std::env::var_os("IRIS_REQUIRE_GPU").is_none_or(|v| v != "1"), "no GPU: {why:?}");
+                assert!(!iris_env::test_gpu_required(), "no GPU: {why:?}");
                 break;
             }
         };

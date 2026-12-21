@@ -12,7 +12,7 @@ fn gpu() -> Option<Arc<Gpu>> {
     match Gpu::standalone(&GpuOptions::default()) {
         Ok(g) => Some(g),
         Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") { panic!("no GPU: {e}") }
+            if iris_env::test_gpu_required() { panic!("no GPU: {e}") }
             eprintln!("skipped: {e}");
             None
         }
@@ -294,7 +294,7 @@ fn a_failed_gpu_stops_the_scanout_and_does_not_fall_back() {
     let gpu = match Gpu::new(&GpuOptions::default(), Box::new(move |_| { seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); })) {
         Ok(g) => g,
         Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") { panic!("no GPU: {e}") }
+            if iris_env::test_gpu_required() { panic!("no GPU: {e}") }
             return eprintln!("skipped: {e}");
         }
     };

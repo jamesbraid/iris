@@ -21,12 +21,12 @@ mod support;
 
 const LOST: &str = "NVIDIA GeForce RTX 4090: wgpu device lost (Unknown): gone";
 
-/// A device that reports into `loss`, or none on a host without an adapter (`IRIS_REQUIRE_GPU=1` makes that a failure).
+/// A device that reports into `loss`, or none on a host without an adapter (`IRIS_TEST_GPU=require` makes that a failure).
 fn adapter(loss: &Arc<GpuLoss>) -> Option<Arc<Gpu>> {
     match Gpu::new(&GpuOptions::default(), loss.callback()) {
         Ok(g) => Some(g),
         Err(e) => {
-            assert!(std::env::var_os("IRIS_REQUIRE_GPU").is_none_or(|v| v != "1"), "no GPU: {e}");
+            assert!(!iris_env::test_gpu_required(), "no GPU: {e}");
             eprintln!("skipped: {e}");
             None
         }

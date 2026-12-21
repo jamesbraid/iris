@@ -115,6 +115,11 @@ pub fn parse_int(v: &str) -> Option<u64> {
     }
 }
 
+/// Whether GPU tests must find a device: `IRIS_TEST_GPU` is `require` or `software`.
+pub fn test_gpu_required() -> bool {
+    TEST_GPU.is("require") || TEST_GPU.is("software")
+}
+
 const UNREAD: u8 = 0;
 
 /// An on/off switch.

@@ -35,7 +35,7 @@ impl Subject for Xz {
             match sgi_gr2::wgpu::Gpu::new(&Default::default(), loss.callback()) {
                 Ok(gpu) => config.gpu = Some(gpu),
                 Err(e) => {
-                    assert!(std::env::var_os("IRIS_REQUIRE_GPU").is_none_or(|v| v != "1"), "no GPU: {e}");
+                    assert!(!iris_env::test_gpu_required(), "no GPU: {e}");
                     eprintln!("skipped the GPU: {e}");
                 }
             }

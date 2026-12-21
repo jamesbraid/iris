@@ -5973,6 +5973,7 @@ dependencies = [
  "crossbeam-queue",
  "crossbeam-utils",
  "iris-base",
+ "iris-env",
  "log",
  "parking_lot",
  "postcard",

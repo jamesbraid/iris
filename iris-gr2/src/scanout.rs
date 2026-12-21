@@ -145,7 +145,7 @@ pub(super) fn test_gpu() -> Option<Arc<Gpu>> {
     match Gpu::new(&crate::wgpu::GpuOptions::default(), Box::new(|_| {})) {
         Ok(g) => Some(g),
         Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") { panic!("no GPU: {e}") }
+            if iris_env::test_gpu_required() { panic!("no GPU: {e}") }
             eprintln!("skipped: {e}");
             None
         }
@@ -340,7 +340,7 @@ mod tests {
         let gpu = match Gpu::new(&crate::wgpu::GpuOptions::default(), Box::new(move |_| { seen.fetch_add(1, Ordering::SeqCst); })) {
             Ok(g) => g,
             Err(e) => {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") { panic!("no GPU: {e}") }
+            if iris_env::test_gpu_required() { panic!("no GPU: {e}") }
             return eprintln!("skipped: {e}");
         }
         };
