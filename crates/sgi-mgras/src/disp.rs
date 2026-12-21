@@ -1,6 +1,8 @@
-//! `src/disp_timing.rs`, the part of iris's `disp` the scan-out uses.
+//! What the engine takes from iris-display's `disp`: the frame buffer size and the VC2 timing decoders.
 
-#[path = "../../../src/disp_timing.rs"]
-mod timing;
+pub use crate::vc2::{decode_vc2_timings, decode_vc2_totals, Vc2Totals};
 
-pub use timing::{decode_vc2_timings, decode_vc2_totals, Vc2Totals, FB_MAX_H, FB_STRIDE};
+/// Row stride of every display buffer, in pixels (iris-display's `disp::FB_STRIDE`).
+pub const FB_STRIDE: usize = 2048;
+/// Rows of the display buffers (iris-display's `disp::FB_MAX_H`).
+pub const FB_MAX_H: usize = 2048;
