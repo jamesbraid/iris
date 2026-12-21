@@ -50,12 +50,13 @@ pub(crate) fn repo_root() -> &'static std::path::Path {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crate sits in the repository")
 }
 
-/// Fixtures the board's tests and `iris`'s machine-level Newport tests share.
 #[cfg(all(any(test, feature = "test-support"), feature = "wgpu"))]
 #[cfg(test)]
 #[path = "../../src/test_frame_pin.rs"]
 pub(crate) mod test_frame_pin;
 
+/// Fixtures the board's tests and `iris`'s machine-level Newport tests share.
+#[cfg(all(any(test, feature = "test-support"), feature = "wgpu"))]
 pub mod testing;
 
 pub mod rex3;

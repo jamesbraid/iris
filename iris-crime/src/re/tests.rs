@@ -2,8 +2,8 @@
 //! The rest are in `sgi-crime-re`.
 
 use super::*;
-use crate::dev::crime::gbe::gbe_reg::*;
-use crate::dev::crime::gbe::*;
+use crate::gbe::gbe_reg::*;
+use crate::gbe::*;
 use sgi_crime_re::re_reg::*;
 
 /// An engine on its own thread, for tests: `write32`/`write64` retry

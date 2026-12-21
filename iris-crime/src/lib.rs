@@ -24,6 +24,10 @@ pub mod mem;
 pub mod re;
 pub mod trace;
 
+#[cfg(test)]
+#[path = "../../src/test_frame_pin.rs"]
+pub(crate) mod test_frame_pin;
+
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;

@@ -33,5 +33,6 @@ cranelift-jit      = { version = "0.134", optional = true }
 cranelift-module   = { version = "0.134", optional = true }
 
 [dev-dependencies]
+blake3 = "1"
 iris-base = { path = "../iris-base", features = ["test-support"] }
 iris-mem = { path = "../iris-mem", features = ["test-support"] }
