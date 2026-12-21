@@ -314,6 +314,8 @@ struct View {
     /// The channel a request's word names (`KonaBackend::channel_index`), for the words a request can use.
     words: Vec<(u32, usize)>,
     cursor: (i32, i32, bool),
+    /// `KonaBackend::cursor_origin`.
+    pointer: Option<(i32, i32)>,
 }
 
 impl View {
@@ -736,7 +738,7 @@ impl Inner {
         let managed = self.core.managed;
         let windows = (0..super::back::display::channels::CHANNELS).map(|c| self.back.channel_window(c, managed)).collect();
         let words = (0..=super::back::display::channels::CHANNELS as u32 + 1).chain([super::back::display::channels::GVO_ID]).filter_map(|w| Some((w, self.back.channel_index(w)?))).collect();
-        View { heads, windows, words, cursor: self.back.dac_cursor() }
+        View { heads, windows, words, cursor: self.back.dac_cursor(), pointer: self.back.cursor_origin() }
     }
 
     fn head_info(&self, head: u32) -> HeadInfo {
@@ -1146,6 +1148,12 @@ impl<M: HostMem> KonaEngine<M> {
     /// and whether it is enabled in X11 mode. For a shell that publishes the pointer.
     pub fn dac_cursor(&self) -> (i32, i32, bool) {
         self.sh.view.lock().cursor
+    }
+
+    /// Where the pointer is on channel 0, without waiting for queued stores: the origin of the glyph cursor's 64 by 64 box
+    /// in screen pixels from the top left (signed), else the DAC image's. None while neither shows. IRIX draws the glyph.
+    pub fn cursor(&self) -> Option<(i32, i32)> {
+        self.sh.view.lock().pointer
     }
 
     /// What the GPU store has done: records, batches, copies, readbacks, copies refused for a word too wide, and the ops that

@@ -430,6 +430,27 @@ pub unsafe extern "C" fn sgi_kona_dac_cursor(h: *mut IrisEngine, x: *mut i32, y:
     }
 }
 
+/// Where the pointer is on channel 0, as `KonaEngine::cursor` reports: the origin of the glyph cursor's 64 by 64 box in
+/// screen pixels from the top left (signed) in `*x` and `*y`, else the DAC image's, and in `*on` whether either shows,
+/// for a shell that publishes the pointer. OK; ERROR for a NULL output.
+///
+/// # Safety
+/// `h` is a live KONA handle; `x` and `y` point to `int32_t` and `on` to `uint32_t`.
+#[no_mangle]
+pub unsafe extern "C" fn sgi_kona_cursor(h: *mut IrisEngine, x: *mut i32, y: *mut i32, on: *mut u32) -> c_int {
+    unsafe {
+        call::<KonaEngine<CMem>, _>(h, Point::Flags, IRIS_ENGINE_FAULT, |e| {
+            if x.is_null() || y.is_null() || on.is_null() {
+                return sgi_engine::ffi::IRIS_ENGINE_ERROR;
+            }
+            let at = e.cursor();
+            let (cx, cy) = at.unwrap_or((0, 0));
+            (*x, *y, *on) = (cx, cy, at.is_some() as u32);
+            IRIS_ENGINE_OK
+        })
+    }
+}
+
 /// What the GPU store has done, for a shell that asserts a GPU run executed GPU records and fell back to the CPU for none.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
