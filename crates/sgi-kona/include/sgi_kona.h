@@ -133,6 +133,13 @@ int sgi_kona_take_damage(IrisEngine *h, uint32_t head, uint32_t *first, uint32_t
  */
 int sgi_kona_dac_cursor(IrisEngine *h, int32_t *x, int32_t *y, uint32_t *on);
 
+/*
+ * Where the pointer is on channel 0: the origin of the glyph cursor's 64 by 64 box in screen pixels from the top left
+ * (signed) in *x and *y, else the DAC cursor's, and in *on whether either shows. IRIX draws the glyph cursor. ERROR for
+ * a NULL output.
+ */
+int sgi_kona_cursor(IrisEngine *h, int32_t *x, int32_t *y, uint32_t *on);
+
 /* What the GPU store has done, so a shell can assert that a GPU run executed GPU records and fell back to the CPU for none. */
 typedef struct IrisKonaGpuCounters {
     uint64_t records;

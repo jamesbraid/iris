@@ -929,6 +929,11 @@ impl KonaBackend {
         self.tables.lock().dac().state()
     }
 
+    /// Where the pointer is on channel 0: the glyph cursor's box origin, else the DAC's (`Tables::cursor_origin`).
+    pub fn cursor_origin(&self) -> Option<(i32, i32)> {
+        self.tables.lock().cursor_origin()
+    }
+
     /// The channel a request's channel word names (`Channels::physical`).
     pub fn channel_index(&self, word: u32) -> Option<usize> {
         self.channels.physical(word)

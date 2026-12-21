@@ -471,6 +471,16 @@ impl Tables {
         self.rebake_dac();
     }
 
+    /// Where the pointer is, for a shell that steers the host's: the glyph box's top-left when the XMAP shows the
+    /// glyph, else the DAC cursor's origin as its registers hold it, image or not. None with neither on.
+    pub fn cursor_origin(&self) -> Option<(i32, i32)> {
+        if let Some(c) = &self.baked.cursor {
+            return Some((c.x0 as i32, c.y0 as i32));
+        }
+        let (x, y, on) = self.dac.state();
+        on.then_some((x, y))
+    }
+
     /// The DAC's state, for the monitor.
     pub fn dac(&self) -> &Dac {
         &self.dac
@@ -1136,6 +1146,34 @@ mod cursor_tests {
         t.indirect(0x102, 0);
         let c = t.snapshot().hw_cursor().expect("enabled");
         assert_eq!((c.x, c.y), (-32, -32), "the box starts 32 left of and above the frame");
+    }
+
+    /// The pointer's origin for a shell that steers the host's: the glyph's box before the DAC's, nothing
+    /// while neither shows.
+    #[test]
+    fn the_cursor_origin_is_the_glyph_box_or_the_dac_image() {
+        let mut t = Tables::default();
+        assert_eq!(t.cursor_origin(), None, "out of reset the cursor is off");
+        t.indirect(0x102, 34 | 33 << 13);
+        assert_eq!(t.cursor_origin(), None, "placed but not enabled");
+        t.indirect(0x103, 1);
+        assert_eq!(t.cursor_origin(), None, "the crosshair has no origin");
+        t.indirect(0x103, 2);
+        assert_eq!(t.cursor_origin(), Some((2, 1)));
+        t.indirect(0x102, 0);
+        assert_eq!(t.cursor_origin(), Some((-32, -32)), "off the top left, as the box is");
+
+        let mut t = Tables::default();
+        // Control 5 at index 0x204, then x = 2, y = 1 at 0x200.
+        for (selector, value) in [(0xb00, 0x04), (0xb00, 0x02), (0xb02, 5), (0xb00, 0x00), (0xb00, 0x02), (0xb02, 2), (0xb02, 0), (0xb02, 1), (0xb02, 0)] {
+            t.indirect(selector, value);
+        }
+        assert_eq!(t.cursor_origin(), Some((2, 1)), "the DAC's origin when no glyph shows, with no image loaded");
+        t.indirect(0x102, 34 | 33 << 13);
+        t.indirect(0x103, 2);
+        assert_eq!(t.cursor_origin(), Some((2, 1)));
+        t.indirect(0x102, 36 | 35 << 13);
+        assert_eq!(t.cursor_origin(), Some((4, 3)), "the glyph's box wins");
     }
 
     /// A shown cursor takes the frame off the default composition, so it is
