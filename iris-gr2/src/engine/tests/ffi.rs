@@ -5,11 +5,11 @@ use std::ffi::{c_int, c_void};
 use std::ptr::{null, null_mut};
 
 use sgi_engine::ffi::*;
-use sgi_gr2::dev::gr2::hq2;
-use sgi_gr2::ffi::*;
-use support::cabi::{config, host, new};
+use crate::hq2;
+use crate::engine::ffi::*;
+use super::support::cabi::{config, host, new};
 
-mod support;
+use super::support;
 
 fn wr(h: *mut IrisEngine, off: u32, val: u64) {
     for _ in 0..1000 {

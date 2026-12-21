@@ -10,14 +10,14 @@ use std::sync::Arc;
 use sgi_engine::ffi::*;
 use sgi_engine::inject::Point;
 use sgi_engine::{BoardEngine, Event, GpuLoss};
-use sgi_gr2::dev::gr2::engine::{Config, Gr2Engine};
-use sgi_gr2::dev::gr2::Gr2Variant;
-use sgi_gr2::ffi::*;
-use sgi_gr2::wgpu::{Gpu, GpuOptions};
+use crate::engine::engine::{Config, Gr2Engine};
+use crate::variant::Gr2Variant;
+use crate::engine::ffi::*;
+use iris_display::wgpu::{Gpu, GpuOptions};
 use support::cabi::{config, host};
 use support::Ram;
 
-mod support;
+use super::support;
 
 const LOST: &str = "NVIDIA GeForce RTX 4090: wgpu device lost (Unknown): gone";
 

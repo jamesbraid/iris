@@ -1,11 +1,13 @@
 //! Drawing marks the rows it wrote, and composing only the marked rows shows what a whole compose does.
 
-mod support;
+use super::support;
 
 use sgi_engine::{BoardEngine, Chunk, VecSource};
-use sgi_gr2::dev::gr2::re3::*;
-use sgi_gr2::dev::gr2::rows::RowSet;
-use sgi_gr2::dev::gr2::{hq2, AuxWindow, Gr2Probe, Gr2Variant};
+use crate::re3::*;
+use crate::rows::RowSet;
+use crate::hq2;
+use crate::board::{AuxWindow, Gr2Probe};
+use crate::variant::Gr2Variant;
 use support::*;
 
 // ---- the RE3 alone: each op marks the VRAM rows it wrote ----
@@ -514,7 +516,7 @@ fn a_z_clear_names_nothing() {
 
 // ---- the composer: the same rows and pictures, with no engine call in between ----
 
-use sgi_gr2::dev::gr2::engine::Composer;
+use crate::engine::engine::Composer;
 
 /// Take the composer's damage and compose its runs into `shown`, which must be 1280 by 1024.
 fn composer_look(rig: &mut Rig, c: &mut Composer, shown: &mut [u32]) -> Vec<(u32, u32)> {

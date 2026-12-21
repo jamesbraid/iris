@@ -13,13 +13,18 @@ perfetto = ["iris-base/perfetto", "iris-display/perfetto"]
 developer = ["iris-base/developer", "iris-display/developer", "gputrace"]
 gputrace = []
 wgpu = ["dep:wgpu", "dep:bytemuck", "iris-display/wgpu"]
-gr2-jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "iris-base/gr2-jit"]
+gr2-jit = ["dep:sgi-engine", "dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "iris-base/gr2-jit"]
+engine = ["dep:sgi-engine", "wgpu"]
+header-check = ["engine", "dep:cbindgen"]
 test-support = ["iris-base/test-support", "iris-display/test-support"]
 
 [dependencies]
+sgi-engine = { path = "../crates/sgi-engine", optional = true }
+cbindgen = { version = "0.29", optional = true, default-features = false }
 iris-env = { path = "../iris-env" }
 iris-base = { path = "../iris-base" }
 iris-display = { path = "../iris-display" }
+log = "0.4"
 wgpu = { version = "30", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 crossbeam-utils = "0.8"
@@ -34,6 +39,7 @@ cranelift-jit      = { version = "0.134", optional = true }
 cranelift-module   = { version = "0.134", optional = true }
 
 [dev-dependencies]
+sgi-engine = { path = "../crates/sgi-engine", features = ["conformance", "fault-injection"] }
 blake3 = "1"
 iris-base = { path = "../iris-base", features = ["test-support"] }
 iris-display = { path = "../iris-display", features = ["test-support"] }

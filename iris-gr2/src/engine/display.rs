@@ -1,8 +1,8 @@
 //! What the engine says of the picture's size and timing, from the VC1's programming and the board's
 //! monitor code. Facts and their support are in docs/provenance.md.
 
-use super::board::Gr2Probe;
-use super::vc1::Vc1;
+use crate::board::Gr2Probe;
+use crate::vc1::Vc1;
 
 /// VC1 SRAM half-words the kernel and the PROMs fill in: the interlace flag (0, or 16 for an
 /// interlaced file) and the width (a 1024-wide mode is stored as 1025).

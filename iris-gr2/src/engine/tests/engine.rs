@@ -1,11 +1,13 @@
 //! The GR2 engine through `BoardEngine`: the picture, the probe, the read port, a stall that only the
 //! shell's time ends, and saved state.
 
-mod support;
+use super::support;
 
 use sgi_engine::shell::{drain_stalls, quiesce};
 use sgi_engine::{BoardEngine, Chunk, Event, Idle, Read, Refused, StallOn, VecSource, Write};
-use sgi_gr2::dev::gr2::{hq2, re3, AuxWindow, Gr2Probe, Gr2Variant};
+use crate::{hq2, re3};
+use crate::board::{AuxWindow, Gr2Probe};
+use crate::variant::Gr2Variant;
 use support::*;
 
 /// The text-port scene iris pins its composed frame to (`gr2_composed_frame_is_pinned`), through the
@@ -537,8 +539,8 @@ fn the_size_and_timing_follow_the_vc1_and_the_monitor_code() {
 /// threshold the guest wrote to `fifo_full`.
 #[test]
 fn command_fifo_count_drains_with_time_and_raises_the_full_line() {
-    use sgi_gr2::dev::gr2::engine::Gr2Engine;
-    use sgi_gr2::dev::gr2::{CMD_FIFO_DEPTH, CMD_FIFO_DRAIN_NS};
+    use crate::engine::engine::Gr2Engine;
+    use crate::board::{CMD_FIFO_DEPTH, CMD_FIFO_DRAIN_NS};
     let mut rig = Rig::new(Gr2Variant::Xz);
     let e = &mut rig.e;
     let status = |e: &mut Gr2Engine<Ram>, now: u64| match { e.advance(now); e.read(0x6a040, 32) } {
@@ -599,8 +601,8 @@ fn command_fifo_count_drains_with_time_and_raises_the_full_line() {
 /// first, and the line announced through `try_store` reaches the shell.
 #[test]
 fn command_fifo_drain_keeps_its_phase_and_try_store_announces_the_line() {
-    use sgi_gr2::dev::gr2::engine::Gr2Engine;
-    use sgi_gr2::dev::gr2::CMD_FIFO_DRAIN_NS;
+    use crate::engine::engine::Gr2Engine;
+    use crate::board::CMD_FIFO_DRAIN_NS;
     let mut rig = Rig::new(Gr2Variant::Xz);
     let e = &mut rig.e;
     let count = |e: &mut Gr2Engine<Ram>, now: u64| {

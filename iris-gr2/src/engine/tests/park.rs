@@ -1,10 +1,12 @@
 //! How the HQ2 thread waits for work: parked until a push signals it, dozing without a signal, and
 //! woken by a stop or a waiting caller. The counters say which wait it is in; timing is only a bound.
 
-mod support;
+use super::support;
 
 use sgi_engine::{BoardEngine, Write};
-use sgi_gr2::dev::gr2::{hq2, Gr2, Gr2Variant};
+use crate::hq2;
+use crate::Gr2;
+use crate::variant::Gr2Variant;
 use std::time::{Duration, Instant};
 use support::*;
 

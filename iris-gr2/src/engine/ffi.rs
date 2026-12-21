@@ -13,10 +13,11 @@ use sgi_engine::{BoardEngine, Fault};
 use sgi_engine::GpuLoss;
 use sgi_engine::inject::Point;
 
-use crate::dev::gr2::engine::{Composer, Config, Gr2Engine};
-use crate::dev::gr2::{AuxWindow, Gr2Probe};
+use super::engine::{Composer, Config, Gr2Engine};
+use crate::board::AuxWindow;
+use crate::board::Gr2Probe;
 #[cfg(feature = "gpu")]
-use crate::wgpu::{Gpu, GpuOptions};
+use iris_display::wgpu::{Gpu, GpuOptions};
 #[cfg(feature = "gpu")]
 use crate::SharedGpu;
 

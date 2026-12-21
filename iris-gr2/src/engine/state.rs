@@ -6,11 +6,11 @@ use std::sync::atomic::Ordering;
 
 use sgi_engine::{Chunk, Fault, Refused, StateSink, StateSource};
 
-use super::board::{Gr2, GEDMA_OUT_WORDS};
-use super::re3::{FB_H, FB_W};
-use super::vc1::SRAM_SIZE;
-use super::xmap5::CLUT_SIZE;
-use super::ge7::{GeMicroword, GE_MAX, GE_UCODE_WORDS, GE_WINDOW_WORDS};
+use crate::board::{Gr2, GEDMA_OUT_WORDS};
+use crate::re3::{FB_H, FB_W};
+use crate::vc1::SRAM_SIZE;
+use crate::xmap5::CLUT_SIZE;
+use crate::ge7::{GeMicroword, GE_MAX, GE_UCODE_WORDS, GE_WINDOW_WORDS};
 
 const PIECE_WORDS: usize = 4096;
 const PIECE_BYTES: usize = 16 * 1024;

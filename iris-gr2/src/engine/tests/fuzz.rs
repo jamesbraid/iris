@@ -5,8 +5,8 @@
 use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
 use sgi_engine::shell::drain_stalls;
 use sgi_engine::{BoardEngine, HostMem, Idle, MemFault, Swap, Write};
-use sgi_gr2::dev::gr2::engine::{Config, Gr2Engine};
-use sgi_gr2::dev::gr2::Gr2Variant;
+use crate::engine::engine::{Config, Gr2Engine};
+use crate::variant::Gr2Variant;
 
 #[global_allocator]
 static MEMORY: LimitAlloc = LimitAlloc::new(3 << 30);

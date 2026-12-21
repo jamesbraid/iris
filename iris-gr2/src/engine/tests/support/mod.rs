@@ -5,8 +5,10 @@
 
 use sgi_engine::shell::drain_stalls;
 use sgi_engine::{BoardEngine, HostMem, Idle, MemFault, Read, Swap, Write};
-use sgi_gr2::dev::gr2::engine::{Config, Gr2Engine};
-use sgi_gr2::dev::gr2::{hq2, Gr2Probe, Gr2Variant};
+use crate::engine::engine::{Config, Gr2Engine};
+use crate::hq2;
+use crate::board::Gr2Probe;
+use crate::variant::Gr2Variant;
 
 pub struct Ram;
 
@@ -128,7 +130,7 @@ pub mod cabi {
     use std::ptr::{null, null_mut};
 
     use sgi_engine::ffi::*;
-    use sgi_gr2::ffi::*;
+    use crate::engine::ffi::*;
 
     unsafe extern "C" fn ram_read(_: *mut c_void, _: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
         unsafe { std::ptr::write_bytes(buf, 0, len) };

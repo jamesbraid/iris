@@ -23,12 +23,12 @@ use parking_lot::Mutex;
 use sgi_engine::inject::{hit, Point};
 use sgi_engine::{BoardEngine, Event, Fault, HeadTiming, HostMem, Idle, Mark, Outbox, Pump, Read, Rect, Refused, StallOn, StateSink, StateSource, Write};
 
-use super::board::{Gr2, Gr2Probe, GR2_BASE, GR2_SLOT_SIZE};
-use super::variant::Gr2Variant;
+use crate::board::{Gr2, Gr2Probe, GR2_BASE, GR2_SLOT_SIZE};
+use crate::variant::Gr2Variant;
 use super::display;
-use super::gr2comp;
-use super::re3::{FB_H, FB_W};
-use crate::traits::{BUS_BUSY, BUS_OK};
+use crate::gr2comp;
+use crate::re3::{FB_H, FB_W};
+use iris_base::traits::{BUS_BUSY, BUS_OK};
 #[cfg(feature = "gpu")]
 use crate::SharedGpu;
 
@@ -173,7 +173,7 @@ fn new_board(config: &Config, out: &Arc<Outbox>, failure: &Arc<Failure>) -> Resu
     let gr = Gr2::build(Gr2Variant::Xz, p, crate::status::MachineStatus::detached(), None)?;
     #[cfg(feature = "gr2-jit")]
     {
-        use super::re3_jit::{MODE_ASYNC, MODE_OFF, MODE_SYNC};
+        use crate::re3_jit::{MODE_ASYNC, MODE_OFF, MODE_SYNC};
         match config.jit {
             0 => gr.set_jit_mode(MODE_OFF),
             1 => gr.set_jit_mode(MODE_SYNC),
@@ -629,7 +629,7 @@ impl<M: HostMem> BoardEngine for Gr2Engine<M> {
     }
 
     fn irq_levels(&self) -> u64 {
-        crate::ffi::IRIS_GR2_IRQ_FIFO * self.gr.cmd_fifo_irq() as u64
+        super::ffi::IRIS_GR2_IRQ_FIFO * self.gr.cmd_fifo_irq() as u64
     }
 
     fn drain_events(&mut self, out: &mut Vec<Event>, max: usize) {

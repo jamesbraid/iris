@@ -3071,6 +3071,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "cbindgen",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
@@ -3079,10 +3080,12 @@ dependencies = [
  "iris-base",
  "iris-display",
  "iris-env",
+ "log",
  "parking_lot",
  "png",
  "postcard",
  "serde",
+ "sgi-engine",
  "toml 1.1.2+spec-1.1.0",
  "wgpu",
 ]
@@ -5932,39 +5935,15 @@ version = "0.1.0"
 name = "sgi-gpu-core"
 version = "0.1.0"
 dependencies = [
- "ash",
- "bytemuck",
- "iris-env",
- "libc",
- "log",
- "objc2 0.6.4",
- "objc2-metal 0.3.2",
- "parking_lot",
- "pollster",
- "wgpu",
- "windows-sys 0.61.2",
- "winit",
+ "iris-display",
 ]
 
 [[package]]
 name = "sgi-gr2"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "cbindgen",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "crossbeam-utils",
- "iris-base",
- "iris-env",
- "log",
- "parking_lot",
- "sgi-engine",
- "sgi-gl-math",
- "sgi-gpu-core",
+ "iris-display",
+ "iris-gr2",
 ]
 
 [[package]]

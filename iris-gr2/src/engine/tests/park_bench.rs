@@ -1,10 +1,11 @@
 //! Cost of the HQ2 thread's wait for work: `PARK_PATTERN=xterm|mid|sparse|read|pixread PARK_SECS=3
 //! cargo test --release -p sgi-gr2 --test park_bench -- --ignored --nocapture`. Prints one JSON line.
 
-mod support;
+use super::support;
 
 use sgi_engine::{BoardEngine, Idle, Write};
-use sgi_gr2::dev::gr2::{hq2, Gr2Variant};
+use crate::hq2;
+use crate::variant::Gr2Variant;
 use std::time::{Duration, Instant};
 use support::*;
 

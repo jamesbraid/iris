@@ -2,8 +2,9 @@
 
 use sgi_engine::conformance::Subject;
 use sgi_engine::{HostMem, MemFault, Rect, Swap};
-use sgi_gr2::dev::gr2::engine::{Config, Gr2Engine};
-use sgi_gr2::dev::gr2::{hq2, Gr2Variant};
+use crate::engine::engine::{Config, Gr2Engine};
+use crate::hq2;
+use crate::variant::Gr2Variant;
 
 struct Ram;
 
@@ -32,7 +33,7 @@ impl Subject for Xz {
         let loss = sgi_engine::GpuLoss::new();
         #[cfg(feature = "gpu")]
         if self.0 {
-            match sgi_gr2::wgpu::Gpu::new(&Default::default(), loss.callback()) {
+            match iris_display::wgpu::Gpu::new(&Default::default(), loss.callback()) {
                 Ok(gpu) => config.gpu = Some(gpu),
                 Err(e) => {
                     assert!(!iris_env::test_gpu_required(), "no GPU: {e}");

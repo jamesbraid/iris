@@ -1,15 +1,15 @@
 //! A panic in the composer's compose faults the engine and answers Err. Alone in its binary: the
 //! injection point is process-wide, and any other composer would take it.
 
-mod support;
+use super::support;
 
 use std::sync::Mutex;
 
 use sgi_engine::ffi::{iris_engine_free, IRIS_ENGINE_FAULT, IRIS_ENGINE_OK};
 use sgi_engine::inject::{arm, Point};
 use sgi_engine::BoardEngine;
-use sgi_gr2::dev::gr2::Gr2Variant;
-use sgi_gr2::ffi::*;
+use crate::variant::Gr2Variant;
+use crate::engine::ffi::*;
 use support::*;
 
 /// The tests arm one process-wide point, so they run one at a time.
