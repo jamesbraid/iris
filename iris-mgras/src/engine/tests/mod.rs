@@ -1,4 +1,3 @@
-mod support;
 mod conformance;
 mod consumer;
 mod diagnostic;

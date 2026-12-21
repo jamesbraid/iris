@@ -11,13 +11,14 @@ test = false
 doctest = false
 
 [dependencies]
+cbindgen = { version = "0.29", optional = true, default-features = false }
 iris-kona = { path = "../../iris-kona", features = ["engine"] }
 iris-display = { path = "../../iris-display", features = ["wgpu"] }
 
 [features]
 default = []
 wgpu = []
-header-check = ["iris-kona/header-check"]
+header-check = ["iris-kona/header-check", "dep:cbindgen"]
 
 [[example]]
 name = "cbindgen_header"

@@ -8,14 +8,14 @@
 //! in the gr4 reverse-engineering repository. Every register value is what the
 //! diagnostic writes, a software expectation, not a measurement of a board.
 
-use super::support;
+use crate::engine::support;
 
 use crate::engine::engine::{Board, MgrasEngine, Mode};
 use crate::pixmem::{Buffer, Kind};
 use iris_display::wgpu::{Gpu, GpuOptions};
 use std::sync::Arc;
 use sgi_engine::BoardEngine;
-use support::*;
+use crate::engine::support::*;
 
 /// A raster write as the diagnostic sends it: header, then the value.
 fn reg(w: &mut Vec<u32>, r: u32, v: u32) {

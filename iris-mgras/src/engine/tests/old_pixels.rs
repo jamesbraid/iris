@@ -5,11 +5,11 @@
 //! here against the engine's pixel memory: the engine's framebuffer runs
 //! bottom-up, so the old plane's row y is the engine's row 1023 - y.
 
-use super::support;
+use crate::engine::support;
 
 use crate::engine::engine::Mode;
 use crate::pixmem::{Buffer, Kind};
-use support::*;
+use crate::engine::support::*;
 
 /// QEMU's own copies of the recordings, in data/qemu, which carry the fixes the
 /// crate's copies from iris do not.

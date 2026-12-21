@@ -4,12 +4,12 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use sgi_kona::dev::kona::defs::gl::{BLEND, ONE_MINUS_SRC_ALPHA, PROJECTION, SRC_ALPHA};
-use sgi_kona::dev::kona::defs::pixel::{FORMAT_RGBA, TYPE_UNSIGNED_BYTE};
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::ident::KonaConfig;
-use sgi_kona::dev::kona::job::{Grammar, Job};
-use sgi_kona::dev::kona::rig::Rig;
+use iris_kona::defs::gl::{BLEND, ONE_MINUS_SRC_ALPHA, PROJECTION, SRC_ALPHA};
+use iris_kona::defs::pixel::{FORMAT_RGBA, TYPE_UNSIGNED_BYTE};
+use iris_kona::defs::*;
+use iris_kona::KonaConfig;
+use iris_kona::job::{Grammar, Job};
+use iris_kona::engine::rig::Rig;
 use sgi_gpu_core::Gpu;
 
 use crate::harness::{measure, note_compose, Budget, Compose, Path, Row};

@@ -95,6 +95,9 @@ mod back;
 #[cfg(feature = "engine")]
 pub mod engine;
 mod stream;
+#[cfg(feature = "engine")]
+pub mod defs;
+#[cfg(not(feature = "engine"))]
 mod defs;
 mod dma;
 mod flash;
@@ -102,6 +105,9 @@ mod frame;
 mod front;
 mod handle;
 mod ident;
+#[cfg(feature = "engine")]
+pub mod job;
+#[cfg(not(feature = "engine"))]
 mod job;
 mod pipe;
 mod regs;

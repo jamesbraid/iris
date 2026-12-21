@@ -14,10 +14,10 @@ use crate::engine::engine::{Config, Gr2Engine};
 use crate::variant::Gr2Variant;
 use crate::engine::ffi::*;
 use iris_display::wgpu::{Gpu, GpuOptions};
-use support::cabi::{config, host};
-use support::Ram;
+use crate::engine::support::cabi::{config, host};
+use crate::engine::support::Ram;
 
-use super::support;
+use crate::engine::support;
 
 const LOST: &str = "NVIDIA GeForce RTX 4090: wgpu device lost (Unknown): gone";
 

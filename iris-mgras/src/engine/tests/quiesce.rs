@@ -2,7 +2,7 @@
 //! reads answer `Busy` while queued work could change them, status values
 //! never wait, the pump never runs work, and quiescence drains and parks.
 
-use super::support;
+use crate::engine::support;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
 use crate::hq3::host;
 use sgi_engine::{BoardEngine, Event, Idle, Read, Refused, Write};
-use support::*;
+use crate::engine::support::*;
 
 fn engine(mode: Mode, queue_ops: usize, notes: Option<Arc<AtomicU32>>) -> (MgrasEngine<Mem>, Mem) {
     let mem = Mem::default();

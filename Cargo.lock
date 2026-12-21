@@ -5920,13 +5920,13 @@ dependencies = [
 name = "sgi-gfx-bench"
 version = "0.1.0"
 dependencies = [
+ "iris-gr2",
+ "iris-kona",
+ "iris-mgras",
+ "iris-odyssey",
  "parking_lot",
  "sgi-engine",
  "sgi-gpu-core",
- "sgi-gr2",
- "sgi-kona",
- "sgi-mgras",
- "sgi-odyssey",
 ]
 
 [[package]]
@@ -5944,6 +5944,7 @@ dependencies = [
 name = "sgi-gr2"
 version = "0.1.0"
 dependencies = [
+ "cbindgen",
  "iris-display",
  "iris-gr2",
 ]
@@ -5952,6 +5953,7 @@ dependencies = [
 name = "sgi-kona"
 version = "0.1.0"
 dependencies = [
+ "cbindgen",
  "iris-display",
  "iris-kona",
 ]
@@ -5960,6 +5962,7 @@ dependencies = [
 name = "sgi-mgras"
 version = "0.1.0"
 dependencies = [
+ "cbindgen",
  "iris-display",
  "iris-mgras",
 ]
@@ -5968,6 +5971,7 @@ dependencies = [
 name = "sgi-odyssey"
 version = "0.1.0"
 dependencies = [
+ "cbindgen",
  "iris-display",
  "iris-odyssey",
 ]

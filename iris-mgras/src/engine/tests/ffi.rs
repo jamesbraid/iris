@@ -2,7 +2,7 @@
 //! `sgi_mgras_*`, a state saved and loaded through it, and the pixels
 //! checked against the Rust interface on the same words.
 
-use super::support;
+use crate::engine::support;
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::null_mut;
@@ -12,7 +12,7 @@ use crate::pixmem::Kind;
 use crate::engine::ffi::*;
 use sgi_engine::ffi::*;
 use sgi_engine::{BoardEngine, Chunk, Event, Fault, Idle, Pump, Read, Refused, StallOn, StateSink, StateSource, VecSource, Write};
-use support::*;
+use crate::engine::support::*;
 
 unsafe extern "C" fn ram_read(user: *mut c_void, addr: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
     let mem = unsafe { &*(user as *const Mem) };

@@ -15,7 +15,7 @@ use sgi_engine::{BoardEngine, Event, HostMem, Idle, MemFault, Read, Swap, Write}
 use parking_lot::Mutex;
 
 macro_rules! replays {
-    ($($n:literal),*) => { &[$(($n, include_str!(concat!("../data/mgras/", $n, ".replay")))),*] };
+    ($($n:literal),*) => { &[$(($n, include_str!(concat!("tests/data/mgras/", $n, ".replay")))),*] };
 }
 
 /// The recordings that carry writes.

@@ -1,11 +1,11 @@
 //! What the engine answers on the display bus where the guest's own software looks: the DAC's address register, pixel mask and identity, the XMAP's and the VC3's revisions, and the video timing the VC3's tables and the DAC's PLL give.
 //! Offsets are the Octane's `0x07xxxx` window less `0x10000`.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::{BoardEngine, Read, Write};
 use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
-use support::*;
+use crate::engine::support::*;
 
 fn put<E: BoardEngine>(e: &mut E, off: u32, bits: u32, val: u64) {
     assert_eq!(e.write(off, bits, val), Write::Done, "{off:#x}");

@@ -2,13 +2,13 @@
 //! words, with one log line for the failures rather than the compiler's dump.
 #![cfg(feature = "gr4-jit")]
 
-use super::support;
+use crate::engine::support;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::engine::engine::Mode;
 use crate::rss_jit::{MODE_OFF, MODE_SYNC};
-use support::*;
+use crate::engine::support::*;
 
 static WARNS: AtomicU32 = AtomicU32::new(0);
 static DEBUGS: AtomicU32 = AtomicU32::new(0);

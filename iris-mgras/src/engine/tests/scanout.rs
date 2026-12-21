@@ -2,14 +2,14 @@
 //! the size, the generation, the CPU frame, a saved engine's frame, and (when
 //! a GPU is there) the same frame lent and composed into a caller's buffer.
 
-use super::support;
+use crate::engine::support;
 
 use std::sync::Arc;
 
 use sgi_engine::{BoardEngine, Event, FrameWords, Refused, VecSource, Write, DAMAGE_ANY};
 use crate::engine::engine::{Board, Config, MgrasEngine, Mode, Scan, DAMAGE_DISPLAY};
 use iris_display::wgpu::{Gpu, GpuOptions};
-use support::*;
+use crate::engine::support::*;
 
 /// A store to the display bus: `width` bytes of `data` to select `crs` of device `dev`.
 fn bus<E: BoardEngine>(e: &mut E, dev: u32, crs: u32, width: u32, data: u32) {

@@ -1,19 +1,23 @@
 //! GR2 (Express) on an X desktop redraw as the X server's 2D commands send it, then composed; CPU only.
 //! Built from the command forms in the crate's own tests, not a recording: fixed glyph words, a plausible geometry.
 
-#[path = "../../sgi-gr2/tests/support/mod.rs"]
-mod support;
-
 use sgi_engine::shell::drain_stalls;
 use sgi_engine::{BoardEngine, Idle};
-use sgi_gr2::dev::gr2::{hq2, Gr2Variant};
-use support::Rig;
+use iris_gr2::{hq2, Gr2Variant};
+use iris_gr2::engine::support::Rig;
 
 use std::time::{Duration, Instant};
 
 use crate::harness::{measure, show, Budget, Row};
 
-impl Rig {
+/// The bench's drawing commands on the support [`Rig`], which the crate itself does not need.
+trait BenchRig {
+    fn settle(&mut self);
+    fn boxes(&mut self, colour: u32, list: &[[u32; 4]]);
+    fn glyph(&mut self, x: u32, y: u32, seed: u32);
+}
+
+impl BenchRig for Rig {
     /// The support `idle` allows 10_000 rounds; a whole desktop redraw gets ten times that.
     fn settle(&mut self) {
         assert_eq!(drain_stalls(&mut self.e, &mut self.now, 1_000_000, 100_000), Idle::Yes);

@@ -1,14 +1,14 @@
 //! How the HQ2 thread waits for work: parked until a push signals it, dozing without a signal, and
 //! woken by a stop or a waiting caller. The counters say which wait it is in; timing is only a bound.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::{BoardEngine, Write};
 use crate::hq2;
 use crate::Gr2;
 use crate::variant::Gr2Variant;
 use std::time::{Duration, Instant};
-use support::*;
+use crate::engine::support::*;
 
 /// A parked thread that is never signalled still wakes by itself after 50 ms.
 const BACKSTOP_BOUND: Duration = Duration::from_millis(25);

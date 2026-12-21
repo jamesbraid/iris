@@ -7,7 +7,7 @@ use std::time::Instant;
 use parking_lot::RwLock;
 use sgi_engine::shell::drain_stalls;
 use sgi_engine::{BoardEngine, GpuLoss, HostMem, Idle, Lent, MemFault, Swap, Write};
-use sgi_odyssey::dev::odyssey::engine::{memory_bytes, Config, Mode, VproEngine};
+use iris_odyssey::engine::{memory_bytes, Config, Mode, VproEngine};
 
 use crate::harness::{measure, show, Budget, Path, Row};
 

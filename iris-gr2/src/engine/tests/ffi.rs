@@ -7,9 +7,9 @@ use std::ptr::{null, null_mut};
 use sgi_engine::ffi::*;
 use crate::hq2;
 use crate::engine::ffi::*;
-use super::support::cabi::{config, host, new};
+use crate::engine::support::cabi::{config, host, new};
 
-use super::support;
+use crate::engine::support;
 
 fn wr(h: *mut IrisEngine, off: u32, val: u64) {
     for _ in 0..1000 {

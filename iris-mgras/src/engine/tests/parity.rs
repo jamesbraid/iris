@@ -4,10 +4,10 @@
 //! values read back, the notes and the damage must be identical, so a
 //! result never depends on host scheduling.
 
-use super::support;
+use crate::engine::support;
 
 use crate::engine::engine::Mode;
-use support::*;
+use crate::engine::support::*;
 
 /// The recordings that draw: the hash must differ from an engine that drew nothing.
 const DRAWS: &[&str] = &[

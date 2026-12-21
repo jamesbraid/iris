@@ -1,11 +1,11 @@
 //! A compose of only the rows the damage marks name shows what a compose of the whole frame does.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::{BoardEngine, Mark, Write, DAMAGE_ANY};
 use crate::engine::engine::{Mode, Scan, ScanSource, DAMAGE_DISPLAY};
 use crate::hq3::host;
-use support::*;
+use crate::engine::support::*;
 
 /// Steps of a recording taken as one frame.
 const FRAME_STEPS: usize = 64;

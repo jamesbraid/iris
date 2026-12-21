@@ -3,11 +3,11 @@
 //! over one of 8-byte entries on another node, as the Origin 2000 and
 //! Onyx2 kernels build them.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::BoardEngine;
 use crate::engine::engine::{Board, Config, Mode, MgrasEngine};
-use support::*;
+use crate::engine::support::*;
 
 /// One command-FIFO packet: header (command, payload bytes), then the payload.
 fn packet(cmd: u32, payload: &[u32]) -> Vec<u32> {

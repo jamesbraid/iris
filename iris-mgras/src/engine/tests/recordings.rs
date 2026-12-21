@@ -4,13 +4,13 @@
 //! the recording's artefact, and a flag read taken before the queued work
 //! has run is a read that did not wait, as a guest's poll does.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::{BoardEngine, Read};
 use crate::engine::back::ImpactBack;
 use crate::engine::engine::Mode;
 use crate::hq3::host;
-use support::*;
+use crate::engine::support::*;
 
 /// The driver's rectangle fill, steps 1 to 6 of the page, over (10, 10)-(13, 13).
 const FILL: [(u32, u32, bool); 6] = [(0x161, 0x0c006300, false), (0x110, 0, false), (0x05b, 0x332211, false), (0x046, 0x000a_000a, false), (0x047, 0x000d_000d, false), (0x045, 0x18, true)];

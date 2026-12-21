@@ -1,6 +1,6 @@
 //! Drawing marks the rows it wrote, and composing only the marked rows shows what a whole compose does.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::{BoardEngine, Chunk, VecSource};
 use crate::re3::*;
@@ -8,7 +8,7 @@ use crate::rows::RowSet;
 use crate::hq2;
 use crate::board::{AuxWindow, Gr2Probe};
 use crate::variant::Gr2Variant;
-use support::*;
+use crate::engine::support::*;
 
 // ---- the RE3 alone: each op marks the VRAM rows it wrote ----
 

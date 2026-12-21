@@ -1,14 +1,14 @@
 //! The GR2 engine through `BoardEngine`: the picture, the probe, the read port, a stall that only the
 //! shell's time ends, and saved state.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::shell::{drain_stalls, quiesce};
 use sgi_engine::{BoardEngine, Chunk, Event, Idle, Read, Refused, StallOn, VecSource, Write};
 use crate::{hq2, re3};
 use crate::board::{AuxWindow, Gr2Probe};
 use crate::variant::Gr2Variant;
-use support::*;
+use crate::engine::support::*;
 
 /// The text-port scene iris pins its composed frame to (`gr2_composed_frame_is_pinned`), through the
 /// engine's register window.

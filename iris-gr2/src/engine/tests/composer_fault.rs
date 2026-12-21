@@ -1,7 +1,7 @@
 //! A panic in the composer's compose faults the engine and answers Err. Alone in its binary: the
 //! injection point is process-wide, and any other composer would take it.
 
-use super::support;
+use crate::engine::support;
 
 use std::sync::Mutex;
 
@@ -10,7 +10,7 @@ use sgi_engine::inject::{arm, Point};
 use sgi_engine::BoardEngine;
 use crate::variant::Gr2Variant;
 use crate::engine::ffi::*;
-use support::*;
+use crate::engine::support::*;
 
 /// The tests arm one process-wide point, so they run one at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());

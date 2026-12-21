@@ -309,7 +309,8 @@ impl<M: HostMem> Inner<M> {
             hq.kick_starts_read = true;
             hq.board = Some(Box::new(Hq4Quirks) as Box<dyn Hq3Board>);
         }
-        let back = ImpactBack::with_engines(gpu, if cfg.board == Board::Max && gpu.is_none() { 2 } else { 1 })?;
+        #[allow(unused_mut)]
+        let mut back = ImpactBack::with_engines(gpu, if cfg.board == Board::Max && gpu.is_none() { 2 } else { 1 })?;
         #[cfg(feature = "gr4-jit")]
         if let Some(m) = cfg.jit {
             for r in &mut back.rss {

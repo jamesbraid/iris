@@ -593,6 +593,7 @@ fn the_head_s_picture_is_copied_and_a_gpu_engine_lends_it() {
 
 /// A shell's test of its busy-read path: the held slice keeps queued work pending, so a read that
 /// waits answers busy until the hold ends.
+#[cfg(feature = "test-hold")]
 #[test]
 fn a_held_slice_makes_a_waiting_read_busy_until_it_is_released() {
     let (inline, _) = engine(Mode::Inline);
@@ -617,6 +618,7 @@ fn a_held_slice_makes_a_waiting_read_busy_until_it_is_released() {
 /// The frame generation moves with anything that can change the picture and stays put when nothing
 /// does, so a shell that composed at one value can skip while it reads the same; compose_into has
 /// nothing to compose into on an engine with no GPU unit, and refuses what is not a GPU buffer.
+#[cfg(feature = "test-hold")]
 #[test]
 fn the_frame_generation_moves_with_stores_and_holds_when_idle() {
     let (mut e, _) = engine(Mode::Inline);
@@ -638,6 +640,7 @@ fn the_frame_generation_moves_with_stores_and_holds_when_idle() {
 /// A GPU engine's scan-out waits for the GPU and not for the board's queued CPU work: with the board's
 /// thread held inside a slice, the screendump's frame still comes back at once (it took 1.3 s against 45 ms
 /// on the CPU path when it drained the board first). Needs a GPU adapter, and returns early without one.
+#[cfg(feature = "test-hold")]
 #[test]
 fn a_gpu_scanout_does_not_wait_for_a_held_slice() {
     let mut cfg = config("v12", Mode::Threaded);
@@ -775,6 +778,7 @@ fn a_composer_shows_the_engines_frame_beside_the_engine() {
 
 /// Composes return at once while the board runs a held slice, showing the last submitted picture; the slice closing wakes
 /// the shell and moves the generation, and the next compose has the CPU's store. Needs a GPU adapter.
+#[cfg(feature = "test-hold")]
 #[test]
 fn a_gpu_compose_does_not_wait_for_a_held_slice() {
     use iris_display::wgpu::{Gpu, GpuOptions};

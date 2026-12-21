@@ -1,13 +1,13 @@
 //! Cost of the HQ2 thread's wait for work: `PARK_PATTERN=xterm|mid|sparse|read|pixread PARK_SECS=3
 //! cargo test --release -p sgi-gr2 --test park_bench -- --ignored --nocapture`. Prints one JSON line.
 
-use super::support;
+use crate::engine::support;
 
 use sgi_engine::{BoardEngine, Idle, Write};
 use crate::hq2;
 use crate::variant::Gr2Variant;
 use std::time::{Duration, Instant};
-use support::*;
+use crate::engine::support::*;
 
 /// The consumer thread's on-CPU nanoseconds and voluntary switches: `/proc` schedstat and status.
 fn hq2_thread() -> (u64, u64) {
