@@ -207,6 +207,7 @@ vars! {
 
     Text CRIME_REPLAY = "IRIS_CRIME_REPLAY", Test, "O2 rendering engine replay test: the recording";
     Text CRIME_REPLAY_PNG = "IRIS_CRIME_REPLAY_PNG", Test, "O2 replay: write the final screen here";
+    Text CRIME_REPLAY_PPM = "IRIS_CRIME_REPLAY_PPM", Test, "O2 replay (sgi-crime-re): write the final screen here as a binary PPM";
     Text CRIME_REPLAY_PRELOAD = "IRIS_CRIME_REPLAY_PRELOAD", Test, "O2 replay: memory to load first";
     Int CRIME_REPLAY_PRELOAD_EVERY = "IRIS_CRIME_REPLAY_PRELOAD_EVERY", Test, "O2 replay: reload it every this many entries";
     Text CRIME_REPLAY_HALF = "IRIS_CRIME_REPLAY_HALF", Test, "O2 replay: lo or hi half of a double-pix window";

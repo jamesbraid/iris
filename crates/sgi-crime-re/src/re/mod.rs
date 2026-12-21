@@ -68,7 +68,7 @@ pub fn gl_coord(w: u32) -> f64 {
 
 /// How Gouraud gradients are read: their fraction bits and which vertex the
 /// start colour belongs to (3: the traversal's start point, the default).
-/// The replay test can try others (RE_GOURAUD).
+/// The replay test can try others (IRIS_CRIME_GOURAUD).
 static GOURAUD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(12 << 8 | 3);
 
 /// `re dither off` turns dithering off for comparing renderings; on by default.

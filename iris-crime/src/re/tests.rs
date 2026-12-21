@@ -16,12 +16,11 @@ impl TestRe {
     /// (`set_threads`).
     fn new(ram: Arc<O2Memory>) -> Self {
         // Unit tests stay on the interpreter unless asked.
-        if std::env::var_os("IRIS_CRM_JIT").is_none() {
+        if iris_env::CRIME_JIT.get().is_none() {
             sgi_crime_re::jit_set_mode(sgi_crime_re::MODE_OFF);
         }
         let re = Arc::new(CrimeRe::new(ram, Arc::default()));
-        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
-        re.set_threads(env("RE_THREADS").unwrap_or(3) as usize, env("RE_BIN").unwrap_or(32));
+        re.set_threads(iris_env::CRIME_THREADS.or(3) as usize, iris_env::CRIME_BIN.or(32) as u32);
         re.start();
         TestRe(re)
     }

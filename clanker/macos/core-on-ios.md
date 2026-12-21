@@ -34,7 +34,7 @@ Run in a simulator (booted, `U` its UDID; files by absolute path, since the
 program does not get the shell's folder; `--noaudio`, or the PROM chime plays
 on the Mac's speakers):
 
-    SIMCTL_CHILD_IRIS_NO_JIT=1 xcrun simctl spawn $U <path>/iris --config <path>/bare.toml \
+    SIMCTL_CHILD_IRIS_GFX_JIT=0 xcrun simctl spawn $U <path>/iris --config <path>/bare.toml \
         --load-elf <path>/irisbench.elf --test-device --noaudio
     CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn $U" \
         cargo test -p iris --lib --target aarch64-apple-ios-sim -- ppmem
