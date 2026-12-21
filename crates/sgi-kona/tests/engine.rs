@@ -934,7 +934,7 @@ fn observe_all_submits_the_gpu_batch_and_the_counters_show_the_gpu_did_the_work(
     let gpu = match Gpu::new(&GpuOptions::default(), Box::new(|m| panic!("GPU failed: {m}"))) {
         Ok(g) => g,
         Err(e) => {
-            assert!(std::env::var_os("IRIS_REQUIRE_GPU").is_none_or(|v| v != "1"), "no GPU: {e}");
+            assert!(!iris_env::test_gpu_required(), "no GPU: {e}");
             eprintln!("skipped: {e}");
             return;
         }

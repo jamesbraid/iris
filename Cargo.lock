@@ -5877,6 +5877,7 @@ dependencies = [
  "cranelift-native",
  "crossbeam-queue",
  "crossbeam-utils",
+ "iris-env",
  "libc",
 ]
 
@@ -5972,6 +5973,7 @@ dependencies = [
  "crossbeam-queue",
  "crossbeam-utils",
  "iris-base",
+ "iris-env",
  "log",
  "parking_lot",
  "postcard",

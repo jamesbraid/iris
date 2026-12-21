@@ -246,7 +246,7 @@ mod tests {
         match Gpu::new(&options, Box::new(|_| {})) {
             Ok(g) => Some(g),
             Err(e) => {
-                if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
+                if super::super::test_gpu::required() {
                     panic!("no GPU: {e}")
                 }
                 eprintln!("skipped: {e}");
@@ -258,7 +258,7 @@ mod tests {
     fn importing_gpu() -> Option<Arc<Gpu>> {
         let gpu = gpu(GpuOptions::default())?;
         if gpu.caps.host_import.is_none() {
-            if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") {
+            if super::super::test_gpu::required() {
                 panic!("no host import on {}", gpu.caps);
             }
             eprintln!("skipped: no host import on {}", gpu.caps);

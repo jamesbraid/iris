@@ -115,7 +115,7 @@ impl CrimeRe {
         let re = Arc::new(Engine::new(host.clone()).expect("the O2's memory window"));
         // Test aid: the engine's thread waits this long before each MTE transfer, as if the
         // host had kept it off a processor, which opens the race a status read guards against.
-        re.set_transfer_lag(std::env::var("IRIS_IP32_RE_LAG_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        re.set_transfer_lag(iris_env::CRIME_RE_LAG_US.or(0));
         CrimeRe { re, host, tr }
     }
 

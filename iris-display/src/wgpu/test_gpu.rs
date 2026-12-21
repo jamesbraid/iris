@@ -23,7 +23,7 @@ fn mode() -> String {
 
 /// Whether `IRIS_TEST_GPU` is `require` or `software`.
 pub fn required() -> bool {
-    matches!(mode().as_str(), "require" | "software")
+    iris_env::test_gpu_required()
 }
 
 /// The options `gpu` opens its device with.

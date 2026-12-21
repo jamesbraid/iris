@@ -145,7 +145,7 @@ fn with_board<T>(jit: bool, read: impl FnOnce(&Rex3) -> T) -> T {
     // which moved the whole frame by a row from run to run.
     // A stopping REX3 saves the draw shapes it saw, to $HOME/.iris unless told
     // otherwise; keep the pin away from the developer's profile.
-    std::env::set_var("IRIS_REX_JIT_PROFILE", std::env::temp_dir().join("iris-frame-pin-rex-jit-profile.bin"));
+    let _ = iris_env::REX_JIT_PROFILE.set_first(std::env::temp_dir().join("iris-frame-pin-rex-jit-profile.bin").to_string_lossy().into_owned());
     let rex = &make_rex3_unstarted();
     start_rex3_processor_only(rex);
     #[cfg(feature = "rex-jit")]

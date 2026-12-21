@@ -791,7 +791,7 @@ fn a_dma_image_to_the_gpu_unit_stores_the_same_by_rows_as_by_pixels() {
     const SCREEN: u32 = 0x2000;
     let gpu = match iris_display::wgpu::Gpu::new(&Default::default(), Box::new(|_| {})) {
         Ok(g) => g,
-        Err(e) if std::env::var_os("IRIS_REQUIRE_GPU").is_some_and(|v| v == "1") => panic!("no GPU: {e}"),
+        Err(e) if iris_env::test_gpu_required() => panic!("no GPU: {e}"),
         Err(e) => return eprintln!("skipped: {e}"),
     };
     let boards = || {

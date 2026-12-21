@@ -184,7 +184,7 @@ use crate::traits::BusDevice;
         use sgi_engine::{BoardEngine, Read, Write};
 
         pub fn live_board() -> Arc<Mgras> {
-            let max = std::env::var("MGRAS_TEST_BOARD").is_ok_and(|v| v == "max");
+            let max = iris_env::MGRAS_TEST_BOARD.get() == Some("max");
             live_board_of(if max { GraphicsBoard::MaxImpact } else { GraphicsBoard::HighImpact })
         }
 

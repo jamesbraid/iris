@@ -2607,7 +2607,7 @@ const DRAW_CASES: [DrawCase; 4] = [
     ("rgba16-rgb_order", 0xC0_0081, 3, 1.0 / 65535.0, 65535.0, 8),
 ];
 
-/// ns a pixel of a glDrawPixels by host DMA, a board a case. `BENCH_CASE` picks cases by name, `BENCH_W` and
+/// ns a pixel of a glDrawPixels by host DMA, a board a case. `IRIS_TEST_BENCH_CASE` picks cases by name, `BENCH_W` and
 /// `BENCH_H` the image (720x486), `BENCH_RUNS` and `BENCH_FRAMES` the repeats. Run with `--ignored --nocapture`.
 #[test]
 #[ignore]
@@ -2615,7 +2615,7 @@ fn bench_draw_pixels() {
     let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (w, h) = (env("BENCH_W", 720), env("BENCH_H", 486));
     let (runs, frames) = (env("BENCH_RUNS", 5), env("BENCH_FRAMES", (2_000_000 / (w * h)).max(4)));
-    let only = std::env::var("BENCH_CASE").unwrap_or_default();
+    let only = iris_env::TEST_BENCH_CASE.get().unwrap_or_default();
     for (name, xfrmode, elem, scale, clamp, bpp) in DRAW_CASES.into_iter().filter(|c| c.0.contains(&only)) {
         let m = live_board();
         draw_pixels_setup(&m, (0, 0, w as u32, h as u32), xfrmode, elem, scale, [clamp.to_bits(); 12], None);
