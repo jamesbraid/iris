@@ -5,9 +5,9 @@
 
 use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
 use sgi_engine::{BoardEngine, HostMem, MemFault, Source, Swap, Write};
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{KonaEngine, Options};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::defs::*;
+use crate::engine::engine::{KonaEngine, Options};
+use crate::ident::KonaConfig;
 
 #[global_allocator]
 static MEMORY: LimitAlloc = LimitAlloc::new(3 << 30);
@@ -134,7 +134,7 @@ mod config {
 
     use sgi_engine::ffi::*;
     use sgi_engine::fuzz::{progress, Rng};
-    use sgi_kona::ffi::*;
+    use crate::engine::ffi::*;
 
     unsafe extern "C" fn ram_read(_: *mut c_void, _: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
         unsafe { std::ptr::write_bytes(buf, 0, len) };

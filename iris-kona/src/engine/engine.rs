@@ -41,20 +41,20 @@ use serde::{Deserialize, Serialize};
 use sgi_engine::inject::{hit, Point};
 use sgi_engine::{BoardEngine, Chunk, Event, Fault, HeadTiming, HostMem, Idle, Interrupt, Outbox, Pump, Read, Rect, Refused, Source, StallOn, StateSink, StateSource, Swap, Write};
 
-use super::back::snapshot::Layout;
-use super::back::display::option::{low_bits, DisplayBusSlave};
-use super::back::KonaBackend;
-use super::defs::*;
-use super::flash::{Flash, FlashSink};
-use super::front::{Front, Host, InterruptPacket};
-use super::handle::DisplayHandle;
-use super::ident::KonaConfig;
-use super::pipe::{Core, LoadSection};
-use super::regs::{classify, Access};
-use super::stream::{self, Stream};
-use crate::chunk_store::CHUNK_SIZE;
-use crate::irq::InterruptController;
-use crate::traits::{BusDevice, BUS_ERR, BUS_OK};
+use crate::back::snapshot::Layout;
+use crate::back::display::option::{low_bits, DisplayBusSlave};
+use crate::back::KonaBackend;
+use crate::defs::*;
+use crate::flash::{Flash, FlashSink};
+use crate::front::{Front, Host, InterruptPacket};
+use crate::handle::DisplayHandle;
+use crate::ident::KonaConfig;
+use crate::pipe::{Core, LoadSection};
+use crate::regs::{classify, Access};
+use crate::stream::{self, Stream};
+use iris_base::chunk_store::CHUNK_SIZE;
+use iris_base::irq::InterruptController;
+use iris_base::traits::{BusDevice, BusRead8, BusRead64, BUS_ERR, BUS_OK};
 use crate::SharedGpu;
 
 /// The version of the state `save` writes. Version 1 held only a stream between commands;
@@ -87,13 +87,42 @@ struct Mem<M: HostMem> {
 }
 
 impl<M: HostMem> BusDevice for Mem<M> {
-    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> u32 {
-        let r = if self.bus { self.mem.bus_read(addr, buf, Swap::None) } else { self.mem.ram_read(addr, buf, Swap::None) };
+    fn read8(&self, addr: u64) -> BusRead8 {
+        let mut b = [0u8; 1];
+        let r = if self.bus { self.mem.bus_read(addr, &mut b, Swap::None) } else { self.mem.ram_read(addr, &mut b, Swap::None) };
+        if r.is_ok() { BusRead8::ok(b[0]) } else { BusRead8 { status: BUS_ERR, data: 0 } }
+    }
+
+    fn write8(&self, addr: u64, val: u8) -> u32 {
+        let r = if self.bus { self.mem.bus_write(addr, &[val], Swap::None) } else { self.mem.ram_write(addr, &[val], Swap::None) };
         if r.is_ok() { BUS_OK } else { BUS_ERR }
     }
 
-    fn write_bytes(&self, addr: u64, data: &[u8]) -> u32 {
-        let r = if self.bus { self.mem.bus_write(addr, data, Swap::None) } else { self.mem.ram_write(addr, data, Swap::None) };
+    fn read64(&self, addr: u64) -> BusRead64 {
+        let mut b = [0u8; 8];
+        let r = if self.bus { self.mem.bus_read(addr, &mut b, Swap::None) } else { self.mem.ram_read(addr, &mut b, Swap::None) };
+        if r.is_ok() { BusRead64::ok(u64::from_be_bytes(b)) } else { BusRead64 { status: BUS_ERR, data: 0 } }
+    }
+
+    fn write64(&self, addr: u64, val: u64) -> u32 {
+        let r = if self.bus { self.mem.bus_write(addr, &val.to_be_bytes(), Swap::None) } else { self.mem.ram_write(addr, &val.to_be_bytes(), Swap::None) };
+        if r.is_ok() { BUS_OK } else { BUS_ERR }
+    }
+
+    fn read_block(&self, addr: u64, buf: &mut [u64]) -> u32 {
+        let mut bytes = vec![0u8; std::mem::size_of_val(buf)];
+        let r = if self.bus { self.mem.bus_read(addr, &mut bytes, Swap::None) } else { self.mem.ram_read(addr, &mut bytes, Swap::None) };
+        if r.is_err() { return BUS_ERR; }
+        for (slot, chunk) in buf.iter_mut().zip(bytes.chunks_exact(8)) {
+            *slot = u64::from_be_bytes(chunk.try_into().unwrap());
+        }
+        BUS_OK
+    }
+
+    fn write_block(&self, addr: u64, buf: &[u64]) -> u32 {
+        let mut bytes = Vec::with_capacity(std::mem::size_of_val(buf));
+        for &w in buf { bytes.extend_from_slice(&w.to_be_bytes()); }
+        let r = if self.bus { self.mem.bus_write(addr, &bytes, Swap::None) } else { self.mem.ram_write(addr, &bytes, Swap::None) };
         if r.is_ok() { BUS_OK } else { BUS_ERR }
     }
 }
@@ -342,7 +371,7 @@ pub enum Scan {
 /// The heads' pictures without the engine's handle (`sgi_kona.h`): any thread may call `rows`. Lock order: `band`,
 /// then the colour map and the tables, one at a time; nothing takes `band` while it holds either.
 pub struct ScanSource {
-    pixels: super::back::display::Pixels,
+    pixels: crate::back::display::Pixels,
     band: Arc<Mutex<Vec<u32>>>,
     heads: Vec<Option<HeadView>>,
     sh: Arc<Shared>,
@@ -405,7 +434,7 @@ struct Queue {
 struct Inner {
     core: Core,
     back: KonaBackend,
-    pixels: super::back::display::Pixels,
+    pixels: crate::back::display::Pixels,
     /// Scratch frame rows, kept between scan-outs.
     band: Arc<Mutex<Vec<u32>>>,
 }
@@ -736,8 +765,8 @@ impl Inner {
     fn view(&self) -> View {
         let heads = (0..self.back.running_channels().len().max(1) as u32).map(|h| self.head_info(h)).collect();
         let managed = self.core.managed;
-        let windows = (0..super::back::display::channels::CHANNELS).map(|c| self.back.channel_window(c, managed)).collect();
-        let words = (0..=super::back::display::channels::CHANNELS as u32 + 1).chain([super::back::display::channels::GVO_ID]).filter_map(|w| Some((w, self.back.channel_index(w)?))).collect();
+        let windows = (0..crate::back::display::channels::CHANNELS).map(|c| self.back.channel_window(c, managed)).collect();
+        let words = (0..=crate::back::display::channels::CHANNELS as u32 + 1).chain([crate::back::display::channels::GVO_ID]).filter_map(|w| Some((w, self.back.channel_index(w)?))).collect();
         View { heads, windows, words, cursor: self.back.dac_cursor(), pointer: self.back.cursor_origin() }
     }
 
@@ -838,7 +867,7 @@ pub struct KonaEngine<M: HostMem> {
     submitted: u64,
     worker: Option<JoinHandle<()>>,
     threaded: bool,
-    pixels: super::back::display::Pixels,
+    pixels: crate::back::display::Pixels,
     /// Scratch frame rows, shared with `Inner` and the scan-out sources.
     band: Arc<Mutex<Vec<u32>>>,
     /// The display generator's channels, fixed by the configuration.
@@ -850,7 +879,7 @@ pub struct KonaEngine<M: HostMem> {
     /// Moves with every store, push, frame, load and reset (`frame_generation`); the worker's runs are in `Shared::ran`.
     activity: u64,
     /// The video interrupt's path that needs no pipe lock, for a frame while a runner holds the pipe.
-    clock: (Arc<super::back::display::clock::Clock>, DisplayHandle),
+    clock: (Arc<crate::back::display::clock::Clock>, DisplayHandle),
     _mem: std::marker::PhantomData<M>,
 }
 
@@ -905,7 +934,7 @@ impl<M: HostMem> KonaEngine<M> {
             pixels,
             band,
             channels: cfg.display_channels(),
-            damage: vec![None; super::back::display::channels::CHANNELS],
+            damage: vec![None; crate::back::display::channels::CHANNELS],
             source: Source::default(),
             parked: false,
             activity: 0,

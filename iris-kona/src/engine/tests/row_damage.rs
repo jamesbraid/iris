@@ -1,12 +1,12 @@
 //! A compose of only the rows the damage names shows what a compose of the whole frame does, and the textport,
 //! bitmap, X server and DMA jobs name only the rows they drew.
 
-use sgi_kona::dev::kona::back::display::Pixels;
-use sgi_kona::dev::kona::back::x::{fill, pixel as x_pixel};
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::ident::KonaConfig;
-use sgi_kona::dev::kona::job::{Grammar, Job};
-use sgi_kona::dev::kona::rig::Rig;
+use crate::back::display::Pixels;
+use crate::back::x::{fill, pixel as x_pixel};
+use crate::defs::*;
+use crate::ident::KonaConfig;
+use crate::job::{Grammar, Job};
+use crate::engine::rig::Rig;
 
 // ---- a compose of the marked rows against a whole compose ----
 
@@ -313,9 +313,9 @@ fn x_path(selector: u32) -> bool {
                 | WINDOW_SYSTEM_FOUR_WORD_DATA_PRELOAD_BYTE_FORM
                 | WINDOW_SYSTEM_CLIP_LOAD
                 | WINDOW_SYSTEM_SCISSOR_LOAD
-                | sgi_kona::dev::kona::back::x::stipple::X_LOAD_STIPPLE
-                | sgi_kona::dev::kona::back::x::stipple::X_STORE_STIPPLE
-                | sgi_kona::dev::kona::back::x::stipple::X_ROTATE_STIPPLE
+                | crate::back::x::stipple::X_LOAD_STIPPLE
+                | crate::back::x::stipple::X_STORE_STIPPLE
+                | crate::back::x::stipple::X_ROTATE_STIPPLE
         )
 }
 

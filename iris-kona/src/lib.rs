@@ -92,6 +92,8 @@ pub type SharedGpu = std::convert::Infallible;
 pub(crate) mod test_frame_pin;
 
 mod back;
+#[cfg(feature = "engine")]
+pub mod engine;
 mod stream;
 mod defs;
 mod dma;

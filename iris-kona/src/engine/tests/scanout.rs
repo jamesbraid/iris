@@ -3,17 +3,17 @@
 use parking_lot::Mutex;
 use std::sync::Arc;
 use sgi_engine::{BoardEngine, Chunk, HostMem, MemFault, Source, Swap, VecSource, Write};
-use sgi_kona::dev::kona::back::gl::{class, Class};
-use sgi_kona::dev::kona::back::display::dac_cursor::{DacCursor, WORDS};
-use sgi_kona::dev::kona::back::display::tables::Tables;
-use sgi_kona::dev::kona::back::display::{ColourMap, Pixels};
-use sgi_kona::dev::kona::back::store::layout::MAIN_COLOUR_WORD;
-use sgi_kona::dev::kona::back::store::{Store, StoreOp, DID_PLANE};
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{head_rows, KonaEngine, Options, Scan};
-use sgi_kona::dev::kona::ident::KonaConfig;
-use sgi_kona::dev::kona::job::{ContextEvent, Grammar, Job};
-use sgi_kona::dev::kona::rig::Rig;
+use crate::back::gl::{class, Class};
+use crate::back::display::dac_cursor::{DacCursor, WORDS};
+use crate::back::display::tables::Tables;
+use crate::back::display::{ColourMap, Pixels};
+use crate::back::store::layout::MAIN_COLOUR_WORD;
+use crate::back::store::{Store, StoreOp, DID_PLANE};
+use crate::defs::*;
+use crate::engine::engine::{head_rows, KonaEngine, Options, Scan};
+use crate::ident::KonaConfig;
+use crate::job::{ContextEvent, Grammar, Job};
+use crate::engine::rig::Rig;
 
 #[derive(Default)]
 struct Ram(Mutex<Vec<u8>>);
@@ -162,7 +162,7 @@ fn what_else_can_change_the_picture_marks_every_row() {
             r.send(Job::DmaIn { io: 0x40_0000, physical: true, lines: 1, per_line: 16, pitch: 16 });
         })),
         ("a clear of the accumulation planes", Box::new(|r| {
-            r.command(Grammar::Gl, CLEAR_SELECTED_BUFFERS, &[sgi_kona::dev::kona::defs::gl::ACCUM_BUFFER_BIT]);
+            r.command(Grammar::Gl, CLEAR_SELECTED_BUFFERS, &[crate::defs::gl::ACCUM_BUFFER_BIT]);
         })),
         ("a reset", Box::new(|r| r.back.reset())),
     ];

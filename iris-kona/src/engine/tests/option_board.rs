@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use parking_lot::Mutex as PMutex;
 use sgi_engine::{BoardEngine, Chunk, HostMem, MemFault, Source, Swap, VecSource, Write};
-use sgi_kona::dev::kona::back::display::option::DisplayBusSlave;
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{KonaEngine, Options, Scan};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::back::display::option::DisplayBusSlave;
+use crate::defs::*;
+use crate::engine::engine::{KonaEngine, Options, Scan};
+use crate::ident::KonaConfig;
 
 #[derive(Default)]
 struct Ram(PMutex<Vec<u8>>);

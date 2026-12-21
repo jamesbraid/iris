@@ -6,10 +6,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sgi_engine::{BoardEngine, HostMem, MemFault, Read, Source, Swap, Write};
-use sgi_kona::dev::kona::back::display::option::DisplayBusSlave;
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{KonaEngine, Options};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::back::display::option::DisplayBusSlave;
+use crate::defs::*;
+use crate::engine::engine::{KonaEngine, Options};
+use crate::ident::KonaConfig;
 
 struct Ram;
 

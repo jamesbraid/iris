@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use sgi_engine::{shell, BoardEngine, HostMem, Idle, MemFault, Read, Source, Swap, Write};
-use sgi_kona::dev::kona::defs::COMMAND_PAGE;
-use sgi_kona::dev::kona::engine::{KonaEngine, Options};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::defs::COMMAND_PAGE;
+use crate::engine::engine::{KonaEngine, Options};
+use crate::ident::KonaConfig;
 
 #[derive(Clone, Default)]
 struct Ram(Arc<Mutex<HashMap<u64, Box<[u8; 4096]>>>>);
@@ -123,7 +123,7 @@ fn num(s: &str) -> u64 {
 /// the frame is the model's recorded one, byte for byte.
 #[test]
 fn the_prom_maintenance_menu_replays_to_its_recorded_frame() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/tests/data");
     let text = std::fs::read_to_string(dir.join("maintenance-menu.replay")).expect("the menu replay");
     let ram = Ram::default();
     let mut e = engine(ram);
@@ -180,7 +180,7 @@ const FRAME_RECORDS: usize = 500;
 /// compose does, and most frames mark a part of the picture.
 #[test]
 fn composing_the_marked_rows_of_the_menu_gives_the_frame_a_whole_compose_does() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/tests/data");
     let text = std::fs::read_to_string(dir.join("maintenance-menu.replay")).expect("the menu replay");
     let mut e = engine(Ram::default());
     let (mut shown, mut whole) = (Vec::new(), Vec::new());

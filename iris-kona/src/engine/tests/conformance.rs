@@ -1,9 +1,9 @@
 //! The shared `sgi_engine` clauses (`sgi_engine::conformance`) run on the KONA engine, and the parts of
 //! the contract that are KONA's alone: its register widths and what a spent budget leaves midway.
 
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{KonaEngine, Options, Region};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::defs::*;
+use crate::engine::engine::{KonaEngine, Options, Region};
+use crate::ident::KonaConfig;
 use sgi_engine::conformance::Subject;
 use sgi_engine::{BoardEngine, Event, HostMem, Idle, MemFault, Read, Rect, Refused, Source, Swap, Write};
 

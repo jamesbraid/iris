@@ -6,10 +6,10 @@
 //! (`back/golden/mod.rs`, `a_tiled_run_is_bit_exact_with_the_inline_one`):
 //! the same generator, state and clear, and the store hash iris pins.
 
-use sgi_kona::dev::kona::api::{KonaBack, Tri};
-use sgi_kona::dev::kona::back::raster::ops::Compare;
-use sgi_kona::dev::kona::back::raster::{ClearReq, DrawState, Rect, WVertex};
-use sgi_kona::wgpu::{Gpu, GpuOptions};
+use crate::engine::api::{KonaBack, Tri};
+use crate::back::raster::ops::Compare;
+use crate::back::raster::{ClearReq, DrawState, Rect, WVertex};
+use iris_display::wgpu::{Gpu, GpuOptions};
 
 /// `SCENE_150` in iris's `back/golden/mod.rs`.
 const SCENE_150: u64 = 0xa949_d8e0_9bb7_4571;

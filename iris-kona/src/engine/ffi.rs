@@ -10,10 +10,10 @@ use sgi_engine::ffi::{build, call, host_parts, read_config, CMem, IrisEngine, Ir
 use sgi_engine::inject::Point;
 use sgi_engine::{BoardEngine, GpuLoss, Rect};
 
-use crate::dev::kona::engine::{FlashDrive, KonaEngine, Options, Region, Scan, ScanSource};
-use crate::dev::kona::flash::{fresh_image, FlashSink, FLASH_SIZE};
-use crate::dev::kona::ident::{KonaConfig, Product};
-use crate::wgpu::{Gpu, GpuOptions};
+use super::engine::{FlashDrive, KonaEngine, Options, Region, Scan, ScanSource};
+use crate::flash::{fresh_image, FlashSink, FLASH_SIZE};
+use crate::ident::{KonaConfig, Product};
+use iris_display::wgpu::{Gpu, GpuOptions};
 use crate::SharedGpu;
 
 /// The most tile workers a shell may ask for; each is a host thread.
@@ -554,7 +554,7 @@ pub unsafe extern "C" fn sgi_kona_set_display_bus(
     }
     // SAFETY: the caller's contract: the callbacks may be called from any thread the engine's calls come from.
     unsafe impl Send for Callbacks {}
-    impl crate::dev::kona::back::display::option::DisplayBusSlave for Callbacks {
+    impl crate::back::display::option::DisplayBusSlave for Callbacks {
         fn read(&mut self, addr: u32) -> Option<u32> {
             let f = self.read?;
             let mut data = 0u32;
@@ -566,7 +566,7 @@ pub unsafe extern "C" fn sgi_kona_set_display_bus(
     }
     unsafe {
         call::<KonaEngine<CMem>, _>(h, Point::Flags, IRIS_ENGINE_FAULT, |e| {
-            e.set_display_bus((read.is_some() || write.is_some()).then(|| Box::new(Callbacks { user, read, write }) as Box<dyn crate::dev::kona::back::display::option::DisplayBusSlave>));
+            e.set_display_bus((read.is_some() || write.is_some()).then(|| Box::new(Callbacks { user, read, write }) as Box<dyn crate::back::display::option::DisplayBusSlave>));
             IRIS_ENGINE_OK
         })
     }

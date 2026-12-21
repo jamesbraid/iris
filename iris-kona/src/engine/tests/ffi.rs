@@ -4,7 +4,7 @@ use std::ffi::{c_int, c_void, CString};
 use std::ptr::{null, null_mut};
 
 use sgi_engine::ffi::*;
-use sgi_kona::ffi::*;
+use crate::engine::ffi::*;
 
 unsafe extern "C" fn ram_read(_: *mut c_void, _: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
     unsafe { std::ptr::write_bytes(buf, 0, len) };
@@ -231,7 +231,7 @@ fn the_constructor_refuses_what_it_cannot_build() {
 #[test]
 fn an_engine_built_on_the_shells_device_lends_a_buffer_of_that_device() {
     let loss = sgi_engine::GpuLoss::new();
-    let Ok(gpu) = sgi_kona::wgpu::Gpu::new(&sgi_kona::wgpu::GpuOptions::default(), loss.callback()) else { return };
+    let Ok(gpu) = iris_display::wgpu::Gpu::new(&iris_display::wgpu::GpuOptions::default(), loss.callback()) else { return };
     let ir2 = CString::new("ir2").unwrap();
     let h = unsafe { new_on(&config(ir2.as_ptr()), &host(), gpu.clone(), loss) };
     assert!(!h.is_null());
@@ -249,7 +249,7 @@ fn an_engine_built_on_the_shells_device_lends_a_buffer_of_that_device() {
 
 unsafe fn call_compose(h: *mut IrisEngine, dst: &wgpu::Buffer) -> Option<(u32, u32)> {
     use sgi_engine::ffi::call;
-    unsafe { call::<sgi_kona::dev::kona::engine::KonaEngine<sgi_engine::ffi::CMem>, _>(h, sgi_engine::inject::Point::Pixel, None, |e| sgi_engine::BoardEngine::compose_into(e, 0, dst, 1280).ok().flatten()) }
+    unsafe { call::<crate::engine::engine::KonaEngine<sgi_engine::ffi::CMem>, _>(h, sgi_engine::inject::Point::Pixel, None, |e| sgi_engine::BoardEngine::compose_into(e, 0, dst, 1280).ok().flatten()) }
 }
 
 #[test]

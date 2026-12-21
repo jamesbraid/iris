@@ -3,12 +3,12 @@
 //! into the planes. They drive the back end through `Rig`, with no board, thread or machine, and
 //! are ported from `back/tests.rs` of iris's KONA files, which stay with iris.
 
-use sgi_kona::dev::kona::defs::gl::{BACK, COLOR_BUFFER_BIT, LINE_STIPPLE, POLYGON_STIPPLE, PROJECTION, TEXTURE_2D};
-use sgi_kona::dev::kona::defs::pixel::*;
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::ident::KonaConfig;
-use sgi_kona::dev::kona::job::{ContextEvent, Grammar, Job, Reply};
-use sgi_kona::dev::kona::rig::{Rig, REASON_PAGE, RETURN_PAGE};
+use crate::defs::gl::{BACK, COLOR_BUFFER_BIT, LINE_STIPPLE, POLYGON_STIPPLE, PROJECTION, TEXTURE_2D};
+use crate::defs::pixel::*;
+use crate::defs::*;
+use crate::ident::KonaConfig;
+use crate::job::{ContextEvent, Grammar, Job, Reply};
+use crate::engine::rig::{Rig, REASON_PAGE, RETURN_PAGE};
 
 fn rig() -> Rig {
     Rig::new(KonaConfig::default())

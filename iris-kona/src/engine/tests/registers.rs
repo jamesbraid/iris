@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use sgi_engine::{BoardEngine, Event, HostMem, MemFault, Read, Swap, Write};
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{KonaEngine, Options};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::defs::*;
+use crate::engine::engine::{KonaEngine, Options};
+use crate::ident::KonaConfig;
 
 /// Guest memory the test can read back: bytes, zero where nothing was written.
 #[derive(Clone, Default)]

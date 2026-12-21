@@ -10,12 +10,12 @@
 
 use std::sync::Arc;
 
-use super::back::draw::{self, RasterCounts, Sink};
-use super::back::raster::{ClearReq, DrawState, Prims, WVertex};
-use super::back::store::texture::TextureStore;
-use super::back::store::Store;
-use super::back::tiles::Tiles;
-use crate::wgpu::Gpu;
+use crate::back::draw::{self, RasterCounts, Sink};
+use crate::back::raster::{ClearReq, DrawState, Prims, WVertex};
+use crate::back::store::texture::TextureStore;
+use crate::back::store::Store;
+use crate::back::tiles::Tiles;
+use iris_display::wgpu::Gpu;
 
 const RING: usize = 1 << 10;
 const BUDGET: u64 = 1 << 17;

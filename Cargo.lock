@@ -3233,11 +3233,13 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "cbindgen",
  "crossbeam-queue",
  "iris-base",
  "iris-display",
  "iris-env",
  "iris-mem",
+ "log",
  "parking_lot",
  "png",
  "pollster",
@@ -5950,22 +5952,8 @@ dependencies = [
 name = "sgi-kona"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "bytemuck",
- "cbindgen",
- "clap",
- "crossbeam-queue",
- "crossbeam-utils",
- "iris-base",
- "iris-env",
- "log",
- "parking_lot",
- "postcard",
- "serde",
- "sgi-engine",
- "sgi-gpu-core",
- "toml 1.1.2+spec-1.1.0",
- "wgpu",
+ "iris-display",
+ "iris-kona",
 ]
 
 [[package]]

@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use sgi_engine::{shell, BoardEngine, Chunk, Event, HostMem, Idle, Interrupt, MemFault, Read, Refused, Source, StallOn, Swap, VecSource, Write};
-use sgi_kona::dev::kona::back::textport::COLOUR_WORD;
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{KonaEngine, Options};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::back::textport::COLOUR_WORD;
+use crate::defs::*;
+use crate::engine::engine::{KonaEngine, Options};
+use crate::ident::KonaConfig;
 
 /// Guest memory that counts which path a DMA took: the worker's must be the RAM-only one.
 #[derive(Default)]

@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::back::KonaBackend;
-use super::flash::Flash;
-use super::front::{Front, Host};
-use super::ident::KonaConfig;
-use super::job::{BackPort, Grammar, Job, Reply};
-use super::pipe::Core;
-use crate::irq::InterruptController;
-use crate::traits::{BusDevice, BUS_ERR, BUS_OK};
+use crate::back::KonaBackend;
+use crate::flash::Flash;
+use crate::front::{Front, Host};
+use crate::ident::KonaConfig;
+use crate::job::{BackPort, Grammar, Job, Reply};
+use crate::pipe::Core;
+use iris_base::irq::InterruptController;
+use iris_base::traits::{BusDevice, BusRead8, BusRead64, BUS_ERR, BUS_OK};
 
 /// The page the pipe answers queries and reads on, and the page it posts reasons on.
 pub const RETURN_PAGE: u64 = 0x30_0000;
@@ -30,22 +30,51 @@ impl InterruptController for Ram {
 }
 
 impl BusDevice for Ram {
-    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> u32 {
-        let ram = self.0.lock();
-        match ram.get(addr as usize..addr as usize + buf.len()) {
+    fn read8(&self, addr: u64) -> BusRead8 {
+        match self.0.lock().get(addr as usize) {
+            Some(&b) => BusRead8::ok(b),
+            None => BusRead8 { status: BUS_ERR, data: 0 },
+        }
+    }
+
+    fn write8(&self, addr: u64, val: u8) -> u32 {
+        match self.0.lock().get_mut(addr as usize) {
+            Some(b) => { *b = val; BUS_OK }
+            None => BUS_ERR,
+        }
+    }
+
+    fn read64(&self, addr: u64) -> BusRead64 {
+        match self.0.lock().get(addr as usize..addr as usize + 8) {
+            Some(s) => BusRead64::ok(u64::from_be_bytes(s.try_into().unwrap())),
+            None => BusRead64 { status: BUS_ERR, data: 0 },
+        }
+    }
+
+    fn write64(&self, addr: u64, val: u64) -> u32 {
+        match self.0.lock().get_mut(addr as usize..addr as usize + 8) {
+            Some(s) => { s.copy_from_slice(&val.to_be_bytes()); BUS_OK }
+            None => BUS_ERR,
+        }
+    }
+
+    fn read_block(&self, addr: u64, buf: &mut [u64]) -> u32 {
+        match self.0.lock().get(addr as usize..addr as usize + std::mem::size_of_val(buf)) {
             Some(s) => {
-                buf.copy_from_slice(s);
+                for (slot, chunk) in buf.iter_mut().zip(s.chunks_exact(8)) {
+                    *slot = u64::from_be_bytes(chunk.try_into().unwrap());
+                }
                 BUS_OK
             }
             None => BUS_ERR,
         }
     }
 
-    fn write_bytes(&self, addr: u64, data: &[u8]) -> u32 {
+    fn write_block(&self, addr: u64, buf: &[u64]) -> u32 {
         let mut ram = self.0.lock();
-        match ram.get_mut(addr as usize..addr as usize + data.len()) {
+        match ram.get_mut(addr as usize..addr as usize + std::mem::size_of_val(buf)) {
             Some(s) => {
-                s.copy_from_slice(data);
+                for (dst, w) in s.chunks_exact_mut(8).zip(buf) { dst.copy_from_slice(&w.to_be_bytes()); }
                 BUS_OK
             }
             None => BUS_ERR,
@@ -100,7 +129,7 @@ impl Rig {
     }
 
     /// A reader of the store, as the monitor and the shell's scan-out have one.
-    pub fn pixels(&self) -> super::back::display::Pixels {
+    pub fn pixels(&self) -> crate::back::display::Pixels {
         self.back.pixels()
     }
 

@@ -2,11 +2,11 @@
 //! port of QEMU's rule (a charged store's credit goes to its sender when the pipe has taken its
 //! words), not from a pipe.
 
-use sgi_kona::dev::kona::back::textport::COLOUR_WORD;
-use sgi_kona::dev::kona::defs::*;
-use sgi_kona::dev::kona::engine::{FlashDrive, KonaEngine, Options};
-use sgi_kona::dev::kona::flash::{FlashSink, FLASH_SIZE};
-use sgi_kona::dev::kona::ident::KonaConfig;
+use crate::back::textport::COLOUR_WORD;
+use crate::defs::*;
+use crate::engine::engine::{FlashDrive, KonaEngine, Options};
+use crate::flash::{FlashSink, FLASH_SIZE};
+use crate::ident::KonaConfig;
 use parking_lot::Mutex;
 use sgi_engine::{shell, BoardEngine, Chunk, Event, HostMem, Idle, Interrupt, MemFault, Read, Refused, Source, StallOn, Swap, VecSource, Write};
 
@@ -613,7 +613,7 @@ fn the_dma_widget_is_reported_at_start_and_at_each_change() {
 /// compose gives. Without one, the call says there is nothing to lend.
 #[test]
 fn a_gpu_frame_is_lent_in_place() {
-    use sgi_kona::wgpu::{Gpu, GpuOptions};
+    use iris_display::wgpu::{Gpu, GpuOptions};
     let mut cpu = engine();
     assert!(cpu.lend_frame().unwrap().is_none(), "no GPU scan-out on a CPU pipe");
     let gpu = match Gpu::new(&GpuOptions::default(), Box::new(|m| panic!("GPU failed: {m}"))) {
@@ -661,7 +661,7 @@ fn the_pipe_has_one_head_whose_picture_is_copied_as_rgb_and_not_lent_without_a_g
 /// words as the CPU compose. Skips the GPU half without an adapter.
 #[test]
 fn scanout10_widens_the_eight_bit_pixels_the_same_on_the_cpu_and_the_gpu() {
-    use sgi_kona::wgpu::{Gpu, GpuOptions};
+    use iris_display::wgpu::{Gpu, GpuOptions};
     let gpu = Gpu::new(&GpuOptions::default(), Box::new(|m| panic!("GPU failed: {m}"))).map_err(|e| eprintln!("no GPU: {e}")).ok();
     let mut frames = Vec::new();
     for gpu in [None].into_iter().chain(gpu.map(Some)) {
@@ -928,7 +928,7 @@ fn busy_ns_is_zero_for_a_pipe_whose_drawing_runs_inside_its_calls() {
 /// mirror holds the drawing; the counters are refused without a GPU store. Skips the GPU half without an adapter.
 #[test]
 fn observe_all_submits_the_gpu_batch_and_the_counters_show_the_gpu_did_the_work() {
-    use sgi_kona::wgpu::{Gpu, GpuOptions};
+    use iris_display::wgpu::{Gpu, GpuOptions};
     let mut cpu = engine();
     assert_eq!(cpu.gpu_counters(), None, "no GPU store");
     let gpu = match Gpu::new(&GpuOptions::default(), Box::new(|m| panic!("GPU failed: {m}"))) {
