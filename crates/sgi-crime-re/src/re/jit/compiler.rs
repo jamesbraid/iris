@@ -56,7 +56,11 @@ impl Compiler {
         flags.set("opt_level", "speed").unwrap();
         flags.set("is_pic", "false").unwrap();
         let isa = crate::host_simd::jit_isa(flags);
-        let module = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
+        #[allow(unused_mut)]
+        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        #[cfg(target_os = "macos")]
+        builder.memory_provider(Box::new(super::mapjit::MapJitProvider::new()));
+        let module = JITModule::new(builder);
         Compiler { ctx: module.make_context(), module, fctx: FunctionBuilderContext::new(), n: 0 }
     }
 
