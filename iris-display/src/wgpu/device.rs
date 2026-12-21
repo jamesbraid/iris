@@ -900,8 +900,8 @@ impl Gpu {
     }
 
     /// As `read`, into a new vector.
-    #[cfg(test)]
-    pub(crate) fn read_vec(&self, src: &wgpu::Buffer, ranges: &[(u64, u64)]) -> Result<Vec<u8>, String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_vec(&self, src: &wgpu::Buffer, ranges: &[(u64, u64)]) -> Result<Vec<u8>, String> {
         let mut out = vec![0u8; ranges.iter().map(|r| r.1).sum::<u64>() as usize];
         self.read(src, ranges, &mut out)?;
         Ok(out)

@@ -39,7 +39,7 @@ use crate::disp::{Screen, FB_STRIDE};
 use crate::screen::{Ng1DisplaySource, Ng1Screen};
 use crate::gfx_display::GfxDisplay;
 use crate::traits::{BusDevice, Device, Saveable, BUS_BUSY, BUS_OK};
-use iris_display::wgpu::{Gpu, GpuOptions, Staging};
+use iris_display::wgpu::{Gpu, GpuOptions};
 
 use super::direct_fixtures::*;
 
@@ -182,7 +182,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
             let mut display = Display::new();
             let mut sw = SwCompositor::new();
 
-            let first = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let first = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             let traffic = scan.traffic();
             assert_eq!(traffic.frames_submitted, 1);
             assert_eq!(traffic.did_expansions.attempts, 1);
@@ -195,7 +195,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
             assert!(traffic.display.submitted_bytes < 128 * 1024, "initial display state is not small");
             assert_no_plane_traffic(traffic);
 
-            let again = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let again = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_eq!(again, first);
             assert_eq!(scan.traffic().display, traffic.display, "unchanged display state was uploaded");
             assert_eq!(scan.traffic().did, traffic.did);
@@ -215,7 +215,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
             let fb = Framebuffers { rgb: rgb.as_mut_ptr(), aux: aux.as_mut_ptr() };
             let mode = rex3_shape::unpack(cpu_context.drawmode0.0, cpu_context.drawmode1.0, cpu_context.clipmode);
             draw_with_fb(&mut cpu_context, &fb, &mode);
-            let drawn = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let drawn = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(drawn, first, "resident draw must become visible through the existing binding");
             assert_eq!(scan.traffic().display, traffic.display, "drawing must not re-upload display state");
             assert_ne!(resident.status().unwrap().submitted, initial_status.submitted);
@@ -226,7 +226,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 cmap.dirty = true;
             }
             display.refresh();
-            let palette = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let palette = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(palette, drawn, "palette change must affect the composed frame");
             assert_eq!(scan.traffic().did_expansions.submitted, 1);
 
@@ -236,7 +236,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 dac.dirty = true;
             }
             display.refresh();
-            let gamma = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let gamma = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(gamma, palette, "gamma change must affect the composed frame");
             assert_eq!(scan.traffic().did_expansions.submitted, 1);
 
@@ -248,12 +248,12 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 vc2.dirty = true;
             }
             display.refresh();
-            let cursor = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let cursor = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(cursor, gamma, "cursor changes must affect the composed frame");
             assert_eq!(scan.traffic().did_expansions.submitted, 2);
 
             display.screen.topscan = 1023;
-            let scroll = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let scroll = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(scroll, cursor, "topscan must wrap through the resident plane");
             assert_eq!(scan.traffic().did_expansions.submitted, 2);
 
@@ -263,7 +263,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 xmap.dirty = true;
             }
             display.refresh();
-            let xmap = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let xmap = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(xmap, scroll, "XMAP change must affect the composed frame");
             assert_eq!(scan.traffic().did_expansions.submitted, 2);
 
@@ -273,11 +273,11 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 vc2.dirty = true;
             }
             display.refresh();
-            let did = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let did = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(did, xmap, "decoded DID change must affect the composed frame");
             assert_eq!(scan.traffic().did_expansions.submitted, 3);
             let after_did = scan.traffic();
-            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_eq!(scan.traffic().display, after_did.display);
             assert_eq!(scan.traffic().did, after_did.did);
 
@@ -291,7 +291,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 }
                 display.refresh();
                 assert_eq!(display.screen.height, height);
-                compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+                compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             }
             assert_eq!(scan.traffic().did_expansions.submitted, 5);
             assert_no_plane_traffic(scan.traffic());
@@ -305,7 +305,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
 
             let mut other_display = Display::new();
             let before_other_source = scan.traffic();
-            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &rgb, &aux);
             assert_eq!(
                 scan.traffic().did_expansions.submitted,
                 before_other_source.did_expansions.submitted + 1,
@@ -317,7 +317,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 vc2.dirty = true;
             }
             other_display.refresh();
-            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &rgb, &aux);
             {
                 let mut vc2 = other_display.vc2.lock();
                 vc2.ram[DID_LINE] = 2;
@@ -325,11 +325,11 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
                 vc2.dirty = true;
             }
             other_display.refresh();
-            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &rgb, &aux);
             assert_eq!(other_display.screen.did[3 * FB_STRIDE], 6);
-            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
-            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
-            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut other_display, &mut legacy, &mut sw, &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_eq!(
                 scan.traffic().did_expansions.submitted,
                 before_other_source.did_expansions.submitted + 6,
@@ -398,7 +398,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
             ));
             assert_eq!(scan.traffic(), before);
             let mut rebound = Ng1Scanout::new_resident(&gpu, &resident).expect("bind new epoch");
-            let reset_frame = compare_frame(&mut rebound, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let reset_frame = compare_frame(&mut rebound, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_no_plane_traffic(rebound.traffic());
 
             let restored_prefix = vec![0x00a5_5ac3; WIDTH];
@@ -412,7 +412,7 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
             ));
             assert_eq!(rebound.traffic(), before_restore);
             let mut restored = Ng1Scanout::new_resident(&gpu, &resident).expect("bind restored epoch");
-            let restored_frame = compare_frame(&mut restored, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let restored_frame = compare_frame(&mut restored, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(restored_frame, reset_frame, "restore must be visible through freshly bound planes");
             let status = resident.status().unwrap();
             assert_eq!((status.restore_uploads, status.restore_bytes), (1, (WIDTH * 4) as u64));
@@ -475,7 +475,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut stale_display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -487,7 +486,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -504,7 +502,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -525,7 +522,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -544,7 +540,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -561,7 +556,7 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
             let mut state = display.screen.display_state();
             state.did = &[];
             let frame = rebound.compose(&state, &mut resident).expect("rebind without CPU DID");
-            let bytes = iris_display::wgpu::Staging::default().read(&frame.gpu, frame.buffer, &[(0, preserved.len() as u64 * 4)])
+            let bytes = frame.gpu.read_vec(frame.buffer, &[(0, preserved.len() as u64 * 4)])
                 .expect("rebound frame readback");
             assert_pixels_eq("rebound frame", bytemuck::cast_slice(&bytes), &preserved);
             compare_frame(
@@ -570,7 +565,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -589,7 +583,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -614,7 +607,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -634,7 +626,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -654,7 +645,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -673,7 +663,6 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 &mut display,
                 &mut legacy,
                 &mut sw,
-                &mut iris_display::wgpu::Staging::default(),
                 &rgb,
                 &aux,
             );
@@ -690,7 +679,7 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 vc2.dirty = true;
             }
             display.refresh();
-            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             {
                 let mut vc2 = display.vc2.lock();
                 vc2.ram[DID_LINE] = 2;
@@ -698,7 +687,7 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                 vc2.dirty = true;
             }
             display.refresh();
-            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
 
             for inactive_bit in [VC2_CTRL_BLACKOUT, VC2_CTRL_VIDEO_TIMING_EN] {
                 for did_enabled in [false, true] {
@@ -714,7 +703,7 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                         vc2.dirty = true;
                     }
                     display.refresh();
-                    compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+                    compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
                     assert_eq!(display.screen.did[0], previous_did);
                     assert_eq!(display.screen.did[3 * FB_STRIDE], 6);
                     {
@@ -723,7 +712,7 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
                         vc2.dirty = true;
                     }
                     display.refresh();
-                    compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+                    compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux);
                     assert_eq!(display.screen.did[0], next_did as u8);
                     assert_eq!(display.screen.did[3 * FB_STRIDE], 6);
                 }
@@ -738,7 +727,7 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
             assert_eq!(scan.traffic(), before_reset);
             let mut reset = Ng1Scanout::new_resident(&gpu, &resident).expect("bind reset epoch");
             let reset_frame = compare_frame(
-                &mut reset, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux,
+                &mut reset, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux,
             );
             assert_eq!(display.screen.did[3 * FB_STRIDE], 6);
             assert!(reset.traffic().display.submitted_bytes < 128 * 1024);
@@ -751,7 +740,7 @@ fn direct_ng1_scanout_gpu_did_expansion_matches_cpu_edge_cases() {
             ));
             let mut restored = Ng1Scanout::new_resident(&gpu, &resident).expect("bind restored epoch");
             let restored_frame = compare_frame(
-                &mut restored, &mut resident, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux,
+                &mut restored, &mut resident, &mut display, &mut legacy, &mut sw, &rgb, &aux,
             );
             assert_pixels_eq("restored frame", &restored_frame, &reset_frame);
             assert_no_plane_traffic(restored.traffic());
@@ -779,7 +768,7 @@ fn direct_ng1_scanout_gpu_uses_the_board_binding_seam() {
             let mut legacy = Ng1Scanout::new(&gpu).expect("CPU-source GPU compositor");
             let mut display = Display::new();
             let mut sw = SwCompositor::new();
-            let first = compare_frame(&mut scan, &mut source, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let first = compare_frame(&mut scan, &mut source, &mut display, &mut legacy, &mut sw, &rgb, &aux);
 
             board.0.start();
             let mut expected = fill_context();
@@ -798,7 +787,7 @@ fn direct_ng1_scanout_gpu_uses_the_board_binding_seam() {
             let fb = Framebuffers { rgb: rgb.as_mut_ptr(), aux: aux.as_mut_ptr() };
             let mode = rex3_shape::unpack(expected.drawmode0.0, expected.drawmode1.0, expected.clipmode);
             draw_with_fb(&mut expected, &fb, &mode);
-            let drawn = compare_frame(&mut scan, &mut source, &mut display, &mut legacy, &mut sw, &mut iris_display::wgpu::Staging::default(), &rgb, &aux);
+            let drawn = compare_frame(&mut scan, &mut source, &mut display, &mut legacy, &mut sw, &rgb, &aux);
             assert_ne!(drawn, first, "board draw must appear through the original bindings");
             let status = source.scanout_status().unwrap();
             assert_ne!(status.submitted, initial_status.submitted);
@@ -883,7 +872,7 @@ fn resident_frame_gpu_marker_order_capture_and_display_changes() {
             let buffers = outputs.lock().clone();
             assert_eq!(buffers.len(), 2);
             let read_presented = |buffer: &wgpu::Buffer| {
-                let bytes = iris_display::wgpu::Staging::default().read(&gpu, buffer, &[(0, (WIDTH * HEIGHT * 4) as u64)]).unwrap();
+                let bytes = gpu.read_vec(buffer, &[(0, (WIDTH * HEIGHT * 4) as u64)]).unwrap();
                 bytemuck::cast_slice::<u8, u32>(&bytes).to_vec()
             };
             let first_pixels = read_presented(&buffers[0]);
@@ -1082,7 +1071,7 @@ fn resident_frame_gpu_readback_compatibility_is_labeled() {
             direct.render(&board.0, std::time::Duration::from_secs(5), |_| {})
                 .expect("resident direct presentation");
             let output = outputs.lock()[0].clone();
-            let bytes = iris_display::wgpu::Staging::default().read(&gpu, &output, &[(0, (WIDTH * HEIGHT * 4) as u64)]).unwrap();
+            let bytes = gpu.read_vec(&output, &[(0, (WIDTH * HEIGHT * 4) as u64)]).unwrap();
             assert_pixels_eq("resident direct wgpu scanout", bytemuck::cast_slice(&bytes), &gpu_pixels);
             assert_eq!(board.0.resident_status().unwrap().observations, ObservationCounters::default());
             assert_eq!(board.0.resident_status().unwrap().raw_plane_map_attempts, 0);

@@ -84,7 +84,7 @@ pub use batch::{ArchShaders, Batch, BatchPipelines, Full, SlotChanges};
 #[cfg(feature = "present")]
 pub use device::set_display;
 pub use device::{set_bind_group, Gpu, GpuOptions};
-pub use memory::{GpuMemory, Staging};
+pub use memory::GpuMemory;
 pub use import::ImportedMemory;
 #[cfg(feature = "present")]
 pub use present::{Frame, Placement, Presenter};

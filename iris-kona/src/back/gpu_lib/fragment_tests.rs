@@ -239,7 +239,7 @@ fn run(gpu: &Arc<Gpu>, entry: &str, cases: &[Case]) -> Vec<Out> {
         pass.dispatch_workgroups((cases.len() as u32).div_ceil(64), 1, 1);
     }
     gpu.submit(enc);
-    let bytes = iris_display::wgpu::Staging::default().read(&gpu, &outb, &[(0, outb.size())]).unwrap_or_else(|e| panic!("{e}"));
+    let bytes = gpu.read_vec(&outb, &[(0, outb.size())]).unwrap_or_else(|e| panic!("{e}"));
     gpu.check().unwrap_or_else(|e| panic!("{e}"));
     bytemuck::cast_slice(&bytes).to_vec()
 }

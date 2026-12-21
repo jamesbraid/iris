@@ -17,7 +17,7 @@ use crate::dev::ng1::rex3::{RasterMode, RasterModeKind, Rex3};
 use crate::dev::ng1::testing::*;
 use crate::dev::ng1::wgpu::resident::{ObservationCounters, ObservationReason, ResidentError};
 use crate::gfx_display::GfxDisplay;
-use crate::wgpu::{Gpu, Staging};
+use crate::wgpu::Gpu;
 use crate::workstation::Workstation;
 use crate::disp::FB_STRIDE;
 use crate::dev::ng1::rex3::REX3_TOPSCAN;
@@ -361,7 +361,7 @@ fn read_presenter_texture(board: &Rex3, gpu: &Gpu, width: u32, height: u32) -> V
     );
     gpu.submit(encoder);
     drop(renderer);
-    let bytes = Staging::default().read(gpu, &buffer, &[(0, size)])
+    let bytes = gpu.read_vec(&buffer, &[(0, size)])
         .expect("presenter frame texture readback");
     let mut pixels = Vec::with_capacity(width as usize * height as usize);
     for row in bytes.chunks_exact(pitch as usize) {

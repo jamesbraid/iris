@@ -458,7 +458,7 @@ fn resident_gpu_no_touch_gfifo_fence_and_direct_scanout() {
             };
             let mut software = SwCompositor::new();
             software.compose_pixels(&cpu_source);
-            let bytes = iris_display::wgpu::Staging::default().read(&gpu, &consumer, &[(0, frame_bytes)]).unwrap();
+            let bytes = gpu.read_vec(&consumer, &[(0, frame_bytes)]).unwrap();
             for y in 0..state.height {
                 for x in 0..state.width {
                     let expected = software.pixels()[y * crate::disp::FB_STRIDE + x];

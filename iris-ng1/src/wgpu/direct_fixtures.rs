@@ -43,7 +43,7 @@ use crate::disp::{Screen, FB_STRIDE};
 use crate::screen::{Ng1DisplaySource, Ng1Screen};
 use crate::gfx_display::GfxDisplay;
 use crate::traits::{BusDevice, Device, Saveable, BUS_BUSY, BUS_OK};
-use iris_display::wgpu::{Gpu, GpuOptions, Staging};
+use iris_display::wgpu::{Gpu, GpuOptions};
 
 
 pub const WIDTH: usize = 64;
@@ -228,7 +228,6 @@ pub fn compare_frame(
     display: &mut Display,
     legacy: &mut Ng1Scanout,
     sw: &mut SwCompositor,
-    staging: &mut Staging,
     rgb: &[u32],
     aux: &[u32],
 ) -> Vec<u32> {
@@ -244,11 +243,11 @@ pub fn compare_frame(
     assert_eq!(frame.position, status.submitted);
     assert_eq!((frame.width as usize, frame.height as usize), (state.width, state.height));
     // This is an explicit readback of the composed output, never a plane.
-    let bytes = staging.read(frame.gpu, frame.buffer, &[(0, old_gpu.len() as u64 * 4)])
+    let bytes = frame.gpu.read_vec(frame.buffer, &[(0, old_gpu.len() as u64 * 4)])
         .expect("composed frame readback");
     let direct = bytemuck::cast_slice::<u8, u32>(&bytes).to_vec();
     assert_pixels_eq("direct and CPU-source GPU compositors", &direct, &old_gpu);
-    let did = staging.read(scan.gpu(), scan.did_for_test(), &[(0, PLANE_WORDS as u64)])
+    let did = scan.gpu().read_vec(scan.did_for_test(), &[(0, PLANE_WORDS as u64)])
         .expect("decoded DID readback");
     assert!(state.did.len() >= PLANE_WORDS, "CPU DID map is too small");
     let expected_did = &state.did[..PLANE_WORDS];
@@ -264,8 +263,7 @@ pub fn compare_frame(
     }
     for y in 0..state.height {
         for x in 0..state.width {
-            let pixel = sw.pixels()[y * FB_STRIDE + x];
-            let expected = ((pixel & 0xff) << 16) | (pixel & 0xff00) | ((pixel >> 16) & 0xff);
+            let expected = sw.pixels()[y * FB_STRIDE + x];
             assert_eq!(direct[y * state.width + x], expected, "software parity at ({x}, {y})");
         }
     }
