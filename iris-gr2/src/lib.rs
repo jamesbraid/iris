@@ -35,6 +35,7 @@ pub(crate) use iris_base::{PfBits, PfLevel, PfValue};
 pub mod bt457;
 mod debug;
 pub mod ge7;
+pub mod headless;
 pub mod gr2comp;
 pub mod gr2disp;
 pub mod hq2;
