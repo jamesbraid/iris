@@ -96,6 +96,7 @@ mod job;
 mod pipe;
 mod regs;
 mod tables;
+pub mod headless;
 #[cfg(test)]
 mod tests;
 

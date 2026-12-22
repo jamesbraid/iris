@@ -109,7 +109,7 @@ impl BoardHandle {
         Ok(Self { locks, reader })
     }
 
-    /// A processor's register read at `addr` (widget-relative), `size` bits.
+    /// A processor's register read at `addr` (widget-relative), `size` bytes (4 is a word).
     /// None is the bus answering Busy (the access waits for queued drawing) or
     /// a latched fault; a shell that cannot retry paces with [`Self::quiesce`].
     pub fn read(&mut self, addr: u64, size: u32) -> Option<u64> {
@@ -152,8 +152,8 @@ mod tests {
     fn a_headless_board_programmes_and_answers() {
         let mut h = BoardHandle::new(&Config { test_screen: true, ..Default::default() }, None, None).expect("a board");
         // The board answers a register read (not Busy) and takes a store.
-        assert!(h.read(0x0, 32).is_some(), "a quiet board answers a register read");
-        assert!(h.write(0x1004, 0, 32), "the board takes a store");
+        assert!(h.read(0x0, 4).is_some(), "a quiet board answers a register read");
+        assert!(h.write(0x1004, 0, 4), "the board takes a store");
         assert!(!h.fault(), "no fault on a quiet board");
     }
 }
