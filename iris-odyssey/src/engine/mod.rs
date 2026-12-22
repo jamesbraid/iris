@@ -1059,6 +1059,35 @@ impl BoardEngine for VproEngine {
     }
 }
 
+
+impl iris_display::headless::Headless for VproEngine {
+    fn scanout(&mut self, out: &mut Vec<u32>) -> Option<(u32, u32)> {
+        VproEngine::scanout(self).map(|(w, h, px)| { *out = px; (w, h) })
+    }
+
+    fn busy_ns(&self) -> u64 {
+        self.locks.busy_ns()
+    }
+
+    fn mode_size(&self) -> (u32, u32) {
+        self.locks.shared.mode_size()
+    }
+
+    fn head_timing(&self) -> Option<iris_display::headless::HeadTiming> {
+        self.locks.shared.head_timing()
+    }
+
+    fn on_activity(&self, retire: Box<dyn Fn() + Send + Sync>, idle: Box<dyn Fn() + Send + Sync>) {
+        self.locks.fifo.on_retire(retire);
+        self.locks.fifo.on_idle(idle);
+    }
+
+    fn fault(&self) -> Option<String> {
+        BoardEngine::fault(self)
+    }
+
+}
+
 impl Drop for VproEngine {
     fn drop(&mut self) {
         if self.mode == Mode::Threaded {

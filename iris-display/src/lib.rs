@@ -15,6 +15,7 @@ pub use iris_base::{dlog, dlog_dev, dlog_unconditional, notice};
 pub mod disp;
 pub mod display;
 pub mod gfx_display;
+pub mod headless;
 pub mod status;
 pub mod vc2;
 pub mod vga_font;
