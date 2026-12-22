@@ -24,6 +24,8 @@
 //! kept, with its grounding, is in crates/sgi-gr2/docs/provenance.md.
 
 mod board;
+#[cfg(feature = "engine")]
+pub mod engine;
 pub use board::*;
 mod variant;
 pub use variant::Gr2Variant;

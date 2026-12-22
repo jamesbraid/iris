@@ -15,13 +15,19 @@ developer = ["iris-base/developer", "iris-display/developer", "gputrace"]
 gputrace = []
 vprodiag = []
 wgpu = ["dep:wgpu", "dep:bytemuck", "iris-display/wgpu"]
+engine = ["dep:sgi-engine", "scanout"]
+test-hold = []
+header-check = ["engine", "dep:cbindgen", "test-hold"]
 test-support = ["iris-base/test-support", "iris-display/test-support", "iris-mem/test-support"]
 
 [dependencies]
+sgi-engine = { path = "../crates/sgi-engine", optional = true }
+cbindgen = { version = "0.29", optional = true, default-features = false }
 iris-base = { path = "../iris-base" }
 iris-env = { path = "../iris-env" }
 iris-display = { path = "../iris-display" }
 iris-mem = { path = "../iris-mem" }
+log = "0.4"
 blake3 = "1"
 crossbeam-queue = "0.3"
 crossbeam-utils = "0.8"
@@ -36,6 +42,7 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 wgpu = { version = "30", optional = true }
 
 [dev-dependencies]
+sgi-engine = { path = "../crates/sgi-engine", features = ["conformance", "fault-injection"] }
 iris-base = { path = "../iris-base", features = ["test-support"] }
 iris-display = { path = "../iris-display", features = ["test-support"] }
 iris-mem = { path = "../iris-mem", features = ["test-support"] }

@@ -3,13 +3,10 @@
 
 #![allow(unexpected_cfgs)]
 
-#[path = "../../sgi-mgras/tests/support/mod.rs"]
-mod support;
-
 use sgi_engine::{BoardEngine, Event, HostMem, MemFault, Swap};
-use sgi_mgras::dev::mgras::engine::{MgrasEngine, Mode};
-use sgi_mgras::dev::mgras::hq3::host;
-use support::*;
+use iris_mgras::engine::{MgrasEngine, Mode};
+use iris_mgras::hq3::host;
+use iris_mgras::engine::support::*;
 
 use std::time::Instant;
 

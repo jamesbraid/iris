@@ -859,8 +859,7 @@ impl Gpu {
 
     /// Block until `submission` has finished (or everything, with None).
     pub fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
-        #[cfg(not(sgi_gpu_core))]
-        crate::pf_scope!(crate::perfetto::events::WGPU_WAIT);
+                crate::pf_scope!(crate::perfetto::events::WGPU_WAIT);
         let waited = wait_for(&self.device, submission);
         // wgpu cannot wait for a submission it refused (a pipeline that
         // failed to build, a lost device); the error that refused it is

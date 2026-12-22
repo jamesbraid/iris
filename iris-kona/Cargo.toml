@@ -7,6 +7,8 @@ license = "BSD-3-Clause"
 publish = false
 
 [features]
+engine = ["wgpu"]
+header-check = ["engine", "dep:cbindgen"]
 wgpu = ["dep:wgpu", "dep:bytemuck", "iris-display/wgpu"]
 # Test-only helpers the tests of crates above this one use.
 test-support = ["iris-base/test-support", "iris-display/test-support", "iris-mem/test-support"]
@@ -25,8 +27,11 @@ png = "0.18"
 postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.0.3"
+log = "0.4"
+cbindgen = { version = "0.29", optional = true, default-features = false }
 
 [dev-dependencies]
+sgi-engine = { path = "../crates/sgi-engine", features = ["conformance", "fault-injection"] }
 pollster = "0.4"
 blake3 = "1"
 iris-base = { path = "../iris-base", features = ["test-support"] }

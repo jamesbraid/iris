@@ -1,0 +1,13 @@
+mod conformance;
+mod consumer;
+mod drawing;
+mod engine;
+mod ffi;
+mod fuzz;
+mod menu;
+mod option_board;
+mod reader_order;
+mod registers;
+mod row_damage;
+mod scanout;
+mod worker;

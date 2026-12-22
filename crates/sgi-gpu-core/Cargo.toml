@@ -2,40 +2,14 @@
 name = "sgi-gpu-core"
 version = "0.1.0"
 edition = "2021"
-description = "Iris's src/wgpu layer (device, board memory, batch recorder, tiles, scan-out driver, soft-float shaders) as a library of its own"
+description = "Facade over iris-display's wgpu layer (device, board memory, batch recorder, tiles, scan-out driver)"
 license = "BSD-3-Clause"
 publish = false
 
-# The sources are src/wgpu in the iris crate, mounted in place by this path.
-[lib]
-path = "../../iris-display/src/wgpu/mod.rs"
-doctest = false
+[dependencies]
+iris-display = { path = "../../iris-display", features = ["wgpu"] }
+iris-env = { path = "../../iris-env", features = ["no-reads"] }
 
 [features]
-# Window presentation (iris-display/src/wgpu/present.rs, the display handle); iris turns it on.
-present = ["dep:winit"]
-
-[dependencies]
-iris-env = { path = "../../iris-env" }
-wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }
-ash = "0.38"
-bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.4"
-parking_lot = "0.12"
-log = "0.4"
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
-
-# winit does not build for Linux without a window-system backend.
-[target.'cfg(target_os = "linux")'.dependencies]
-winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "x11"] }
-
-# The Metal no-copy import test (iris-display/src/wgpu/tests/metal_import.rs) names Metal's own types.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-libc = "0.2"
-objc2 = "0.6"
-objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBuffer", "MTLDevice", "MTLResource"] }
+default = []
+present = ["iris-display/present"]

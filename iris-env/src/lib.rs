@@ -98,6 +98,13 @@ impl Area {
 
 /// The process environment's value, `None` when unset or empty.
 fn raw(name: &str) -> Option<String> {
+    // `no-reads` compiles every variable to its default: a shell that configures the
+    // machine explicitly (QEMU) must not have the guest's behaviour follow host env vars.
+    #[cfg(feature = "no-reads")]
+    {
+        let _ = name;
+        return None;
+    }
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()).filter(|v| !v.is_empty())
 }
 

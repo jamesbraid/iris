@@ -52,9 +52,14 @@ mod fixed;
 mod debug;
 mod disp;
 mod frame;
+#[cfg(feature = "engine")]
+pub mod engine;
 mod ge11;
 mod gl;
 mod hostmem;
+#[cfg(feature = "engine")]
+pub mod hq3;
+#[cfg(not(feature = "engine"))]
 mod hq3;
 #[path = "../../src/jit/mod.rs"]
 pub(crate) mod jit;
@@ -71,7 +76,9 @@ mod plain;
 mod quirks;
 mod record;
 mod rss;
-#[cfg(feature = "gr4-jit")]
+#[cfg(all(feature = "gr4-jit", feature = "engine"))]
+pub mod rss_jit;
+#[cfg(all(feature = "gr4-jit", not(feature = "engine")))]
 mod rss_jit;
 mod te1;
 #[cfg(feature = "wgpu")]

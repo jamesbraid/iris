@@ -87,6 +87,8 @@ mod display;
 #[cfg(test)]
 mod display_bench;
 mod display_fifo;
+#[cfg(feature = "engine")]
+pub mod engine;
 mod dma;
 mod draw;
 mod field;
