@@ -52,6 +52,7 @@ mod debug;
 mod disp;
 mod frame;
 mod ge11;
+pub mod headless;
 mod gl;
 mod hq3;
 pub mod hq4;
