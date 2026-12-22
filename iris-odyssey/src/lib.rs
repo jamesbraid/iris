@@ -83,6 +83,7 @@ mod display;
 #[cfg(test)]
 mod display_bench;
 mod display_fifo;
+pub mod headless;
 mod dma;
 mod draw;
 mod field;
