@@ -14,9 +14,6 @@
 //! headless shell paces and observes are not exposed yet. Each is a small,
 //! self-contained addition, listed here so the seam's shape is honest about
 //! its dependencies:
-//! - `busy_ns()` / a quiescence report, so a shell that cannot retry a Busy
-//!   bus answer can drive until idle (the crate's tests drive inline and so
-//!   never needed it).
 //! - `DisplayShared::mode_size` / `head_timing` made reachable, so a shell
 //!   can read the programmed scan-out and pace retrace.
 //! - a non-`cfg(test)` scan-out setup (today only `Board::test_screen`),
@@ -31,7 +28,6 @@
 use std::sync::Arc;
 
 use iris_base::traits::BusDevice;
-use parking_lot::Mutex;
 
 use crate::board::Board;
 use crate::mmio::BoardLocks;
@@ -131,6 +127,15 @@ impl BoardHandle {
     {
         let _guard = self.locks.quiesce(std::time::Duration::from_millis(100))?;
         Some(f())
+    }
+
+    /// A shell's wake-up: register `f` to run each time the board's thread
+    /// retires stores (queued room returns), and `g` each time it ends a slice
+    /// (the first moment it can report idle). `f`/`g` may only schedule the
+    /// shell's pump; they must not call back into the board.
+    pub fn on_activity(&self, retire: Box<dyn Fn() + Send + Sync>, idle: Box<dyn Fn() + Send + Sync>) {
+        self.locks.fifo.on_retire(retire);
+        self.locks.fifo.on_idle(idle);
     }
 
     /// Whether the sticky host-GPU failure has been reported. (The message

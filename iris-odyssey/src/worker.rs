@@ -123,6 +123,7 @@ impl BoardLocks {
                 crate::pf_value!(self.fifo.pf_level, crate::perfetto::events::ODSY_CFIFO_LEVEL, self.fifo.level());
             }
             self.fifo.slice.store(false, SeqCst);
+            self.fifo.slice_ended();
         }
     }
 }

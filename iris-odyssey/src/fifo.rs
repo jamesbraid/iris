@@ -156,6 +156,12 @@ pub(super) struct CommandFifo {
     hurry: CachePadded<AtomicBool>,
     /// The board's thread is running stores.
     pub slice: CachePadded<AtomicBool>,
+    /// A headless shell's wake: called each time the board's thread retires
+    /// stores, the moment queued room returns (`on_retire`).
+    retired_hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// A headless shell's wake: called each time the board's thread ends a
+    /// slice (`slice_ended`), the first moment the board can report idle.
+    idle_hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     exit: AtomicBool,
     sleeper: Mutex<Option<std::thread::Thread>>,
     pub thread: Mutex<Option<JoinHandle<()>>>,
@@ -199,6 +205,8 @@ impl Default for CommandFifo {
             asleep: CachePadded::new(AtomicBool::new(false)),
             hurry: CachePadded::new(AtomicBool::new(false)),
             slice: CachePadded::new(AtomicBool::new(false)),
+            retired_hook: std::sync::OnceLock::new(),
+            idle_hook: std::sync::OnceLock::new(),
             exit: AtomicBool::new(false),
             sleeper: Mutex::new(None),
             thread: Mutex::new(None),
@@ -261,6 +269,27 @@ impl CommandFifo {
     }
 
     /// Whether the level is at or above the model's high-water threshold.
+    /// A headless shell's wake: register `f` to run each time the board's
+    /// thread retires stores (queued room returns). Only the first
+    /// registration wins; `f` must not call back into the board.
+    pub fn on_retire(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.retired_hook.set(f);
+    }
+
+    /// A headless shell's wake: register `f` to run each time the board's
+    /// thread ends a slice (the first moment it can report idle). Only the
+    /// first registration wins.
+    pub fn on_idle(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.idle_hook.set(f);
+    }
+
+    /// Call the idle hook, for a slice that has ended.
+    pub fn slice_ended(&self) {
+        if let Some(hook) = self.idle_hook.get() {
+            hook();
+        }
+    }
+
     pub fn high_water(&self) -> bool {
         let mark = self.threshold_6b2.load(SeqCst);
         mark != 0 && self.level() >= mark
@@ -417,6 +446,9 @@ impl CommandFifo {
         // Publish the head with the run, so the room the counts below give
         // back is room the ring shows a producer too (has_room).
         self.ring.flush_head();
+        if let Some(hook) = self.retired_hook.get() {
+            hook();
+        }
         if self.levels.words.load(SeqCst) < cfifo::LOW_WATER + words {
             let mut f = front.lock();
             let before = self.levels.words.fetch_sub(words, SeqCst);
