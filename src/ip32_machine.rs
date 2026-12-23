@@ -155,7 +155,7 @@ pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>) {
     crate::topology::pci_bus_slots(s, "pci0", "O2 system board", crate::ip32::PCI0_SLOTS);
     crate::topology::fixed_slot(s, "gbe", "CRIME/GBE", &["graphics"]);
     crate::topology::fixed_slot(s, "mace", "mace", &[]);
-    crate::topology::open_slot(s, "mace/ethernet", &[crate::topology::DeviceFamily::Net], &["ethernet"]);
+    crate::topology::ethernet_slot(s, "mace/ethernet", "mace");
     crate::topology::open_slot(s, "mace/audio", &[crate::topology::DeviceFamily::Audio], &["audio"]);
 }
 

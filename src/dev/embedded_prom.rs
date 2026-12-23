@@ -26,6 +26,30 @@ pub enum EmbeddedProm {
     Ip35,
 }
 
+impl EmbeddedProm {
+    /// Its board, as `data/proms/proms.toml` names it.
+    pub fn board(self) -> &'static str {
+        match self {
+            Self::Ip24 => "ip24",
+            Self::Ip22 => "ip22",
+            Self::Ip28 => "ip28",
+            Self::Ip32 => "ip32",
+            Self::Ip30 => "ip30",
+            Self::Io6 => "io6",
+            Self::Ip27 => "ip27",
+            Self::Ip35 => "ip35",
+        }
+    }
+
+    /// Its version, from the same file.
+    pub fn version(self) -> String {
+        let list: toml::Table = toml::from_str(include_str!("../../data/proms/proms.toml")).expect("proms.toml reads");
+        let rows = list["prom"].as_array().expect("a list of PROMs");
+        let row = rows.iter().find(|r| r["board"].as_str() == Some(self.board())).expect("every PROM has a row");
+        row["version"].as_str().expect("a version").to_string()
+    }
+}
+
 /// The PROM a machine runs, inflated from its embedded file.
 #[cfg(feature = "embedded-proms")]
 pub fn get(id: EmbeddedProm) -> Result<Vec<u8>, String> {

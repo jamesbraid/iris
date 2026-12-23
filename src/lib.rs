@@ -174,6 +174,7 @@ pub use iris_base::{dlog, dlog_dev, dlog_unconditional, notice};
 pub(crate) use iris_base::test_board;
 
 pub mod validate_config;
+pub mod describe;
 pub mod config;
 pub mod backend;
 pub mod devices;

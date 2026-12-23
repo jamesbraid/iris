@@ -1163,6 +1163,36 @@ with one is refused, and the error names the `[[devices]]` entry to write instea
 
 ---
 
+## What machines there are, as JSON
+
+`iris --machine help --json` prints what this build of iris can emulate, for a
+front end or a script to read instead of keeping lists of its own. It reads no
+configuration. `schema` is 1; it goes up when a key goes or changes meaning, and
+keys may be added without that, so ignore the ones you do not know.
+
+- `machines`: for each `machine.profile`, its name, processors, processor and
+  node counts, memory banks with their sizes and rules, slots, built-in parts,
+  the files it keeps between runs and the PROMs it runs. The processor
+  a machine starts with has `default` set. A slot has its path, its aliases, the device types it takes and
+  the board that fills it when the configuration names none. The types in its
+  `only_without_default` go there once the configuration has moved that board, or
+  removed it with an earlier `type = "none"` entry. `default_devices` are the disks
+  a configuration has when it has no `devices` key.
+- `device_types`: for each `[[devices]]` type, its keys, what each holds, whether an entry
+  must have it (`required`) and, where known, its default, and the slots a device of that type
+  brings. A type with `any_slot` (`none`) goes in every slot, and no slot lists it.
+- In a machine, `consoles` are the values `machine.console` takes, its own first, and
+  `runs_without_graphics` says whether `none` can leave it with no board. The `part` of an
+  Ethernet slot is the chip behind the connector.
+
+The same data is `iris::describe::description()` in the library.
+
+```
+iris --machine help --json | jq -r '.machines[] | "\(.name) \(.processors[] | select(.default).name)"'
+```
+
+---
+
 ## Checking a configuration
 
 `iris --validate --config FILE` reads a configuration the way a run would and
@@ -1200,6 +1230,7 @@ Configuration
   --nvram <FILE>              NVRAM file (default: nvram.bin)
   --nveeprom <FILE>           Indigo2 NVRAM EEPROM file (default: nveeprom.bin)
   --machine <NAME>            Machine to emulate (a [machine] profile name); `help` lists them
+  --json                      With --machine help, print every machine and device type as JSON
   --ip22                      Same as --machine indigo2_ip22
   --cpu <MODEL>               A family (r4400, r5000, r10000, r12000, r14000, r16000) or a part
                               (r14000_600), as the machine allows; default the machine's first

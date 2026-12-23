@@ -668,7 +668,8 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 |---|---|
 | `--config` | Path to iris.toml config file [default: iris.toml] |
 | `--prom` | Path to PROM image |
-| `--machine NAME` | The machine to emulate, by `[machine] profile` name (`octane_ip30`); overrides the config file. `--machine help` lists the names and exits. |
+| `--machine NAME` | The machine to emulate, by `[machine] profile` name (`octane_ip30`); overrides the config file. `--machine help` lists the names and exits; with `--json` it describes every machine (see [HELP.md](HELP.md#what-machines-there-are-as-json)). |
+| `--json` | With `--machine help`: print the machines and device types as JSON. |
 | `--ip22` | Same as `--machine indigo2_ip22`. Hidden from `--help`; cannot be combined with `--machine`. |
 | `--nvram` | Path to NVRAM file (default: nvram.bin in cwd) |
 | `--nveeprom` | Path to Indigo2 motherboard EEPROM file (default: nveeprom.bin in cwd) |

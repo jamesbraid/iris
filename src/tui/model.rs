@@ -233,16 +233,8 @@ impl Doc {
     pub fn types_for(&self, path: &MachineSlotPath) -> Vec<&'static str> {
         let p = self.placement();
         let Some(slot) = p.slot(path) else { return Vec::new() };
-        let boards: Vec<GraphicsBoard> = [slot.boards, slot.named].concat();
-        DEVICE_TYPES
-            .iter()
-            .filter(|t| match t.family {
-                DeviceFamily::Gfx => boards.iter().any(|b| b.family() == t.name),
-                DeviceFamily::Empty => false,
-                family => slot.kind.takes(family, true),
-            })
-            .map(|t| t.name)
-            .collect()
+        let profile = self.cfg.machine.profile;
+        slot.device_types(true).into_iter().filter(|t| !profile.refuses_device(t)).collect()
     }
 
     /// A form for a new device of type `ty` at `path`.
@@ -331,12 +323,9 @@ impl Doc {
         let cpus: Vec<String> = profile.cpus().iter().map(|p| p.name()).collect();
         let cpu = if same { cfg.cpu().name() } else { cpus[0].clone() };
         fields.push(hinted("cpu", kept("cpu", &cpus, cpu), cpus, "the machine's first"));
-        let counts = names(match profile.max_cpus() {
-            4 => &["1", "2", "4"],
-            2 => &["1", "2"],
-            _ => &[],
-        });
-        if !counts.is_empty() {
+        let part = profile.part(Some(fields[1].value.as_str())).unwrap_or(profile.cpus()[0]);
+        let counts: Vec<String> = profile.cpu_counts(part).iter().map(u8::to_string).collect();
+        if profile.max_cpus() > 1 {
             let each = if profile.node_boards_vary() { "processors on each node board" } else { "processors" };
             let n = if same { cfg.machine.cpus() } else { 1 };
             fields.push(hinted("cpus", kept("cpus", &counts, n.to_string()), counts, each));
@@ -352,7 +341,6 @@ impl Doc {
         };
         let caches = names(&["auto", "full", "shadow"]);
         fields.push(hinted("cache", kept("cache", &caches, cache(cfg.machine.cache).to_string()), caches, "the R10000 family always runs shadow"));
-        let part = profile.part(Some(fields[1].value.as_str())).unwrap_or(profile.cpus()[0]);
         // The clock IRIX and the PROMs report, twice the Count rate that `[clock] fixed_mhz` sets.
         let mhz = cfg.clock.fixed_mhz.map(|m| (m * 2.0).to_string()).unwrap_or_default();
         fields.push(hinted("cpu_mhz", kept("cpu_mhz", &[], mhz), Vec::new(), &format!("the part's, {}", part.mhz)));

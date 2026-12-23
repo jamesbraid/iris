@@ -7,8 +7,10 @@ use crate::devices::{BoardConfig, ConfiguredDevice, DeviceModel};
 use crate::topology::{scsi_target, DevicePlacement};
 
 pub(crate) mod legacy;
+mod kept_files;
 mod memory;
 mod write;
+pub use kept_files::KeptFile;
 pub use memory::MemoryRules;
 pub use write::Dump;
 
@@ -919,6 +921,16 @@ impl MachineProfile {
         }
     }
 
+    /// Whether a device of type `ty` is refused although a slot of the machine would hold it.
+    pub fn refuses_device(self, ty: &str) -> bool {
+        match ty {
+            "nvme" => self.refuse_nvme().is_err(),
+            "daynaport" => !self.takes_daynaport(),
+            "qla2200" => self == Self::O2Ip32 || self.is_ip35_bricks(),
+            _ => false,
+        }
+    }
+
     /// Whether a DaynaPort goes on the machine's SCSI bus: not where Ethernet is built in.
     pub fn takes_daynaport(self) -> bool {
         !(matches!(self, Self::O2Ip32 | Self::FuelIp34 | Self::TezroIp53) || self.is_ip27())
@@ -962,6 +974,17 @@ impl MachineProfile {
         }
     }
 
+    /// The product's name alone: `Indy`, `Origin 200`.
+    pub fn product(self) -> &'static str {
+        self.product_name().unwrap_or(match self {
+            Self::IndyIp24 => "Indy",
+            Self::Indigo2Ip22 => "Indigo2",
+            Self::Indigo2Ip28 => "Indigo2 IMPACT",
+            Self::O2Ip32 => "O2",
+            _ => "Octane",
+        })
+    }
+
     /// The table of keys the product reads, `None` for the machines without one.
     pub fn table_name(self) -> Option<&'static str> {
         match self {
@@ -986,7 +1009,7 @@ impl MachineProfile {
 
     /// What `--machine help` prints: a line per profile, its name and what it is.
     pub fn list() -> String {
-        Self::EVERY.iter().map(|p| format!("{:<14}{}\n", p.name(), p.label())).collect()
+        Self::EVERY.iter().map(|p| format!("{:<16}{}\n", p.name(), p.label())).collect()
     }
 
     /// The processors one node board holds at most: four on the Tezro and on
@@ -997,6 +1020,16 @@ impl MachineProfile {
             Self::TezroIp53 | Self::Origin3200Ip35 | Self::Onyx3000Ip35 => 4,
             Self::OctaneIp30 | Self::Origin200Ip29 | Self::Origin2000Ip27 | Self::Onyx2Ip27 => 2,
             _ => 1,
+        }
+    }
+
+    /// The processor counts a node board is populated with when they are `part`s.
+    pub fn cpu_counts(self, part: &'static Part) -> &'static [u8] {
+        match self {
+            Self::TezroIp53 => crate::ip53_machine::chip(part).cpus,
+            _ if self.max_cpus() == 4 => &[1, 2, 4],
+            _ if self.max_cpus() == 2 => &[1, 2],
+            _ => &[1],
         }
     }
 
@@ -1020,6 +1053,16 @@ impl MachineProfile {
     /// `[machine] cpus` counts the processors of each.
     pub fn node_boards_vary(self) -> bool {
         matches!(self, Self::Origin2000Ip27 | Self::Onyx2Ip27 | Self::Origin3200Ip35 | Self::Onyx3000Ip35)
+    }
+
+    /// How many node boards the machine can have.
+    pub fn node_counts(self) -> &'static [u8] {
+        if self.node_boards_vary() { &[1, 2] } else { &[1] }
+    }
+
+    /// Whether the machine has a BaseIO card, which runs an I/O PROM of its own.
+    pub fn takes_io_prom(self) -> bool {
+        matches!(self, Self::Origin2000Ip27 | Self::Onyx2Ip27)
     }
 
     /// The processor `cpu` names on this machine (none: the default, the
@@ -2080,9 +2123,6 @@ impl Ip35Section {
     }
 }
 
-/// The processor counts a Tezro board holds.
-pub const TEZRO_CPUS: [u8; 3] = [1, 2, 4];
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TezroSection {
@@ -2512,6 +2552,8 @@ pub const DEFAULT_PROM: &str = "prom.bin";
 /// `nvram` when a config does not set it: the DS1386's file on the Indy, the
 /// PROM's flash on the O2, the DS1685's RAM on the Octane.
 pub const DEFAULT_NVRAM: &str = "nvram.bin";
+/// The Indigo2 motherboard EEPROM's.
+pub const DEFAULT_NVEEPROM: &str = "nveeprom.bin";
 
 fn default_prom() -> String {
     DEFAULT_PROM.to_string()
@@ -2522,7 +2564,7 @@ fn default_nvram() -> String {
 }
 
 fn default_nveeprom() -> String {
-    "nveeprom.bin".to_string()
+    DEFAULT_NVEEPROM.to_string()
 }
 
 /// The configuration schema this build reads, for the `schema` key.
@@ -3194,7 +3236,7 @@ impl MachineConfig {
             return Err("machine.nodes: an Origin 200 has one node board".into());
         }
         if let (Some(table), Some(section)) = (profile.table_name(), self.ip27_section()) {
-            if matches!(profile, MachineProfile::Origin2000Ip27 | MachineProfile::Onyx2Ip27) && !(1..=2).contains(&section.nodes) {
+            if profile.node_boards_vary() && !profile.node_counts().contains(&section.nodes) {
                 return Err(format!("machine.nodes {} is invalid (valid: 1, 2)", section.nodes));
             }
         }
@@ -3345,7 +3387,7 @@ impl MachineConfig {
         } else if self.machine.profile.is_ip35_bricks() {
             let section = self.ip35_section();
             let onyx = self.machine.profile == MachineProfile::Onyx3000Ip35;
-            if let Some(count) = section.c_bricks.filter(|count| !(1..=2).contains(count)) {
+            if let Some(count) = section.c_bricks.filter(|count| !self.machine.profile.node_counts().contains(count)) {
                 return Err(format!("machine.nodes {count} is invalid (valid: 1, 2)"));
             }
             if onyx {
@@ -3364,9 +3406,6 @@ impl MachineConfig {
                 return Err(format!("machine.brick_serial must be at most 37 bytes with no NUL"));
             }
         } else if self.machine.profile == MachineProfile::TezroIp53 {
-            if !TEZRO_CPUS.contains(&self.machine.cpus()) {
-                return Err(format!("[machine] cpus = {} is not a Tezro board's population (valid: {TEZRO_CPUS:?})", self.machine.cpus()));
-            }
             crate::ip53_machine::chip(self.cpu()).accepts_cpus(self.machine.cpus())?;
         }
         if self.net_end().end()?.0 == NetMode::Off && matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) {
@@ -3385,12 +3424,13 @@ impl MachineConfig {
             return Err(format!("machine identity: emu_id = {emu_id} is not taken by this machine; only the Fuel and Tezro take it"));
         }
         let placement = DevicePlacement::new(self)?;
-        if self.machine.profile == MachineProfile::TezroIp53 && self.machine.cpus() == 1 && placement.boards(false).any(|(_, at)| at.last_number() == Some(crate::ip53_machine::OPTION_WIDGET)) {
+        if placement.boards(false).any(|(_, at)| self.machine.cpus() < self.machine.profile.slot_min_cpus(at)) {
             return Err(format!("graphics board at xio{}: a one-processor Tezro has one XIO slot, the VPro's; the optional slot is on the two- and four-processor board (007-4564-001 p. 38)", crate::ip53_machine::OPTION_WIDGET));
         }
-        if !matches!(self.machine.profile, MachineProfile::OctaneIp30 | MachineProfile::TezroIp53) && placement.boards(false).count() > 1 {
-            // Onyx2 and Onyx 3000 pipes are real; iris builds one board.
-            return Err(format!("iris builds one graphics board on the {}; `none` at graphics drops its default", placement.machine()));
+        let most = p.max_graphics_boards();
+        if placement.boards(false).count() > most {
+            let most = if most == 1 { "one graphics board".into() } else { format!("{most} graphics boards") };
+            return Err(format!("iris builds {most} on the {}; `none` at graphics drops its default", placement.machine()));
         }
         if placement.heads().count() > 0 && !self.machine.profile.second_newport_beside(board) {
             return Err("an Indy's second Newport head needs a Newport board in the graphics slot".into());
@@ -3402,7 +3442,7 @@ impl MachineConfig {
                 return Err(format!("[[devices]] nvme: two cards use the image {}", n.path));
             }
         }
-        if self.has_device("qla2200") && matches!(self.machine.profile, MachineProfile::O2Ip32 | MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35) {
+        if self.has_device("qla2200") && self.machine.profile.refuses_device("qla2200") {
             return Err(format!("[[devices]] qla2200: the {} cannot take a Fibre Channel adapter", placement.machine()));
         }
         let slots = (0..self.devices.len()).map(|i| placement.at(i).and_then(|p| scsi_target(&placement.slots, p)).map(|(c, id)| scsi_slot(c, id)));
@@ -3779,6 +3819,11 @@ pub struct Cli {
     #[arg(long = "validate", default_value_t = false)]
     pub validate: bool,
 
+    /// With `--machine help`: print every machine with its processors, memory,
+    /// slots, files and PROMs, and every device type with its keys, as JSON.
+    #[arg(long = "json", default_value_t = false)]
+    pub json: bool,
+
     /// Print the host network interfaces libpcap can bridge onto, then exit.
     /// Requires a build with --features pcap.
     #[arg(long = "list-net-interfaces", default_value_t = false)]
@@ -4135,8 +4180,16 @@ pub fn load_config() -> (MachineConfig, u32) {
     }
 
     if cli.machine.as_deref() == Some("help") {
-        print!("{}", MachineProfile::list());
+        match cli.json {
+            true => println!("{}", serde_json::to_string_pretty(&crate::describe::description()).expect("the description serializes")),
+            false => print!("{}", MachineProfile::list()),
+        }
         std::process::exit(0);
+    }
+
+    if cli.json {
+        eprintln!("iris: --json goes with --machine help");
+        std::process::exit(1);
     }
 
     if cli.validate {
@@ -4885,7 +4938,7 @@ newport_mode = \"readback\"
         assert_eq!(e, "unknown machine \"vax\" (valid: indy_ip24, indigo2_ip22, indigo2_ip28, o2_ip32, octane_ip30, origin200_ip29, origin2000_ip27, onyx2_ip27, fuel_ip34, tezro_ip53, origin3200_ip35, onyx3000_ip35)");
         let list = MachineProfile::list();
         assert_eq!(list.lines().count(), MachineProfile::EVERY.len());
-        assert!(list.starts_with("indy_ip24     SGI Indy (IP24)\n"), "{list}");
+        assert!(list.starts_with("indy_ip24       SGI Indy (IP24)\n"), "{list}");
         // Every name is what a config file calls the profile, and every
         // variant is listed (a new one breaks the match).
         for p in MachineProfile::EVERY {

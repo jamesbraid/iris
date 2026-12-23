@@ -1973,7 +1973,7 @@ fn show_performance(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
             ComboBox::from_id_salt("machine_cpus")
                 .selected_text(format!("{}", cfg.machine.cpus()))
                 .show_ui(ui, |ui| {
-                    for n in (1..=profile.max_cpus()).filter(|&n| profile.accepts_cpus(n).is_ok() && (profile != MachineProfile::TezroIp53 || iris::config::TEZRO_CPUS.contains(&n))) {
+                    for &n in profile.cpu_counts(cfg.cpu()) {
                         ui.selectable_value(&mut cfg.machine.cpus, Some(n), format!("{n}"));
                     }
                 });

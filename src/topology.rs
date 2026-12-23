@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::config::{GraphicsBoard, MachineConfig, MachineProfile};
 use crate::dev::isp2200::LOOP_ID_MAX;
-use crate::devices::{BoardConfig, ConfiguredDevice, DeviceModel};
+use crate::devices::{BoardConfig, ConfiguredDevice, DeviceModel, DeviceTypeSpec, DEVICE_TYPES};
 use crate::slot_path::MachineSlotPath;
 use crate::pci::PciBus;
 
@@ -106,6 +106,8 @@ impl MachineSlotKind {
 pub struct MachineSlot {
     pub path: MachineSlotPath,
     pub kind: MachineSlotKind,
+    /// The chip soldered behind a connector that takes a device, where a driver depends on it.
+    pub chip: Option<&'static str>,
     pub aliases: Vec<String>,
     pub boards: &'static [GraphicsBoard],
     /// Boards that go here only when an entry names the slot.
@@ -119,6 +121,17 @@ impl MachineSlot {
     pub fn takes(&self, device: &DeviceModel, named: bool) -> bool {
         let takes_board = |b: &BoardConfig| self.boards.contains(&b.model) || named && self.named.contains(&b.model);
         self.kind.takes(device.spec().family, named) && !matches!(device, DeviceModel::Board(b) if !takes_board(b))
+    }
+
+    /// The device types that go here, one that goes only where it is named among them when `named`. `none`, which goes in any
+    /// slot, is left out.
+    pub fn device_types(&self, named: bool) -> Vec<&'static str> {
+        let holds = |t: &DeviceTypeSpec| match t.family {
+            DeviceFamily::Gfx => self.kind.takes(t.family, named) && [self.boards, if named { self.named } else { &[] }].concat().iter().any(|b| b.family() == t.name),
+            DeviceFamily::Empty => false,
+            family => self.kind.takes(family, named),
+        };
+        DEVICE_TYPES.iter().filter(|t| holds(t)).map(|t| t.name).collect()
     }
 
     pub(crate) fn label(&self) -> String {
@@ -144,7 +157,7 @@ fn insert_slot(slots: &mut Vec<MachineSlot>, path: MachineSlotPath, kind: Machin
     assert!(!slots.iter().any(|s| s.path == path), "{path} declared twice");
     let parent = path.parent().unwrap_or_default();
     let i = slots.iter().rposition(|s| s.path.starts_with(&parent)).map_or(slots.len(), |i| i + 1);
-    slots.insert(i, MachineSlot { path, kind, aliases, boards: &[], named: &[], default: None, sole: None });
+    slots.insert(i, MachineSlot { path, kind, chip: None, aliases, boards: &[], named: &[], default: None, sole: None });
 }
 
 fn names(aliases: &[&str]) -> Vec<String> {
@@ -154,6 +167,12 @@ fn names(aliases: &[&str]) -> Vec<String> {
 /// A slot at `at` that takes devices of `families`, with machine aliases.
 pub fn open_slot(slots: &mut Vec<MachineSlot>, at: &str, families: &'static [DeviceFamily], aliases: &[&str]) {
     insert_slot(slots, slot_path(at), MachineSlotKind::Open(families), names(aliases));
+}
+
+/// The built-in Ethernet port of `chip` at `at`.
+pub fn ethernet_slot(slots: &mut Vec<MachineSlot>, at: &str, chip: &'static str) {
+    open_slot(slots, at, &[DeviceFamily::Net], &["ethernet"]);
+    slots.iter_mut().find(|s| s.path == slot_path(at)).expect("just declared").chip = Some(chip);
 }
 
 pub fn boards(slots: &mut [MachineSlot], at: &str, boards: &'static [GraphicsBoard], default: Option<GraphicsBoard>) {
@@ -344,6 +363,18 @@ impl MachineProfile {
     /// The boards the machine's own board slots take, the `graphics` slot's first.
     pub fn graphics_boards(self) -> Vec<GraphicsBoard> {
         self.main_slots().iter().flat_map(|s| s.boards.iter().copied()).collect()
+    }
+
+    /// How many graphics boards the machine runs with at most. Onyx2 and Onyx 3000 pipes are real; iris builds one board there.
+    pub fn max_graphics_boards(self) -> usize {
+        let slots = self.slots().iter().filter(|s| !(s.boards.is_empty() && s.named.is_empty())).count();
+        if matches!(self, MachineProfile::Onyx2Ip27 | MachineProfile::Onyx3000Ip35) { slots.min(1) } else { slots }
+    }
+
+    /// The processors a node board needs for the slot at `at` to be there: a one-processor Tezro has no optional XIO slot.
+    pub fn slot_min_cpus(self, at: &MachineSlotPath) -> u8 {
+        let optional = self == MachineProfile::TezroIp53 && at.xio_port() == Some((0, crate::ip53_machine::OPTION_WIDGET));
+        if optional { 2 } else { 1 }
     }
 
     pub fn default_board(self) -> Option<GraphicsBoard> {
