@@ -135,7 +135,7 @@ pub struct File {
     pub key: Option<&'static str>,
     /// Its size; null where the size varies.
     pub bytes: Option<usize>,
-    /// Its name when the config sets nothing; null when nothing is then kept.
+    /// Its name when the config sets none of these keys; null when nothing is then kept.
     pub default: Option<String>,
     /// Kept only when `key` is set.
     pub optional: bool,
@@ -294,8 +294,9 @@ fn files(p: MachineProfile) -> Vec<File> {
     let name = |mut f: crate::config::KeptFile| {
         let mut suffix = String::new();
         while let Some((key, s)) = f.follows {
+            let Some(named) = kept.iter().find(|k| k.key == Some(key)) else { break };
             suffix.insert_str(0, s);
-            f = *kept.iter().find(|k| k.key == Some(key))?;
+            f = *named;
         }
         f.default.map(|d| format!("{d}{suffix}"))
     };

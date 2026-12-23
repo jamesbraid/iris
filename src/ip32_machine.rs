@@ -150,6 +150,18 @@ pub const O2_PROM_FILE: &str = "ip32prom.rev4.18.bin";
 /// The processors an O2 shipped with, the default first.
 pub const CPUS: &[&Part] = &[&parts::R5000_180, &parts::R10000_250, &parts::R12000_400];
 
+/// Refuse a file `machine.flash` or `machine.rtc` names that is not the part's size, with its key: it would not be read, and then be
+/// written over. A file found by an older name keeps the older behaviour, a warning.
+pub(crate) fn check_files(cfg: &MachineConfig) -> Result<(), (&'static str, String)> {
+    for (key, path, size) in [("machine.flash", &cfg.o2.flash_file, PROM_SIZE as u64), ("machine.rtc", &cfg.o2.rtc_file, crate::dev::ds1687::image::LEN as u64)] {
+        let len = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
+        if let (Some(path), Some(len)) = (path, len.filter(|len| *len != size)) {
+            return Err((key, format!("{key} {path}: {len} bytes, not {size}")));
+        }
+    }
+    Ok(())
+}
+
 /// The O2's slots.
 pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>) {
     crate::topology::pci_bus_slots(s, "pci0", "O2 system board", crate::ip32::PCI0_SLOTS);
@@ -166,6 +178,7 @@ impl O2Machine {
         let o2 = &cfg.o2;
         // `prom`, else the last release's file name, else the PROM built into
         // iris.
+        check_files(cfg).map_err(|(_, e)| e)?;
         let hint = "set `prom` to the O2 PROM image; 4.18 is the last release";
         let size = PROM_SIZE as usize;
         let loaded = prom_image::resolve(MachineProfile::O2Ip32, &cfg.prom, size).map_err(|e| format!("O2 {e} ({hint})"))?;
@@ -181,7 +194,6 @@ impl O2Machine {
         // `banks`: the kit in each DIMM pair from A (validate checked them).
         let kits = cfg.memory();
         let mem = O2Memory::from_kits(&kits)?;
-        // The PROM's flash, and so its environment, lives in `nvram`.
         // The net entry's `mac` is the address in the 1-Wire ID chip. With no keyboard
         // placed the PROM and the OS take the serial console, as on an O2
         // booted without one. The GBE stays: it is part of every O2.
@@ -193,11 +205,10 @@ impl O2Machine {
         let attached = crate::scsi::attach_from_config(cfg, Some("ip32"), &resolved, &[&scsi[0], &scsi[1]])?;
         let opts = Ip32Options {
             scsi: Some(scsi),
-            flash_file: Some(cfg.nvram.clone().into()),
+            flash_file: Some(cfg.o2_flash_file().into()),
             keyboard: resolved.keyboard().is_some().then_some(o2.mouse),
             mac,
-            // Beside the flash, as the clock reference is beside its image.
-            rtc_file: Some(format!("{}.rtc", cfg.nvram).into()),
+            rtc_file: Some(cfg.o2_rtc_file().into()),
             rtc_offset: cfg.rtc_offset,
         };
         let timer_manager = Arc::new(TimerManager::new());
@@ -363,7 +374,7 @@ impl O2Machine {
             paused,
             lifecycle: crate::machine_state::GuestState::Idle,
             disks,
-            flash_path: Some(cfg.nvram.clone()),
+            flash_path: Some(cfg.o2_flash_file().to_string()),
             scratch_path,
             restored: Default::default(),
         })
@@ -683,10 +694,10 @@ impl Workstation for O2Machine {
     }
     fn monitor(&self) -> &Arc<crate::monitor::Monitor> { &self.monitor }
     /// The PROM's flash, where `setenv` keeps its settings, and the RTC's RAM,
-    /// written out now. The flash goes only to the file `nvram` names.
+    /// written out now, only to the files the config names.
     fn save_nvram(&self, path: Option<&str>) -> Result<String, String> {
         if path.is_some() {
-            return Err("the O2 saves its flash only to the file `nvram` names".into());
+            return Err("the O2 saves its flash and clock RAM only to the files its config names".into());
         }
         let file = self.bus.flash_path().ok_or("no nvram file configured")?;
         self.bus.save_flash();

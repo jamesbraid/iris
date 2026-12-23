@@ -107,6 +107,7 @@ pub fn visit_paths(cfg: &mut MachineConfig, mut visit: impl FnMut(&mut String)) 
     visit(&mut cfg.nvram);
     visit(&mut cfg.nveeprom);
     for path in [
+        &mut cfg.o2.flash_file, &mut cfg.o2.rtc_file,
         &mut cfg.octane.flash,
         &mut cfg.origin200.flash, &mut cfg.origin200.controller_store, &mut cfg.origin200.io_prom,
         &mut cfg.origin2000.flash, &mut cfg.origin2000.controller_store, &mut cfg.origin2000.io_prom,

@@ -106,7 +106,7 @@ impl Field {
         let key = self.key.rsplit('.').next().unwrap_or("");
         matches!(
             key,
-            "path" | "flash" | "discs" | "prom" | "nvram" | "nveeprom" | "load_elf" | "serial_log" | "l1_log" | "controller_store"
+            "path" | "flash" | "discs" | "prom" | "nvram" | "nveeprom" | "load_elf" | "serial_log" | "l1_log" | "controller_store" | "rtc"
                 | "io_prom" | "password_file" | "test_device_dump" | "test_device_run_config"
         )
     }

@@ -28,6 +28,8 @@ pub enum ProblemCode {
     NoSlot,
     MissingFile,
     MissingDirectory,
+    /// A file that is not the size of the part it is for.
+    WrongSize,
     /// Two listeners, or two parts, on one port or path.
     Clash,
     /// Nothing that stops the machine.

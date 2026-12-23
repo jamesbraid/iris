@@ -234,6 +234,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The O2's clock chip has both its RAM banks and its extended RAM, and its file keeps their contents; bank 1 landed
   in bank 0 and what another program had stored there was lost. On an O2 an older iris saved, bank 1 and the
   extended RAM read as zeros until something writes them again.
+- `[machine] flash` and the new `[machine] rtc` name the O2's flash and clock chip files, as on other machines;
+  without them the files keep their names, `nvram` and `<nvram>.rtc`.
 - `iris --machine help --json` prints every machine with its processors, memory, slots, kept files and PROMs, and
   every device type with its keys, for front ends and scripts. All machines.
 - `iris --validate --json` prints each problem with a code, the key at fault and the message. All machines.

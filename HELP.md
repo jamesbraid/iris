@@ -895,7 +895,7 @@ asks for a file name on the first save.
 # ── Top-level scalars (must come before any [section]) ───────────────────────
 
 prom     = "prom.bin"       # PROM image; left as is, prom.bin (or the machine's release file) if present, else the built-in one; "(embedded)" forces the built-in one
-nvram    = "nvram.bin"      # DS1386 NVRAM/RTC file (Indy); the PROM's flash (O2). Use one per install.
+nvram    = "nvram.bin"      # DS1386 NVRAM/RTC file (Indy); the PROM's flash (O2, unless [machine] flash names it). Use one per install.
 nveeprom = "nveeprom.bin"   # 93CS56 NVRAM EEPROM file (Indigo2 only)
 
 # RAM bank sizes in MB: 0 (absent), 8, 16, 32, 64, 128; IP28 also 256/512.
@@ -1251,6 +1251,7 @@ may be added:
 | `memory` | The machine cannot be fitted with `banks` |
 | `no_slot` | A device has no slot to go in |
 | `missing_file`, `missing_directory` | What the key names is not there |
+| `wrong_size` | A file is not the size of the part it is for |
 | `clash` | Two listeners share a port or a socket |
 | `no_audio` | A warning: sound hardware with `no_audio` set |
 

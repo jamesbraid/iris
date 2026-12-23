@@ -1385,6 +1385,9 @@ pub struct MachineSection {
     /// The file that keeps the boot flash between runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<String>,
+    /// O2: the file that keeps the clock chip's RAM between runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtc: Option<String>,
     /// The port that serves CI and `serial_log`: `serial1`, `serial2` or, where the machine has an L1, `l1`. Unset:
     /// the machine's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1434,7 +1437,7 @@ impl MachineSection {
 
 /// What only an O2 has (`[o2]` section). The rest of an O2 is the shared
 /// keys: `prom` (an override of its built-in PROM image), `nvram` (the PROM's flash,
-/// which holds its environment), `banks` (the kit in each DIMM pair),
+/// which holds its environment, unless `machine.flash` names it), `banks` (the kit in each DIMM pair),
 /// `serial_log`, `headless` (no keyboard, so a serial
 /// console instead of the graphics console), `[clock] fixed_mhz` (CP0 Count,
 /// half the CPU clock), `[network]`, `[[port_forward]]` and `[scsi.N]`. The
@@ -1452,6 +1455,11 @@ pub struct O2Section {
     /// with CU1 clear, and the PROM scrolls with FPU loads).
     #[serde(default, skip_serializing_if = "is_false")]
     pub arcs_fpu: bool,
+    /// `machine.flash` and `machine.rtc`; see [`MachineConfig::o2_flash_file`] and [`MachineConfig::o2_rtc_file`].
+    #[serde(skip)]
+    pub flash_file: Option<String>,
+    #[serde(skip)]
+    pub rtc_file: Option<String>,
 
     /// Deprecated: `prom`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1609,6 +1617,8 @@ impl Default for O2Section {
         Self {
             mouse: true,
             arcs_fpu: false,
+            flash_file: None,
+            rtc_file: None,
             prom: None,
             flash: None,
             ram_mb: None,
@@ -2793,6 +2803,7 @@ impl MachineConfig {
         }
         if let Some(flash) = self.machine.flash.take() {
             let slot = match p {
+                P::O2Ip32 => &mut self.o2.flash_file,
                 P::OctaneIp30 => &mut self.octane.flash,
                 P::Origin200Ip29 => &mut self.origin200.flash,
                 P::Origin2000Ip27 => &mut self.origin2000.flash,
@@ -2871,6 +2882,10 @@ impl MachineConfig {
             *slot = Some(image);
         }
         let o2 = p == P::O2Ip32;
+        if let Some(rtc) = self.machine.rtc.take() {
+            if !o2 { return Err(not_here("rtc")); }
+            self.o2.rtc_file = Some(rtc);
+        }
         if let Some(mouse) = self.machine.mouse.take() {
             if !o2 { return Err(not_here("mouse")); }
             self.o2.mouse = mouse;
@@ -2893,6 +2908,8 @@ impl MachineConfig {
                 let o2 = std::mem::take(&mut out.o2);
                 m.mouse = (!o2.mouse).then_some(false);
                 m.arcs_fpu = o2.arcs_fpu.then_some(true);
+                m.flash = o2.flash_file;
+                m.rtc = o2.rtc_file;
             }
             P::OctaneIp30 => m.flash = std::mem::take(&mut out.octane).flash,
             P::Origin200Ip29 | P::Origin2000Ip27 | P::Onyx2Ip27 => {
@@ -3041,6 +3058,16 @@ impl MachineConfig {
     pub fn fold_deprecated(&mut self) -> Result<(), String> {
         let load = legacy::fold_all(self, legacy::When::Load);
         load.and_then(|_| legacy::fold_all(self, legacy::When::Chosen)).map_err(|p| p.message)
+    }
+
+    /// The file the O2's PROM flash is kept in: `machine.flash`, else `nvram`, which named it first.
+    pub fn o2_flash_file(&self) -> &str {
+        self.o2.flash_file.as_deref().unwrap_or(&self.nvram)
+    }
+
+    /// The file the O2's clock chip keeps its RAM in: `machine.rtc`, else the flash's name with `.rtc` added.
+    pub fn o2_rtc_file(&self) -> String {
+        self.o2.rtc_file.clone().unwrap_or_else(|| format!("{}.rtc", self.o2_flash_file()))
     }
 
     /// The section that configures an IP35 brick machine: `[origin3200]` or `[onyx3000]`.
@@ -3411,6 +3438,9 @@ impl MachineConfig {
             return Err(Problem::new(C::InvalidValue, "scale", format!("scale {} is invalid (valid: 1, 2, 3, 4)", self.scale)));
         }
         self.check_memory().map_err(|(bank, e)| Problem::new(C::Memory, bank.map_or("banks".into(), |i| format!("banks[{i}]")), e))?;
+        if self.machine.profile == MachineProfile::O2Ip32 && self.o2_flash_file() == self.o2_rtc_file() {
+            return Err(Problem::new(C::Conflict, "machine.rtc", format!("machine.rtc and the O2's flash are both {}: each needs its own file", self.o2_flash_file())));
+        }
         if self.machine.profile == MachineProfile::FuelIp34 {
             if let Some(text) = &self.fuel.l1_revision {
                 crate::dev::l1::parse_revision(text).map_err(|e| Problem::new(C::InvalidValue, "machine.l1_revision", format!("machine.l1_revision: {e}")))?;
@@ -4071,7 +4101,11 @@ impl Cli {
         }
         if self.ip22 { cfg.machine.profile = MachineProfile::Indigo2Ip22; }
         if let Some(p) = &self.prom    { cfg.prom = p.clone(); }
-        if let Some(p) = &self.nvram   { cfg.nvram = p.clone(); }
+        if let Some(p) = &self.nvram {
+            cfg.nvram = p.clone();
+            // The option names the O2's flash, whichever key the file used.
+            if cfg.o2.flash_file.is_some() { cfg.o2.flash_file = Some(p.clone()); }
+        }
         if let Some(p) = &self.nveeprom { cfg.nveeprom = p.clone(); }
         if let Some(v) = self.bank0    { cfg.banks[0] = v; cfg.banks_set = true; }
         if let Some(v) = self.bank1    { cfg.banks[1] = v; cfg.banks_set = true; }
@@ -4857,6 +4891,33 @@ newport_mode = \"readback\"
             cfg.machine.cpu = Some("r10000".into());
             cfg.validate().expect("the IP28 MC can");
         }
+    }
+
+    /// `machine.flash` and `machine.rtc` name the O2's two files, each on its own; without them `nvram` names the flash, as it always
+    /// has, and the clock chip's file goes beside the flash. They are written back, and no other machine has `machine.rtc`.
+    #[test]
+    fn the_o2_names_its_flash_and_clock_ram() {
+        let o2 = |keys: &str| MachineConfig::from_toml_str(&format!("nvram = \"n.bin\"\n[machine]\nprofile = \"o2_ip32\"\n{keys}")).unwrap();
+        for (keys, flash, rtc) in [
+            ("", "n.bin", "n.bin.rtc"),
+            ("flash = \"f.bin\"", "f.bin", "f.bin.rtc"),
+            ("rtc = \"r.bin\"", "n.bin", "r.bin"),
+            ("flash = \"f.bin\"\nrtc = \"r.bin\"", "f.bin", "r.bin"),
+        ] {
+            let cfg = o2(keys);
+            let back = MachineConfig::from_toml_str(&cfg.to_toml(Dump::Minimal).unwrap()).unwrap();
+            for c in [&cfg, &back] {
+                assert_eq!((c.o2_flash_file(), c.o2_rtc_file().as_str()), (flash, rtc), "{keys}");
+            }
+        }
+        let run = Cli::parse_from(["iris", "--nvram", "o.bin"]).apply(o2("flash = \"f.bin\""));
+        assert_eq!(run.o2_flash_file(), "o.bin", "the option wins");
+        let mut moved = o2("flash = \"f.bin\"");
+        moved.machine.profile = MachineProfile::OctaneIp30;
+        assert!(!moved.to_toml(Dump::Minimal).unwrap().contains("[o2]"));
+        assert!(o2("rtc = \"n.bin\"").validate().unwrap_err().contains("each needs its own file"));
+        let e = MachineConfig::from_toml_str("[machine]\nprofile = \"octane_ip30\"\nrtc = \"r.bin\"").unwrap_err();
+        assert!(e.to_string().contains("machine.rtc is not a key of machine.profile octane_ip30"), "{e}");
     }
 
     /// The O2 has two SCSI controllers like the Indigo2, scsi0 internal and

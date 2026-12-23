@@ -39,9 +39,10 @@ const fn second_flash(bytes: usize) -> KeptFile {
 
 const EEPROM: KeptFile = KeptFile { default: Some(super::DEFAULT_NVEEPROM), ..file("eeprom", "nveeprom", 256) };
 const CONTROLLER: KeptFile = file("controller_ram", "machine.controller_store", 2048);
-const O2_FLASH: KeptFile = KeptFile { default: Some(super::DEFAULT_NVRAM), ..file("flash", "nvram", 512 << 10) };
-const O2_RAM: KeptFile = KeptFile { key: None, follows: Some(("nvram", ".rtc")), ..clock_ram(512) };
-const O2_CLOCK: KeptFile = KeptFile { follows: Some(("nvram", ".rtc.clock")), ..CLOCK };
+/// `nvram` named the O2's flash before `machine.flash` did, and still does when it is not set.
+const O2_FLASH: KeptFile = KeptFile { default: Some(super::DEFAULT_NVRAM), follows: Some(("nvram", "")), ..flash(512 << 10) };
+const O2_RAM: KeptFile = KeptFile { follows: Some(("machine.flash", ".rtc")), ..file("clock_ram", "machine.rtc", 512) };
+const O2_CLOCK: KeptFile = KeptFile { follows: Some(("machine.rtc", ".clock")), ..CLOCK };
 const NODE_FLASH: usize = 1 << 20;
 const BEDROCK_FLASH: usize = 16 << 20;
 

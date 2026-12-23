@@ -263,7 +263,7 @@ the first `[section]`, because TOML tables continue until the next header.
 |---|---|---|
 | `schema` | unset | The configuration format this file is written in. Read, never written: a key an older IRIS has never seen is a hard error to it, so a build must learn to read the stamp a release before any build may write one. A file stamped newer than the build reading it is refused with a line saying to update IRIS, instead of failing on whichever key that build did not recognise. `tools/config-compat.py` checks whether a past version's file still loads. |
 | `prom` | `"prom.bin"` | PROM path, an override: every machine has its own PROM built in (the Indy and Indigo2 chip images; the IRIX 6.5.30 media images for the O2, Octane, Origin 200/2000/Onyx2 and Fuel/Tezro), which runs when this is left at the default. `(embedded)` selects it outright. A file named here must load. At the default, a machine uses `prom.bin`, or else the file name its releases shipped under, if either is in the working directory: `070-1367-012.bin` (IP22), `070-1477-002.bin` (IP28), `ip32prom.rev4.18.bin` (O2), `IP30prom.bin` (Octane), `ip27prom.img` (Origin 200/2000, Onyx2). |
-| `nvram` | `"nvram.bin"` | DS1386 backing file on the Indy and Indigo2, its clock in `<nvram>.clock`; the PROM's environment on the O2 (its flash); the platform RTC/NVRAM store on the Octane, SN0 and IP35 machines. GUI paths are relative to the selected machine folder. |
+| `nvram` | `"nvram.bin"` | DS1386 backing file on the Indy and Indigo2, its clock in `<nvram>.clock`; the O2's flash, which holds its PROM's environment, unless `machine.flash` names it; the platform RTC/NVRAM store on the Octane, SN0 and IP35 machines. GUI paths are relative to the selected machine folder. |
 | `nveeprom` | `"nveeprom.bin"` | Indigo2 motherboard EEPROM file. GUI paths are relative to the selected machine folder. |
 | `banks` | `[128,128,0,0]` | RAM bank sizes in MB, up to eight entries (two banks on the Fuel, eight on the Tezro and the IP35 brick machines, four elsewhere; entries beyond the profile's bank count must be 0). On the O2 each entry is a DIMM pair's kit (32, 64, 128 or 256), largest first. On the Octane each entry is a pair of DIMMs, 64, 128, 256, 512, 1024 or 2048, filled from bank 0, 8192 in all. See profile constraints below. |
 | `scale` | `1` | Standalone window scale: 1–4. GUI uses its separate vm_scale. |
@@ -592,9 +592,8 @@ calendar without adding the time since.
 Used with `machine.profile = "o2_ip32"`. An O2 is configured by the shared
 keys: `prom` (its PROM image, which overrides the embedded 4.18; `prom.bin`, then `ip32prom.rev4.18.bin`, is tried
 when `prom` is left at its default; the raw 512 KiB flash or the IRIX
-installer's `ip32prom.image`), `nvram` (the PROM's flash, which holds
-its environment; the DS1687's RAM goes beside it in `<nvram>.rtc`, the
-Octane's 512-byte image, and its clock in `<nvram>.rtc.clock`), `banks`
+installer's `ip32prom.image`), `nvram` (the file of the PROM's flash, when
+`machine.flash` below does not name it), `banks`
 (the kit in each of the four DIMM pairs: 32, 64,
 128 or 256 MB, largest first), `serial_log`,
 `headless` (no keyboard, so a serial console instead of the graphics console),
@@ -609,6 +608,8 @@ the file is loaded, with one warning line for the whole file, and never written 
 
 | Key | Default | Values and behavior |
 |---|---|---|
+| `machine.flash` | the `nvram` file | Persistent 512 KiB PROM flash file, which holds the PROM's environment. A file of another size is refused. |
+| `machine.rtc` | the flash's name with `.rtc` added | The DS1687 clock chip's RAM, a 512-byte image laid out as the Octane's; the time is kept beside it in its name with `.clock` added. A file of another size is refused. |
 | `o2.mouse` | `true` | PS/2 mouse on the second port (with the graphics console). |
 | `o2.arcs_fpu` | `false` | Test aid: lend a kernel the FPU while it runs inside the PROM. |
 

@@ -88,6 +88,11 @@ pub fn problems(cfg: &MachineConfig) -> Vec<Problem> {
         }
     }
 
+    if profile == MachineProfile::O2Ip32 {
+        if let Err((key, e)) = crate::ip32_machine::check_files(cfg) {
+            problems.push(Problem::new(C::WrongSize, key, e));
+        }
+    }
     if let Some(path) = &cfg.load_elf {
         missing_file("load_elf", "load_elf", path, &mut problems);
     }
@@ -419,6 +424,7 @@ mod tests {
             ("[machine]\nprofile = \"pdp11\"\n".into(), C::InvalidValue, "machine.profile"),
             ("[machine]\nflash = \"f\"\n".into(), C::NotOnMachine, "machine.flash"),
             ("[machine]\nprofile = \"octane_ip30\"\nnodes = 2\n".into(), C::NotOnMachine, "machine.nodes"),
+            ("[machine]\nprofile = \"octane_ip30\"\nrtc = \"r\"\n".into(), C::NotOnMachine, "machine.rtc"),
             ("[graphics]\nboard = \"bogus\"\n".into(), C::InvalidValue, "graphics.board"),
             ("[scsi.1]\npath = 5\n".into(), C::InvalidValue, "scsi.1"),
             ("[vino]\nsource = \"black\"\n[[devices]]\ntype = \"camera\"\nat = \"video\"\n".into(), C::Conflict, "vino"),
