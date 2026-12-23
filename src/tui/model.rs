@@ -563,8 +563,8 @@ impl Doc {
             problems.push(e);
             return (Vec::new(), problems);
         }
-        problems.extend(crate::validate_config::problems(&cfg));
-        (crate::validate_config::warnings(&cfg), problems)
+        problems.extend(crate::validate_config::problems(&cfg).into_iter().map(|p| p.message));
+        (crate::validate_config::warnings(&cfg).into_iter().map(|w| w.message).collect(), problems)
     }
 }
 

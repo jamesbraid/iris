@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::Arc;
 
 use crate::dev::serial_dev::{SerialDeviceConfig, SerialKind};
-use crate::config::{AudioConfig, AudioDevice, CameraDevice, GraphicsBoard, MachineConfig, NetDevice, NvmeConfig, ScsiDeviceConfig, ScsiKind, Virtio9pConfig, VirtioSerialConfig};
+use crate::config::{AudioConfig, AudioDevice, CameraDevice, GraphicsBoard, MachineConfig, NetDevice, NvmeConfig, Problem, ProblemCode, ScsiDeviceConfig, ScsiKind, Virtio9pConfig, VirtioSerialConfig};
 use crate::dev::ng1::vc2_timings::NewportResolution;
 use crate::dev::ice1724::{Ice1724, Variant};
 use crate::dev::isp2200::{card::Loop, Isp2200};
@@ -279,9 +279,19 @@ impl DeviceTypeSpec {
 
     /// A device of this type with only what an entry must say made up: the `path` some need, and a board's `model`.
     pub(crate) fn sample(&self) -> DeviceModel {
-        let needed = self.keys.iter().filter(|k| k.required);
-        let entry = needed.map(|k| (k.name.to_string(), match k.kind { KeyKind::Choice(c) => c[0], _ => "x" }.into())).collect();
+        let entry = self.keys.iter().filter_map(|k| Some((k.name.to_string(), k.needed()?))).collect();
         (self.parse)(self, entry).expect("a type takes an entry with only its path or model")
+    }
+
+    /// The key of an entry with options `opts` without which the entry reads and is `good`; empty when no one key is at fault.
+    fn key_at_fault(&self, opts: &toml::Table, good: impl Fn(&DeviceModel) -> bool) -> &'static str {
+        let fault = self.keys.iter().find(|k| {
+            let mut rest = opts.clone();
+            rest.remove(k.name);
+            rest.extend(k.needed().map(|v| (k.name.to_string(), v)));
+            (self.parse)(self, rest).is_ok_and(|d| good(&d))
+        });
+        fault.map_or("", |k| k.name)
     }
 
     /// The value each key has when an entry leaves it out; a key with none is unset.
@@ -292,7 +302,28 @@ impl DeviceTypeSpec {
     }
 }
 
+impl DeviceKey {
+    /// A value for a key an entry cannot leave out.
+    fn needed(&self) -> Option<toml::Value> {
+        self.required.then(|| match self.kind { KeyKind::Choice(c) => c[0], _ => "x" }.into())
+    }
+}
+
 impl DeviceModel {
+    /// What is wrong with the options, which `parse` leaves for later: the key at fault, or none, and why.
+    pub fn check(&self) -> Result<(), (&'static str, String)> {
+        let check = |d: &DeviceModel| match d {
+            DeviceModel::TestDevice(t) => t.run().map(drop),
+            DeviceModel::VirtioSerial(v) => v.check(),
+            DeviceModel::Virtio9p(v) => v.check(),
+            DeviceModel::Net(n) => n.check().map_err(|e| format!("[[devices]] net: {e}")),
+            DeviceModel::Audio(a) => a.config().map(drop).map_err(|e| format!("[[devices]] audio: {e}")),
+            DeviceModel::Serial(s) => s.check().map_err(|e| format!("[[devices]] {}: {e}", s.kind.name())),
+            _ => Ok(()),
+        };
+        check(self).map_err(|e| (self.spec().key_at_fault(&self.options(), |d| check(d).is_ok()), e))
+    }
+
     pub fn spec(&self) -> &'static DeviceTypeSpec {
         let name = match self {
             DeviceModel::Scsi(d) => match d.kind() {
@@ -391,23 +422,29 @@ impl ConfiguredDevice {
         ConfiguredDevice { name: None, at: Some(at.to_string()), device, default: false }
     }
 
-    pub fn from_table(mut t: toml::Table) -> Result<ConfiguredDevice, String> {
+    pub fn from_table(t: toml::Table) -> Result<ConfiguredDevice, String> {
+        Self::read(t).map_err(|p| p.message)
+    }
+
+    /// The device of a `[[devices]]` entry; a problem names the entry's key.
+    pub(crate) fn read(mut t: toml::Table) -> Result<ConfiguredDevice, Problem> {
+        let invalid = |key: &str, e: String| Problem::new(ProblemCode::InvalidValue, key, e);
         let mut text = |key: &str| match t.remove(key) {
             None => Ok(None),
             Some(toml::Value::String(s)) => Ok(Some(s)),
-            Some(v) => Err(format!("{key} = {v} is not a string")),
+            Some(v) => Err(invalid(key, format!("{key} = {v} is not a string"))),
         };
-        let name = text("type")?.ok_or("a device needs a type")?;
+        let name = text("type")?.ok_or_else(|| invalid("type", "a device needs a type".into()))?;
         let (at, local) = (text("at")?, text("name")?);
         let ty = DEVICE_TYPES.iter().find(|t| t.name == name).ok_or_else(|| {
-            format!("unknown device type \"{name}\" (types: {})", DEVICE_TYPES.iter().map(|t| t.name).collect::<Vec<_>>().join(", "))
+            invalid("type", format!("unknown device type \"{name}\" (types: {})", DEVICE_TYPES.iter().map(|t| t.name).collect::<Vec<_>>().join(", ")))
         })?;
         if let Some(key) = t.keys().find(|k| ty.key(k).is_none()) {
-            return Err(format!("{name} takes no key {key} (keys: type, name, at, {})", ty.keys.iter().map(|k| k.name).collect::<Vec<_>>().join(", ")));
+            return Err(Problem::new(ProblemCode::UnknownKey, key, format!("{name} takes no key {key} (keys: type, name, at, {})", ty.keys.iter().map(|k| k.name).collect::<Vec<_>>().join(", "))));
         }
-        let device = (ty.parse)(ty, t).map_err(|e| format!("{name}: {e}"))?;
+        let device = (ty.parse)(ty, t.clone()).map_err(|e| invalid(ty.key_at_fault(&t, |_| true), format!("{name}: {e}")))?;
         if matches!(device, DeviceModel::Empty) && at.is_none() {
-            return Err("none: needs an at, the slot to leave empty".into());
+            return Err(invalid("at", "none: needs an at, the slot to leave empty".into()));
         }
         Ok(ConfiguredDevice { name: local, at, device, default: false })
     }
@@ -433,6 +470,11 @@ impl ConfiguredDevice {
     /// `--device [NAME:]TYPE[@SLOT][,KEY=VALUE]...`. A value is read as TOML
     /// when it parses as such, else as a string, so `path=a.img` needs no quotes.
     pub fn from_arg(arg: &str) -> Result<ConfiguredDevice, String> {
+        Self::read_arg(arg).map_err(|p| p.message)
+    }
+
+    /// [`Self::from_arg`], with the option as the key at fault.
+    pub(crate) fn read_arg(arg: &str) -> Result<ConfiguredDevice, Problem> {
         let mut parts = arg.split(',');
         let head = parts.next().unwrap_or_default();
         let (name, rest) = match head.split_once(':') {
@@ -448,7 +490,7 @@ impl ConfiguredDevice {
         name.map(|n| t.insert("name".into(), n.into()));
         at.map(|a| t.insert("at".into(), a.into()));
         for kv in parts {
-            let (k, v) = kv.split_once('=').ok_or_else(|| format!("--device {arg}: `{kv}` is not KEY=VALUE"))?;
+            let (k, v) = kv.split_once('=').ok_or_else(|| Problem::new(ProblemCode::InvalidValue, "--device", format!("--device {arg}: `{kv}` is not KEY=VALUE")))?;
             let value = toml::from_str::<toml::Table>(&format!("v = {v}")).ok().and_then(|mut t| t.remove("v")).unwrap_or_else(|| v.into());
             // `backend=` repeats, one host end each, or takes a list.
             match (t.remove(k), k == "backend", value) {
@@ -459,7 +501,7 @@ impl ConfiguredDevice {
                 (_, _, value) => { t.insert(k.into(), value); }
             }
         }
-        ConfiguredDevice::from_table(t).map_err(|e| format!("--device {arg}: {e}"))
+        ConfiguredDevice::read(t).map_err(|p| Problem::new(p.code, "--device", format!("--device {arg}: {}", p.message)))
     }
 }
 

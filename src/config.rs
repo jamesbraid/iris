@@ -9,9 +9,13 @@ use crate::topology::{scsi_target, DevicePlacement};
 pub(crate) mod legacy;
 mod kept_files;
 mod memory;
+mod problem;
 mod write;
 pub use kept_files::KeptFile;
 pub use memory::MemoryRules;
+pub(crate) use problem::device_key;
+pub use problem::{Problem, ProblemCode};
+use problem::ReadError;
 pub use write::Dump;
 
 /// Every memory bank size in MB, for the front-ends' menus; `bank_sizes` says
@@ -2731,30 +2735,41 @@ impl MachineConfig {
     /// an unset thread count.
     pub fn from_toml_str(text: &str) -> Result<Self, toml::de::Error> {
         let mut cfg = Self::parse_toml(text)?;
-        legacy::fold_all(&mut cfg, legacy::When::Chosen).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+        legacy::fold_all(&mut cfg, legacy::When::Chosen).map_err(|p| <toml::de::Error as serde::de::Error>::custom(p.message))?;
         Ok(cfg)
+    }
+
+    /// [`Self::from_toml_str`], with the code and the key at fault.
+    pub fn from_text(text: &str) -> Result<Self, Problem> {
+        let mut cfg = Self::read_text(text).map_err(|e| e.into_problem(text))?;
+        legacy::fold_all(&mut cfg, legacy::When::Chosen)?;
+        Ok(cfg)
+    }
+
+    fn parse_toml(text: &str) -> Result<Self, toml::de::Error> {
+        Self::read_text(text).map_err(|e| e.into_toml(text))
     }
 
     /// Parse a config file's text, remembering whether it listed `banks`, and
     /// folding in the spellings older versions wrote.
-    fn parse_toml(text: &str) -> Result<Self, toml::de::Error> {
+    fn read_text(text: &str) -> Result<Self, ReadError> {
         // Before any key: a file a newer build wrote should say so, not fail
         // on the first field this one never had. A text that is not even TOML
         // falls through to the parse below, which reports it as it always did.
         if let Ok(table) = toml::from_str::<toml::Table>(text) {
-            check_schema(&table).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+            check_schema(&table).map_err(|e| Problem::new(ProblemCode::Unreadable, "schema", e))?;
         }
-        let mut cfg = toml::from_str::<Self>(text).map_err(|e| legacy::name_replacement(e, text))?;
+        let mut cfg = toml::from_str::<Self>(text)?;
         let table = toml::from_str::<toml::Table>(text)?;
         cfg.banks_set = table.contains_key("banks");
         cfg.jitv2_threads_set = table.get("jitv2").and_then(|j| j.get("threads")).is_some();
-        legacy::fold_all(&mut cfg, legacy::When::Load).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+        legacy::fold_all(&mut cfg, legacy::When::Load)?;
         // A written `devices = []` is a machine with no disks.
         let none = matches!(table.get("devices"), Some(toml::Value::Array(a)) if a.is_empty());
         if !table.contains_key("scsi") && !none && cfg.devices.is_empty() {
             cfg.devices.splice(0..0, default_disks());
         }
-        cfg.fold_machine_keys().map_err(<toml::de::Error as serde::de::Error>::custom)?;
+        cfg.fold_machine_keys()?;
         cfg.settle_jitv2_threads();
         Ok(cfg)
     }
@@ -2762,10 +2777,10 @@ impl MachineConfig {
     /// Move the `[machine]` keys a machine has beyond the shared ones into its own section, where
     /// the code reads them. A key the profile does not have is refused; one also set in the
     /// machine's older section wins over it.
-    pub fn fold_machine_keys(&mut self) -> Result<(), String> {
+    pub fn fold_machine_keys(&mut self) -> Result<(), Problem> {
         use MachineProfile as P;
         let p = self.machine.profile;
-        let not_here = |key: &str| format!("machine.{key} is not a key of machine.profile {}", p.name());
+        let not_here = |key: &str| Problem::new(ProblemCode::NotOnMachine, format!("machine.{key}"), format!("machine.{key} is not a key of machine.profile {}", p.name()));
         if let Some(nodes) = self.machine.nodes.take() {
             match p {
                 P::Origin3200Ip35 => self.origin3200.c_bricks = Some(nodes),
@@ -2773,7 +2788,7 @@ impl MachineConfig {
                 P::Origin2000Ip27 => self.origin2000.nodes = nodes,
                 P::Onyx2Ip27 => self.onyx2.nodes = nodes,
                 _ if nodes == 1 => {}
-                _ => return Err(format!("machine.nodes {nodes}: machine.profile {} has one node board", p.name())),
+                _ => return Err(Problem::new(ProblemCode::NotOnMachine, "machine.nodes", format!("machine.nodes {nodes}: machine.profile {} has one node board", p.name()))),
             }
         }
         if let Some(flash) = self.machine.flash.take() {
@@ -2994,16 +3009,21 @@ impl MachineConfig {
     /// given the path on the command line checks that it exists first, as
     /// `load_config` does.
     pub fn try_load(path: &str) -> Result<Self, String> {
+        Self::read(path).map_err(|p| p.message)
+    }
+
+    /// [`Self::try_load`], with the key at fault.
+    pub(crate) fn read(path: &str) -> Result<Self, Problem> {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Ok(Self::default());
         };
-        match Self::parse_toml(&text) {
+        match Self::read_text(&text).map_err(|e| e.into_problem(&text)) {
             Ok(cfg) => Ok(cfg),
-            Err(e) => {
-                let mut msg = format!("failed to parse {path}:\n{e}");
+            Err(p) => {
+                let mut msg = format!("failed to parse {path}:\n{}", p.message);
                 // Common footgun: backslashes in a double-quoted string (Windows
                 // pcap device names look like \Device\NPF_{GUID}).
-                if text.contains("\\Device\\NPF") || e.to_string().contains("escape") {
+                if text.contains("\\Device\\NPF") || p.message.contains("escape") {
                     msg.push_str(
                         "\n\nhint: backslashes are escape characters inside a \"double-quoted\" TOML string.\n\
                          For a Windows pcap interface, either use the numeric index from\n\
@@ -3012,15 +3032,15 @@ impl MachineConfig {
                          \n    backend = 'pcap:\\Device\\NPF_{...}'\n"
                     );
                 }
-                Err(msg)
+                Err(Problem { message: msg, ..p })
             }
         }
     }
 
     /// Read the keys an older iris wrote, saying so (see `legacy`).
     pub fn fold_deprecated(&mut self) -> Result<(), String> {
-        legacy::fold_all(self, legacy::When::Load)?;
-        legacy::fold_all(self, legacy::When::Chosen)
+        let load = legacy::fold_all(self, legacy::When::Load);
+        load.and_then(|_| legacy::fold_all(self, legacy::When::Chosen)).map_err(|p| p.message)
     }
 
     /// The section that configures an IP35 brick machine: `[origin3200]` or `[onyx3000]`.
@@ -3221,27 +3241,28 @@ impl MachineConfig {
 
     /// Refuse an IP27 table that is not the profile's own, and `nodes` outside what the product
     /// takes: one for the Origin 200, one or two for the desksides.
-    fn validate_ip27_sections(&self) -> Result<(), String> {
+    fn check_ip27_sections(&self) -> Result<(), Problem> {
+        use ProblemCode as C;
         let profile = self.machine.profile;
         for (name, section) in [("origin200", &self.origin200), ("origin2000", &self.origin2000), ("onyx2", &self.onyx2)] {
             if section.is_default() || profile.table_name() == Some(name) {
                 continue;
             }
-            return Err(match profile.table_name().filter(|_| profile.is_ip27()) {
+            return Err(Problem::new(C::NotOnMachine, name, match profile.table_name().filter(|_| profile.is_ip27()) {
                 Some(own) => format!("[{name}] does not apply to machine.profile {}, which reads [{own}]: rename the table", profile.name()),
                 None => format!("[{name}] is set but machine.profile is {}", profile.name()),
-            });
+            }));
         }
         if profile == MachineProfile::Origin200Ip29 && self.origin200.nodes != default_ip27_nodes() {
-            return Err("machine.nodes: an Origin 200 has one node board".into());
+            return Err(Problem::new(C::NotOnMachine, "machine.nodes", "machine.nodes: an Origin 200 has one node board"));
         }
         if let (Some(table), Some(section)) = (profile.table_name(), self.ip27_section()) {
             if profile.node_boards_vary() && !profile.node_counts().contains(&section.nodes) {
-                return Err(format!("machine.nodes {} is invalid (valid: 1, 2)", section.nodes));
+                return Err(Problem::new(C::InvalidValue, "machine.nodes", format!("machine.nodes {} is invalid (valid: 1, 2)", section.nodes)));
             }
         }
         if profile == MachineProfile::Origin200Ip29 && self.origin200.io_prom.is_some() {
-            return Err("machine.io_prom: an Origin 200 has no BaseIO card".into());
+            return Err(Problem::new(C::NotOnMachine, "machine.io_prom", "machine.io_prom: an Origin 200 has no BaseIO card"));
         }
         Ok(())
     }
@@ -3326,7 +3347,7 @@ impl MachineConfig {
     /// Turn the older card flags (`[ultra64]`, `test_device`, `[virtio_*]`) into `[[devices]]`
     /// entries. A front end that reads a file itself calls this, so it sees what a run builds; a second fold adds nothing.
     pub fn fold_cards(&mut self) -> Result<(), String> {
-        legacy::fold_all(self, legacy::When::Placed)
+        legacy::fold_all(self, legacy::When::Placed).map_err(|p| p.message)
     }
 
     /// The config with every slot settled, as the command line settles it: what a front end
@@ -3336,184 +3357,198 @@ impl MachineConfig {
         Ok(self)
     }
 
+    /// Whether the settings agree with each other and the machine: [`Self::check`], as its message alone.
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_ip27_sections()?;
-        self.cpu_part()?;
-        self.machine.profile.accepts_cpus(self.machine.cpus())?;
-        self.clock_ec()?;
+        self.check().map_err(|p| p.message)
+    }
+
+    /// Where each device goes, or the first entry with no slot.
+    fn check_placement(&self) -> Result<DevicePlacement, Problem> {
+        let placement = DevicePlacement::lenient(self, &self.devices);
+        match placement.first_error() {
+            Some((i, e)) if placement.bad_name(i) => Err(Problem::new(ProblemCode::InvalidValue, format!("devices[{i}].name"), e)),
+            Some((i, e)) => Err(Problem::new(ProblemCode::NoSlot, if i < self.devices.len() { format!("devices[{i}]") } else { "devices".into() }, e)),
+            None => Ok(placement),
+        }
+    }
+
+    /// The first thing wrong with the settings, with its code and the key at fault.
+    pub fn check(&self) -> Result<(), Problem> {
+        use ProblemCode as C;
+        // What a function that knows no codes says, with the code and key it is about.
+        let as_problem = |code, key: &str| { let key = key.to_string(); move |e: String| Problem::new(code, key, e) };
+        let invalid = |key: &str| as_problem(C::InvalidValue, key);
+        self.check_ip27_sections()?;
+        self.cpu_part().map_err(invalid("machine.cpu"))?;
+        self.machine.profile.accepts_cpus(self.machine.cpus()).map_err(invalid("machine.cpus"))?;
+        self.clock_ec().map_err(invalid("machine.clock_multiplier"))?;
         if self.machine.gio_timeout_aborts.is_some()
             && !matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28)
         {
-            return Err(format!("[machine] gio_timeout_aborts: only the Indy and Indigo2 have the memory controller it changes, not {}",
-                self.machine.profile.label()));
+            return Err(Problem::new(C::NotOnMachine, "machine.gio_timeout_aborts", format!("[machine] gio_timeout_aborts: only the Indy and Indigo2 have the memory controller it changes, not {}",
+                self.machine.profile.label())));
         }
         crate::dev::serial_dev::validate(self)?;
         let board = self.graphics_board();
         let p = self.machine.profile;
-        for d in self.devices.iter().filter(|d| d.device.scsi().is_some_and(ScsiDeviceConfig::is_daynaport)) {
+        for (i, d) in self.devices.iter().enumerate() {
+            d.device.check().map_err(|(key, e)| Problem::new(C::InvalidValue, device_key(i, key), e))?;
+        }
+        for (i, d) in self.devices.iter().enumerate().filter(|(_, d)| d.device.scsi().is_some_and(ScsiDeviceConfig::is_daynaport)) {
             let at = d.at.as_deref().unwrap_or_default();
             if !p.takes_daynaport() {
                 let on = match p.product_name().filter(|_| p.is_ip27()) {
                     Some(p) => format!("the {p}"),
                     None => p.label().to_string(),
                 };
-                return Err(format!("[[devices]] daynaport at \"{at}\": not available on {on} (its Ethernet is built in)"));
+                return Err(Problem::new(C::NotOnMachine, format!("devices[{i}]"), format!("[[devices]] daynaport at \"{at}\": not available on {on} (its Ethernet is built in)")));
             }
-            if self.net_end().end()?.0 == NetMode::Stream {
-                return Err(format!("[[devices]] daynaport at \"{at}\": cannot join a stream segment: the onboard Ethernet's backend names its peer"));
-            }
-        }
-        for d in &self.devices {
-            match &d.device {
-                DeviceModel::TestDevice(t) => t.run().map(|_| ())?,
-                DeviceModel::VirtioSerial(v) => v.check()?,
-                DeviceModel::Virtio9p(v) => v.check()?,
-                DeviceModel::Net(n) => n.check().map_err(|e| format!("[[devices]] net: {e}"))?,
-                DeviceModel::Audio(a) => drop(a.config().map_err(|e| format!("[[devices]] audio: {e}"))?),
-                _ => {}
+            if self.net_end().end().map_err(invalid("devices"))?.0 == NetMode::Stream {
+                return Err(Problem::new(C::Conflict, format!("devices[{i}]"), format!("[[devices]] daynaport at \"{at}\": cannot join a stream segment: the onboard Ethernet's backend names its peer")));
             }
         }
         if self.scale < 1 || self.scale > 4 {
-            return Err(format!("scale {} is invalid (valid: 1, 2, 3, 4)", self.scale));
+            return Err(Problem::new(C::InvalidValue, "scale", format!("scale {} is invalid (valid: 1, 2, 3, 4)", self.scale)));
         }
-        self.check_memory().map_err(|(_, e)| e)?;
+        self.check_memory().map_err(|(bank, e)| Problem::new(C::Memory, bank.map_or("banks".into(), |i| format!("banks[{i}]")), e))?;
         if self.machine.profile == MachineProfile::FuelIp34 {
             if let Some(text) = &self.fuel.l1_revision {
-                crate::dev::l1::parse_revision(text).map_err(|e| format!("machine.l1_revision: {e}"))?;
+                crate::dev::l1::parse_revision(text).map_err(|e| Problem::new(C::InvalidValue, "machine.l1_revision", format!("machine.l1_revision: {e}")))?;
             }
             if self.fuel.brick_serial.as_ref().is_some_and(|s| s.len() > 37 || s.contains('\0')) {
-                return Err("machine.brick_serial must be at most 37 bytes with no NUL".into());
+                return Err(Problem::new(C::InvalidValue, "machine.brick_serial", "machine.brick_serial must be at most 37 bytes with no NUL"));
             }
         } else if self.machine.profile.is_ip35_bricks() {
             let section = self.ip35_section();
             let onyx = self.machine.profile == MachineProfile::Onyx3000Ip35;
             if let Some(count) = section.c_bricks.filter(|count| !self.machine.profile.node_counts().contains(count)) {
-                return Err(format!("machine.nodes {count} is invalid (valid: 1, 2)"));
+                return Err(Problem::new(C::InvalidValue, "machine.nodes", format!("machine.nodes {count} is invalid (valid: 1, 2)")));
             }
             if onyx {
-                crate::ip35_machine::graphics_port(self)?;
+                crate::ip35_machine::graphics_port(self).map_err(as_problem(C::Conflict, "machine.nodes"))?;
                 if board.is_none() {
-                    return Err("the Onyx 3000 needs a graphics board: the Origin 3200 is the machine without one".into());
+                    return Err(Problem::new(C::Conflict, "devices", "the Onyx 3000 needs a graphics board: the Origin 3200 is the machine without one"));
                 }
                 if let Some(product) = board.and_then(crate::dev::kona::KonaProduct::of_board) {
-                    product.spec().check_host(crate::dev::kona::KonaHost::Onyx3000)?;
+                    product.spec().check_host(crate::dev::kona::KonaHost::Onyx3000).map_err(as_problem(C::NotOnMachine, "devices"))?;
                 }
             }
             if let Some(text) = &section.l1_revision {
-                crate::dev::l1::parse_revision(text).map_err(|e| format!("machine.l1_revision: {e}"))?;
+                crate::dev::l1::parse_revision(text).map_err(|e| Problem::new(C::InvalidValue, "machine.l1_revision", format!("machine.l1_revision: {e}")))?;
             }
             if section.brick_serial.as_ref().is_some_and(|s| s.len() > 37 || s.contains('\0')) {
-                return Err(format!("machine.brick_serial must be at most 37 bytes with no NUL"));
+                return Err(Problem::new(C::InvalidValue, "machine.brick_serial", "machine.brick_serial must be at most 37 bytes with no NUL"));
             }
         } else if self.machine.profile == MachineProfile::TezroIp53 {
-            crate::ip53_machine::chip(self.cpu()).accepts_cpus(self.machine.cpus())?;
+            crate::ip53_machine::chip(self.cpu()).accepts_cpus(self.machine.cpus()).map_err(invalid("machine.cpus"))?;
         }
-        if self.net_end().end()?.0 == NetMode::Off && matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) {
-            return Err("the Indy and Indigo2 always have their Ethernet: an empty ethernet slot is not available on them".into());
+        if self.net_end().end().map_err(invalid("devices"))?.0 == NetMode::Off && matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) {
+            return Err(Problem::new(C::NotOnMachine, "devices", "the Indy and Indigo2 always have their Ethernet: an empty ethernet slot is not available on them"));
         }
         if let Some(ref s) = self.nat_subnet {
             if let Err(e) = parse_nat_subnet(s) {
-                return Err(format!("nat_subnet \"{}\": {}", s, e));
+                return Err(Problem::new(C::InvalidValue, "nat_subnet", format!("nat_subnet \"{}\": {}", s, e)));
             }
         }
         let emu_id = self.machine.emu_id;
         if emu_id > crate::identity::EMU_ID_MAX {
-            return Err(format!("machine identity: emu_id must be 0 to {}, not {emu_id}", crate::identity::EMU_ID_MAX));
+            return Err(Problem::new(C::InvalidValue, "machine.emu_id", format!("machine identity: emu_id must be 0 to {}, not {emu_id}", crate::identity::EMU_ID_MAX)));
         }
         if emu_id != 0 && !matches!(self.machine.profile, MachineProfile::FuelIp34 | MachineProfile::TezroIp53) {
-            return Err(format!("machine identity: emu_id = {emu_id} is not taken by this machine; only the Fuel and Tezro take it"));
+            return Err(Problem::new(C::NotOnMachine, "machine.emu_id", format!("machine identity: emu_id = {emu_id} is not taken by this machine; only the Fuel and Tezro take it")));
         }
-        let placement = DevicePlacement::new(self)?;
+        let placement = self.check_placement()?;
         if placement.boards(false).any(|(_, at)| self.machine.cpus() < self.machine.profile.slot_min_cpus(at)) {
-            return Err(format!("graphics board at xio{}: a one-processor Tezro has one XIO slot, the VPro's; the optional slot is on the two- and four-processor board (007-4564-001 p. 38)", crate::ip53_machine::OPTION_WIDGET));
+            return Err(Problem::new(C::Conflict, "machine.cpus", format!("graphics board at xio{}: a one-processor Tezro has one XIO slot, the VPro's; the optional slot is on the two- and four-processor board (007-4564-001 p. 38)", crate::ip53_machine::OPTION_WIDGET)));
         }
         let most = p.max_graphics_boards();
         if placement.boards(false).count() > most {
             let most = if most == 1 { "one graphics board".into() } else { format!("{most} graphics boards") };
-            return Err(format!("iris builds {most} on the {}; `none` at graphics drops its default", placement.machine()));
+            return Err(Problem::new(C::NotOnMachine, "devices", format!("iris builds {most} on the {}; `none` at graphics drops its default", placement.machine())));
         }
         if placement.heads().count() > 0 && !self.machine.profile.second_newport_beside(board) {
-            return Err("an Indy's second Newport head needs a Newport board in the graphics slot".into());
+            return Err(Problem::new(C::Conflict, "devices", "an Indy's second Newport head needs a Newport board in the graphics slot"));
         }
+        let first = |ty: &str| self.devices.iter().position(|d| d.device.spec().name == ty).map_or("devices".into(), |i| format!("devices[{i}]"));
         if self.has_device("nvme") {
-            self.machine.profile.refuse_nvme()?;
+            self.machine.profile.refuse_nvme().map_err(as_problem(C::NotOnMachine, &first("nvme")))?;
             let mut images = std::collections::HashSet::new();
             if let Some(n) = self.nvmes().filter(|n| !n.path.is_empty()).find(|n| !images.insert(n.path.as_str())) {
-                return Err(format!("[[devices]] nvme: two cards use the image {}", n.path));
+                return Err(Problem::new(C::Conflict, "devices", format!("[[devices]] nvme: two cards use the image {}", n.path)));
             }
         }
         if self.has_device("qla2200") && self.machine.profile.refuses_device("qla2200") {
-            return Err(format!("[[devices]] qla2200: the {} cannot take a Fibre Channel adapter", placement.machine()));
+            return Err(Problem::new(C::NotOnMachine, first("qla2200"), format!("[[devices]] qla2200: the {} cannot take a Fibre Channel adapter", placement.machine())));
         }
         let slots = (0..self.devices.len()).map(|i| placement.at(i).and_then(|p| scsi_target(&placement.slots, p)).map(|(c, id)| scsi_slot(c, id)));
-        for (dev, id) in self.devices.iter().zip(slots).filter_map(|(d, s)| Some((d.device.scsi()?, s?))) {
+        for (i, dev, id) in self.devices.iter().zip(slots).enumerate().filter_map(|(i, (d, s))| Some((i, d.device.scsi()?, s?))) {
             let id = &id;
+            let key = |key: &str| format!("devices[{i}].{key}");
             // A CD-ROM may legitimately start with an empty tray (no path, no
             // discs) and have media loaded at runtime; any discs list is valid
             // as a changer queue. So there is nothing CD-ROM-specific to check.
             if dev.is_daynaport() {
                 if dev.cdrom || dev.overlay || dev.scratch {
-                    return Err(format!(
+                    return Err(Problem::new(C::Conflict, format!("devices[{i}]"), format!(
                         "SCSI ID {}: kind = \"daynaport\" has no disk image, so cdrom / \
-                         overlay / scratch don't apply", id));
+                         overlay / scratch don't apply", id)));
                 }
                 if let Some(mac) = &dev.mac {
-                    parse_mac(mac).map_err(|e| format!("SCSI ID {}: mac: {}", id, e))?;
+                    parse_mac(mac).map_err(|e| Problem::new(C::InvalidValue, key("mac"), format!("SCSI ID {}: mac: {}", id, e)))?;
                 }
                 if let Some(cidr) = &dev.subnet {
                     parse_nat_subnet(cidr)
-                        .map_err(|e| format!("SCSI ID {}: subnet \"{}\": {}", id, cidr, e))?;
+                        .map_err(|e| Problem::new(C::InvalidValue, key("subnet"), format!("SCSI ID {}: subnet \"{}\": {}", id, cidr, e)))?;
                 }
                 // Each DaynaPort runs its own NAT gateway. Sharing a subnet with
                 // ec0 gives the guest two interfaces on one network and nothing
                 // routes predictably.
                 let dp = dev.daynaport_params(*id)
-                    .map_err(|e| format!("SCSI ID {}: {}", id, e))?;
+                    .map_err(|e| Problem::new(C::InvalidValue, format!("devices[{i}]"), format!("SCSI ID {}: {}", id, e)))?;
                 let main = self.nat_subnet.as_deref()
                     .map(|c| parse_nat_subnet(c).map(|(g, c2, n)| NatSubnet {
                         gateway_ip: g, client_ip: c2, netmask: n }))
-                    .transpose()?
+                    .transpose()
+                    .map_err(invalid("nat_subnet"))?
                     .unwrap_or_default();
                 if dp.subnet.gateway_ip == main.gateway_ip {
-                    return Err(format!(
+                    return Err(Problem::new(C::Conflict, key("subnet"), format!(
                         "SCSI ID {}: DaynaPort subnet {} collides with the machine's NAT subnet \
                          (ec0). Give the DaynaPort its own, e.g. subnet = \"192.168.10.0/24\".",
-                        id, dp.subnet.gateway_ip));
+                        id, dp.subnet.gateway_ip)));
                 }
             }
         }
         if let Some(mhz) = self.clock.fixed_mhz {
             if !(mhz > 0.0) || !mhz.is_finite() {
-                return Err(format!("clock.fixed_mhz {} is invalid (must be a positive number)", mhz));
+                return Err(Problem::new(C::InvalidValue, "clock.fixed_mhz", format!("clock.fixed_mhz {} is invalid (must be a positive number)", mhz)));
             }
         }
         if self.graphics.threads == Some(0) {
-            return Err("graphics.threads must be at least 1".into());
+            return Err(Problem::new(C::InvalidValue, "graphics.threads", "graphics.threads must be at least 1"));
         }
         if self.renderer == UiRenderer::Wgpu && !cfg!(feature = "wgpu") {
-            return Err("renderer = \"wgpu\" needs a build with the wgpu feature".into());
+            return Err(Problem::new(C::NotInBuild, "renderer", "renderer = \"wgpu\" needs a build with the wgpu feature"));
         }
-        self.validate_gpu_raster_gate()?;
         if self.graphics.raster == RasterUnit::Wgpu && !cfg!(feature = "wgpu") {
-            return Err("graphics.raster = \"wgpu\" needs a build with the wgpu feature".into());
+            return Err(Problem::new(C::NotInBuild, "graphics.raster", "graphics.raster = \"wgpu\" needs a build with the wgpu feature"));
         }
+        self.validate_gpu_raster_gate().map_err(as_problem(C::Conflict, "graphics"))?;
         if !["auto", "vulkan", "metal", "dx12", "gl"].contains(&self.graphics.gpu_backend.as_str()) {
-            return Err(format!("graphics.gpu_backend {:?} must be auto, vulkan, metal, dx12 or gl", self.graphics.gpu_backend));
+            return Err(Problem::new(C::InvalidValue, "graphics.gpu_backend", format!("graphics.gpu_backend {:?} must be auto, vulkan, metal, dx12 or gl", self.graphics.gpu_backend)));
         }
         if !self.graphics.tile.is_power_of_two() || !(8..=256).contains(&self.graphics.tile) {
-            return Err(format!("graphics.tile {} must be a power of two from 8 to 256", self.graphics.tile));
+            return Err(Problem::new(C::InvalidValue, "graphics.tile", format!("graphics.tile {} must be a power of two from 8 to 256", self.graphics.tile)));
         }
         if self.jitv2.threads == 0 {
-            return Err(
-                "jitv2.threads must be at least 1 — 0 would silently degrade to no compile threads, everything sticky-fails to compile forever".into(),
-            );
+            return Err(Problem::new(C::InvalidValue, "jitv2.threads", "jitv2.threads must be at least 1 — 0 would silently degrade to no compile threads, everything sticky-fails to compile forever"));
         }
         if self.jitv2.compile == JitCompile::Sync {
             if cfg!(feature = "lightning") {
-                return Err("jitv2.compile = \"sync\" is not available in a `lightning` build, which always compiles on the pool".into());
+                return Err(Problem::new(C::NotInBuild, "jitv2.compile", "jitv2.compile = \"sync\" is not available in a `lightning` build, which always compiles on the pool"));
             }
             if self.total_cpus() > 1 {
-                return Err("jitv2.compile = \"sync\" needs one CPU: several share the compile pool's threads".into());
+                return Err(Problem::new(C::Conflict, "jitv2.compile", "jitv2.compile = \"sync\" needs one CPU: several share the compile pool's threads"));
             }
         }
         Ok(())
@@ -3821,6 +3856,7 @@ pub struct Cli {
 
     /// With `--machine help`: print every machine with its processors, memory,
     /// slots, files and PROMs, and every device type with its keys, as JSON.
+    /// With `--validate`: print the result as JSON on stdout.
     #[arg(long = "json", default_value_t = false)]
     pub json: bool,
 
@@ -4020,14 +4056,18 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Merge CLI overrides into a base `MachineConfig`.
-    pub fn apply(&self, mut cfg: MachineConfig) -> MachineConfig {
+    /// Merge CLI overrides into a base `MachineConfig`. Exits on one that names nothing iris has.
+    pub fn apply(&self, cfg: MachineConfig) -> MachineConfig {
+        self.try_apply(cfg).unwrap_or_else(|p| {
+            eprintln!("iris: {}", p.message);
+            std::process::exit(1);
+        })
+    }
+
+    pub(crate) fn try_apply(&self, mut cfg: MachineConfig) -> Result<MachineConfig, Problem> {
         // First, so the options after it and `--validate` see the machine chosen.
         if let Some(name) = &self.machine {
-            cfg.machine.profile = MachineProfile::from_name(name).unwrap_or_else(|e| {
-                eprintln!("iris: --machine: {e}");
-                std::process::exit(1);
-            });
+            cfg.machine.profile = MachineProfile::from_name(name).map_err(|e| Problem::new(ProblemCode::InvalidValue, "--machine", format!("--machine: {e}")))?;
         }
         if self.ip22 { cfg.machine.profile = MachineProfile::Indigo2Ip22; }
         if let Some(p) = &self.prom    { cfg.prom = p.clone(); }
@@ -4051,14 +4091,11 @@ impl Cli {
                 legacy::shorthand(&mut cfg, id, p.clone(), cdrom, discs.clone());
             }
         }
-        let bad = |e: String| -> ! {
-            eprintln!("iris: {e}");
-            std::process::exit(1);
-        };
         // The file's older graphics keys, read against the machine the command line settled on.
-        legacy::fold_all(&mut cfg, legacy::When::Chosen).unwrap_or_else(|e| bad(e));
-        let board = self.graphics.as_deref().map(|b| legacy::graphics_flag(&mut cfg, b).unwrap_or_else(|e| bad(e)));
-        for e in board.into_iter().chain(self.device.iter().map(|arg| ConfiguredDevice::from_arg(arg).unwrap_or_else(|e| bad(e)))) {
+        legacy::fold_all(&mut cfg, legacy::When::Chosen)?;
+        let board = self.graphics.as_deref().map(|b| legacy::graphics_flag(&mut cfg, b));
+        for e in board.into_iter().chain(self.device.iter().map(|arg| ConfiguredDevice::read_arg(arg))) {
+            let e = e?;
             // A device replaces the file's of its name or its slot; a board with no slot is for the graphics slot.
             let same = |d: &ConfiguredDevice| match (&d.name, &e.name) {
                 (Some(a), Some(b)) => a == b,
@@ -4135,7 +4172,7 @@ impl Cli {
         if self.cheritest_dump_hook { cfg.cheritest_dump_hook = true; }
         if let Some(ref s) = self.nat_subnet { cfg.nat_subnet = Some(s.clone()); }
 
-        cfg
+        Ok(cfg)
     }
 }
 
@@ -4175,8 +4212,8 @@ pub fn load_config() -> (MachineConfig, u32) {
     // (different disks, no DaynaPort, whatever they configured) wastes a run
     // before anyone notices.
     if !cli.tui && cli.config != DEFAULT_CONFIG && !std::path::Path::new(&cli.config).exists() {
-        eprintln!("Configuration error: --config {} does not exist", cli.config);
-        std::process::exit(1);
+        let missing = Problem::new(ProblemCode::MissingFile, "--config", format!("--config {} does not exist", cli.config));
+        std::process::exit(crate::validate_config::report(&cli.config, None, vec![missing], cli.validate && cli.json));
     }
 
     if cli.machine.as_deref() == Some("help") {
@@ -4187,23 +4224,23 @@ pub fn load_config() -> (MachineConfig, u32) {
         std::process::exit(0);
     }
 
-    if cli.json {
-        eprintln!("iris: --json goes with --machine help");
+    if cli.json && !cli.validate {
+        eprintln!("iris: --json goes with --machine help or --validate");
         std::process::exit(1);
     }
 
     if cli.validate {
-        let toml_cfg = MachineConfig::try_load(&cli.config).unwrap_or_else(|e| {
-            eprintln!("Configuration error: {e}");
-            std::process::exit(1);
+        let mut cfg = MachineConfig::read(&cli.config).and_then(|cfg| cli.try_apply(cfg)).unwrap_or_else(|p| {
+            std::process::exit(crate::validate_config::report(&cli.config, None, vec![p], cli.json));
         });
-        let mut cfg = cli.apply(toml_cfg);
+        let mut problems: Vec<_> = legacy::fold_all(&mut cfg, legacy::When::Placed).err().into_iter().collect();
         // A placement error is reported by the check below.
         let _ = cfg.resolve_slots();
+        problems.extend(crate::validate_config::problems(&cfg));
         if let Some(line) = cfg.old_keys_warning() {
             eprintln!("{line}");
         }
-        std::process::exit(crate::validate_config::report(&cli.config, &cfg));
+        std::process::exit(crate::validate_config::report(&cli.config, Some(&cfg), problems, cli.json));
     }
 
     let mut cfg = match cli.tui {

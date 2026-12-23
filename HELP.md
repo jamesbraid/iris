@@ -1214,6 +1214,46 @@ serial ports' TCP ports, `monitor_port` and `gdb_port` are different, and no
 two serial lines share a socket. Whether a port is free, or a file is a valid image, is only known when a
 machine starts.
 
+With `--json` the result goes to stdout as one JSON document, for a front end or a
+script; the exit status is the same.
+
+```json
+{
+  "schema": 1,
+  "config": "iris.toml",
+  "machine": "octane_ip30",
+  "ok": false,
+  "problems": [
+    { "code": "missing_file", "key": "devices[0].path", "message": "hdd at scsi0/t1 irix65.raw: No such file or directory (os error 2)" }
+  ],
+  "warnings": []
+}
+```
+
+`key` is the key at fault, with entries of a list counted from 0. `[[devices]]`
+entries count as `--config-show` lists them, which is the file's order unless it has
+older spellings (`[scsi.1]`, `[audio]`) that become entries; without a `devices` key they
+are the default disks. For an option it is the
+option (`--device`, `--config`), and it is empty where no one key is at fault or it is
+a default, such as a serial port with no entry. `machine` is null when the file or an
+option did not read, and `problems` is then the first one. An option iris does not
+have still prints the usage message and exits with 2. A code keeps its meaning; more
+may be added:
+
+| `code` | What is wrong |
+|---|---|
+| `unreadable` | The file is not TOML, or a newer iris wrote it |
+| `unknown_key` | Iris has no such key |
+| `invalid_value` | The key does not take the value, or a needed key is missing |
+| `not_on_machine` | The machine does not have the part or the key |
+| `not_in_build` | This build of iris leaves the feature out |
+| `conflict` | Settings that are fine alone and not together |
+| `memory` | The machine cannot be fitted with `banks` |
+| `no_slot` | A device has no slot to go in |
+| `missing_file`, `missing_directory` | What the key names is not there |
+| `clash` | Two listeners share a port or a socket |
+| `no_audio` | A warning: sound hardware with `no_audio` set |
+
 ---
 
 ## Command-line options
@@ -1230,7 +1270,8 @@ Configuration
   --nvram <FILE>              NVRAM file (default: nvram.bin)
   --nveeprom <FILE>           Indigo2 NVRAM EEPROM file (default: nveeprom.bin)
   --machine <NAME>            Machine to emulate (a [machine] profile name); `help` lists them
-  --json                      With --machine help, print every machine and device type as JSON
+  --json                      With --machine help, print every machine and device type as JSON;
+                              with --validate, print the result as JSON
   --ip22                      Same as --machine indigo2_ip22
   --cpu <MODEL>               A family (r4400, r5000, r10000, r12000, r14000, r16000) or a part
                               (r14000_600), as the machine allows; default the machine's first

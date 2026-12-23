@@ -30,7 +30,7 @@ pub(super) enum When {
     Placed,
 }
 
-type Taken = fn(&mut MachineConfig) -> Result<Vec<&'static str>, String>;
+type Taken = fn(&mut MachineConfig) -> Result<Vec<&'static str>, Problem>;
 
 /// An older key, declared once: its translation and its error both come from the row.
 pub(super) struct OldKey {
@@ -40,14 +40,15 @@ pub(super) struct OldKey {
 
 pub(super) enum How {
     /// A key moved into its current form, as a file writes it, which the run's warning names; true when the config had it.
-    Fold(&'static str, fn(&mut MachineConfig) -> Result<bool, String>),
+    /// A problem that names no key is this one's.
+    Fold(&'static str, fn(&mut MachineConfig) -> Result<bool, Problem>),
     /// Keys whose translations depend on each other: the fold returns the ones the config had.
     Group(&'static [&'static str], Taken),
     /// An unknown field in `sections` (none: anywhere) that iris does not translate; `instead` says what to write.
     Refuse { key: &'static str, sections: &'static [&'static str], instead: &'static str },
 }
 
-const fn fold(key: &'static str, when: When, f: fn(&mut MachineConfig) -> Result<bool, String>) -> OldKey {
+const fn fold(key: &'static str, when: When, f: fn(&mut MachineConfig) -> Result<bool, Problem>) -> OldKey {
     OldKey { when, how: How::Fold(key, f) }
 }
 
@@ -59,7 +60,15 @@ const fn refuse(key: &'static str, sections: &'static [&'static str], instead: &
     OldKey { when: When::Load, how: How::Refuse { key, sections, instead } }
 }
 
-fn took<T>(old: Option<T>, f: impl FnOnce(T)) -> Result<bool, String> {
+fn conflict(key: &str, e: impl Into<String>) -> Problem {
+    Problem::new(ProblemCode::Conflict, key, e)
+}
+
+fn invalid(key: &str) -> impl Fn(String) -> Problem + '_ {
+    move |e| Problem::new(ProblemCode::InvalidValue, key, e)
+}
+
+fn took<T>(old: Option<T>, f: impl FnOnce(T)) -> Result<bool, Problem> {
     Ok(old.map(f).is_some())
 }
 
@@ -71,7 +80,7 @@ fn banks_from(c: &mut MachineConfig, kits: &[u32]) {
 }
 
 /// A card flag as a `[[devices]]` entry at gio0, on a machine that has GIO slots; the flag stays set where it has none.
-fn gio_card(c: &mut MachineConfig, on: bool, card: impl FnOnce(&mut MachineConfig) -> Result<DeviceModel, String>) -> Result<bool, String> {
+fn gio_card(c: &mut MachineConfig, on: bool, card: impl FnOnce(&mut MachineConfig) -> Result<DeviceModel, Problem>) -> Result<bool, Problem> {
     if !on || !slots_take(&c.machine.profile.slots(), DeviceFamily::Gio) {
         return Ok(false);
     }
@@ -81,7 +90,7 @@ fn gio_card(c: &mut MachineConfig, on: bool, card: impl FnOnce(&mut MachineConfi
 }
 
 /// A virtio flag as a `[[devices]]` entry in the GIO slot it named, else wherever the machine has a slot for it.
-fn virtio_card(c: &mut MachineConfig, slot: Option<VirtioGioSlot>, card: DeviceModel) -> Result<bool, String> {
+fn virtio_card(c: &mut MachineConfig, slot: Option<VirtioGioSlot>, card: DeviceModel) -> Result<bool, Problem> {
     let gio = slots_take(&c.machine.profile.slots(), DeviceFamily::Gio);
     let at = gio.then(|| if slot == Some(VirtioGioSlot::Exp0) { "gio0" } else { "gio1" }.to_string());
     c.devices.push(ConfiguredDevice { at, ..ConfiguredDevice::new("", card) });
@@ -120,7 +129,7 @@ pub(super) const OLD_KEYS: &[OldKey] = &[
     fold("audio", When::Chosen, audio),
     fold("o2.net", When::Chosen, o2_net),
     fold("octane.graphics", When::Load, |c| match c.octane.graphics.take() {
-        Some(old) => Err(format!("octane.graphics has moved: write the board as a [[devices]] entry (was \"{}\")", old.trim())),
+        Some(old) => Err(Problem::new(ProblemCode::UnknownKey, "", format!("octane.graphics has moved: write the board as a [[devices]] entry (was \"{}\")", old.trim()))),
         None => Ok(false),
     }),
     fold("ultra64", When::Placed, |c| {
@@ -131,11 +140,11 @@ pub(super) const OLD_KEYS: &[OldKey] = &[
     }),
     fold("test_device", When::Placed, |c| {
         if c.test_device_run_config.is_some() && !c.test_device {
-            return Err("test_device_run_config needs test_device".into());
+            return Err(conflict("test_device_run_config", "test_device_run_config needs test_device"));
         }
         gio_card(c, c.test_device, |c| {
             let run = TestDeviceConfig { dump: c.test_device_dump.take(), run_config: c.test_device_run_config.take() };
-            run.run()?;
+            run.run().map_err(invalid("test_device_run_config"))?;
             c.test_device = false;
             Ok(DeviceModel::TestDevice(run))
         })
@@ -199,11 +208,11 @@ pub(super) const OLD_KEYS: &[OldKey] = &[
 ];
 
 /// Run each row's fold of `when`, noting the keys the config had.
-pub(super) fn fold_all(cfg: &mut MachineConfig, when: When) -> Result<(), String> {
+pub(super) fn fold_all(cfg: &mut MachineConfig, when: When) -> Result<(), Problem> {
     for old in OLD_KEYS.iter().filter(|o| o.when == when) {
         match old.how {
             How::Fold(key, f) => {
-                if f(cfg)? {
+                if f(cfg).map_err(|p| p.or_key(key))? {
                     cfg.old_keys.push(key);
                 }
             }
@@ -227,24 +236,24 @@ impl MachineConfig {
 
 /// An older serial key as an end of the `serial` entry at its channel's port (A listened on 8880, B on 8881). A socket or log
 /// key was served beside the default listener, so a new entry starts with `tcp:` at the default.
-fn serial_end(c: &mut MachineConfig, channel: char, end: Option<String>) -> Result<bool, String> {
+fn serial_end(c: &mut MachineConfig, channel: char, end: Option<String>) -> Result<bool, Problem> {
     use crate::dev::serial_dev::{SerialDeviceConfig, SerialKind};
     let Some(end) = end else { return Ok(false) };
     let default = Some(if channel == 'a' { 8880 } else { 8881 });
-    let (n, tcp) = crate::dev::serial_dev::ports(c.machine.profile).iter().find(|p| p.1 == default).map(|p| (p.0, p.1.unwrap_or(0))).ok_or_else(|| format!("{end}: this machine has no serial channel {channel}"))?;
+    let (n, tcp) = crate::dev::serial_dev::ports(c.machine.profile).iter().find(|p| p.1 == default).map(|p| (p.0, p.1.unwrap_or(0))).ok_or_else(|| Problem::new(ProblemCode::NotOnMachine, "", format!("{end}: this machine has no serial channel {channel}")))?;
     let at = format!("serial{n}");
-    if end.starts_with("log:") && crate::dev::serial_dev::console(c)? == Some(n) {
-        return Err(format!("{at} is the console here; its log is serial_log, not a {end} end"));
+    if end.starts_with("log:") && crate::dev::serial_dev::console(c).map_err(invalid("machine.console"))? == Some(n) {
+        return Err(conflict("", format!("{at} is the console here; its log is serial_log, not a {end} end")));
     }
     let entry = c.devices.iter_mut().find(|d| d.at.as_deref() == Some(&at) && matches!(d.device, DeviceModel::Serial(_)));
     match entry.map(|d| &mut d.device) {
         Some(DeviceModel::Serial(s)) if s.kind == SerialKind::Line => {
             if end.starts_with("tcp:") && s.tcp_port().is_some() {
-                return Err(format!("{at} has a tcp end in its [[devices]] entry already, and the older key sets {end}"));
+                return Err(conflict("", format!("{at} has a tcp end in its [[devices]] entry already, and the older key sets {end}")));
             }
             s.backend.push(end);
         }
-        Some(DeviceModel::Serial(s)) => return Err(format!("{at} has a {} device, which takes no {end} end", s.kind.name())),
+        Some(DeviceModel::Serial(s)) => return Err(conflict("", format!("{at} has a {} device, which takes no {end} end", s.kind.name()))),
         _ => {
             let backend = if end.starts_with("tcp:") { vec![end] } else { vec![format!("tcp:{tcp}"), end] };
             c.devices.push(ConfiguredDevice::new(&at, DeviceModel::Serial(SerialDeviceConfig { kind: SerialKind::Line, backend, ..Default::default() })));
@@ -305,8 +314,8 @@ fn board_entry(board: Option<(GraphicsBoard, u8)>, resolution: NewportResolution
 }
 
 /// `--graphics BOARD` as the entry it stands for; the run's one line names the option.
-pub(super) fn graphics_flag(cfg: &mut MachineConfig, name: &str) -> Result<ConfiguredDevice, String> {
-    let board = old_board(name).ok_or_else(|| format!("--graphics \"{name}\" is not a graphics board"))?;
+pub(super) fn graphics_flag(cfg: &mut MachineConfig, name: &str) -> Result<ConfiguredDevice, Problem> {
+    let board = old_board(name).ok_or_else(|| invalid("--graphics")(format!("--graphics \"{name}\" is not a graphics board")))?;
     if !cfg.old_keys.contains(&"--graphics") {
         cfg.old_keys.push("--graphics");
     }
@@ -314,7 +323,7 @@ pub(super) fn graphics_flag(cfg: &mut MachineConfig, name: &str) -> Result<Confi
 }
 
 /// The older `[graphics]` board keys and `[impact] gfx` as `[[devices]]` entries, read against the machine the config has now.
-fn graphics(cfg: &mut MachineConfig) -> Result<Vec<&'static str>, String> {
+fn graphics(cfg: &mut MachineConfig) -> Result<Vec<&'static str>, Problem> {
     let impact = cfg.impact.take().and_then(|i| i.gfx).filter(|g| ["solid", "high", "max"].contains(&g.to_ascii_lowercase().as_str()));
     let g = &mut cfg.graphics;
     let board_key = if g.board.is_none() && impact.is_some() { "impact.gfx" } else { "graphics.board" };
@@ -325,18 +334,18 @@ fn graphics(cfg: &mut MachineConfig) -> Result<Vec<&'static str>, String> {
         return Ok(keys);
     }
     if !matches!(heads, None | Some(2)) {
-        return Err("graphics.heads must be 1 or 2".into());
+        return Err(invalid("graphics.heads")("graphics.heads must be 1 or 2".into()));
     }
     // What the GUI wrote for every machine: the machine's own board, or a board for a machine with no slot, is no entry.
     let profile = cfg.machine.profile;
     let default = profile.default_board().map(|m| (m, 1));
-    let named = board.as_deref().map(|b| old_board(b).ok_or_else(|| format!("[graphics] board \"{b}\" is not a graphics board"))).transpose()?;
+    let named = board.as_deref().map(|b| old_board(b).ok_or_else(|| invalid(board_key)(format!("[graphics] board \"{b}\" is not a graphics board")))).transpose()?;
     let want = named.unwrap_or(default);
     if want.is_none() && (res.is_some() || flash.is_some()) {
-        return Err("[graphics] resolution and flash need a board".into());
+        return Err(conflict(if res.is_some() { "graphics.resolution" } else { "graphics.flash" }, "[graphics] resolution and flash need a board"));
     }
     if res.is_some() && want.map(|w| w.0) != Some(GraphicsBoard::Newport) {
-        return Err("[graphics] resolution presets require a newport board".into());
+        return Err(conflict("graphics.resolution", "[graphics] resolution presets require a newport board"));
     }
     let mut entries = Vec::new();
     if !profile.graphics_boards().is_empty() && (want != default || res.is_some() || flash.is_some()) {
@@ -350,11 +359,11 @@ fn graphics(cfg: &mut MachineConfig) -> Result<Vec<&'static str>, String> {
 }
 
 /// `o2.net = false` as an empty Ethernet port, unless the file already has an entry there.
-fn o2_net(cfg: &mut MachineConfig) -> Result<bool, String> {
+fn o2_net(cfg: &mut MachineConfig) -> Result<bool, Problem> {
     let Some(on) = cfg.o2.net.take() else { return Ok(false) };
     if !on {
         if cfg.port_device("ethernet").is_some() {
-            return Err("o2.net = false and the entry at ethernet both set the Ethernet's host end; keep one".into());
+            return Err(conflict("", "o2.net = false and the entry at ethernet both set the Ethernet's host end; keep one"));
         }
         cfg.set_net(NetMode::Off, None);
     }
@@ -363,7 +372,7 @@ fn o2_net(cfg: &mut MachineConfig) -> Result<bool, String> {
 
 /// The older `[network]` host-end keys as the `net` entry at the Ethernet port. What iris-gui saved as defaults leaves no entry
 /// and is dropped if one is there; any other key and an entry both set the host end, so the file is refused.
-fn network(cfg: &mut MachineConfig) -> Result<Vec<&'static str>, String> {
+fn network(cfg: &mut MachineConfig) -> Result<Vec<&'static str>, Problem> {
     let n = &mut cfg.network;
     let (mode, iface, stream, mac) = (n.legacy_mode.take(), n.legacy_pcap_interface.take(), n.legacy_stream.take(), n.legacy_mac.take());
     let keys: Vec<&'static str> = [(mode.is_some(), "network.mode"), (iface.is_some(), "network.pcap_interface"), (stream.is_some(), "network.stream"), (mac.is_some(), "network.mac")]
@@ -379,7 +388,7 @@ fn network(cfg: &mut MachineConfig) -> Result<Vec<&'static str>, String> {
     };
     let net = NetDevice::of(mode, arg.as_deref(), mac);
     if cfg.port_device("ethernet").is_some() {
-        return if net == NetDevice::default() { Ok(Vec::new()) } else { Err(format!("{} and the entry at ethernet both set the Ethernet's host end; keep one", keys.join(", "))) };
+        return if net == NetDevice::default() { Ok(Vec::new()) } else { Err(conflict(keys[0], format!("{} and the entry at ethernet both set the Ethernet's host end; keep one", keys.join(", ")))) };
     }
     cfg.set_net_end(net);
     Ok(keys)
@@ -403,7 +412,7 @@ pub(super) fn net_flags(cfg: &mut MachineConfig, mode: Option<NetMode>, iface: O
 
 /// The older `[vino]` table as the `camera` entry at the Indy's video input. What iris-gui saved as defaults says nothing; a
 /// source set where the machine has no video input is dropped, and one beside an entry there is refused.
-fn vino(cfg: &mut MachineConfig) -> Result<bool, String> {
+fn vino(cfg: &mut MachineConfig) -> Result<bool, Problem> {
     let Some(vino) = cfg.legacy_vino.take() else { return Ok(false) };
     if vino == VinoConfig::default() {
         return Ok(false);
@@ -413,7 +422,7 @@ fn vino(cfg: &mut MachineConfig) -> Result<bool, String> {
         return Ok(false);
     }
     if cfg.port_device("video").is_some() {
-        return Err("[vino] and the entry at video both set the camera; keep one".into());
+        return Err(conflict("", "[vino] and the entry at video both set the camera; keep one"));
     }
     cfg.set_vino(vino);
     Ok(true)
@@ -421,7 +430,7 @@ fn vino(cfg: &mut MachineConfig) -> Result<bool, String> {
 
 /// The older `[audio]` table as the `audio` entry at the sound port. What iris-gui saved as defaults says nothing; a table
 /// where the machine has no sound port is dropped, and one beside an entry there is refused.
-fn audio(cfg: &mut MachineConfig) -> Result<bool, String> {
+fn audio(cfg: &mut MachineConfig) -> Result<bool, Problem> {
     let Some(mut audio) = cfg.legacy_audio.take() else { return Ok(false) };
     // Before the comparison below: a file that set only the older buffer key
     // is a file that asked for something, not one left at its defaults.
@@ -434,7 +443,7 @@ fn audio(cfg: &mut MachineConfig) -> Result<bool, String> {
         return Ok(false);
     };
     if cfg.port_device(&at).is_some() {
-        return Err("[audio] and the entry at the sound port both set the host output; keep one".into());
+        return Err(conflict("", "[audio] and the entry at the sound port both set the host output; keep one"));
     }
     cfg.set_audio(audio);
     Ok(true)
@@ -459,17 +468,18 @@ pub(crate) fn drive_number(spec: &str) -> Option<usize> {
 }
 
 /// The older `[scsi.N]` tables as `[[devices]]` entries at `scsiC/tN`.
-fn scsi_tables(cfg: &mut MachineConfig) -> Result<bool, String> {
+fn scsi_tables(cfg: &mut MachineConfig) -> Result<bool, Problem> {
     let Some(tables) = cfg.legacy_scsi.take() else { return Ok(false) };
     let mut keys: Vec<(u8, toml::Table)> = Vec::new();
     for (key, t) in tables {
-        let n = key.parse::<u8>().map_err(|_| format!("[scsi.{key}]: the key is not a SCSI id"))?;
-        let toml::Value::Table(t) = t else { return Err(format!("[scsi.{key}] is not a table")) };
+        let bad = |e: String| invalid(&format!("scsi.{key}"))(e);
+        let n = key.parse::<u8>().map_err(|_| bad(format!("[scsi.{key}]: the key is not a SCSI id")))?;
+        let toml::Value::Table(t) = t else { return Err(bad(format!("[scsi.{key}] is not a table"))) };
         keys.push((n, t));
     }
     keys.sort_by_key(|k| k.0);
     for (key, t) in keys {
-        cfg.devices.push(scsi_table(key, t)?);
+        cfg.devices.push(scsi_table(key, t).map_err(invalid(&format!("scsi.{key}")))?);
     }
     Ok(true)
 }

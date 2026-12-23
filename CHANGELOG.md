@@ -233,6 +233,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   warm-up restarts with each machine. `idle status` prints its CPU masks in hex. All MIPS machines.
 - `iris --machine help --json` prints every machine with its processors, memory, slots, kept files and PROMs, and
   every device type with its keys, for front ends and scripts. All machines.
+- `iris --validate --json` prints each problem with a code, the key at fault and the message. All machines.
 - A wrong `banks` names the bank and the sizes the machine takes, in the same words on every machine.
 - A Fuel with no `banks` has its 512 MB; it was refused until the file said `banks = [256, 256]`.
 

@@ -25,7 +25,7 @@ pub(crate) const EV_6DOF: u32 = crate::devlog::event(EVENTS, "6dof");
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::MachineConfig;
+use crate::config::{device_key, MachineConfig, Problem, ProblemCode};
 use crate::dev::serial_host::{ends, null_serial_backend, End, open_line, open_log, CiSerialBackend, Console, ConsoleKeys, SerialBackend, TeeBackend, TypedBackend};
 use crate::dev::serial_log::SerialLog;
 use crate::devices::DeviceModel;
@@ -171,15 +171,16 @@ fn placed(cfg: &MachineConfig) -> Vec<(u8, SerialDeviceConfig, bool)> {
 
 /// Each serial device names its port: left to choose, it would take the console. Which ports exist and that each
 /// takes one device, placement checks.
-pub fn validate(cfg: &MachineConfig) -> Result<(), String> {
-    console(cfg)?;
-    for d in &cfg.devices {
+pub fn validate(cfg: &MachineConfig) -> Result<(), Problem> {
+    console(cfg).map_err(|e| Problem::new(ProblemCode::InvalidValue, "machine.console", e))?;
+    for (i, d) in cfg.devices.iter().enumerate() {
         let DeviceModel::Serial(s) = &d.device else { continue };
         if d.at.is_none() {
             let names: Vec<String> = ports(cfg.machine.profile).iter().map(|p| format!("\"serial{}\"", p.0)).collect();
-            return Err(format!("[[devices]] {} needs an at: this machine's serial ports are {}", s.kind.name(), names.join(", ")));
+            let message = format!("[[devices]] {} needs an at: this machine's serial ports are {}", s.kind.name(), names.join(", "));
+            return Err(Problem::new(ProblemCode::NoSlot, format!("devices[{i}]"), message));
         }
-        s.check().map_err(|e| format!("[[devices]] {}: {e}", s.kind.name()))?;
+        d.device.check().map_err(|(key, e)| Problem::new(ProblemCode::InvalidValue, device_key(i, key), e))?;
     }
     Ok(())
 }

@@ -445,10 +445,21 @@ impl DevicePlacement {
     /// The config's own devices, each in a slot of its machine: the first error of a device that is not a default.
     pub fn new(cfg: &MachineConfig) -> Result<DevicePlacement, String> {
         let p = DevicePlacement::lenient(cfg, &cfg.devices);
-        match p.devices.iter().zip(&p.at).find_map(|(d, at)| at.as_ref().err().filter(|_| !waits(d))) {
-            Some(e) => Err(e.clone()),
+        match p.first_error() {
+            Some((_, e)) => Err(e.to_string()),
             None => Ok(p),
         }
+    }
+
+    /// The first device with no slot that is not a default, and why: the config's entries come first, then the machine's own boards.
+    pub fn first_error(&self) -> Option<(usize, &str)> {
+        self.devices.iter().zip(&self.at).enumerate().find_map(|(i, (d, at))| Some((i, at.as_ref().err().filter(|_| !waits(d))?.as_str())))
+    }
+
+    /// Whether device `i` has no slot because its own name is wrong or taken.
+    pub fn bad_name(&self, i: usize) -> bool {
+        let Some(name) = self.devices[i].name.as_deref().filter(|_| self.at[i].is_err()) else { return false };
+        check_name(name, self.machine, &self.slots).is_err() || self.devices[..i].iter().any(|d| d.name.as_deref() == Some(name))
     }
 
     /// `devices` on `cfg`'s machine, each in its slot where it has one, whatever else is wrong: what an editor shows mid-edit.
