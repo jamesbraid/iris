@@ -119,11 +119,53 @@ pub struct ConfiguredDevice {
     pub default: bool,
 }
 
+/// What an option key holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Text,
+    Bool,
+    Integer,
+    /// A number from one to the other.
+    Number(u32, u32),
+    /// A file on the host.
+    File,
+    Directory,
+    /// One of these and nothing else.
+    Choice(&'static [&'static str]),
+    /// A host end, written in one of these forms: a capital word stands for a value.
+    Backend(&'static [&'static str]),
+    /// A list of values of this kind; a single value may be written without the list where `backend` takes one.
+    List(&'static KeyKind),
+    /// A list of tables with these keys.
+    Tables(&'static [DeviceKey]),
+}
+
+/// An option key of a device type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    pub name: &'static str,
+    pub kind: KeyKind,
+    /// Whether an entry without it is refused.
+    pub required: bool,
+}
+
+const fn key(name: &'static str, kind: KeyKind) -> DeviceKey {
+    DeviceKey { name, kind, required: false }
+}
+
+const fn required(name: &'static str, kind: KeyKind) -> DeviceKey {
+    DeviceKey { name, kind, required: true }
+}
+
+const GAIN: KeyKind = KeyKind::Number(0, 16);
+
+const AUDIO_ENDS: KeyKind = KeyKind::Backend(&["default", "pulse", "wasapi", "coreaudio", "null", "file:PATH"]);
+
 pub struct DeviceTypeSpec {
     pub name: &'static str,
     pub family: DeviceFamily,
     /// The option keys the type takes besides `type`, `name` and `at`.
-    keys: &'static [&'static str],
+    keys: &'static [DeviceKey],
     parse: fn(&DeviceTypeSpec, toml::Table) -> Result<DeviceModel, String>,
     /// The slots a device of the type brings once placed, such as the bus a
     /// bridge puts behind it. Placement adds them before it places the devices that go there.
@@ -132,9 +174,9 @@ pub struct DeviceTypeSpec {
 
 /// Every device type, one row each.
 pub const DEVICE_TYPES: &[DeviceTypeSpec] = &[
-    DeviceTypeSpec { name: "hdd", family: DeviceFamily::Disk, keys: &["path", "write_cache", "overlay", "scratch", "size_mb"], parse: scsi_target, slots: None },
-    DeviceTypeSpec { name: "cdrom", family: DeviceFamily::Scsi, keys: &["path", "discs", "overlay"], parse: scsi_target, slots: None },
-    DeviceTypeSpec { name: "daynaport", family: DeviceFamily::Scsi, keys: &["mac", "subnet"], parse: scsi_target, slots: None },
+    DeviceTypeSpec { name: "hdd", family: DeviceFamily::Disk, keys: &[required("path", KeyKind::File), key("write_cache", KeyKind::Bool), key("overlay", KeyKind::Bool), key("scratch", KeyKind::Bool), key("size_mb", KeyKind::Integer)], parse: scsi_target, slots: None },
+    DeviceTypeSpec { name: "cdrom", family: DeviceFamily::Scsi, keys: &[key("path", KeyKind::File), key("discs", KeyKind::List(&KeyKind::File)), key("overlay", KeyKind::Bool)], parse: scsi_target, slots: None },
+    DeviceTypeSpec { name: "daynaport", family: DeviceFamily::Scsi, keys: &[key("mac", KeyKind::Text), key("subnet", KeyKind::Text)], parse: scsi_target, slots: None },
     DeviceTypeSpec { name: "pci_cage", family: DeviceFamily::Cage, keys: &[], parse: |_, _| Ok(DeviceModel::XioBoard(Kind::Cage)), slots: Some(|_, at, s| pci_bus_slots(s, &at.pci(0).to_string(), "PCI module", CAGE_SLOTS)) },
     DeviceTypeSpec { name: "pci_shoehorn", family: DeviceFamily::Xio, keys: &[], parse: |_, _| Ok(DeviceModel::XioBoard(Kind::Shoehorn)), slots: Some(|_, at, s| pci_bus_slots(s, &at.pci(0).to_string(), "PCI shoehorn", SHOEHORN_SLOTS)) },
     DeviceTypeSpec { name: crate::dev::evo::NAME, family: DeviceFamily::Xio, keys: &[], parse: |_, _| Ok(DeviceModel::PersonalVideo), slots: Some(|_, at, s| open_slot(s, &format!("{at}/video"), &[DeviceFamily::Video], &[])) },
@@ -142,46 +184,44 @@ pub const DEVICE_TYPES: &[DeviceTypeSpec] = &[
     DeviceTypeSpec { name: "pci_bridge", family: DeviceFamily::Pci, keys: &[], parse: |_, _| Ok(DeviceModel::PciBridge), slots: Some(|_, at, s| pci_bus_slots(s, &at.pci(0).to_string(), "pci bridge", &[(0, MachineSlotKind::PCI_SLOT, None)])) },
     DeviceTypeSpec { name: "ice1724", family: DeviceFamily::Pci, keys: &[], parse: |_, _| Ok(DeviceModel::Ice1724), slots: Some(|_, at, s| open_slot(s, &format!("{at}/audio"), &[DeviceFamily::Audio], &[])) },
     DeviceTypeSpec { name: "qla2200", family: DeviceFamily::Pci, keys: &[], parse: |_, _| Ok(DeviceModel::Qla2200), slots: Some(|_, at, s| loop_slots(s, at)) },
-    DeviceTypeSpec { name: "nvme", family: DeviceFamily::Pci, keys: &["path", "overlay", "write_cache"], parse: nvme, slots: None },
+    DeviceTypeSpec { name: "nvme", family: DeviceFamily::Pci, keys: &[required("path", KeyKind::File), key("overlay", KeyKind::Bool), key("write_cache", KeyKind::Bool)], parse: nvme, slots: None },
     DeviceTypeSpec { name: "ultra64", family: DeviceFamily::Gio, keys: &[], parse: |_, _| Ok(DeviceModel::Ultra64), slots: None },
     DeviceTypeSpec {
         name: "test_device",
         family: DeviceFamily::Gio,
-        keys: &["dump", "run_config"],
+        keys: &[key("dump", KeyKind::File), key("run_config", KeyKind::Text)],
         parse: |_, o| options::<TestDeviceConfig>(o).and_then(|c| c.run().map(|_| DeviceModel::TestDevice(c))),
         slots: None,
     },
-    DeviceTypeSpec { name: "newport", family: DeviceFamily::Gfx, keys: &["resolution"], parse: board, slots: None },
-    DeviceTypeSpec { name: "express", family: DeviceFamily::Gfx, keys: &["model"], parse: board, slots: None },
-    DeviceTypeSpec { name: "impact", family: DeviceFamily::Gfx, keys: &["model"], parse: board, slots: None },
-    DeviceTypeSpec { name: "vpro", family: DeviceFamily::Gfx, keys: &["model"], parse: board, slots: None },
-    DeviceTypeSpec { name: "kona", family: DeviceFamily::Gfx, keys: &["model", "raster_managers", "flash"], parse: board, slots: None },
+    DeviceTypeSpec { name: "newport", family: DeviceFamily::Gfx, keys: &[key("resolution", KeyKind::Choice(&["guest", "1024x768", "1280x960", "1280x1024"]))], parse: board, slots: None },
+    DeviceTypeSpec { name: "express", family: DeviceFamily::Gfx, keys: &[required("model", KeyKind::Choice(&["xz", "elan", "extreme"]))], parse: board, slots: None },
+    DeviceTypeSpec { name: "impact", family: DeviceFamily::Gfx, keys: &[required("model", KeyKind::Choice(&["solid", "high", "max"]))], parse: board, slots: None },
+    DeviceTypeSpec { name: "vpro", family: DeviceFamily::Gfx, keys: &[required("model", KeyKind::Choice(&["v6", "v8", "v10", "v12"]))], parse: board, slots: None },
+    DeviceTypeSpec { name: "kona", family: DeviceFamily::Gfx, keys: &[required("model", KeyKind::Choice(&["ir2", "ir2e", "ir3"])), key("raster_managers", KeyKind::Choice(&["1", "2"])), key("flash", KeyKind::File)], parse: board, slots: None },
     DeviceTypeSpec { name: "none", family: DeviceFamily::Empty, keys: &[], parse: |_, _| Ok(DeviceModel::Empty), slots: None },
     DeviceTypeSpec { name: "keyboard", family: DeviceFamily::Keyboard, keys: &[], parse: |_, _| Ok(DeviceModel::Keyboard), slots: None },
     DeviceTypeSpec {
         name: "virtio_serial",
         family: DeviceFamily::Virtio,
-       
-        keys: &["port"],
+        keys: &[key("port", KeyKind::Tables(&[key("name", KeyKind::Text), key("console", KeyKind::Bool), key("tcp_port", KeyKind::Integer), key("socket", KeyKind::File)]))],
         parse: |_, o| options(o).map(|v: VirtioSerialConfig| DeviceModel::VirtioSerial(VirtioSerialConfig { enabled: true, ..v })),
         slots: None,
     },
     DeviceTypeSpec {
         name: "virtio_9p",
         family: DeviceFamily::Virtio,
-       
-        keys: &["path", "tag", "readonly", "uid", "gid", "owners", "uid_map", "gid_map"],
+        keys: &[required("path", KeyKind::Directory), key("tag", KeyKind::Text), key("readonly", KeyKind::Bool), key("uid", KeyKind::Integer), key("gid", KeyKind::Integer), key("owners", KeyKind::Choice(&["squash", "passthrough"])), key("uid_map", KeyKind::Text), key("gid_map", KeyKind::Text)],
         parse: |_, o| options(o).map(|v: Virtio9pConfig| DeviceModel::Virtio9p(Virtio9pConfig { enabled: true, ..v })),
         slots: None,
     },
-    DeviceTypeSpec { name: "net", family: DeviceFamily::Net, keys: &["backend", "mac"], parse: |_, o| options(o).and_then(|n: NetDevice| n.check().map(|_| DeviceModel::Net(n))), slots: None },
-    DeviceTypeSpec { name: "camera", family: DeviceFamily::Video, keys: &["backend", "standard", "fit"], parse: |_, o| options(o).and_then(|c: CameraDevice| c.end().map(|_| DeviceModel::Camera(c))), slots: None },
-    DeviceTypeSpec { name: "audio", family: DeviceFamily::Audio, keys: &["backend", "prebuf_ms", "latency_ms", "channels"], parse: |_, o| options(o).and_then(|a: AudioDevice| a.config().map(|_| DeviceModel::Audio(a))), slots: None },
-    DeviceTypeSpec { name: "serial", family: DeviceFamily::Serial, keys: &["backend"], parse: serial_device, slots: None },
-    DeviceTypeSpec { name: "hostserial", family: DeviceFamily::Serial, keys: &["path"], parse: serial_device, slots: None },
-    DeviceTypeSpec { name: "midi_synth", family: DeviceFamily::Serial, keys: &["path", "gain", "backend"], parse: serial_device, slots: None },
-    DeviceTypeSpec { name: "midi_raw", family: DeviceFamily::Serial, keys: &["path"], parse: serial_device, slots: None },
-    DeviceTypeSpec { name: "spaceball", family: DeviceFamily::Serial, keys: &["path", "gain", "axes", "buttons"], parse: serial_device, slots: None },
+    DeviceTypeSpec { name: "net", family: DeviceFamily::Net, keys: &[key("backend", KeyKind::Backend(&["nat", "pcap", "pcap:INTERFACE", "stream:tcp:IP:PORT", "stream:unix:PATH"])), key("mac", KeyKind::Text)], parse: |_, o| options(o).and_then(|n: NetDevice| n.check().map(|_| DeviceModel::Net(n))), slots: None },
+    DeviceTypeSpec { name: "camera", family: DeviceFamily::Video, keys: &[key("backend", KeyKind::Backend(&["webcam:N", "test_pattern", "black"])), key("standard", KeyKind::Choice(&["ntsc", "pal"])), key("fit", KeyKind::Choice(&["stretch", "letterbox"]))], parse: |_, o| options(o).and_then(|c: CameraDevice| c.end().map(|_| DeviceModel::Camera(c))), slots: None },
+    DeviceTypeSpec { name: "audio", family: DeviceFamily::Audio, keys: &[key("backend", AUDIO_ENDS), key("prebuf_ms", KeyKind::Integer), key("latency_ms", KeyKind::Integer), key("channels", KeyKind::Integer)], parse: |_, o| options(o).and_then(|a: AudioDevice| a.config().map(|_| DeviceModel::Audio(a))), slots: None },
+    DeviceTypeSpec { name: "serial", family: DeviceFamily::Serial, keys: &[key("backend", KeyKind::List(&KeyKind::Backend(&["tcp:PORT", "unix:PATH", "log:PATH"])))], parse: serial_device, slots: None },
+    DeviceTypeSpec { name: "hostserial", family: DeviceFamily::Serial, keys: &[required("path", KeyKind::File)], parse: serial_device, slots: None },
+    DeviceTypeSpec { name: "midi_synth", family: DeviceFamily::Serial, keys: &[required("path", KeyKind::File), key("gain", GAIN), key("backend", AUDIO_ENDS)], parse: serial_device, slots: None },
+    DeviceTypeSpec { name: "midi_raw", family: DeviceFamily::Serial, keys: &[required("path", KeyKind::File)], parse: serial_device, slots: None },
+    DeviceTypeSpec { name: "spaceball", family: DeviceFamily::Serial, keys: &[key("path", KeyKind::File), key("gain", GAIN), key("axes", KeyKind::List(&KeyKind::Text)), key("buttons", KeyKind::List(&KeyKind::Integer))], parse: serial_device, slots: None },
 ];
 
 fn board(t: &DeviceTypeSpec, opts: toml::Table) -> Result<DeviceModel, String> {
@@ -229,8 +269,26 @@ fn scsi_target(t: &DeviceTypeSpec, opts: toml::Table) -> Result<DeviceModel, Str
 
 impl DeviceTypeSpec {
     /// The option keys the type takes besides `type`, `name` and `at`.
-    pub fn keys(&self) -> &'static [&'static str] {
+    pub fn keys(&self) -> &'static [DeviceKey] {
         self.keys
+    }
+
+    pub fn key(&self, name: &str) -> Option<&'static DeviceKey> {
+        self.keys.iter().find(|k| k.name == name)
+    }
+
+    /// A device of this type with only what an entry must say made up: the `path` some need, and a board's `model`.
+    pub(crate) fn sample(&self) -> DeviceModel {
+        let needed = self.keys.iter().filter(|k| k.required);
+        let entry = needed.map(|k| (k.name.to_string(), match k.kind { KeyKind::Choice(c) => c[0], _ => "x" }.into())).collect();
+        (self.parse)(self, entry).expect("a type takes an entry with only its path or model")
+    }
+
+    /// The value each key has when an entry leaves it out; a key with none is unset.
+    pub fn defaults(&self) -> toml::Table {
+        let mut all = self.sample().option_tables().1;
+        all.retain(|k, v| self.key(k).is_some_and(|k| !k.required) && v.as_str() != Some("") && v.as_array().is_none_or(|a| !a.is_empty()));
+        all
     }
 }
 
@@ -301,24 +359,29 @@ impl DeviceModel {
 
     /// The options that differ from the type's defaults, as a file writes them.
     fn options(&self) -> toml::Table {
-        fn changed<T: Serialize + Default>(now: &T, keys: &[&str]) -> toml::Table {
-            let default = toml::Table::try_from(T::default()).expect("options serialize");
-            let now = toml::Table::try_from(now).expect("options serialize");
-            now.into_iter().filter(|(k, v)| keys.contains(&k.as_str()) && default.get(k) != Some(v)).collect()
+        let (default, now) = self.option_tables();
+        let spec = self.spec();
+        now.into_iter().filter(|(k, v)| spec.key(k).is_some() && default.get(k) != Some(v)).collect()
+    }
+
+    /// The device's options as they are by default, and as they are.
+    fn option_tables(&self) -> (toml::Table, toml::Table) {
+        fn tables<T: Serialize + Default>(now: &T) -> (toml::Table, toml::Table) {
+            let table = |t: &T| toml::Table::try_from(t).expect("options serialize");
+            (table(&T::default()), table(now))
         }
-        let keys = self.spec().keys;
         match self {
-            DeviceModel::Scsi(d) => changed(d, keys),
-            DeviceModel::Nvme(d) => changed(d, keys),
-            DeviceModel::TestDevice(d) => changed(d, keys),
-            DeviceModel::VirtioSerial(d) => changed(d, keys),
-            DeviceModel::Virtio9p(d) => changed(d, keys),
-            DeviceModel::Serial(d) => changed(d, keys),
-            DeviceModel::Board(b) => changed(b, keys),
-            DeviceModel::Net(d) => changed(d, keys),
-            DeviceModel::Camera(d) => changed(d, keys),
-            DeviceModel::Audio(d) => changed(d, keys),
-            DeviceModel::XioBoard(_) | DeviceModel::PersonalVideo | DeviceModel::PciBridge | DeviceModel::Ice1724 | DeviceModel::Qla2200 | DeviceModel::Ultra64 | DeviceModel::Empty | DeviceModel::Keyboard => toml::Table::new(),
+            DeviceModel::Scsi(d) => tables(d),
+            DeviceModel::Nvme(d) => tables(d),
+            DeviceModel::TestDevice(d) => tables(d),
+            DeviceModel::VirtioSerial(d) => tables(d),
+            DeviceModel::Virtio9p(d) => tables(d),
+            DeviceModel::Serial(d) => tables(d),
+            DeviceModel::Board(b) => tables(b),
+            DeviceModel::Net(d) => tables(d),
+            DeviceModel::Camera(d) => tables(d),
+            DeviceModel::Audio(d) => tables(d),
+            DeviceModel::XioBoard(_) | DeviceModel::PersonalVideo | DeviceModel::PciBridge | DeviceModel::Ice1724 | DeviceModel::Qla2200 | DeviceModel::Ultra64 | DeviceModel::Empty | DeviceModel::Keyboard => Default::default(),
         }
     }
 }
@@ -339,8 +402,8 @@ impl ConfiguredDevice {
         let ty = DEVICE_TYPES.iter().find(|t| t.name == name).ok_or_else(|| {
             format!("unknown device type \"{name}\" (types: {})", DEVICE_TYPES.iter().map(|t| t.name).collect::<Vec<_>>().join(", "))
         })?;
-        if let Some(key) = t.keys().find(|k| !ty.keys.contains(&k.as_str())) {
-            return Err(format!("{name} takes no key {key} (keys: type, name, at, {})", ty.keys.join(", ")));
+        if let Some(key) = t.keys().find(|k| ty.key(k).is_none()) {
+            return Err(format!("{name} takes no key {key} (keys: type, name, at, {})", ty.keys.iter().map(|k| k.name).collect::<Vec<_>>().join(", ")));
         }
         let device = (ty.parse)(ty, t).map_err(|e| format!("{name}: {e}"))?;
         if matches!(device, DeviceModel::Empty) && at.is_none() {
@@ -605,6 +668,60 @@ impl<'de> Deserialize<'de> for ConfiguredDevice {
 mod tests {
     use super::*;
     use crate::config::MachineProfile;
+
+    /// What the table says of each key is what the parser takes: a choice reads, another value does not, a default is of the key's kind,
+    /// and a board type lists the boards of its family.
+    #[test]
+    fn each_key_takes_what_its_kind_says() {
+        for t in DEVICE_TYPES {
+            let defaults = t.defaults();
+            let model = t.key("model").map(|k| match k.kind { KeyKind::Choice(c) => c, k => panic!("{}: {k:?}", t.name) });
+            let family: Vec<_> = GraphicsBoard::ALL.into_iter().filter(|b| b.family() == t.name).map(GraphicsBoard::as_str).collect();
+            assert!(model.is_none_or(|m| m == family), "{}: {family:?}", t.name);
+            for k in t.keys() {
+                let read = |v: toml::Value| {
+                    let mut o = toml::Table::from_iter([("type".to_string(), t.name.into())]);
+                    model.map(|m| o.insert("model".into(), m[0].into()));
+                    t.key("path").map(|_| o.insert("path".into(), "x".into()));
+                    o.insert(k.name.into(), v);
+                    ConfiguredDevice::from_table(o)
+                };
+                let sample = |kind: &KeyKind| -> toml::Value {
+                    match kind {
+                        KeyKind::Text | KeyKind::File | KeyKind::Directory => "x".into(),
+                        KeyKind::Bool => true.into(),
+                        KeyKind::Integer => 1.into(),
+                        KeyKind::Number(..) => 1.5.into(),
+                        KeyKind::Choice(c) => c[0].parse::<i64>().map_or(c[0].into(), Into::into),
+                        KeyKind::Backend(f) => f[0].replace("PORT", "1").replace(":N", ":0").into(),
+                        KeyKind::List(_) | KeyKind::Tables(_) => toml::Value::Array(vec![]),
+                    }
+                };
+                // These have a grammar of their own.
+                if !matches!(k.name, "mac" | "subnet" | "run_config" | "uid_map" | "gid_map" | "axes" | "buttons") {
+                    read(sample(&k.kind)).unwrap_or_else(|e| panic!("{} {}: {e}", t.name, k.name));
+                }
+                if let KeyKind::Number(least, most) = k.kind {
+                    assert!([least, most].map(|n| read(f64::from(n).into()).is_ok()) == [true; 2] && read(f64::from(most + 1).into()).is_err(), "{} {}", t.name, k.name);
+                }
+                if let KeyKind::Tables(keys) = k.kind {
+                    let row = toml::Table::from_iter(keys.iter().map(|k| (k.name.to_string(), sample(&k.kind))));
+                    let read = read(toml::Value::Array(vec![row.clone().into()])).unwrap().device.options();
+                    assert_eq!(read[k.name].as_array().unwrap(), &[row.into()], "{} {}", t.name, k.name);
+                }
+                if let KeyKind::Choice(values) = k.kind {
+                    for v in values {
+                        read(v.parse::<i64>().map_or((*v).into(), Into::into)).unwrap_or_else(|e| panic!("{} {} = {v}: {e}", t.name, k.name));
+                    }
+                    assert!(read("no such value".into()).is_err(), "{} {}", t.name, k.name);
+                }
+                if let Some(d) = defaults.get(k.name) {
+                    let same = d.type_str() == sample(&k.kind).type_str() || (matches!(k.kind, KeyKind::Number(..)) && d.is_float());
+                    assert!(same, "{} {}: default {d}", t.name, k.name);
+                }
+            }
+        }
+    }
 
     fn entry(text: &str) -> Result<ConfiguredDevice, String> {
         ConfiguredDevice::from_table(toml::from_str(text).unwrap())

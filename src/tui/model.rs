@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{CacheModel, Cli, Dump, GraphicsBoard, MachineConfig, MachineProfile};
-use crate::devices::{ConfiguredDevice, DeviceModel, DEVICE_TYPES};
+use crate::devices::{ConfiguredDevice, DeviceModel, KeyKind, DEVICE_TYPES};
 use crate::slot_path::MachineSlotPath;
 use crate::topology::{DeviceFamily, DevicePlacement, MachineSlotKind};
 
@@ -252,7 +252,7 @@ impl Doc {
         form.fields.push(field("name", String::new(), Vec::new()));
         form.fields.push(field("at", path.to_string(), Vec::new()));
         let spec = DEVICE_TYPES.iter().find(|t| t.name == ty).expect("a device type");
-        for key in spec.keys() {
+        for key in spec.keys().iter().map(|k| k.name) {
             form.fields.push(field(key, String::new(), self.choices(ty, key, Some(path))));
         }
         form
@@ -271,7 +271,7 @@ impl Doc {
         let ty = dev.device.spec().name;
         let table = toml::Table::try_from(&dev).ok()?;
         let mut form = Form { ty, index, fields: vec![field("type", ty.to_string(), self.type_choices(ty, path))], kind: FormKind::Device };
-        for key in ["name", "at"].into_iter().chain(dev.device.spec().keys().iter().copied()) {
+        for key in ["name", "at"].into_iter().chain(dev.device.spec().keys().iter().map(|k| k.name)) {
             let value = table.get(key).map(shown).unwrap_or_default();
             form.fields.push(field(key, value, self.choices(ty, key, Some(path))));
         }
@@ -296,7 +296,7 @@ impl Doc {
         for key in ["name", "at"] {
             new.fields.push(field(key, form.value(key).to_string(), Vec::new()));
         }
-        for key in spec.keys() {
+        for key in spec.keys().iter().map(|k| k.name) {
             let choices = self.choices(spec.name, key, Some(&path));
             let old = form.value(key);
             let value = if choices.is_empty() || choices.iter().any(|c| c == old) { old.to_string() } else { String::new() };
@@ -451,16 +451,12 @@ impl Doc {
     }
 
     fn choices(&self, ty: &str, key: &str, path: Option<&MachineSlotPath>) -> Vec<String> {
-        match key {
-            "model" => {
-                let fits = path.and_then(|p| self.placement().slot(p).map(|s| [s.boards, s.named].concat()));
-                GraphicsBoard::ALL
-                    .into_iter()
-                    .filter(|b| b.family() == ty && fits.as_ref().is_none_or(|f| f.contains(b)))
-                    .map(|b| b.as_str().to_string())
-                    .collect()
+        match device_type(ty).and_then(|t| t.key(key)).map(|k| k.kind) {
+            Some(KeyKind::Choice(values)) => {
+                let fits = path.filter(|_| key == "model").and_then(|p| self.placement().slot(p).map(|s| [s.boards, s.named].concat()));
+                values.iter().filter(|v| fits.as_ref().is_none_or(|f| f.iter().any(|b| b.as_str() == **v))).map(|v| v.to_string()).collect()
             }
-            "overlay" | "scratch" | "write_cache" | "readonly" => vec!["true".into(), "false".into()],
+            Some(KeyKind::Bool) => vec!["true".into(), "false".into()],
             _ => Vec::new(),
         }
     }
