@@ -1172,13 +1172,15 @@ configuration. `schema` is 1; it goes up when a key goes or changes meaning, and
 keys may be added without that, so ignore the ones you do not know.
 
 - `machines`: for each `machine.profile`, its name, processors, processor and
-  node counts, memory banks with their sizes and rules, slots, built-in parts,
-  the files it keeps between runs and the PROMs it runs. The processor
+  node counts, memory banks with their sizes and rules, module types with their ports and cabling, slots, built-in
+  parts, the files it keeps between runs and the PROMs it runs. The processor
   a machine starts with has `default` set. A slot has its path, its aliases, the device types it takes and
   the board that fills it when the configuration names none. The types in its
   `only_without_default` go there once the configuration has moved that board, or
   removed it with an earlier `type = "none"` entry. `default_devices` are the disks
-  a configuration has when it has no `devices` key.
+  a configuration has when it has no `devices` key. An Onyx 3000's `[[modules]]`
+  also need the bricks of its graphics board, as its `standard_builds` have. A machine
+  that is a single box has no module types: it takes no `[[modules]]`, so no location either.
 - `device_types`: for each `[[devices]]` type, its keys, what each holds, whether an entry
   must have it (`required`) and, where known, its default, and the slots a device of that type
   brings. A type with `any_slot` (`none`) goes in every slot, and no slot lists it.

@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use crate::config::{MachineConfig, MachineProfile, MachineSection};
+use crate::config::{MachineConfig, MachineProfile, MachineSection, ModuleConfig};
 use crate::cpu::parts::Part;
 use crate::dev::embedded_prom::EmbeddedProm;
 use crate::devices::{DeviceKey, DeviceTypeSpec, KeyKind, DEVICE_TYPES};
@@ -32,6 +32,10 @@ pub struct Machine {
     /// `machine.cpus` when it is not set: the processors of each node board.
     pub default_processors: u8,
     pub node_boards: NodeBoards,
+    /// The types a `[[modules]]` entry takes; none for a machine that is one box.
+    pub module_types: Vec<ModuleType>,
+    /// For each count of node boards, the `[[modules]]` it stands for.
+    pub standard_builds: Vec<StandardBuild>,
     pub memory: Memory,
     /// How many graphics boards the machine runs with at most.
     pub graphics_boards: usize,
@@ -67,6 +71,33 @@ pub struct Processor {
 pub struct NodeBoards {
     pub counts: &'static [u8],
     pub default: u8,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModuleType {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The letter between rack and bay in its location; null where the location is a module number.
+    pub letter: Option<char>,
+    /// How many the machine has at least and at most. An Onyx 3000 also has the bricks of its graphics board, as `standard_builds` shows.
+    pub least: usize,
+    pub most: usize,
+    /// How many node boards it holds at most.
+    pub node_boards: usize,
+    pub ports: Vec<Port>,
+}
+
+/// A connector a `[[cables]]` entry names after the module's location, and the ports it goes to, as `TYPE/PORT`.
+#[derive(Debug, Serialize)]
+pub struct Port {
+    pub name: &'static str,
+    pub joins: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StandardBuild {
+    pub node_boards: u8,
+    pub modules: Vec<ModuleConfig>,
 }
 
 /// The `banks` of each node board, in MB.
@@ -219,6 +250,8 @@ pub fn machine(p: MachineProfile) -> Machine {
         processors: p.cpus().iter().enumerate().map(|(i, part)| processor(p, part, i == 0)).collect(),
         default_processors: section.cpus(),
         node_boards: NodeBoards { counts: p.node_counts(), default: 1 },
+        module_types: module_types(p),
+        standard_builds: p.node_counts().iter().filter(|_| !p.module_types().is_empty()).map(|&n| standard_build(p, n)).collect(),
         memory: Memory {
             banks: rules.banks,
             sizes_mb: rules.sizes,
@@ -245,6 +278,18 @@ fn default_devices(p: MachineProfile) -> Vec<serde_json::Value> {
     let cfg = MachineConfig { machine: MachineSection { profile: p, ..Default::default() }, ..Default::default() };
     let placed = DevicePlacement::lenient(&cfg, &cfg.devices);
     (0..cfg.devices.len()).filter(|&i| placed.at(i).is_some()).map(|i| serde_json::to_value(&cfg.devices[i]).expect("a device serializes")).collect()
+}
+
+fn module_types(p: MachineProfile) -> Vec<ModuleType> {
+    let has = |port: &&&str| p.module_types().iter().any(|t| port.split_once('/').is_some_and(|(kind, _)| kind == t.name));
+    let ports = |t: &crate::config::ModuleType| t.ports.iter().map(|c| Port { name: c.name, joins: c.joins.iter().filter(has).copied().collect() }).filter(|c| !c.joins.is_empty()).collect();
+    p.module_types().iter().map(|t| ModuleType { kind: t.name, letter: t.letter, least: t.least, most: t.most, node_boards: t.nodes, ports: ports(t) }).collect()
+}
+
+fn standard_build(p: MachineProfile, node_boards: u8) -> StandardBuild {
+    let mut cfg = MachineConfig { machine: MachineSection { profile: p, nodes: Some(node_boards), ..Default::default() }, ..Default::default() };
+    cfg.fold_machine_keys().expect("a count the machine takes");
+    StandardBuild { node_boards, modules: cfg.standard_modules() }
 }
 
 fn processor(p: MachineProfile, part: &'static Part, default: bool) -> Processor {
@@ -474,6 +519,12 @@ mod tests {
                     let ok = cfg.validate();
                     assert_eq!(ok.is_ok(), c.counts.contains(&n), "{} {} x{n}: {ok:?}", m.name, c.name);
                 }
+            }
+            for build in &m.standard_builds {
+                let mut cfg = config(p, "");
+                cfg.modules = build.modules.clone();
+                cfg.validate().unwrap_or_else(|e| panic!("{} {build:?}: {e}", m.name));
+                assert_eq!(cfg.node_boards(), usize::from(build.node_boards), "{}", m.name);
             }
             for n in 1..=3 {
                 let set = MachineConfig::from_toml_str(&format!("devices = []\n[machine]\nprofile = \"{}\"\nnodes = {n}\n", m.name)).map_err(|e| e.to_string());

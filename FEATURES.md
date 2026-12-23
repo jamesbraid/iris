@@ -447,7 +447,8 @@ added. A saved state loads only where each node board has the processors and mem
 was saved with.
 
 iris has no router and no more than two node boards; a module it does not
-build is refused by name.
+build is refused by name. `iris --machine help --json` lists the types with their
+ports, and the modules each `nodes` stands for.
 
 ### [graphics]
 

@@ -236,8 +236,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   extended RAM read as zeros until something writes them again.
 - `[machine] flash` and the new `[machine] rtc` name the O2's flash and clock chip files, as on other machines;
   without them the files keep their names, `nvram` and `<nvram>.rtc`.
-- `iris --machine help --json` prints every machine with its processors, memory, slots, kept files and PROMs, and
-  every device type with its keys, for front ends and scripts. All machines.
+- `iris --machine help --json` prints every machine with its processors, memory, modules, slots, kept files and PROMs,
+  and every device type with its keys, for front ends and scripts. All machines.
 - `[[modules]]` and `[[cables]]` describe a machine brick by brick, each node board with processors, memory and flash
   of its own; `nodes` works as before. Origin 2000, Onyx2, Origin 3200 and Onyx 3000.
 - `iris --validate --json` prints each problem with a code, the key at fault and the message. All machines.
