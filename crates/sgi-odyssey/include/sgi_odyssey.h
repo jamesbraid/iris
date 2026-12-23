@@ -71,6 +71,14 @@ int sgi_odyssey_slice_open(IrisEngine *h);
  */
 int sgi_odyssey_cursor(IrisEngine *h, int32_t *x, int32_t *y, uint32_t *shown);
 
+/* The shell's device for the breakout box at address 0x77 of the display option port. The callbacks run from
+ * a processor's store, must not call the engine, and receive returns 1 with *byte set or 0. NULLs detach. */
+int sgi_odyssey_set_option_port(IrisEngine *h, void *user,
+                                int (*start)(void *user, uint8_t byte),
+                                int (*send)(void *user, uint8_t byte),
+                                int (*receive)(void *user, uint8_t *byte),
+                                void (*stop)(void *user));
+
 /*
  * Wall time in ns the board's threads (the command FIFO's and the raster unit's) have spent running work since the
  * engine was built, not waiting for it, summed over them, so it can exceed wall time. The same number as

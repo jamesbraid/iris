@@ -194,6 +194,56 @@ pub unsafe extern "C" fn sgi_odyssey_cursor(h: *mut IrisEngine, x: *mut i32, y: 
     }
 }
 
+/// The shell's device for the breakout box at 0x77 of the option port; `receive` returns 1 with `*byte` set, else 0. NULLs detach.
+///
+/// # Safety
+/// `h` is a live VPro handle; the callbacks and `user` stay valid until detached or `iris_engine_free`. The callbacks
+/// run from a processor's store and must not call the engine.
+#[no_mangle]
+pub unsafe extern "C" fn sgi_odyssey_set_option_port(
+    h: *mut IrisEngine,
+    user: *mut std::ffi::c_void,
+    start: Option<unsafe extern "C" fn(user: *mut std::ffi::c_void, byte: u8) -> c_int>,
+    send: Option<unsafe extern "C" fn(user: *mut std::ffi::c_void, byte: u8) -> c_int>,
+    receive: Option<unsafe extern "C" fn(user: *mut std::ffi::c_void, byte: *mut u8) -> c_int>,
+    stop: Option<unsafe extern "C" fn(user: *mut std::ffi::c_void)>,
+) -> c_int {
+    struct Callbacks {
+        user: *mut std::ffi::c_void,
+        start: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u8) -> c_int>,
+        send: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u8) -> c_int>,
+        receive: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut u8) -> c_int>,
+        stop: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    }
+    // SAFETY: the caller's contract: the callbacks may be called from any thread a processor's store comes from.
+    unsafe impl Send for Callbacks {}
+    impl crate::display_fifo::OptionPortSlave for Callbacks {
+        fn start(&mut self, byte: u8) -> bool {
+            self.start.is_some_and(|f| unsafe { f(self.user, byte) } != 0)
+        }
+        fn send(&mut self, byte: u8) -> bool {
+            self.send.is_some_and(|f| unsafe { f(self.user, byte) } != 0)
+        }
+        fn receive(&mut self) -> Option<u8> {
+            let f = self.receive?;
+            let mut byte = 0u8;
+            (unsafe { f(self.user, &mut byte) } != 0).then_some(byte)
+        }
+        fn stop(&mut self) {
+            if let Some(f) = self.stop {
+                unsafe { f(self.user) }
+            }
+        }
+    }
+    unsafe {
+        call::<VproEngine, _>(h, Point::Flags, IRIS_ENGINE_FAULT, |e| {
+            let any = start.is_some() || send.is_some() || receive.is_some() || stop.is_some();
+            e.set_option_slave(any.then(|| Box::new(Callbacks { user, start, send, receive, stop }) as Box<dyn crate::display_fifo::OptionPortSlave>));
+            IRIS_ENGINE_OK
+        })
+    }
+}
+
 /// Wall time in ns the board's threads (the command FIFO's and the raster unit's) have spent running work since
 /// the engine was built, not waiting for it, summed over them, so it can exceed wall time. The same number as
 /// `iris_engine_busy_ns`; 0 for a NULL handle.
