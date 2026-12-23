@@ -138,6 +138,7 @@ pub fn visit_paths(cfg: &mut MachineConfig, mut visit: impl FnMut(&mut String)) 
     if !iris::config::ci_socket_is_tcp(&cfg.ci_socket) {
         visit(&mut cfg.ci_socket);
     }
+    cfg.modules.iter_mut().flat_map(|m| &mut m.nodes).filter_map(|n| n.flash.as_mut()).for_each(&mut visit);
     for d in &mut cfg.devices {
         match &mut d.device {
             DeviceModel::Scsi(dev) => {

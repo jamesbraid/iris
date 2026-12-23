@@ -117,6 +117,10 @@ impl MachineConfig {
     }
 
     pub(super) fn check_memory(&self) -> Result<(), (Option<usize>, String)> {
+        // `composition` checks each listed node board's, with the processor it has.
+        if !self.modules.is_empty() {
+            return Ok(());
+        }
         let p = self.machine.profile;
         p.memory_rules().check(p, &self.memory(), self.cpu(), self.machine.cpus())
     }

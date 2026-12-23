@@ -238,6 +238,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   without them the files keep their names, `nvram` and `<nvram>.rtc`.
 - `iris --machine help --json` prints every machine with its processors, memory, slots, kept files and PROMs, and
   every device type with its keys, for front ends and scripts. All machines.
+- `[[modules]]` and `[[cables]]` describe a machine brick by brick, each node board with processors, memory and flash
+  of its own; `nodes` works as before. Origin 2000, Onyx2, Origin 3200 and Onyx 3000.
 - `iris --validate --json` prints each problem with a code, the key at fault and the message. All machines.
 - A wrong `banks` names the bank and the sizes the machine takes, in the same words on every machine.
 - A Fuel with no `banks` has its 512 MB; it was refused until the file said `banks = [256, 256]`.

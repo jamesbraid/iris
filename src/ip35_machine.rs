@@ -30,13 +30,13 @@
 //! - The IO7's IOC3 is the Fuel's with the placeholder subsystem id `0xffff`.
 //! - The V12's widget: 8 and 12 are equal candidates from the X-brick's slot table; 8 is the choice
 //!   ([`VPRO_WIDGET`]). The V-brick's XBridge has both PCI heads, empty, as the chip always does.
-//! - The V-brick's controller answers as an X-brick ([`V_BRICK`]): the type letter, and a stub serving
+//! - The V-brick's controller answers as an X-brick (`[[modules]]` `v-brick`): the type letter, and a stub serving
 //!   every other request as its C-brick's; its real board records are not established.
 //! - The G-brick's L1 and its link are not modelled; the pipe is a widget of the I-brick's XBridge
 //!   (established: each pipe sits at widget 11 of an I-brick or X-brick XBridge over a direct link;
 //!   one behind an N-brick is not modelled).
 //! - The I-brick's controller lists the G-brick at port 2 of its attached-brick reply, letter `G`, at
-//!   [`G_BRICK_BAY`] (the model's choice; the PROM needs a name there or takes the port for a second host).
+//!   bay 24 unless `[[modules]]` says otherwise (the model's choice; the PROM needs a name there or takes the port for a second host).
 //! - The status bar's activity bits and clock blink are not wired: the pipe's status has its own counters.
 //! - Which products an Onyx 3000 takes follows `KonaHost::Onyx3000`: InfiniteReality3 only on a G-brick.
 //! - The I-brick has no PS/2 path (observed in the PROM run), so without a USB keyboard in its OHCI the
@@ -92,72 +92,54 @@ const BOARD_ID: u64 = 2;
 /// The L1's brick type character for a C-brick.
 const L1_TYPE: u32 = 0x43;
 
-/// The I-brick of the Origin 3200 in module 001i14, as the first C-brick's
-/// L1 reports it.
-const I_BRICK: AttachedBrick = AttachedBrick { bay: 14, type_code: 0x49, graphics_bay: None };
-
 /// A C-brick's node board and processor module as its L1 names them: the names are the product's,
 /// the part and revision the marked placeholders the L1 model uses. None is observed.
 const NODE_BOARD: BoardIdentity = BoardIdentity { name: "NODE", part: "NOTOBSERVED0", revision: "00" };
 const PIMM: BoardIdentity = BoardIdentity { name: "PIMM", part: "NOTOBSERVED0", revision: "00" };
 
-/// Where each C-brick sits: the rack bay its L1 reports (module 001c04 is bay
-/// 4) and the synthetic serial of its L1.
-const BAYS: [(u32, &str); 2] = [(4, "EMUN00"), (7, "EMUN01")];
-
 /// The second Crosstown2 port of the I-brick, declared with nothing connected to it.
 const SPARE_PORT: u8 = 11;
 
-/// The C-bricks of a machine: `count`, the first with `first_attached` (the I-brick) on its XIO
-/// connector and the second, if any, with `second_attached`.
-fn c_bricks(
-    cfg: &MachineConfig,
-    count: usize,
-    first_attached: AttachedBrick,
-    second_attached: Option<AttachedBrick>,
-) -> Result<Vec<NodeSpec>, String> {
+/// The machine's C-bricks, the one with the I-brick first.
+pub(crate) fn node_specs(cfg: &MachineConfig) -> Result<Vec<NodeSpec>, String> {
     let section = cfg.ip35_section();
-    let banks = cfg.memory();
     let revision = section.l1_revision.as_deref().map(crate::dev::l1::parse_revision).transpose()?;
-    let processors = Population::populated_cpus(usize::from(cfg.machine.cpus()))?;
-    (0..count)
-        .map(|index| {
-            let (bay, serial) = BAYS[index];
+    let nodes = cfg.composition().map_err(|p| p.message)?.nodes;
+    (0u8..)
+        .zip(nodes)
+        .map(|(index, node)| {
+            let processors = Population::populated_cpus(usize::from(node.cpus))?;
             let mut mac = cfg.network().mac;
-            mac[5] = mac[5].wrapping_add(index as u8);
+            mac[5] = mac[5].wrapping_add(index);
             let mut l1 = L1Config {
-                bay,
+                rack: node.module.rack,
+                bay: node.module.bay,
                 type_code: L1_TYPE,
                 mac,
-                brick_serial: Some(serial.into()),
+                brick_serial: Some(format!("EMUN{index:02}")),
                 node_board: Some(NODE_BOARD),
-                attached: if index == 0 { Some(first_attached) } else { second_attached },
-                compute_node: Some(ComputeNode { index: index as u8, pimm_mask: pimm_mask(processors), pimm: PIMM }),
+                attached: node.io.map(|io| AttachedBrick { bay: io.at.bay, type_code: io.kind.letter.map_or(0, |c| c.to_ascii_uppercase().into()), graphics_bay: io.graphics }),
+                compute_node: Some(ComputeNode { index, pimm_mask: pimm_mask(processors), pimm: PIMM }),
                 ..Default::default()
             };
             if index == 0 {
-                if let Some(revision) = revision {
-                    l1.revision = Some(revision);
-                }
-                if let Some(serial) = &section.brick_serial {
-                    l1.brick_serial = Some(serial.clone());
-                }
+                l1.revision = revision.or(l1.revision);
+                l1.brick_serial = section.brick_serial.clone().or(l1.brick_serial);
             }
             Ok(NodeSpec {
                 name: "C-brick",
                 module: &parts::R12000_400_8M_SYSCLK_200,
                 firmware: FIRMWARE,
                 board_id: BOARD_ID,
-                banks_mib: banks.clone(),
+                banks_mib: node.banks,
                 processors,
                 absent: absent_positions(processors),
                 l1,
-                flash: crate::sn::per_node(&section.flash, index),
+                flash: node.flash,
             })
         })
         .collect()
 }
-
 
 /// The processor positions of a C-brick populated as `processors` that hold nothing, as the letters
 /// the PROM names them by: A and B are the slots of the first processor interface, C and D the
@@ -331,18 +313,9 @@ fn build_baseio(
 /// its port B.
 pub(crate) const PIPE_WIDGET: u8 = SPARE_PORT;
 
-/// The rack bay the I-brick's controller reports for the G-brick: a choice, as no inventory places
-/// one (the C-brick is at bay 4, the I-brick at 14).
-const G_BRICK_BAY: u32 = 24;
-
 /// The V-brick's V12 at widget 8 of its XBridge. Approximation: no V-brick widget listing is
 /// captured; 8 and 12 are equal candidates from the X-brick's slot table.
 pub(crate) const VPRO_WIDGET: u8 = 8;
-
-/// The V-brick as its C-brick's controller reports it. Approximation: the L1 firmware names none;
-/// it runs the X-brick's personality, so the type letter is `X`, the bay a choice and the rest the
-/// C-brick's.
-const V_BRICK: AttachedBrick = AttachedBrick { bay: 11, type_code: b'X' as u32, graphics_bay: None };
 
 /// With no slot named a V12 takes the V-brick's port and a pipe the I-brick's; the other boards need the slot named.
 fn graphics_slots(s: &mut Vec<crate::topology::MachineSlot>) {
@@ -368,61 +341,40 @@ pub(crate) struct GraphicsPort {
     pub widget: u8,
 }
 
-/// Where the board is placed, on a C-brick the machine has.
+/// Where the board is placed.
 pub(crate) fn graphics_port(cfg: &MachineConfig) -> Result<GraphicsPort, String> {
     let at = crate::topology::DevicePlacement::new(cfg)?.graphics().cloned();
     let (node, widget) = at.and_then(|at| at.xio_port()).unwrap_or((0, PIPE_WIDGET));
-    match usize::from(node) < cfg.c_bricks() {
-        true => Ok(GraphicsPort { node: node.into(), widget }),
-        false => Err(format!("graphics at node{node}: the machine has {} C-brick(s), numbered from 0; the I-brick's port is `at = \"graphics\"`", cfg.c_bricks())),
-    }
-}
-
-/// The machine's one or two C-bricks. The first has the I-brick. On the Onyx 3000 the C-brick the
-/// graphics is on ([`graphics_port`]) names it: the first lists a brick on the I-brick's port B, another
-/// has a brick of its own on its XIO connector, answering as an X-brick, with a pipe on its port B.
-pub(crate) fn node_specs(cfg: &MachineConfig) -> Result<Vec<NodeSpec>, String> {
-    let count = cfg.c_bricks();
-    if cfg.machine.profile != MachineProfile::Onyx3000Ip35 {
-        return c_bricks(cfg, count, I_BRICK, None);
-    }
-    let graphics = AttachedBrick { graphics_bay: Some(G_BRICK_BAY), ..I_BRICK };
-    if graphics_port(cfg)?.node == 0 {
-        c_bricks(cfg, count, graphics, None)
-    } else if cfg.graphics_board().is_some_and(|b| b.is_vpro()) {
-        c_bricks(cfg, count, I_BRICK, Some(V_BRICK))
-    } else {
-        c_bricks(cfg, count, I_BRICK, Some(AttachedBrick { graphics_bay: Some(G_BRICK_BAY), ..V_BRICK }))
-    }
+    Ok(GraphicsPort { node: node.into(), widget })
 }
 
 /// The I-brick on the first C-brick and the Onyx 3000's graphics brick behind it, and for C-bricks
 /// of several processors the holds their PROM's processor join needs.
 pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &[Arc<L1>], timers: &Arc<TimerManager>, clock: &Clock) -> Result<BoardIo, String> {
     let mut io = build_bricks(cfg, nodes, l1s, timers, clock)?;
-    let processors = Population::populated_cpus(usize::from(cfg.machine.cpus()))?;
-    if processors.count() > 1 {
-        // One hold for each C-brick: the join is a node's own, between its two processor
-        // interfaces. Any processor's batch boundary runs every node's check.
-        let holds: Vec<_> = nodes.iter().map(|node| PresenceHold::new(processors, clock.clone(), &node.chip)).collect();
+    // One hold for each C-brick of several: the join is a node's own, between its two processor
+    // interfaces. Any processor's batch boundary runs every node's check.
+    let mut holds = Vec::new();
+    for (n, (node, board)) in nodes.iter().zip(cfg.composition().map_err(|p| p.message)?.nodes).enumerate().filter(|(_, (_, board))| board.cpus > 1) {
+        let hold = PresenceHold::new(Population::populated_cpus(board.cpus.into())?, clock.clone(), &node.chip);
         if let Some(s) = io.snapshot.as_mut() {
-            for (n, hold) in holds.iter().enumerate() {
-                s.parts.push((format!("presence{n}").into(), hold.clone()));
-                let hold = hold.clone();
-                s.blockers.push(Arc::new(move || hold.snapshot_blocker()));
-            }
+            s.parts.push((format!("presence{n}").into(), hold.clone()));
+            let hold = hold.clone();
+            s.blockers.push(Arc::new(move || hold.snapshot_blocker()));
         }
+        holds.push((hold, node.first_cpu..node.first_cpu + usize::from(board.cpus)));
+    }
+    if !holds.is_empty() {
         let (at_batch, on_reset, of_cpus) = (holds.clone(), holds.clone(), holds);
-        io.at_batch = Some(Arc::new(move || at_batch.iter().for_each(|hold| hold.at_batch())));
+        io.at_batch = Some(Arc::new(move || at_batch.iter().for_each(|(hold, _)| hold.at_batch())));
         let base_reset = std::mem::replace(&mut io.reset, Box::new(|| {}));
         io.reset = Box::new(move || {
-            on_reset.iter().for_each(|hold| hold.reset());
+            on_reset.iter().for_each(|(hold, _)| hold.reset());
             base_reset();
         });
-        let count = processors.count();
         io.cpus = Some(Box::new(move |all| {
-            for (hold, cpus) in of_cpus.iter().zip(all.chunks(count)) {
-                hold.set_cpus(cpus);
+            for (hold, cpus) in &of_cpus {
+                hold.set_cpus(&all[cpus.clone()]);
             }
         }));
     }

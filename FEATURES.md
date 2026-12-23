@@ -396,6 +396,59 @@ takes one or two C-bricks; `c_bricks` left unset is 2 with a V12, whose V-brick
 then has a C-brick of its own. A `[onyx3000]` table is written to a saved config only when
 one of them is set. See [the Onyx 3000 guide](docs/onyx3000-ip35.md).
 
+### [[modules]] and [[cables]]
+
+An Origin 2000, Onyx2, Origin 3200 or Onyx 3000 can be written module by module in
+place of `machine.nodes`, for node boards that differ or a location of your own:
+
+```toml
+[machine]
+profile = "origin3200_ip35"
+cpus = 2
+
+[[modules]]
+at = "001c04"
+type = "c-brick"
+nodes = [{ cpus = 4, banks = [512, 512] }]
+
+[[modules]]
+at = "001c07"
+type = "c-brick"
+
+[[modules]]
+at = "001i14"
+type = "i-brick"
+
+[[cables]]
+ends = ["001c04/link", "001c07/link"]
+[[cables]]
+ends = ["001c04/xio", "001i14/a"]
+```
+
+| Key | Values and behavior |
+|---|---|
+| `at` | The location as the L1 and IRIX print it: rack, type letter and bay. For an Origin 2000 or Onyx2 the module number, `"1"`. |
+| `type` | `c-brick` or `i-brick`; on the Onyx 3000 also `g-brick` (an InfiniteReality3 pipe, on its port `pipe0`), `v-brick` (a V12) and `x-brick` (what a pipe on the second C-brick hangs off). `origin2000` or `onyx2` for those machines, one of them. |
+| `nodes` | The module's node boards from its first slot: one in a C-brick, one or two in a deskside. `cpu`, `cpus`, `banks` and `flash` are the `machine` and top-level keys for that board alone, and a key left out keeps the machine's value. |
+| `ends` | The two ports a cable joins, `LOCATION/PORT`. With no `[[cables]]` the modules are cabled the standard way, below; with any, those are all there are. |
+
+A machine is exactly the modules it lists, so an Onyx 3000 lists the brick of its
+graphics board, whose `[[devices]]` entry stays as it is. The C-brick cabled to the
+I-brick is the first node: it has the console, `machine.flash`, `l1_revision` and
+`brick_serial`. Without `[[modules]]`, `nodes` and the graphics board stand for the
+standard build: `001c04`, `001c07` for the second, `001i14`, and `001g24` or `001x11`
+for graphics.
+
+The order of the list does not matter. With no `[[cables]]` the I-brick goes on the
+lowest C-brick in its rack, an X-brick or V-brick on the other, and a G-brick on the
+X-brick if there is one, else on the I-brick. Two node boards cannot keep their flash in
+one file; without a `flash` of its own the second one's is `machine.flash` with `.1`
+added. A saved state loads only where each node board has the processors and memory it
+was saved with.
+
+iris has no router and no more than two node boards; a module it does not
+build is refused by name.
+
 ### [graphics]
 
 How the host draws the graphics board. The board itself is a `[[devices]]` entry, [below](#graphics-boards).

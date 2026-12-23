@@ -261,14 +261,8 @@ pub(crate) fn machine(
         node.flash.register_locks();
         node.chip.register_locks();
     }
-    eprintln!(
-        "iris: {}, {count} node{} of {} MiB, {} x {}",
-        name,
-        if count == 1 { "" } else { "s" },
-        specs[0].banks_mib.iter().sum::<u32>(),
-        cpus.len(),
-        specs[0].module.part.label(),
-    );
+    let each: Vec<_> = specs.iter().zip(&node_cpus).map(|(s, cpus)| (s.banks_mib.iter().sum(), cpus.len(), s.module.part.label())).collect();
+    eprintln!("iris: {}", crate::sn::summary(name, &each));
     let memory = nodes.iter().map(|n| n.chip.decode.physical().clone() as Arc<dyn Device>).collect();
     Machine::new(cfg, nodes, l1s, node_cpus, io, memory, timers, (events, receiver), |bedrock| {
         // A timer or the other chip can still reach this one's processor.

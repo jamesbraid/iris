@@ -521,3 +521,23 @@ fn each_slice_keeps_its_own_cache_lines() {
         assert_eq!(memory.read64(SP).data, 0, "neither store reached memory");
     });
 }
+
+/// A saved state loads only into node boards with the processors it was saved from, each in its place.
+#[test]
+fn a_saved_state_needs_the_same_node_boards() {
+    crate::display_stop_tests::big_stack(move || {
+        let dir = TempPath::dir("ip27-unlike-state");
+        let make = |cpus: [&str; 2]| {
+            let mut cfg = test_support::config(MachineProfile::Origin2000Ip27, &dir, 1);
+            let nodes = cpus.iter().map(|c| crate::config::NodeConfig { cpu: Some(c.to_string()), ..Default::default() }).collect();
+            cfg.modules = vec![crate::config::ModuleConfig { at: "1".into(), kind: "origin2000".into(), nodes }];
+            test_support::machine(&cfg).unwrap()
+        };
+        crate::snapshot::save_in(&mut make(["r10000", "r12000"]), &dir.join("saves"), "s").unwrap();
+        let load = |cpus| crate::snapshot::read(&make(cpus), &dir.join("saves"), "s").map(drop);
+        assert_eq!(load(["r10000", "r12000"]), Ok(()));
+        for cpus in [["r12000", "r10000"], ["r10000", "r10000"]] {
+            assert!(load(cpus).unwrap_err().contains("the node boards differ"), "{cpus:?}");
+        }
+    });
+}

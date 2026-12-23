@@ -468,7 +468,7 @@ impl DevicePlacement {
         let machine = machine_name(cfg.machine.profile);
         let mut slots = cfg.machine.profile.slots();
         // A C-brick the config does not have has no slots.
-        if let (true, Some(bricks)) = (cfg.machine.profile.is_ip35_bricks(), cfg.ip35_section().c_bricks) {
+        if let (true, Some(bricks)) = (cfg.machine.profile.is_ip35_bricks(), cfg.c_bricks_set()) {
             slots.retain(|s| s.path.xio_port().is_none_or(|(node, _)| node < bricks));
         }
         let mut devices = devices.to_vec();

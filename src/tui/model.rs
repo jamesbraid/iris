@@ -330,7 +330,8 @@ impl Doc {
             let n = if same { cfg.machine.cpus() } else { 1 };
             fields.push(hinted("cpus", kept("cpus", &counts, n.to_string()), counts, each));
         }
-        if profile.node_boards_vary() {
+        // Listed modules say how many node boards there are.
+        if profile.node_boards_vary() && !(same && !cfg.modules.is_empty()) {
             let n = if same { cfg.node_boards() } else { 1 };
             fields.push(hinted("nodes", kept("nodes", &names(&["1", "2"]), n.to_string()), names(&["1", "2"]), "node boards"));
         }
@@ -373,6 +374,10 @@ impl Doc {
                 t.insert(key.to_string(), value(v));
             }
         };
+        if form.value("profile") != self.cfg.machine.profile.name() {
+            t.remove("modules");
+            t.remove("cables");
+        }
         let m = t.entry("machine").or_insert_with(|| toml::Table::new().into()).as_table_mut().ok_or("[machine] is not a table")?;
         for key in ["profile", "cpu", "cpus", "nodes", "prid", "fpu_prid", "clock_multiplier"] {
             set(m, key, form.value(key));
@@ -815,6 +820,21 @@ mod tests {
         set(&mut form, "clock_multiplier", "3");
         doc.apply_machine(&form).unwrap();
         assert_eq!(doc.cfg.clock_ec(), Ok(Some(1)));
+    }
+
+    /// Listed modules stay as they are when the machine form is applied, which has no count of node boards then, and go with the machine.
+    #[test]
+    fn the_machine_form_keeps_listed_modules() {
+        let mut doc = indy("");
+        doc.set_text("[machine]\nprofile = \"onyx2_ip27\"\n[[modules]]\nat = \"3\"\ntype = \"onyx2\"\nnodes = [{}, {}]\n").unwrap();
+        let mut form = doc.machine_form();
+        assert!(!form.fields.iter().any(|f| f.key == "nodes"));
+        doc.apply_machine(&form).unwrap();
+        assert_eq!((doc.cfg.node_boards(), doc.cfg.validate()), (2, Ok(())));
+        form.fields[0].value = "indy_ip24".into();
+        let form = doc.machine_form_for(&form).unwrap();
+        doc.apply_machine(&form).unwrap();
+        assert!(doc.cfg.modules.is_empty());
     }
 
     /// A machine started without a name asks for one: a plain save refuses, a save under a name names it.

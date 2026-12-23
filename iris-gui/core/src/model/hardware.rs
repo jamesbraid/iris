@@ -134,6 +134,9 @@ pub fn switch_profile(cfg: &mut MachineConfig, from: MachineProfile) {
         cfg.jitv2.compile = JitCompile::Async;
     }
     cfg.octane.graphics = None;
+    // Listed modules are the old machine's.
+    cfg.modules.clear();
+    cfg.cables.clear();
     // SN0 rejects another product's private table, even when it is inactive.
     cfg.origin200 = Default::default();
     cfg.origin2000 = Default::default();
@@ -298,6 +301,20 @@ mod tests {
             let path = new_nvme_path(&cfg);
             assert_eq!(path, want);
             cfg.devices.push(ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::Nvme(NvmeConfig { path, ..Default::default() })) });
+        }
+    }
+
+    #[test]
+    fn listed_modules_go_with_their_machine() {
+        let brick = |at: &str, kind: &str| iris::config::ModuleConfig { at: at.into(), kind: kind.into(), nodes: Vec::new() };
+        for to in MachineProfile::ALL {
+            let mut cfg = MachineConfig::default();
+            switch(&mut cfg, MachineProfile::Origin3200Ip35);
+            cfg.modules = vec![brick("001c04", "c-brick"), brick("001i14", "i-brick")];
+            cfg.cables = vec![iris::config::CableConfig { ends: ["001c04/xio".into(), "001i14/a".into()] }];
+            cfg.validate().unwrap();
+            switch(&mut cfg, to);
+            cfg.validate().unwrap_or_else(|e| panic!("{to:?}: {e}"));
         }
     }
 

@@ -261,7 +261,7 @@ fn the_configuration_refuses_what_the_onyx_does_not_hold() {
     // The C-bricks are `[onyx3000] c_bricks`: unset, one or two with a pipe, and two with a V12, which no I-brick port takes.
     for board in [GraphicsBoard::Ir3, GraphicsBoard::V12] {
         let mut cfg = onyx_config(&dir, board);
-        assert_eq!(cfg.c_bricks(), if board == GraphicsBoard::V12 { 2 } else { 1 });
+        assert_eq!(cfg.node_boards(), if board == GraphicsBoard::V12 { 2 } else { 1 });
         for count in [1u8, 2] {
             cfg.onyx3000.c_bricks = Some(count);
             if board == GraphicsBoard::V12 && count == 1 {
@@ -269,7 +269,7 @@ fn the_configuration_refuses_what_the_onyx_does_not_hold() {
                 continue;
             }
             cfg.validate().unwrap();
-            assert_eq!((cfg.c_bricks(), node_specs(&cfg).unwrap().len()), (usize::from(count), usize::from(count)));
+            assert_eq!((cfg.node_boards(), node_specs(&cfg).unwrap().len()), (usize::from(count), usize::from(count)));
         }
         cfg.onyx3000.c_bricks = Some(3);
         assert!(refused(&cfg).contains("machine.nodes 3"), "{}", refused(&cfg));
@@ -320,7 +320,7 @@ fn each_c_bricks_controller_names_its_brick() {
     assert_eq!(attached, [Some((0x49, None)), Some((0x58, None))]);
     let g = node_specs(&onyx_config(&dir, GraphicsBoard::Ir3)).unwrap();
     assert_eq!(g.len(), 1);
-    assert_eq!(g[0].l1.attached.map(|b| (b.type_code, b.graphics_bay)), Some((0x49, Some(G_BRICK_BAY))));
+    assert_eq!(g[0].l1.attached.map(|b| (b.type_code, b.graphics_bay)), Some((0x49, Some(24))));
 }
 
 /// With two C-bricks the pipe stays on the first one's I-brick.
@@ -330,7 +330,7 @@ fn a_pipe_stays_on_the_i_brick_with_two_c_bricks() {
     let mut cfg = onyx_config(&dir, GraphicsBoard::Ir3);
     cfg.onyx3000.c_bricks = Some(2);
     let attached: Vec<_> = node_specs(&cfg).unwrap().iter().map(|s| s.l1.attached.map(|b| (b.type_code, b.graphics_bay))).collect();
-    assert_eq!(attached, [Some((0x49, Some(G_BRICK_BAY))), None]);
+    assert_eq!(attached, [Some((0x49, Some(24))), None]);
     with_machine(cfg, |m| {
         assert_eq!(m.nodes.len(), 2);
         assert_eq!(m.nodes[0].chip.pio().read32(widget(u64::from(PIPE_WIDGET), 0x04)).status, BUS_OK, "the pipe answers");
@@ -367,7 +367,7 @@ fn a_boards_at_places_it() {
     cfg.onyx3000.c_bricks = Some(2);
     at(&mut cfg, "node1/xio11");
     let attached: Vec<_> = node_specs(&cfg).unwrap().iter().map(|s| s.l1.attached.map(|b| (b.type_code, b.graphics_bay))).collect();
-    assert_eq!(attached, [Some((0x49, None)), Some((0x58, Some(G_BRICK_BAY)))]);
+    assert_eq!(attached, [Some((0x49, None)), Some((0x58, Some(24)))]);
     with_machine(cfg, |m| {
         assert_eq!(m.nodes[1].chip.pio().read32(widget(u64::from(PIPE_WIDGET), 0x04)).status, BUS_OK, "the pipe answers on the second");
         assert_ne!(m.nodes[0].chip.pio().read32(widget(u64::from(PIPE_WIDGET), 0x04)).status, BUS_OK, "and not on the I-brick");
@@ -403,6 +403,28 @@ fn each_c_brick_takes_one_two_or_four_processors() {
     let mut onyx = onyx_config(&dir, GraphicsBoard::Ir3);
     onyx.machine.cpus = Some(4);
     assert_eq!(onyx.total_cpus(), 4);
+}
+
+/// C-bricks that differ build one machine: each has the processors and memory its entry says, in the bay its L1 reports.
+#[test]
+fn two_unlike_c_bricks_build_one_machine() {
+    let dir = TempPath::dir("o3k-unlike");
+    let mut cfg = config(&dir, 2);
+    cfg.modules = cfg.standard_modules();
+    cfg.origin3200.c_bricks = None;
+    cfg.machine.cpus = Some(1);
+    cfg.modules[1].at = "001c10".into();
+    cfg.modules[1].nodes = vec![crate::config::NodeConfig { cpus: Some(4), banks: Some(vec![256]), ..Default::default() }];
+    let specs = node_specs(&cfg).unwrap();
+    assert_eq!(specs.iter().map(|s| (s.l1.bay, s.l1.attached.is_some())).collect::<Vec<_>>(), [(4, true), (10, false)]);
+    with_machine(cfg, |m| {
+        assert_eq!(m.nodes.iter().map(|n| n.first_cpu).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(m.cpus().count(), 5);
+        let mib = |n: usize| m.nodes[n].chip.decode.physical().total_words() >> 18;
+        assert_eq!([mib(0), mib(1)], [512, 256]);
+        let nodes = crate::workstation::Workstation::snapshot_layout(m).nodes;
+        assert!(nodes.len() == 2 && nodes[0].starts_with("1 x R12") && nodes[1].starts_with("4 x R12") && nodes[1].ends_with("256 MiB"), "{nodes:?}");
+    });
 }
 
 /// Two C-bricks of four build a machine of eight processors, numbered across the bricks in order.

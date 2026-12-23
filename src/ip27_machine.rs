@@ -72,8 +72,6 @@ pub const IP27_BOARD: BoardRecord<'static> = BoardRecord { barcode: "", part: "0
 const XBOW_REVISION: u32 = 2;
 /// The BaseIO's Bridge revision.
 const BRIDGE_REVISION: u32 = 4;
-/// The module number the controller's store starts with.
-const MODULE_NUMBER: u8 = 1;
 /// The module's serial and its identity part's ROM serial: synthetic, so an
 /// inventory from the model never reads as a real unit.
 const MODULE_SERIAL: &str = "EMU0000001";
@@ -242,13 +240,14 @@ fn attach_mediaio(timers: &Arc<TimerManager>, cfg: &MachineConfig, bridge: &Brid
     Ok(parts)
 }
 
-/// The module controller: one for the module, in front of every node's
+/// The module controller: one for the module, whose number its store starts with, in front of every node's
 /// I2C controller.
 fn controller(nodes: &[NodeBoard<Hub, NodeFlash>], timers: &Arc<TimerManager>, cfg: &MachineConfig) -> Result<Arc<ModuleManagement>, String> {
-    let store = ElscNvram::origin2000(MODULE_NUMBER, cfg.ip27_section().expect("an IP27 profile").controller_store.as_deref().map(Path::new))
+    let number = cfg.composition().map_err(|p| p.message)?.nodes[0].module.rack as u8;
+    let store = ElscNvram::origin2000(number, cfg.ip27_section().expect("an IP27 profile").controller_store.as_deref().map(Path::new))
         .map(Arc::new)
         .map_err(|e| format!("{}.controller_store: {e}", cfg.machine.profile.table_name().unwrap_or_default()))?;
-    let module = Origin2000Module::new(ModuleConfig { module_number: MODULE_NUMBER, ..Default::default() }, store, timers);
+    let module = Origin2000Module::new(ModuleConfig { module_number: number, ..Default::default() }, store, timers);
     for (i, node) in nodes.iter().enumerate() {
         node.chip.attach_i2c(module.adapter(i));
     }
@@ -308,19 +307,20 @@ fn build_crossbow(hosts: &[(&NodeBoard<Hub, NodeFlash>, u8)], widgets: u16) -> A
 pub(crate) fn node_specs(cfg: &MachineConfig) -> Result<Vec<NodeSpec>, String> {
     let product = cfg.machine.profile.product_name().unwrap_or_default();
     let slot_bits = if cfg.machine.profile == MachineProfile::Onyx2Ip27 { [3, 2] } else { [7, 6] };
-    let module = parts::cpu_module(cfg.cpu_part()?).ok_or_else(|| format!("an {product} has an R10000 or an R12000"))?;
-    let nodes = usize::from(cfg.ip27_section().expect("an IP27 profile").nodes);
-    Ok((0..nodes)
-        .map(|node| NodeSpec {
+    let nodes = cfg.composition().map_err(|p| p.message)?.nodes;
+    let count = nodes.len();
+    nodes.into_iter().enumerate().map(|(index, node)| {
+        let module = parts::cpu_module(node.cpu).ok_or_else(|| format!("an {product} has an R10000 or an R12000"))?;
+        Ok(NodeSpec {
             // Hub 2.3 on the deskside node boards.
             hub: HubConfig {
-                cpus: cfg.machine.cpus(),
+                cpus: node.cpus,
                 // Global processor numbers run two to a node slot.
-                first_cpu: 2 * node,
+                first_cpu: 2 * index,
                 ni_revision: 5,
-                nodes,
-                slot: SlotSignals { slot: Some(slot_bits[node]), slave_module: false },
-                banks_mb: std::array::from_fn(|i| cfg.banks[i]),
+                nodes: count,
+                slot: SlotSignals { slot: Some(slot_bits[index]), slave_module: false },
+                banks_mb: std::array::from_fn(|i| node.banks.get(i).copied().unwrap_or(0)),
                 ..Default::default()
             },
             module,
@@ -332,10 +332,11 @@ pub(crate) fn node_specs(cfg: &MachineConfig) -> Result<Vec<NodeSpec>, String> {
                 machine_type: 0,
                 ..FlashValues::STOCK_R10000_180
             },
-            flash: crate::sn::per_node(&cfg.ip27_section().expect("an IP27 profile").flash, node),
+            flash: node.flash,
             node_record: Some(IP27_BOARD),
         })
-        .collect())
+    })
+    .collect()
 }
 
 pub(crate) fn build_io(

@@ -9,10 +9,12 @@ use crate::topology::{scsi_target, DevicePlacement};
 pub(crate) mod legacy;
 mod kept_files;
 mod memory;
+mod modules;
 mod problem;
 mod write;
 pub use kept_files::KeptFile;
 pub use memory::MemoryRules;
+pub use modules::{CableConfig, Composition, IoBrick, ModuleConfig, ModuleType, NodeBoard, NodeConfig};
 pub(crate) use problem::device_key;
 pub use problem::{Problem, ProblemCode};
 use problem::ReadError;
@@ -2366,6 +2368,13 @@ pub struct MachineConfig {
     #[serde(default)]
     pub devices: Vec<ConfiguredDevice>,
 
+    /// `[[modules]]` and `[[cables]]`: the machine's modules one by one, in place of `machine.nodes`. Read them with
+    /// [`MachineConfig::composition`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<ModuleConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cables: Vec<CableConfig>,
+
     /// The older `[scsi.N]` tables, until `legacy` turns them into devices.
     #[serde(default, rename = "scsi", skip_serializing)]
     pub legacy_scsi: Option<toml::Table>,
@@ -2663,6 +2672,8 @@ impl Default for MachineConfig {
             banks_set: false,
             jitv2_threads_set: false,
             jitv2_threads_reason: String::new(),
+            modules: Vec::new(),
+            cables: Vec::new(),
             devices: default_disks(),
             legacy_scsi: None,
             legacy_vino: None,
@@ -2791,6 +2802,9 @@ impl MachineConfig {
         use MachineProfile as P;
         let p = self.machine.profile;
         let not_here = |key: &str| Problem::new(ProblemCode::NotOnMachine, format!("machine.{key}"), format!("machine.{key} is not a key of machine.profile {}", p.name()));
+        if self.machine.nodes.is_some() && !self.modules.is_empty() {
+            return Err(self.modules_and_nodes());
+        }
         if let Some(nodes) = self.machine.nodes.take() {
             match p {
                 P::Origin3200Ip35 => self.origin3200.c_bricks = Some(nodes),
@@ -2981,29 +2995,6 @@ impl MachineConfig {
             return (threads, format!("set explicitly ({threads} worker(s))"));
         }
         auto_jitv2_threads(self.total_cpus(), host_parallelism())
-    }
-
-    /// The C-bricks of an Origin 3200 or an Onyx 3000: `c_bricks` of its
-    /// section. Unset, one, except an Onyx 3000 with a V12: two, the V-brick
-    /// on the second.
-    pub fn c_bricks(&self) -> usize {
-        let vbrick = self.machine.profile == MachineProfile::Onyx3000Ip35 && self.graphics_board().is_some_and(GraphicsBoard::is_vpro);
-        self.ip35_section().c_bricks.map_or(if vbrick { 2 } else { 1 }, usize::from)
-    }
-
-    /// The node boards the machine has: the C-bricks of an Origin 3200 or an
-    /// Onyx 3000, the nodes of an Origin 2000 or Onyx2, one elsewhere.
-    pub fn node_boards(&self) -> usize {
-        match self.machine.profile {
-            MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35 => self.c_bricks(),
-            MachineProfile::Origin2000Ip27 | MachineProfile::Onyx2Ip27 => self.ip27_section().map_or(1, |s| usize::from(s.nodes)),
-            _ => 1,
-        }
-    }
-
-    /// The processors the machine runs: `[machine] cpus` on each node board.
-    pub fn total_cpus(&self) -> usize {
-        self.node_boards() * usize::from(self.machine.cpus())
     }
 
     /// Load from `iris.toml` if it exists, otherwise return defaults.
@@ -3363,12 +3354,7 @@ impl MachineConfig {
     pub fn resolve_slots(&mut self) -> Result<(), String> {
         self.fold_cards()?;
         legacy::merge_shorthands(self);
-        DevicePlacement::new(self).map(drop).map_err(|e| match self.graphics_board() {
-            Some(GraphicsBoard::V12) if self.machine.profile == MachineProfile::Onyx3000Ip35 && e.contains("no free slot for a graphics board") => {
-                format!("{e}: a V12 goes in a V-brick on a C-brick of its own, so the Onyx 3000 needs machine.nodes = 2")
-            }
-            _ => e,
-        })
+        self.check_placement().map(drop).map_err(|p| p.message)
     }
 
     /// Turn the older card flags (`[ultra64]`, `test_device`, `[virtio_*]`) into `[[devices]]`
@@ -3394,7 +3380,18 @@ impl MachineConfig {
         let placement = DevicePlacement::lenient(self, &self.devices);
         match placement.first_error() {
             Some((i, e)) if placement.bad_name(i) => Err(Problem::new(ProblemCode::InvalidValue, format!("devices[{i}].name"), e)),
-            Some((i, e)) => Err(Problem::new(ProblemCode::NoSlot, if i < self.devices.len() { format!("devices[{i}]") } else { "devices".into() }, e)),
+            Some((i, e)) => {
+                let board = self.devices.get(i).is_some_and(|d| matches!(d.device, DeviceModel::Board(_)));
+                // The Onyx 3000's other graphics slots are on its second C-brick.
+                let hint = match self.c_bricks_set() {
+                    Some(1) if board && self.machine.profile == MachineProfile::Onyx3000Ip35 => {
+                        let how = if self.modules.is_empty() { "machine.nodes = 2" } else { "a second c-brick in [[modules]]" };
+                        format!(" (another C-brick has more slots: {how})")
+                    }
+                    _ => String::new(),
+                };
+                Err(Problem::new(ProblemCode::NoSlot, if i < self.devices.len() { format!("devices[{i}]") } else { "devices".into() }, format!("{e}{hint}")))
+            }
             None => Ok(placement),
         }
     }
@@ -3441,6 +3438,9 @@ impl MachineConfig {
         if self.machine.profile == MachineProfile::O2Ip32 && self.o2_flash_file() == self.o2_rtc_file() {
             return Err(Problem::new(C::Conflict, "machine.rtc", format!("machine.rtc and the O2's flash are both {}: each needs its own file", self.o2_flash_file())));
         }
+        if !self.modules.is_empty() && (self.ip35_section().c_bricks.is_some() || self.ip27_section().is_some_and(|s| s.nodes != default_ip27_nodes())) {
+            return Err(self.modules_and_nodes());
+        }
         if self.machine.profile == MachineProfile::FuelIp34 {
             if let Some(text) = &self.fuel.l1_revision {
                 crate::dev::l1::parse_revision(text).map_err(|e| Problem::new(C::InvalidValue, "machine.l1_revision", format!("machine.l1_revision: {e}")))?;
@@ -3455,7 +3455,7 @@ impl MachineConfig {
                 return Err(Problem::new(C::InvalidValue, "machine.nodes", format!("machine.nodes {count} is invalid (valid: 1, 2)")));
             }
             if onyx {
-                crate::ip35_machine::graphics_port(self).map_err(as_problem(C::Conflict, "machine.nodes"))?;
+                self.check_placement()?;
                 if board.is_none() {
                     return Err(Problem::new(C::Conflict, "devices", "the Onyx 3000 needs a graphics board: the Origin 3200 is the machine without one"));
                 }
@@ -3488,6 +3488,7 @@ impl MachineConfig {
             return Err(Problem::new(C::NotOnMachine, "machine.emu_id", format!("machine identity: emu_id = {emu_id} is not taken by this machine; only the Fuel and Tezro take it")));
         }
         let placement = self.check_placement()?;
+        self.composition()?;
         if placement.boards(false).any(|(_, at)| self.machine.cpus() < self.machine.profile.slot_min_cpus(at)) {
             return Err(Problem::new(C::Conflict, "machine.cpus", format!("graphics board at xio{}: a one-processor Tezro has one XIO slot, the VPro's; the optional slot is on the two- and four-processor board (007-4564-001 p. 38)", crate::ip53_machine::OPTION_WIDGET)));
         }
@@ -5061,14 +5062,14 @@ newport_mode = \"readback\"
     fn the_machine_section_holds_each_machines_own_keys() {
         let load = |text: &str| MachineConfig::from_toml_str(text).map_err(|e| e.to_string());
         let onyx = load("[machine]\nprofile = \"onyx3000_ip35\"\nc_bricks = 2\nflash = \"f\"\nconsole = \"serial2\"\nbrick_serial = \"S\"\n").unwrap();
-        assert_eq!((onyx.c_bricks(), onyx.node_boards()), (2, 2));
+        assert_eq!(onyx.node_boards(), 2);
         assert_eq!(onyx.onyx3000.flash.as_deref(), Some("f"));
         assert_eq!(onyx.machine.console.as_deref(), Some("serial2"), "a port name, kept in [machine]");
         assert_eq!(onyx.machine.nodes, None, "moved to the machine's section");
         let text = toml::to_string_pretty(&onyx.for_writing()).unwrap();
         assert!(text.contains("nodes = 2") && text.contains("console = \"serial2\"") && !text.contains("[onyx3000]"), "{text}");
         let back = load(&text).unwrap();
-        assert_eq!((back.c_bricks(), back.onyx3000.brick_serial.as_deref()), (2, Some("S")));
+        assert_eq!((back.node_boards(), back.onyx3000.brick_serial.as_deref()), (2, Some("S")));
 
         let onyx2 = load("[machine]\nprofile = \"onyx2_ip27\"\nnodes = 2\nio_prom = \"io6prom.img\"\n").unwrap();
         assert_eq!((onyx2.node_boards(), onyx2.onyx2.io_prom.as_deref()), (2, Some("io6prom.img")));
@@ -5081,9 +5082,9 @@ newport_mode = \"readback\"
 
         // The machine's older table still loads, and a `[machine]` key wins over it.
         let old = load("[machine]\nprofile = \"origin3200_ip35\"\n[origin3200]\nc_bricks = 2\nflash = \"old\"\n").unwrap();
-        assert_eq!((old.c_bricks(), old.origin3200.flash.as_deref()), (2, Some("old")));
+        assert_eq!((old.node_boards(), old.origin3200.flash.as_deref()), (2, Some("old")));
         let both = load("[machine]\nprofile = \"origin3200_ip35\"\nnodes = 1\n[origin3200]\nc_bricks = 2\n").unwrap();
-        assert_eq!(both.c_bricks(), 1);
+        assert_eq!(both.node_boards(), 1);
 
         // A key the machine does not have, a second node board on a machine of one.
         assert!(load("[machine]\nprofile = \"indy_ip24\"\nflash = \"f\"\n").unwrap_err().contains("machine.flash is not a key"));
@@ -5113,6 +5114,11 @@ newport_mode = \"readback\"
         assert!(onyx(2, board("vpro", "v12", "xio11")).unwrap_err().contains("xio11 does not take the vpro v12"), "the I-brick's port B takes a pipe");
         let one = onyx(1, "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n".into()).unwrap_err();
         assert!(one.contains("no free slot for a graphics board") && one.contains("machine.nodes = 2"), "{one}");
+        let bricks = ["001c04\"\ntype = \"c-brick", "001i14\"\ntype = \"i-brick", "001g24\"\ntype = \"g-brick"].map(|b| format!("[[modules]]\nat = \"{b}\"\n")).concat();
+        let one = load("onyx3000_ip35", "", &(bricks + &board("vpro", "v12", "node1/xio8"))).unwrap_err();
+        assert!(one.contains("a second c-brick in [[modules]]") && !one.contains("machine.nodes"), "{one}");
+        let disk = onyx(1, "[[devices]]\ntype = \"hdd\"\npath = \"x\"\nat = \"scsi7/t1\"\n".into()).unwrap_err();
+        assert!(!disk.contains("another C-brick"), "{disk}");
         onyx(2, board("kona", "ir3", "node1/xio8") + none).unwrap();
         assert!(onyx(1, board("kona", "ir3", "node1/xio11") + none).unwrap_err().contains("has no slot node1/xio11"), "the second C-brick is not there");
         assert!(onyx(1, board("vpro", "v12", "xio8")).unwrap_err().contains("has no slot xio8"), "the I-brick's pipe port is B");

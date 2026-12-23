@@ -196,6 +196,10 @@ pub fn check_provenance(m: &Manifest, want: &Layout) -> Result<(), String> {
     if m.cpus != want.cpus.max(1) {
         fatal.push(format!("snapshot was taken with cpus = {}, this machine has cpus = {} (set [machine] cpus = {} to load it)", m.cpus, want.cpus.max(1), m.cpus));
     }
+    if m.nodes != want.nodes {
+        let list = |n: &[String]| if n.is_empty() { "alike".into() } else { n.join("; ") };
+        fatal.push(format!("the node boards differ: snapshot {}, this machine {}", list(&m.nodes), list(&want.nodes)));
+    }
     for d in &m.disks {
         match want.disks.iter().find(|c| c.at == d.at) {
             None => fatal.push(format!("snapshot disk at {} ('{}') is not configured in this run", d.at, d.path)),
@@ -379,6 +383,8 @@ pub struct Manifest {
     /// Processors at capture time. Written only when more than one, so a
     /// one-processor manifest reads as it always did; absent means one.
     pub cpus: usize,
+    /// Each node board's processors and memory, on a machine whose node boards differ; empty where they are alike.
+    pub nodes: Vec<String>,
 }
 
 impl Manifest {
@@ -407,6 +413,7 @@ impl Manifest {
             cpu_cache: None,
             machine: None,
             cpus: 1,
+            nodes: Vec::new(),
         }
     }
 
@@ -463,6 +470,9 @@ impl Manifest {
         }
         if self.cpus > 1 {
             tbl.insert("cpus".into(), Value::Integer(self.cpus as i64));
+        }
+        if !self.nodes.is_empty() {
+            tbl.insert("nodes".into(), self.nodes.clone().into());
         }
         if let Some(m) = &self.machine {
             tbl.insert("machine".into(), Value::String(m.clone()));
@@ -522,6 +532,7 @@ impl Manifest {
             None => 1,
             Some(v) => v.as_integer().filter(|&n| n >= 1).ok_or("snapshot.toml: cpus is not a processor count")? as usize,
         };
+        let nodes = tbl.get("nodes").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
         Ok(Self {
             schema_version,
             iris_git_rev,
@@ -538,6 +549,7 @@ impl Manifest {
             cpu_cache,
             machine,
             cpus,
+            nodes,
         })
     }
 }
@@ -714,6 +726,8 @@ pub struct Layout {
     pub cpu: (String, String),
     /// Processors; 0 is read as one, for the machines that have only one.
     pub cpus: usize,
+    /// The manifest's `nodes`.
+    pub nodes: Vec<String>,
     pub states: Vec<String>,
     /// Raw files and the length each must have; 0 for any.
     pub files: Vec<(String, usize)>,
@@ -787,6 +801,7 @@ fn write<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str, parent: Optio
     manifest.nvram = layout.nvram;
     (manifest.cpu_model, manifest.cpu_cache) = (Some(layout.cpu.0), Some(layout.cpu.1));
     manifest.cpus = layout.cpus.max(1);
+    manifest.nodes = layout.nodes;
     snap.write_manifest(&manifest).map_err(io)?;
     for (name, state) in &image.states {
         snap.write_state(name, state).map_err(io)?;
@@ -1168,6 +1183,7 @@ mod tests {
             cpu_cache: Some("shadow".into()),
             machine: Some("o2_ip32".into()),
             cpus: 1,
+            nodes: Vec::new(),
         };
         let v = m.to_toml();
         let m2 = Manifest::from_toml(&v).expect("parse");
@@ -1204,6 +1220,7 @@ mod tests {
             cpu_cache: None,
             machine: None,
             cpus: 1,
+            nodes: Vec::new(),
         };
         let v = m.to_toml();
         let m2 = Manifest::from_toml(&v).expect("parse");
@@ -1252,6 +1269,19 @@ mod tests {
         m.cpus = 1;
         assert!(check_provenance(&m, &layout(0)).is_ok(), "a layout's 0 is one processor");
         assert!(check_provenance(&m, &layout(2)).unwrap_err().contains("taken with cpus = 1, this machine has cpus = 2"));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_unlike_node_boards_apart() {
+        let layout = |nodes: &[&str]| Layout { nodes: nodes.iter().map(|n| n.to_string()).collect(), cpu: (String::new(), "full".into()), ..Default::default() };
+        let mut m = Manifest::for_current_save();
+        assert!(m.to_toml().get("nodes").is_none());
+        assert!(check_provenance(&m, &layout(&[])).is_ok() && check_provenance(&m, &layout(&["a", "b"])).is_err());
+        m.nodes = layout(&["a", "b"]).nodes;
+        let m = Manifest::from_toml(&m.to_toml()).unwrap();
+        assert!(check_provenance(&m, &layout(&["a", "b"])).is_ok());
+        assert!(check_provenance(&m, &layout(&["b", "a"])).unwrap_err().contains("snapshot a; b, this machine b; a"));
+        assert!(check_provenance(&m, &layout(&[])).unwrap_err().contains("this machine alike"));
     }
 
     #[test]

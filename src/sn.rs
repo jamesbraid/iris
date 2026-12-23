@@ -702,10 +702,15 @@ fn uncovered<'a>(span: Range<u64>, maps: impl Iterator<Item = &'a BankMapping>) 
     gaps
 }
 
-/// A file for node `node` beside the one the configuration names for the
-/// first.
-pub(crate) fn per_node(path: &Option<String>, node: usize) -> Option<std::path::PathBuf> {
-    path.as_ref().map(|p| if node == 0 { p.into() } else { format!("{p}.{node}").into() })
+/// A machine for the start line, from each node's MiB, processor count and processor.
+pub(crate) fn summary(name: &str, nodes: &[(u32, usize, String)]) -> String {
+    let (mib, _, cpu) = &nodes[0];
+    if nodes.iter().any(|n| *n != nodes[0]) {
+        let each: Vec<_> = nodes.iter().map(|(mib, cpus, cpu)| format!("{mib} MiB with {cpus} x {cpu}")).collect();
+        return format!("{name}, {} nodes: {}", nodes.len(), each.join("; "));
+    }
+    let cpus: usize = nodes.iter().map(|n| n.1).sum();
+    format!("{name}, {} node{} of {mib} MiB, {cpus} x {cpu}", nodes.len(), if nodes.len() == 1 { "" } else { "s" })
 }
 
 /// The Ethernet's NAT gateway, as the front ends read it.
@@ -1026,6 +1031,16 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         lens
     }
 
+    /// Each node's processors and memory; empty when the nodes are alike.
+    fn unlike_nodes(&self) -> Vec<String> {
+        let node = |(node, cpus): (&NodeBoard<C, F>, &Vec<Arc<dyn CpuDevice>>)| {
+            let model = cpus.first().map_or("", |c| c.model_name());
+            format!("{} x {model}, {} MiB", cpus.len(), node.chip.memory_lens().first().map_or(0, |words| words >> 18))
+        };
+        let nodes: Vec<_> = self.nodes.iter().zip(&self.node_cpus).map(node).collect();
+        if nodes.iter().all(|n| *n == nodes[0]) { Vec::new() } else { nodes }
+    }
+
     fn save_board(&self) -> Result<toml::Value, String> {
         let io = self.io.snapshot.as_ref().ok_or("the board's I/O has no saved state")?;
         let nodes = self.nodes.iter().enumerate().map(|(i, n)| {
@@ -1207,6 +1222,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             nvram: Some(self.nvram.clone()),
             cpu: (cpu.model_name().into(), cpu.cache_kind().into()),
             cpus: self.cpus().count(),
+            nodes: self.unlike_nodes(),
             states,
             memory: self.memory_lens(),
             boards: self.io.snapshot.iter().flat_map(|s| &s.vpro).map(|(state, _)| (state.clone(), crate::snapshot::BoardList::Vpro)).collect(),

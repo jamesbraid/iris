@@ -393,6 +393,7 @@ mod tests {
             (format!("{octane}emu_id = 1\n"), C::NotOnMachine, "machine.emu_id"),
             (format!("monitor_port = 8881\n{octane}"), C::Clash, "monitor_port"),
             ("[machine]\nprofile = \"octane_ip30\"\n[[devices]]\ntype = \"none\"\nat = \"graphics\"\n[[devices]]\ntype = \"camera\"\n".into(), C::NoSlot, "devices[1]"),
+            ("[machine]\nprofile = \"onyx3000_ip35\"\n[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\nat = \"graphics\"\n".into(), C::NoSlot, "devices[0]"),
             (format!("{}[[devices]]\ntype = \"qla2200\"\nname = \"scsi1\"\n", octane.replace("devices = []\n", "")), C::InvalidValue, "devices[0].name"),
             ("[machine]\nprofile = \"o2_ip32\"\n[[devices]]\ntype = \"hdd\"\npath = \"/no/disk\"\n".into(), C::MissingFile, "devices[0].path"),
             ("[machine]\nprofile = \"tezro_ip53\"\n[[devices]]\ntype = \"nvme\"\npath = \"x\"\nat = \"xio15/pci1/1\"\n".into(), C::NotOnMachine, "devices[0]"),

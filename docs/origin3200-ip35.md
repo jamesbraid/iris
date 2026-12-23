@@ -20,6 +20,9 @@ is a complete file.
 Each C-brick has its own L1; the first carries the console
 (`console = "l1"`, port `l1_port`).
 
+`[[modules]]` lists the bricks one by one instead of `nodes`, each C-brick with processors, memory and flash
+of its own if need be: see [FEATURES.md](../FEATURES.md#modules-and-cables).
+
 `[machine] cpus` is the processors on each C-brick: 1 (the default), 2 or 4, so
 two C-bricks run up to eight, each on its own host thread. The positions left
 empty are listed disabled in a new flash, which spares the PROM three power

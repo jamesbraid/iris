@@ -30,7 +30,7 @@ import re
 import subprocess
 import sys
 
-SOURCES = ("src/config.rs", "src/config/legacy.rs")
+SOURCES = ("src/config.rs", "src/config/legacy.rs", "src/config/modules.rs")
 
 STRUCT = re.compile(r"((?:#\[[^\n]*\]\s*)*)pub struct (\w+) \{(.*?)\n\}", re.S)
 FIELD = re.compile(r"((?:[ \t]*#\[serde\([^\]]*\)\]\s*)*)[ \t]*pub (\w+)\s*:\s*([^;\n]+)")

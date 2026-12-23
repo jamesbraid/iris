@@ -231,6 +231,8 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
 }
 
 fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
+    // Listed modules say how many node boards there are.
+    let counted = cfg.modules.is_empty();
     ui.collapsing(t!("extra-platform"), |ui| {
         let p = cfg.machine.profile;
         if p.is_ip27() {
@@ -242,7 +244,7 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
             if p != MachineProfile::Origin200Ip29 {
                 ui.horizontal(|ui| {
                     ui.label(t!("extra-nodes"));
-                    ui.add(DragValue::new(&mut section.nodes).range(1..=2));
+                    ui.add_enabled(counted, DragValue::new(&mut section.nodes).range(1..=2));
                 });
                 text(ui, &t!("extra-io-prom"), &mut section.io_prom);
             }
@@ -275,7 +277,7 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
                 ui.horizontal(|ui| {
                     ui.label(t!("extra-c-bricks"));
                     let mut count = s.c_bricks.unwrap_or(1);
-                    if ui.add(DragValue::new(&mut count).range(1..=2)).changed() {
+                    if ui.add_enabled(counted, DragValue::new(&mut count).range(1..=2)).changed() {
                         s.c_bricks = Some(count);
                     }
                 });
@@ -286,11 +288,11 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
                 text(ui, &t!("extra-brick-serial"), &mut s.brick_serial);
             }
             MachineProfile::Onyx3000Ip35 => {
-                let mut count = cfg.c_bricks() as u8;
+                let mut count = cfg.node_boards() as u8;
                 let s = &mut cfg.onyx3000;
                 ui.horizontal(|ui| {
                     ui.label(t!("extra-c-bricks"));
-                    if ui.add(DragValue::new(&mut count).range(1..=2)).changed() {
+                    if ui.add_enabled(counted, DragValue::new(&mut count).range(1..=2)).changed() {
                         s.c_bricks = Some(count);
                     }
                 });

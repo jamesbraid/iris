@@ -293,15 +293,8 @@ pub fn machine(
             .collect();
         crate::cpu::jitv2::jitv2::share_pool(&pool, cfg.jitv2_pool_size(), cfg.jitv2.compile, &world)?;
     }
-    eprintln!(
-        "iris: {}, {} node{} of {} MiB, {} x {}",
-        cfg.machine.profile.product_name().unwrap_or_default(),
-        nodes.len(),
-        if nodes.len() == 1 { "" } else { "s" },
-        specs[0].hub.banks_mb.iter().sum::<u32>(),
-        cpus.len(),
-        specs[0].module.part.label(),
-    );
+    let each: Vec<_> = specs.iter().zip(&node_cpus).map(|(s, cpus)| (s.hub.banks_mb.iter().sum(), cpus.len(), s.module.part.label())).collect();
+    eprintln!("iris: {}", crate::sn::summary(cfg.machine.profile.product_name().unwrap_or_default(), &each));
     let memory = nodes.iter().map(|n| n.chip.decode.physical().clone() as Arc<dyn Device>).collect();
     Machine::new(cfg, nodes, Vec::new(), node_cpus, io, memory, timers, (tx, rx), |hub| {
         // Another Hub can still reach this one's processor.

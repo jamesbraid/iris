@@ -1056,7 +1056,8 @@ path  = "cdrom4.iso"
 # path = "nvme.raw"
 
 # What one machine has beyond these keys also goes in [machine] and is described in
-# its guide in docs/: for example nodes = 2 (C-bricks or node boards), flash, console
+# its guide in docs/: for example nodes = 2 (C-bricks or node boards; [[modules]] in FEATURES.md lists them
+# one by one), flash, console
 # and usb_input = true (the Fuel's USB keyboard and mouse).
 
 # The graphics board is a device too. Its type is its family and `model` picks the board in it:
