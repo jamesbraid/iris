@@ -134,7 +134,7 @@ impl Rtc {
         img[NVRAM_OFF_NV..NVRAM_OFF_NV + 64].copy_from_slice(&self.nv);
         let mut ext = self.ext;
         ext[0x08] = century;
-        ext[0x0a] = self.dev.peek(0x4a);
+        ext[0x0a] = self.dev.peek(NVRAM_OFF_EXT + 0x0a);
         img[NVRAM_OFF_EXT..NVRAM_OFF_EXT + 64].copy_from_slice(&ext);
         img[NVRAM_OFF_XRAM..NVRAM_OFF_XRAM + RTC_XRAM_SIZE].copy_from_slice(&self.xram);
         img
@@ -152,7 +152,7 @@ impl Rtc {
         self.ext.copy_from_slice(&img[NVRAM_OFF_EXT..NVRAM_OFF_EXT + 64]);
         self.xram.copy_from_slice(&img[NVRAM_OFF_XRAM..NVRAM_OFF_XRAM + RTC_XRAM_SIZE]);
         // Loading never powers the machine off.
-        self.dev.poke(0x4a, self.ext[0x0a] & !0x08);
+        self.dev.poke(NVRAM_OFF_EXT + 0x0a, self.ext[0x0a] & !0x08);
         true
     }
 

@@ -740,7 +740,7 @@ its SCSI controllers answer to `scsi`/`cow` and `scsi1`/`cow1` as described unde
 | `com0 status\|output [bytes]\|type <text>` / `com1 ...` | The two serial ports' 16550s: registers and counts / the last bytes sent (default 2000) / queue text as received input (`\r`, `\n` escapes) |
 | `audio codec` | MACE audio's AD1843 codec registers |
 | `ust status` | MACE UST counter |
-| `rtc status` / `rtc dump` / `rtc r <reg>` / `rtc w <reg> <val>` | DS1687 RTC |
+| `rtc status` / `rtc dump` / `rtc r <offset>` / `rtc w <offset> <val>` | DS1687 RTC; an offset is the register, or from `80` a bank 1 register (`80` is its `40`) and from `c0` the extended RAM |
 | `onewire status` | MACE identity register and the ID chip holding the MAC address |
 
 `o2 <command>` is the O2's own diagnostics, one reply line each (`ok ...` or `err ...`). Screen shots, typing, keys and the mouse are the shared `screen`, `ptr` and `key` commands, as on every machine.

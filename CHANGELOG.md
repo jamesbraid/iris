@@ -231,6 +231,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 - With `idle-pause`, each machine parks its own CPUs: a second machine in the same process (the GUI, parallel
   tests) no longer wakes them or shares their `idle status` counters and `idle on|off` switch, and the boot
   warm-up restarts with each machine. `idle status` prints its CPU masks in hex. All MIPS machines.
+- The O2's clock chip has both its RAM banks and its extended RAM, and its file keeps their contents; bank 1 landed
+  in bank 0 and what another program had stored there was lost. On an O2 an older iris saved, bank 1 and the
+  extended RAM read as zeros until something writes them again.
 - `iris --machine help --json` prints every machine with its processors, memory, slots, kept files and PROMs, and
   every device type with its keys, for front ends and scripts. All machines.
 - `iris --validate --json` prints each problem with a code, the key at fault and the message. All machines.

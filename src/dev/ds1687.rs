@@ -72,6 +72,11 @@ mod rtc_reg {
     /// Extended control register 4A (bank 1), and its power-active-bar bit.
     pub const XCTRL4A: usize = 0x4a;
     pub const XCTRL4A_PAB: u8 = 0x08;
+    /// RF, WF and KF, the ram-clear, wake-up and kickstart flags.
+    pub const XCTRL4A_FLAGS: u8 = 0x07;
+    /// Bank 1's address and data ports for the 128 bytes of extended RAM.
+    pub const XRAM_ADDR: usize = 0x50;
+    pub const XRAM_DATA: usize = 0x53;
     pub const B: usize = 0x0b;
     pub const B_SET: u8 = 0x80;
     pub const B_BINARY: u8 = 0x04;
@@ -82,10 +87,11 @@ mod rtc_reg {
 impl MaceRtc {
     /// First register that is general-purpose NVRAM rather than clock state.
     pub const NVRAM_FIRST: usize = 0x0e;
-    pub const REGS: usize = 0x100;
+    /// The cells, laid out as [`image`] is: bank 1's registers and the extended RAM follow bank 0.
+    const CELLS: usize = image::XRAM + image::XRAM_LEN;
 
     pub fn new(machine: Clock) -> Self {
-        let mut c = vec![0u8; Self::REGS];
+        let mut c = vec![0u8; Self::CELLS];
         // A plausible stopped-but-valid clock. Register D bit 7 is the
         // valid-RAM-and-time flag: firmware that sees it clear concludes the
         // battery died, which is its own diagnostic path.
@@ -167,13 +173,12 @@ impl MaceRtc {
     }
 
     /// An image of this model's own RAM, for a board that keeps no RAM
-    /// banks beside it (the O2): registers 0x40..0x80 are bank-0 RAM, and
-    /// bank 1 holds only the century. Registers 0x80 up are not kept.
+    /// banks beside it (the O2).
     pub fn image(&self) -> Vec<u8> {
         let (regs, century) = self.image_registers();
-        let mut img = vec![0u8; image::LEN];
+        let mut img = self.cells.lock().unwrap().clone();
+        img.resize(image::LEN, 0);
         img[..0x40].copy_from_slice(&regs);
-        img[image::NV..image::NV + 0x40].copy_from_slice(&self.cells.lock().unwrap()[0x40..0x80]);
         img[image::EXT + 0x08] = century;
         img
     }
@@ -184,8 +189,10 @@ impl MaceRtc {
         if img.len() != image::LEN {
             return false;
         }
-        self.load_image_registers(img);
-        self.cells.lock().unwrap()[0x40..0x80].copy_from_slice(&img[image::NV..image::NV + 0x40]);
+        let mut cells = self.cells.lock().unwrap();
+        cells[Self::NVRAM_FIRST..].copy_from_slice(&img[Self::NVRAM_FIRST..Self::CELLS]);
+        // Loading never powers the machine off.
+        cells[image::EXT + 0x0a] &= !rtc_reg::XCTRL4A_PAB;
         true
     }
 
@@ -273,14 +280,29 @@ impl MaceRtc {
         if addr & 7 != 7 {
             return None;
         }
-        Some(((addr >> 8) & 0xff) as usize)
+        // The part has seven address bits.
+        Some(((addr >> 8) & 0x7f) as usize)
     }
 
-    pub fn peek(&self, reg: usize) -> u8 {
-        self.cells.lock().unwrap()[reg & 0xff]
+    /// The cell behind register `reg` in the bank register A selects.
+    fn cell(&self, reg: usize) -> usize {
+        if reg < image::NV || self.peek(rtc_reg::A) & rtc_reg::A_DV0 == 0 {
+            reg
+        } else if reg == rtc_reg::XRAM_DATA {
+            image::XRAM + self.peek(image::EXT + rtc_reg::XRAM_ADDR - image::NV) as usize % image::XRAM_LEN
+        } else {
+            reg - image::NV + image::EXT
+        }
     }
-    pub fn poke(&self, reg: usize, val: u8) {
-        self.cells.lock().unwrap()[reg & 0xff] = val;
+
+    /// The byte at `cell` of the image's layout; 0 past the last.
+    pub fn peek(&self, cell: usize) -> u8 {
+        self.cells.lock().unwrap().get(cell).copied().unwrap_or(0)
+    }
+    pub fn poke(&self, cell: usize, val: u8) {
+        if let Some(c) = self.cells.lock().unwrap().get_mut(cell) {
+            *c = val;
+        }
     }
 }
 
@@ -291,7 +313,7 @@ impl Device for MaceRtc {
     fn is_running(&self) -> bool { true }
 
     fn register_commands(&self) -> Vec<(String, String)> {
-        vec![("rtc".to_string(), "DS1687 RTC: rtc status | rtc dump | rtc r <reg> | rtc w <reg> <val>".to_string())]
+        vec![("rtc".to_string(), "DS1687 RTC: rtc status | rtc dump | rtc r <offset> | rtc w <offset> <val>".to_string())]
     }
 
     fn execute_command(&self, cmd: &str, args: &[&str], mut w: Box<dyn std::io::Write + Send>) -> Result<(), String> {
@@ -326,7 +348,7 @@ impl Device for MaceRtc {
                 self.poke(r, v as u8);
                 writeln!(w, "  {r:02x}: {:02x}", self.peek(r)).ok();
             }
-            _ => return Err("Usage: rtc status | dump | r <reg> | w <reg> <val>".to_string()),
+            _ => return Err("Usage: rtc status | dump | r <offset> | w <offset> <val>".to_string()),
         }
         Ok(())
     }
@@ -384,7 +406,7 @@ impl BusDevice for MaceRtc {
         if rtc_reg::TIME.contains(&r) && b & rtc_reg::B_SET == 0 {
             return BusRead8::ok(self.field(r, self.now(), b));
         }
-        BusRead8::ok(self.peek(r))
+        BusRead8::ok(self.peek(self.cell(r)))
     }
     fn write8(&self, addr: u64, val: u8) -> u32 {
         let Some(r) = Self::reg_of(addr as u32) else { return BUS_OK };
@@ -396,6 +418,9 @@ impl BusDevice for MaceRtc {
                     let _ = tx.try_send(crate::traits::MachineEvent::PowerOff);
                 }
             }
+            // The interrupt flags clear when written 0; nothing here raises them.
+            let cell = self.cell(r);
+            self.poke(cell, self.peek(cell) & (val | !rtc_reg::XCTRL4A_FLAGS));
             return BUS_OK;
         }
         if r == rtc_reg::CENTURY && self.peek(rtc_reg::A) & rtc_reg::A_DV0 != 0 {
@@ -426,7 +451,7 @@ impl BusDevice for MaceRtc {
             // pivot, as before.
             *self.held_century.lock().unwrap() = None;
         }
-        self.poke(r, val);
+        self.poke(self.cell(r), val);
         if r == rtc_reg::B && b & rtc_reg::B_SET != 0 && val & rtc_reg::B_SET == 0 {
             // SET coming down: the clock runs on from what was written.
             let century = self.held_century.lock().unwrap().take();
@@ -639,6 +664,44 @@ mod tests {
         let o2 = MaceRtc::new(Clock::stepped());
         assert!(o2.load_image(&img));
         assert!((1_086_116_400..=1_086_116_401).contains(&o2.restore_clock(&q).unwrap()));
+    }
+
+    /// Register A's bank bit puts bank 1 at 0x40..0x80, with the extended RAM behind its two ports: a write there leaves bank 0 as it
+    /// was, and all of it comes back from the image, whoever wrote the file.
+    #[test]
+    fn both_banks_and_the_extended_ram_are_kept() {
+        let reg = |n: u64| (n << 8) | 7;
+        let r = MaceRtc::new(Clock::stepped());
+        r.write8(reg(0x50), 0x11);
+        r.write8(reg(0x53), 0x22);
+        r.write8(reg(0x0a), 0x30);
+        r.write8(reg(0x50), 0x7f);
+        r.write8(reg(0x53), 0x33);
+        r.write8(reg(0x60), 0x44);
+        r.write8(reg(0x0a), 0x20);
+        assert_eq!([0x50, 0x53, 0x60].map(|n| r.read8(reg(n)).data), [0x11, 0x22, 0], "bank 0");
+        let mut img = r.image();
+        assert_eq!((img[0x50], img[0x90], img[0xa0], img[0x13f]), (0x11, 0x7f, 0x44, 0x33));
+
+        // Every byte of a full image, but for the clock's, the century and the power-off request.
+        for (i, b) in img.iter_mut().enumerate().take(0x140).skip(0x0e) {
+            *b = i as u8 ^ 0x5a;
+        }
+        img[0x8a] = 0x0f;
+        let o2 = MaceRtc::new(Clock::stepped());
+        assert!(o2.load_image(&img));
+        assert!(!o2.powered_off());
+        let mut back = o2.image();
+        assert_eq!(back[0x8a], 0x07, "loading does not ask for power-off");
+        (back[0x88], back[0x8a]) = (img[0x88], img[0x8a]);
+        assert_eq!(back[0x0e..], img[0x0e..]);
+        o2.write8(reg(0x0a), 0x30);
+        o2.write8(reg(0x50), 0x05);
+        assert_eq!(o2.read8(reg(0x53)).data, img[0xc5]);
+        o2.write8(reg(0x4a), 0x05);
+        assert_eq!(o2.read8(reg(0x4a)).data, 0x05, "a flag written 0 is cleared");
+        o2.write8(reg(0x4a), 0x07);
+        assert_eq!(o2.read8(reg(0x4a)).data, 0x05, "and a 1 raises none");
     }
 
     /// The clock runs on the machine clock: it holds still with the machine and picks up from there.
