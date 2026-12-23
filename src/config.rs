@@ -7,7 +7,9 @@ use crate::devices::{BoardConfig, ConfiguredDevice, DeviceModel};
 use crate::topology::{scsi_target, DevicePlacement};
 
 pub(crate) mod legacy;
+mod memory;
 mod write;
+pub use memory::MemoryRules;
 pub use write::Dump;
 
 /// Every memory bank size in MB, for the front-ends' menus; `bank_sizes` says
@@ -2979,52 +2981,9 @@ impl MachineConfig {
         legacy::fold_all(self, legacy::When::Chosen)
     }
 
-    /// The O2's memory as the kit in each DIMM pair from pair A: `banks` with
-    /// the trailing zeros dropped.
-    pub fn o2_kits(&self) -> Vec<u32> {
-        let n = self.banks.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        self.banks[..n].to_vec()
-    }
-
-    /// The Tezro's memory: `banks` from locational bank 0, or the board's
-    /// 4 GiB default when `banks` was never set (the generic default names a
-    /// bank size no Tezro takes, so a `banks` equal to it is a mistake to
-    /// report, not a request for the default).
-    pub fn tezro_memory(&self) -> Result<Vec<u32>, String> {
-        if !self.banks_set && self.banks == default_banks() {
-            return Ok(crate::ip53_machine::DEFAULT_BANKS_MIB.to_vec());
-        }
-        let n = self.banks.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        if let Some(gap) = self.banks[..n].iter().position(|&b| b == 0) {
-            return Err(format!("banks: bank {gap} is empty but a later bank is populated; fill the banks from 0"));
-        }
-        crate::ip53_machine::check_banks(&self.banks[..n]).map_err(|e| format!("banks: {e}"))?;
-        Ok(self.banks[..n].to_vec())
-    }
-
     /// The section that configures an IP35 brick machine: `[origin3200]` or `[onyx3000]`.
     pub fn ip35_section(&self) -> &Ip35Section {
         if self.machine.profile == MachineProfile::Onyx3000Ip35 { &self.onyx3000 } else { &self.origin3200 }
-    }
-
-    /// The memory of each C-brick of an Origin 3200 in MiB: `banks` from
-    /// locational bank 0, or the C-brick's 512 MiB default (two 256 MiB banks)
-    /// when `banks` was never set.
-    pub fn ip35_banks(&self) -> Result<Vec<u32>, String> {
-        if !self.banks_set && self.banks == default_banks() {
-            return Ok(vec![256, 256]);
-        }
-        let n = self.banks.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        let banks = &self.banks[..n];
-        if let Some(gap) = banks.iter().position(|&b| b == 0) {
-            return Err(format!("banks: bank {gap} is empty but a later bank is populated; fill the banks from 0"));
-        }
-        let sizes = MachineProfile::Origin3200Ip35.bank_sizes();
-        if let Some((bank, size)) = banks.iter().enumerate().find(|(_, size)| !sizes.contains(size)) {
-            return Err(format!("banks: bank {bank} is {size} MB; a C-brick takes 256 or 512 MB banks"));
-        }
-        crate::dev::bedrock::check_banks(banks).map_err(|e| format!("banks: {e}"))?;
-        Ok(banks.to_vec())
     }
 
     /// The machine's board: the config's own entry, else the graphics slot's default, none if the config says `none`.
@@ -3375,55 +3334,8 @@ impl MachineConfig {
         if self.scale < 1 || self.scale > 4 {
             return Err(format!("scale {} is invalid (valid: 1, 2, 3, 4)", self.scale));
         }
-        let bank_count = self.machine.profile.memory_banks();
-        for (i, &sz) in self.banks.iter().enumerate().skip(bank_count) {
-            if sz != 0 {
-                let hint = if self.machine.profile == MachineProfile::OctaneIp30 {
-                    " (an entry is a bank of two DIMMs: eight 1 GB DIMMs are [2048, 2048, 2048, 2048])"
-                } else {
-                    ""
-                };
-                return Err(format!(
-                    "bank{} size {} MB: {:?} has {} memory banks, so banks beyond the {}th must be 0{}",
-                    i, sz, self.machine.profile, bank_count, bank_count, hint
-                ));
-            }
-        }
-        if self.machine.profile == MachineProfile::O2Ip32 {
-            // A bank is the kit in a DIMM pair, filled from pair A.
-            if let Some(gap) = self.banks[..bank_count].iter().position(|&b| b == 0) {
-                if self.banks[gap..bank_count].iter().any(|&b| b != 0) {
-                    return Err(format!("banks: DIMM pair {} is empty but a later pair is populated; fill the pairs from A", (b'A' + gap as u8) as char));
-                }
-            }
-            crate::dev::crime_mem::check_kits(&self.o2_kits()).map_err(|e| format!("banks: {e}"))?;
-        } else if self.machine.profile.is_ip27() {
-            let name = self.machine.profile.product_name().unwrap_or_default();
-            // The node has four banks of a DIMM pair each, filled from
-            // bank 0 without a gap.
-            let banks = &self.banks[..bank_count];
-            if banks[0] == 0 {
-                return Err(format!("banks: an {name} needs memory in bank 0"));
-            }
-            if let Some(gap) = banks.iter().position(|&b| b == 0) {
-                if banks[gap..].iter().any(|&b| b != 0) {
-                    return Err(format!("banks: bank {gap} is empty but a later bank is populated; fill the banks from 0"));
-                }
-            }
-            for (i, &sz) in banks.iter().enumerate() {
-                if !MachineProfile::Origin200Ip29.bank_sizes().contains(&sz) {
-                    return Err(format!("bank{i} size {sz} MB is invalid for an {name} (valid: 64, 128, 256, 512)"));
-                }
-                // The stock PROM disables a 256 MB bank whenever the processor
-                // clock is 180 MHz, which leaves a bank 0 of that size no memory.
-                if sz == 256 && self.cpu() == &parts::R10000_180 {
-                    return Err(format!("bank{i} size 256 MB: the PROM disables 256 MB banks on the 180 MHz R10000 module (use 128 and 128, or the r12000 module)"));
-                }
-            }
-        } else if self.machine.profile == MachineProfile::FuelIp34 {
-            if self.banks[..2] != [256, 256] {
-                return Err("Fuel currently requires banks = [256, 256] (512 MiB)".into());
-            }
+        self.check_memory().map_err(|(_, e)| e)?;
+        if self.machine.profile == MachineProfile::FuelIp34 {
             if let Some(text) = &self.fuel.l1_revision {
                 crate::dev::l1::parse_revision(text).map_err(|e| format!("machine.l1_revision: {e}"))?;
             }
@@ -3432,7 +3344,6 @@ impl MachineConfig {
             }
         } else if self.machine.profile.is_ip35_bricks() {
             let section = self.ip35_section();
-            let name = self.machine.profile.table_name().unwrap_or_default();
             let onyx = self.machine.profile == MachineProfile::Onyx3000Ip35;
             if let Some(count) = section.c_bricks.filter(|count| !(1..=2).contains(count)) {
                 return Err(format!("machine.nodes {count} is invalid (valid: 1, 2)"));
@@ -3446,7 +3357,6 @@ impl MachineConfig {
                     product.spec().check_host(crate::dev::kona::KonaHost::Onyx3000)?;
                 }
             }
-            self.ip35_banks()?;
             if let Some(text) = &section.l1_revision {
                 crate::dev::l1::parse_revision(text).map_err(|e| format!("machine.l1_revision: {e}"))?;
             }
@@ -3458,41 +3368,6 @@ impl MachineConfig {
                 return Err(format!("[machine] cpus = {} is not a Tezro board's population (valid: {TEZRO_CPUS:?})", self.machine.cpus()));
             }
             crate::ip53_machine::chip(self.cpu()).accepts_cpus(self.machine.cpus())?;
-            crate::ip53_machine::check_banks_for_cpus(&self.tezro_memory()?, usize::from(self.machine.cpus())).map_err(|e| format!("banks: {e}"))?;
-        } else if self.machine.profile == MachineProfile::OctaneIp30 {
-            // A HEART bank is a matched DIMM pair: 64 MB to 2 GB, filled from
-            // bank 0 without a gap, 8 GB at most (SGI's memory upgrade guide).
-            let banks = &self.banks[..bank_count];
-            if banks[0] == 0 {
-                return Err("banks: an Octane needs memory in bank 0".into());
-            }
-            if let Some(gap) = banks.iter().position(|&b| b == 0) {
-                if banks[gap..].iter().any(|&b| b != 0) {
-                    return Err(format!("banks: bank {gap} is empty but a later bank is populated; fill the banks from 0"));
-                }
-            }
-            for (i, &sz) in banks.iter().enumerate() {
-                if !MachineProfile::OctaneIp30.bank_sizes().contains(&sz) {
-                    return Err(format!("bank{i} size {sz} MB is invalid for an Octane (valid: 64, 128, 256, 512, 1024, 2048)"));
-                }
-            }
-        } else {
-            for (i, &sz) in self.banks.iter().enumerate().take(bank_count) {
-                if !MC_BANK_SIZES.contains(&sz) {
-                    return Err(format!(
-                        "bank{} size {} MB is invalid (valid: {:?})",
-                        i, sz, MC_BANK_SIZES
-                    ));
-                }
-                // The IP22/IP24 MC cannot express banks larger than 128 MB at its base
-                // shift; only the IP28's can.
-                if sz > 128 && !self.machine.profile.ip28() {
-                    return Err(format!(
-                        "bank{} size {} MB needs the IP28 (machine.profile = indigo2_ip28)",
-                        i, sz
-                    ));
-                }
-            }
         }
         if self.net_end().end()?.0 == NetMode::Off && matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) {
             return Err("the Indy and Indigo2 always have their Ethernet: an empty ethernet slot is not available on them".into());
@@ -4873,7 +4748,7 @@ newport_mode = \"readback\"
         cfg.banks = banks_from4([512, 512, 0, 0]);
         for profile in [MachineProfile::IndyIp24, MachineProfile::Indigo2Ip22] {
             cfg.machine.profile = profile;
-            assert!(cfg.validate().unwrap_err().contains("512 MB needs the IP28"));
+            assert!(cfg.validate().unwrap_err().contains("the IP28 (machine.profile = indigo2_ip28) takes larger ones"));
         }
         cfg.machine.profile = MachineProfile::Indigo2Ip28;
         cfg.machine.cpu = Some("r10000".into());
@@ -4955,13 +4830,13 @@ newport_mode = \"readback\"
         o2.validate().expect("two 128 MB kits are an O2's 256 MB");
         o2.banks = banks_from4([256, 256, 256, 256]);
         o2.validate().expect("1 GB");
-        assert_eq!(o2.o2_kits(), vec![256, 256, 256, 256]);
+        assert_eq!(o2.memory(), vec![256, 256, 256, 256]);
         o2.banks = banks_from4([8, 0, 0, 0]);
-        assert!(o2.validate().unwrap_err().contains("no 8 MB kit"));
+        assert!(o2.validate().unwrap_err().contains("8 MB is invalid for the SGI O2 (IP32)"));
         o2.banks = banks_from4([128, 0, 128, 0]);
-        assert!(o2.validate().unwrap_err().contains("pair B is empty"));
+        assert!(o2.validate().unwrap_err().contains("bank 1 is empty"));
         o2.banks = banks_from4([64, 128, 0, 0]);
-        assert!(o2.validate().unwrap_err().contains("largest kit goes in pair A"));
+        assert!(o2.validate().unwrap_err().contains("largest goes in bank 0"));
         o2.banks = default_banks();
         o2.set_net(NetMode::Pcap, None);
         o2.validate().expect("a bridged O2");
@@ -5903,10 +5778,10 @@ mod tezro_config_tests {
     fn tezro_memory_defaults_to_the_4_gib_layout_and_takes_listed_banks() {
         let mut cfg = tezro();
         cfg.validate().unwrap();
-        assert_eq!(cfg.tezro_memory().unwrap(), crate::ip53_machine::DEFAULT_BANKS_MIB);
+        assert_eq!(cfg.memory(), crate::ip53_machine::DEFAULT_BANKS_MIB);
         cfg.banks = [1024, 1024, 512, 0, 0, 0, 0, 0];
         cfg.validate().unwrap();
-        assert_eq!(cfg.tezro_memory().unwrap(), [1024, 1024, 512]);
+        assert_eq!(cfg.memory(), [1024, 1024, 512]);
         cfg.banks = [1024, 512, 0, 0, 0, 0, 0, 0];
         assert!(cfg.validate().unwrap_err().contains("share one size"));
         cfg.banks = [1024, 0, 512, 0, 0, 0, 0, 0];
@@ -5966,7 +5841,7 @@ mod tezro_config_tests {
         let cfg = load("[machine]\nprofile = \"tezro_ip53\"\n");
         assert_eq!(cfg.cpu(), &parts::R16000_700_EARLY);
         assert!(!cfg.banks_set);
-        assert_eq!(cfg.tezro_memory().unwrap().iter().sum::<u32>(), 4096);
+        assert_eq!(cfg.memory().iter().sum::<u32>(), 4096);
         let e = load("[machine]\nprofile = \"tezro_ip53\"\ncpu = \"not_a_cpu\"\n").validate().unwrap_err();
         assert!(e.contains("SGI Tezro (IP53) takes"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -5987,7 +5862,7 @@ mod tezro_config_tests {
         assert!(cfg.validate().unwrap_err().contains("512 or 1024"));
 
         let cfg = MachineConfig::parse_toml("[machine]\nprofile = \"tezro_ip53\"\n").unwrap();
-        assert_eq!(cfg.tezro_memory().unwrap(), crate::ip53_machine::DEFAULT_BANKS_MIB);
+        assert_eq!(cfg.memory(), crate::ip53_machine::DEFAULT_BANKS_MIB);
     }
 
     /// The processor is one of the Tezro's R16000 chips, with no graphics
@@ -6085,7 +5960,7 @@ mod tezro_config_tests {
         let cfg: MachineConfig = toml::from_str(include_str!("../tezro.toml.example")).unwrap();
         assert_eq!(cfg.machine.profile, MachineProfile::TezroIp53);
         cfg.validate().unwrap();
-        assert_eq!(cfg.tezro_memory().unwrap().iter().sum::<u32>(), 4096);
+        assert_eq!(cfg.memory().iter().sum::<u32>(), 4096);
     }
 
     /// A `[tezro]` table is written only when something in it was set, and

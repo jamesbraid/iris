@@ -55,18 +55,12 @@ pub fn ram_summary(banks: &[u32]) -> String {
 
 /// Every total `cfg`'s machine can hold, smallest first, each with the bank
 /// layout that makes it: the fewest banks, the largest first, among the
-/// layouts `MachineConfig::validate` accepts for this machine and processor.
+/// layouts the machine's memory rules accept with this processor.
 /// The Machine page's memory slider offers exactly these.
 pub fn layouts(cfg: &iris::config::MachineConfig) -> Vec<(u32, Vec<u32>)> {
-    use std::collections::{BTreeMap, HashMap};
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<(String, String), Vec<(u32, Vec<u32>)>>>> = Mutex::new(None);
+    use std::collections::BTreeMap;
     let p = cfg.machine.profile;
-    let key = (p.name().to_string(), cfg.cpu().name());
-    if let Some(v) = CACHE.lock().ok().and_then(|c| c.as_ref().and_then(|m| m.get(&key).cloned())) {
-        return v;
-    }
-    let n = p.memory_banks();
+    let rules = p.memory_rules();
     let mut sizes: Vec<u32> = p.bank_sizes().to_vec();
     sizes.sort_unstable_by(|a, b| b.cmp(a));
     // Non-increasing layouts of `n` banks: the largest bank first, empty ones last.
@@ -82,22 +76,11 @@ pub fn layouts(cfg: &iris::config::MachineConfig) -> Vec<(u32, Vec<u32>)> {
         }
     }
     let mut candidates = Vec::new();
-    walk(&sizes, n, 0, &mut Vec::new(), &mut candidates);
+    walk(&sizes, rules.banks, 0, &mut Vec::new(), &mut candidates);
     let mut best: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for banks in candidates {
         let total: u32 = banks.iter().sum();
-        if total == 0 {
-            continue;
-        }
-        let mut t = cfg.clone();
-        t.banks.iter_mut().for_each(|b| *b = 0);
-        for (i, b) in banks.iter().enumerate() {
-            if let Some(slot) = t.banks.get_mut(i) {
-                *slot = *b;
-            }
-        }
-        t.banks_set = true;
-        if t.validate().is_err() {
+        if total == 0 || rules.check(p, &banks, cfg.cpu(), cfg.machine.cpus()).is_err() {
             continue;
         }
         let used = |v: &Vec<u32>| v.iter().filter(|b| **b > 0).count();
@@ -108,16 +91,7 @@ pub fn layouts(cfg: &iris::config::MachineConfig) -> Vec<(u32, Vec<u32>)> {
             }
         }
     }
-    let v: Vec<(u32, Vec<u32>)> = best.into_iter().collect();
-    // Only a real answer is kept: an empty one can come from a config that
-    // fails validate() for some other reason (a half-typed setting), and
-    // would hide the memory slider for every machine of this type.
-    if !v.is_empty() {
-        if let Ok(mut c) = CACHE.lock() {
-            c.get_or_insert_with(HashMap::new).insert(key, v.clone());
-        }
-    }
-    v
+    best.into_iter().collect()
 }
 
 /// The layout for the total nearest `mb` that the machine can hold.

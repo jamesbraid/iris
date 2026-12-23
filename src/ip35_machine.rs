@@ -117,7 +117,7 @@ fn c_bricks(
     second_attached: Option<AttachedBrick>,
 ) -> Result<Vec<NodeSpec>, String> {
     let section = cfg.ip35_section();
-    let banks = cfg.ip35_banks()?;
+    let banks = cfg.memory();
     let revision = section.l1_revision.as_deref().map(crate::dev::l1::parse_revision).transpose()?;
     let processors = Population::populated_cpus(usize::from(cfg.machine.cpus()))?;
     (0..count)

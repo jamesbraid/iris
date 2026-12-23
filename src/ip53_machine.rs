@@ -145,16 +145,15 @@ pub fn check_banks(banks: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
-/// The least memory in MiB: one processor, and two to four.
-const MIN_MIB_ONE_CPU: u32 = 512;
-const MIN_MIB_MULTI_CPU: u32 = 1024;
+/// The least memory in MiB from so many processors up.
+pub(crate) const MIN_MIB: &[(u8, u32)] = &[(1, 512), (2, 1024)];
 
 /// One processor needs at least 512 MB of memory; two or four need at least 1 GB
 /// (the Tezro manuals, as the QEMU assembly layer records them).
 pub fn check_banks_for_cpus(banks: &[u32], cpus: usize) -> Result<(), String> {
     let needed = match cpus {
-        1 => MIN_MIB_ONE_CPU,
-        2..=4 => MIN_MIB_MULTI_CPU,
+        1 => MIN_MIB[0].1,
+        2..=4 => MIN_MIB[1].1,
         _ => return Err(format!("{cpus} processors; a Tezro holds 1 to 4")),
     };
     let total: u32 = banks.iter().sum();
@@ -334,7 +333,7 @@ fn spec(
 
 /// The Tezro's node: its processors, memory, L1 identity and V12 as the configuration says.
 pub(crate) fn node_specs(cfg: &MachineConfig) -> Result<Vec<NodeSpec>, String> {
-    let banks = cfg.tezro_memory()?;
+    let banks = cfg.memory();
     let cpus = usize::from(cfg.machine.cpus());
     let chip = chip(cfg.cpu());
     let vpro = cfg.graphics_board() == Some(GraphicsBoard::V12);

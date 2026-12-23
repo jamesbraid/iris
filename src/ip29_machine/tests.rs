@@ -32,7 +32,7 @@ fn the_profile_takes_an_r10000_or_r12000_and_fills_banks_from_zero() {
     cfg.banks = [64, 0, 64, 0, 0, 0, 0, 0];
     assert!(cfg.validate().unwrap_err().contains("fill the banks from 0"));
     cfg.banks = [32, 0, 0, 0, 0, 0, 0, 0];
-    assert!(cfg.validate().unwrap_err().contains("invalid for an Origin 200"));
+    assert!(cfg.validate().unwrap_err().contains("invalid for the SGI Origin 200"));
     // The PROM disables 256 MB banks on the 180 MHz module only.
     cfg.banks = [256, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(cfg.validate(), Ok(()));

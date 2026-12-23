@@ -179,7 +179,7 @@ impl O2Machine {
         }
         prom.resize(size, 0xff);
         // `banks`: the kit in each DIMM pair from A (validate checked them).
-        let kits = cfg.o2_kits();
+        let kits = cfg.memory();
         let mem = O2Memory::from_kits(&kits)?;
         // The PROM's flash, and so its environment, lives in `nvram`.
         // The net entry's `mac` is the address in the 1-Wire ID chip. With no keyboard
