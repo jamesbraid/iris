@@ -333,12 +333,12 @@ impl Channels {
     /// the data words and their sum with the id, big-endian. None for a command nobody waits on,
     /// one past the table, or a per-channel Get naming a channel the board lacks (logged).
     pub fn reply(&self, command: u32, data: &[u32]) -> Option<Vec<u8>> {
-        self.reply_with(command, data, None)
+        self.reply_with(command, data, &[])
     }
 
     /// `reply`, the first data word being `first` when the option board gave one (the word read from the display
     /// bus, the logic load's status).
-    pub fn reply_with(&self, command: u32, data: &[u32], first: Option<u32>) -> Option<Vec<u8>> {
+    pub fn reply_with(&self, command: u32, data: &[u32], set: &[(usize, u32)]) -> Option<Vec<u8>> {
         let (id, bytes) = crate::tables::VIDEO_REPLY.get(command as usize).copied().flatten()?;
         let word = if names_channel(command) { data.first().copied().unwrap_or(0) } else { 0 };
         let Some(channel) = self.physical(word) else {
@@ -347,8 +347,10 @@ impl Channels {
         };
         let mut words = vec![0u32; bytes as usize / 4];
         self.reply_words(command, channel, &mut words);
-        if let (Some(w), Some(slot)) = (first, words.first_mut()) {
-            *slot = w;
+        for &(at, w) in set {
+            if let Some(slot) = words.get_mut(at) {
+                *slot = w;
+            }
         }
         let sum = words.iter().fold(id as u32, |s, w| s.wrapping_add(*w));
         let mut out = Vec::with_capacity(8 + bytes as usize);
@@ -793,7 +795,7 @@ mod tests {
         let r = c.reply(VIDEO_GET_CHANNEL_CONFIG, &[GVO_ID]).unwrap();
         assert_eq!(words(&r)[1] & 1, 1, "the option channel's configuration reads");
         // A reply's first word may come from the board.
-        let r = c.reply_with(VIDEO_GET_BOARD_CONFIG, &[0], Some(9)).unwrap();
+        let r = c.reply_with(VIDEO_GET_BOARD_CONFIG, &[0], &[(0, 9)]).unwrap();
         assert_eq!(words(&r)[1], 9);
         c.reset();
         assert_eq!((c.physical(0xc6), c.option_index()), (None, None));

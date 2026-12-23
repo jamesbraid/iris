@@ -896,6 +896,25 @@ impl KonaBackend {
         }
     }
 
+    /// The TVO's phase, blank and monitor state, saved from version 9 of the engine's state.
+    pub fn visit_tvo<S: stream::Stream>(&mut self, s: &mut S) {
+        let mut words = self.option.saved_tvo();
+        s.vec_u32(&mut words);
+        if s.loading() {
+            self.option.restore_tvo(&words);
+        }
+    }
+
+    /// A state that carries none: the power-on TVO state.
+    pub fn clear_tvo(&mut self) {
+        self.option.restore_tvo(&[]);
+    }
+
+    /// `visit_tvo` over a throwaway, to read past it.
+    pub fn check_tvo<S: stream::Stream>(s: &mut S) {
+        s.vec_u32(&mut Vec::new());
+    }
+
     /// A state that carries none: nothing written yet.
     pub fn clear_sync(&mut self) {
         self.option.restore_words(&[]);
@@ -1837,7 +1856,8 @@ impl KonaBackend {
                 }
                 self.sync_blank();
                 // A Get's reply: the id, the data and their sum from byte 8, then the ready word.
-                if let Some(reply) = self.channels.reply_with(command, data, from_board) {
+                let set: Vec<(usize, u32)> = from_board.map(|w| (0, w)).into_iter().chain(self.option.reply_tail(command, data.first().copied().unwrap_or(0))).collect();
+                if let Some(reply) = self.channels.reply_with(command, data, &set) {
                     port.post_return(VIDEO_REPLY_OFFSET, &reply);
                 }
             }

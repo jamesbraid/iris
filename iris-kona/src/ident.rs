@@ -116,6 +116,8 @@ pub enum DisplayBoard {
     Dg5_2,
     /// A DG5-2 with the GVO option: option type 6 in its identity word, option mask 0x10.
     Dg5_2Gvo,
+    /// A DG5-2 with the TVO daughterboard: option type 3 in its identity word, option mask 0x40.
+    Dg5_2Tvo,
 }
 
 impl DisplayBoard {
@@ -124,6 +126,7 @@ impl DisplayBoard {
             DisplayBoard::Dg5_8 => "dg5-8",
             DisplayBoard::Dg5_2 => "dg5-2",
             DisplayBoard::Dg5_2Gvo => "dg5-2-gvo",
+            DisplayBoard::Dg5_2Tvo => "dg5-2-tvo",
         }
     }
 
@@ -132,9 +135,22 @@ impl DisplayBoard {
             DisplayBoard::Dg5_8 => &DG5_8,
             DisplayBoard::Dg5_2 => &DG5_2,
             DisplayBoard::Dg5_2Gvo => &DG5_2_GVO,
+            DisplayBoard::Dg5_2Tvo => &DG5_2_TVO,
         }
     }
 }
+
+/// The DG5-2 with a TVO: boards as a published Onyx 350 listing reads them. The identity word is the GVO's
+/// 0xf9311002 with option type 3 in bits 21-19; the rack capture's high byte is carried over (an approximation).
+pub(super) const DG5_2_TVO: Display = Display {
+    channels: 2,
+    option: 3,
+    colour_map: false,
+    external_gamma: false,
+    high: 0xf9,
+    board: BoardSpec { name: "DG5-2", part: "030-1242-001", revision: "K" },
+    option_board: Some(BoardSpec { name: "TVO", part: "030-1511-004", revision: "C" }),
+};
 
 /// The geometry boards a pipe takes: its identity record, engines, and the board word the
 /// configuration block carries.
@@ -466,7 +482,7 @@ pub struct KonaConfig {
     /// The ROM serial of the geometry board's part, 48 bits; None is the synthetic one.
     pub geometry_serial: Option<u64>,
     /// The shell models the display option board as a device of its own on the display bus
-    /// (`KonaEngine::set_display_bus`); it lets `display` name `dg5-2-gvo`.
+    /// (`KonaEngine::set_display_bus`); it lets `display` name `dg5-2-gvo` or `dg5-2-tvo`.
     pub option_slave: bool,
 }
 
@@ -593,12 +609,16 @@ impl KonaConfig {
     }
 
     /// The option mask the firmware reports in the board configuration (request 18): 0x10 for a GVO,
-    /// 0 for no option.
+    /// 0x40 for a TVO, 0 for no option.
     pub fn option_mask(&self) -> u32 {
-        if self.display_board().option == 6 { 0x10 } else { 0 }
+        match self.display_board().option {
+            6 => 0x10,
+            3 => 0x40,
+            _ => 0,
+        }
     }
 
-    /// The display generator `name` (`dg5-8`, `dg5-2`, `dg5-2-gvo`; empty for the default) and its channel
+    /// The display generator `name` (`dg5-8`, `dg5-2`, `dg5-2-gvo`, `dg5-2-tvo`; empty for the default) and its channel
     /// count, 0 or the board's own. Set after the host board, which picks the default.
     pub fn with_display(mut self, name: &str, channels: u32) -> Result<Self, String> {
         self.display = match name {
@@ -607,7 +627,10 @@ impl KonaConfig {
             "dg5-2" => Some(DisplayBoard::Dg5_2),
             "dg5-2-gvo" if self.option_slave => Some(DisplayBoard::Dg5_2Gvo),
             "dg5-2-gvo" => return Err("kona: display dg5-2-gvo needs the option board's device on the display bus (the shell's option slave); without one use dg5-2".into()),
-            other => return Err(format!("kona: display {other:?} is not a display board the model presents: dg5-8 or dg5-2")),
+            "dg5-2-tvo" if self.option_slave && matches!(self.product, Product::Ir3 | Product::Ir4) => Some(DisplayBoard::Dg5_2Tvo),
+            "dg5-2-tvo" if self.option_slave => return Err("kona: display dg5-2-tvo is placed on an ir3 or ir4 pipe, the Onyx 3000 series' and the Onyx 350's; no source places it on an Onyx2 pipe".into()),
+            "dg5-2-tvo" => return Err("kona: display dg5-2-tvo needs the option board's device on the display bus (the shell's option slave); without one use dg5-2".into()),
+            other => return Err(format!("kona: display {other:?} is not a display board the model presents: dg5-8, dg5-2, dg5-2-gvo or dg5-2-tvo")),
         };
         let board = self.display_board();
         if channels != 0 && channels != board.channels {
