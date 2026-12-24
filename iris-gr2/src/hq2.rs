@@ -325,14 +325,15 @@ impl ReadImage {
         let off = self.s2d.buf_offset.min(per_word - 1) as i32;
         let wpr = self.words_per_row as usize;
         for r in 0..self.rows as usize {
-            let gy = if self.bottom_up { self.top - (self.rows as i32 - 1) + r as i32 } else { self.top - r as i32 };
+            let down = if self.bottom_up { (self.rows as i32).wrapping_sub(1).wrapping_sub(r as i32) } else { r as i32 };
+            let gy = self.top.wrapping_sub(down);
             for k in 0..wpr {
                 let Some(d) = dst.get_mut(r * wpr + k) else { return };
                 let mut word = 0;
                 for p in 0..per_word {
-                    let i = (k as u32 * per_word + p) as i32 - off;
+                    let i = (k as u32).wrapping_mul(per_word).wrapping_add(p) as i32 - off;
                     if i >= 0 && (i as u32) < self.w {
-                        let v = self.value(read(self.x + i, gy)) & mask;
+                        let v = self.value(read(self.x.wrapping_add(i), gy)) & mask;
                         word |= v << (32 - bits * (p + 1));
                     }
                 }
@@ -974,7 +975,7 @@ impl Hq2Engine {
                     HQ2_2D_POLY_SPAN => {
                         if a[1] < PAD_X && a[2] < PAD_Y {
                             let (x, y, w) = (a[1] as i32, a[2] as i32, a[3] as i32);
-                            let (x1, x2) = (x.max(0), (x + w).min(re3::FB_W as i32));
+                            let (x1, x2) = (x.max(0), x.saturating_add(w).min(re3::FB_W as i32));
                             if x1 < x2 {
                                 self.span(x1, SCREEN_H - 1 - y, (x2 - x1) as u32, None, out);
                             }
@@ -1135,7 +1136,7 @@ impl Hq2Engine {
         let on = self.s2d.color_on;
         self.setup2d(on, out);
         for r in 0..rows {
-            let gy = SCREEN_H - 1 - (y + r as i32);
+            let gy = (SCREEN_H - 1 - r as i32).wrapping_sub(y);
             let word = |i: usize| a.get(4 + i).copied().unwrap_or(0);
             // Up to two 32-pixel halves per row.
             let halves: [u32; 2] = if w <= 16 {
@@ -1153,7 +1154,7 @@ impl Hq2Engine {
                 }
                 let pat = if hw < 32 { bits & !(u32::MAX >> hw) } else { bits };
                 if pat != 0 {
-                    self.span(x + 32 * h as i32, gy, hw, Some(pat), out);
+                    self.span(x.wrapping_add(32 * h as i32), gy, hw, Some(pat), out);
                 }
             }
         }
@@ -1171,7 +1172,7 @@ impl Hq2Engine {
                     // DMA header is y, width, height, words/row, flag, 0:
                     // derive the pixel format from pixels per word.
                     let (w, wpr) = (self.img_hdr[2], self.img_hdr[4].max(1));
-                    let per_word = (w + wpr - 1) / wpr;
+                    let per_word = w.div_ceil(wpr);
                     self.img_hdr[5] = match per_word { 4 => 2, 2 => 1, _ => 0 };
                     self.img_hdr[6] = 0;
                 }
@@ -1198,7 +1199,7 @@ impl Hq2Engine {
                 let zoom = if self.cmd == HQ2_GL_DMA_WRITE_ZOOM { gl::PixZoom::Both } else { gl::PixZoom::None };
                 self.gl_pixel_row(x as i32, y as i32, row, w, rows, fmt, &words[..wpr.min(IMG_ROW_WORDS)], zoom, out);
             } else {
-                self.image_row(x as i32, y as i32 + row as i32, w, fmt, skip, wpr.min(IMG_ROW_WORDS), out);
+                self.image_row(x as i32, (y as i32).wrapping_add(row as i32), w, fmt, skip, wpr.min(IMG_ROW_WORDS), out);
             }
             self.img_rows_done += 1;
             if self.img_rows_done == rows {
@@ -1328,11 +1329,12 @@ impl Hq2Engine {
     fn stipple_rect(&mut self, ox: i32, oy: i32, b: [i32; 4], out: &mut dyn Re3Sink) {
         let (x1, x2) = (b[0].max(0), b[2].min(re3::FB_W as i32));
         let (y1, y2) = (b[1].max(0), b[3].min(SCREEN_H));
-        let (tw, th) = (self.tile_w.max(1) as i32, self.tile_h.max(1) as i32);
+        let side = |s: u32| s.clamp(1, i32::MAX as u32) as i32;
+        let (tw, th) = (side(self.tile_w), side(self.tile_h));
         if x1 >= x2 || y1 >= y2 {
             return;
         }
-        let stride = ((tw + 31) / 32) as usize;
+        let stride = (tw as usize).div_ceil(32);
         let tile = self.tile;
         let bit = |tx: i32, ty: i32| -> bool {
             let i = ty as usize * stride + tx as usize / 32;
@@ -1343,13 +1345,13 @@ impl Hq2Engine {
         self.setup2d(fg, out);
         let mut cur = fg;
         for y in y1..y2 {
-            let ty = (y - oy).rem_euclid(th);
+            let ty = y.wrapping_sub(oy).rem_euclid(th);
             let gy = SCREEN_H - 1 - y;
             let mut x = x1;
             while x < x2 {
-                let on = bit((x - ox).rem_euclid(tw), ty);
+                let on = bit(x.wrapping_sub(ox).rem_euclid(tw), ty);
                 let mut e = x + 1;
-                while e < x2 && bit((e - ox).rem_euclid(tw), ty) == on {
+                while e < x2 && bit(e.wrapping_sub(ox).rem_euclid(tw), ty) == on {
                     e += 1;
                 }
                 if on || opaque {
@@ -1371,7 +1373,8 @@ impl Hq2Engine {
     fn tile_rect(&mut self, ox: i32, oy: i32, b: [i32; 4], out: &mut dyn Re3Sink) {
         let (x1, x2) = (b[0].max(0), b[2].min(re3::FB_W as i32));
         let (y1, y2) = (b[1].max(0), b[3].min(SCREEN_H));
-        let (tw, th) = (self.tile_w.max(1) as i32, self.tile_h.max(1) as i32);
+        let side = |s: u32| s.clamp(1, i32::MAX as u32) as i32;
+        let (tw, th) = (side(self.tile_w), side(self.tile_h));
         if x1 >= x2 || y1 >= y2 {
             return;
         }
@@ -1380,7 +1383,7 @@ impl Hq2Engine {
         // first; rows are ceil(width * bpp / 32) words.
         let per_word: i32 = match self.tile_fmt { 2 => 4, 1 => 2, _ => 1 };
         let bits = 32 / per_word as u32;
-        let stride = ((tw + per_word - 1) / per_word) as usize;
+        let stride = (tw as usize).div_ceil(per_word as usize);
         let tile = self.tile;
         let tile_px = |tx: i32, ty: i32| -> u32 {
             let i = ty as usize * stride + (tx / per_word) as usize;
@@ -1390,14 +1393,14 @@ impl Hq2Engine {
         let fg = self.s2d.fg;
         self.setup2d(fg, out);
         for y in y1..y2 {
-            let ty = (y - oy).rem_euclid(th);
+            let ty = y.wrapping_sub(oy).rem_euclid(th);
             let gy = SCREEN_H - 1 - y;
             // Emit runs of equal colour.
             let mut x = x1;
             while x < x2 {
-                let c = tile_px((x - ox).rem_euclid(tw), ty);
+                let c = tile_px(x.wrapping_sub(ox).rem_euclid(tw), ty);
                 let mut e = x + 1;
-                while e < x2 && tile_px((e - ox).rem_euclid(tw), ty) == c {
+                while e < x2 && tile_px(e.wrapping_sub(ox).rem_euclid(tw), ty) == c {
                     e += 1;
                 }
                 self.image2d(c, out);
@@ -1603,7 +1606,7 @@ impl Hq2Engine {
             HQ2_2D_READ_IMAGE => {
                 let req = ReadImage {
                     x: a[1] as i32,
-                    top: SCREEN_H - 1 - a[2] as i32,
+                    top: (SCREEN_H - 1).wrapping_sub(a[2] as i32),
                     w: a[3],
                     rows: a[4],
                     words_per_row: a[0],
@@ -1616,7 +1619,7 @@ impl Hq2Engine {
             HQ2_2D_DMA_READ_PIXELS => {
                 let req = ReadImage {
                     x: a[0] as i32,
-                    top: SCREEN_H - 1 - a[1] as i32,
+                    top: (SCREEN_H - 1).wrapping_sub(a[1] as i32),
                     w: a[2],
                     rows: a[3],
                     words_per_row: a[4],
@@ -1659,7 +1662,7 @@ impl Hq2Engine {
                 let (sx, sy, w, h, dx, dy) = (a[2] as i32, a[3] as i32, a[4] as i32, a[5] as i32, a[6] as i32, a[7] as i32);
                 let fg = self.s2d.fg;
                 self.setup2d(fg, out);
-                out.copy(sx, SCREEN_H - sy - h, w, h, dx, SCREEN_H - dy - h, 0);
+                out.copy(sx, SCREEN_H.wrapping_sub(sy).wrapping_sub(h), w, h, dx, SCREEN_H.wrapping_sub(dy).wrapping_sub(h), 0);
             }
             HQ2_2D_ROP => {
                 self.s2d.fg = a[0];
@@ -1692,7 +1695,7 @@ impl Hq2Engine {
                 let (sx, sy, w, h, dx, dy) =
                     (a[2] as i32, a[3] as i32, a[4] as i32, a[5] as i32, a[6] as i32, a[7] as i32);
                 // RECTCOPY takes X-style y (top edge, top-down); VRAM is bottom-up.
-                out.copy(sx, SCREEN_H - sy - h, w, h, dx, SCREEN_H - dy - h, 0);
+                out.copy(sx, SCREEN_H.wrapping_sub(sy).wrapping_sub(h), w, h, dx, SCREEN_H.wrapping_sub(dy).wrapping_sub(h), 0);
             }
             _ if self.gl_execute(cmd, out) => {}
             _ => {
@@ -1747,9 +1750,9 @@ impl Hq2Engine {
         let (mut x, mut n, mut pat) = (x, n as i32, pattern.unwrap_or(0));
         if x < 0 {
             // Bank-coded X can't express negative columns: trim the span.
-            n += x;
+            n = n.saturating_add(x);
             if pattern.is_some() {
-                pat = if -x >= 32 { 0 } else { pat << -x };
+                pat = if x <= -32 { 0 } else { pat << -x };
             }
             x = 0;
         }
@@ -1780,8 +1783,8 @@ impl Hq2Engine {
         let mode = a[2];
         let (xorig, yorig) = (a[3] as i32, a[4] as i32);
         let (xmove, ymove) = (a[5] as i32, a[6] as i32);
-        let left = self.cx - xorig;
-        let bottom = self.cy - yorig;
+        let left = self.cx.wrapping_sub(xorig);
+        let bottom = self.cy.wrapping_sub(yorig);
         for k in 0..ysize as usize {
             let row = a[7 + k];
             // Narrow glyphs are 16-bit rows in the low halfword whatever the mode
@@ -1791,10 +1794,10 @@ impl Hq2Engine {
                 pat &= !(u32::MAX >> xsize); // keep only the leftmost xsize bits
             }
             if pat != 0 {
-                self.span(left, bottom + k as i32, xsize, Some(pat), out);
+                self.span(left, bottom.wrapping_add(k as i32), xsize, Some(pat), out);
             }
         }
-        self.cx += xmove;
-        self.cy += ymove;
+        self.cx = self.cx.wrapping_add(xmove);
+        self.cy = self.cy.wrapping_add(ymove);
     }
 }

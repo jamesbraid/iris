@@ -782,10 +782,12 @@ impl GlState {
     /// as x0, y0, x1, y1 (exclusive).
     fn clip_rect(&self) -> [i32; 4] {
         let [wx, wy, ww, wh] = self.win;
-        let mut r = [wx, wy, wx + ww, wy + wh];
+        // A guest's words: saturate, since what is past the screen is clipped.
+        let mut r = [wx, wy, wx.saturating_add(ww), wy.saturating_add(wh)];
         let s = self.scissor;
         if !(s[0] == 0 && s[1] == 0 && s[2] >= 0x7ff && s[3] >= 0x7ff) {
-            r = [r[0].max(wx + s[0]), r[1].max(wy + s[1]), r[2].min(wx + s[2] + 1), r[3].min(wy + s[3] + 1)];
+            let at = |o: i32, d: i32| o.saturating_add(d);
+            r = [r[0].max(at(wx, s[0])), r[1].max(at(wy, s[1])), r[2].min(at(at(wx, s[2]), 1)), r[3].min(at(at(wy, s[3]), 1))];
         }
         [r[0].max(0), r[1].max(0), r[2].min(re3::FB_W as i32), r[3].min(SCREEN_H)]
     }
@@ -941,8 +943,8 @@ impl Hq2Engine {
         s2d.buf_select = self.gl.pix_pack;
         s2d.buf_offset = 0;
         let req = ReadImage {
-            x: self.gl.win[0] + a[0] as i32,
-            top: self.gl.win[1] + a[1] as i32 + rows as i32 - 1,
+            x: self.gl.win[0].wrapping_add(a[0] as i32),
+            top: self.gl.win[1].wrapping_add(a[1] as i32).wrapping_add(rows as i32).wrapping_sub(1),
             w,
             rows,
             words_per_row: wpr,
@@ -971,8 +973,8 @@ impl Hq2Engine {
         };
         s2d.buf_offset = 0;
         let req = ReadImage {
-            x: self.gl.win[0] + a[0] as i32,
-            top: self.gl.win[1] + a[1] as i32 + rows as i32 - 1,
+            x: self.gl.win[0].wrapping_add(a[0] as i32),
+            top: self.gl.win[1].wrapping_add(a[1] as i32).wrapping_add(rows as i32).wrapping_sub(1),
             w,
             rows,
             words_per_row: wpr,
@@ -1497,8 +1499,8 @@ impl Hq2Engine {
             T_READ_RECT => self.gl_mailbox_read(&a, out),
             T_IRIS_SETCPOS => {
                 // Screen coordinates (getcpos x + count).
-                g.cpos[0] = a[0] as i32 - g.win[0];
-                g.cpos[1] = a[1] as i32 - g.win[1];
+                g.cpos[0] = (a[0] as i32).wrapping_sub(g.win[0]);
+                g.cpos[1] = (a[1] as i32).wrapping_sub(g.win[1]);
                 g.rpos = [g.cpos[0] as f32, g.cpos[1] as f32];
             }
             T_GET_ORIGIN => {
@@ -1548,8 +1550,8 @@ impl Hq2Engine {
             T_IRIS_GETCPOS => {
                 // Screen coordinates (IRIS GL getcpos; writepixels subtracts
                 // getorigin to place its row).
-                out.shram(rb, (g.win[0] + g.cpos[0]) as u32);
-                out.shram(rb + 1, (g.win[1] + g.cpos[1]) as u32);
+                out.shram(rb, g.win[0].wrapping_add(g.cpos[0]) as u32);
+                out.shram(rb + 1, g.win[1].wrapping_add(g.cpos[1]) as u32);
                 // Status: negative = invalid (gl_g_getcpos keeps its old
                 // values), zero = nothing to draw (gl_g_writepixels returns
                 // at once: mandel's window stayed grey), positive = valid.
@@ -1709,7 +1711,7 @@ impl Hq2Engine {
             T_PIX_DATA => format!("GL_PIXEL_DATA {} words (chunk {})", self.last_nargs, self.pix_n),
             T_PIX_RECT => format!("GL_PIXELS_PLACE ({}, {}) {} px {}", a[0] as i32, a[1] as i32, a[2], if a[4] != 0 { "right to left" } else { "" }),
             T_IRIS_SETCPOS => format!("IRISGL_SETCPOS ({}, {}) {:#x}", a[0] as i32, a[1] as i32, a[2]),
-            T_IRIS_GETCPOS => format!("IRISGL_GETCPOS -> screen ({}, {}){}", g.win[0] + g.cpos[0], g.win[1] + g.cpos[1],
+            T_IRIS_GETCPOS => format!("IRISGL_GETCPOS -> screen ({}, {}){}", g.win[0].wrapping_add(g.cpos[0]), g.win[1].wrapping_add(g.cpos[1]),
                 if g.cpos[2] != 0 { " invalid" } else { "" }),
             T_GET_COLOR | T_GET_NORMAL | T_GET_RASTERPOS => format!("{} -> shram[{:#x}]", super::index_label(cmd), self.readback_shram()),
             T_READ_DONE => "GL_READ_DONE".to_string(),
@@ -1956,7 +1958,7 @@ impl Hq2Engine {
     /// One software-pipeline fragment (window coordinates, GL y up) through
     /// the hardware per-pixel path: Z/stencil, blend, logic op, masks.
     fn gl_fragment(&mut self, x: i32, y: i32, z: u32, c: [f32; 4], out: &mut dyn Re3Sink) {
-        let (sx, sy) = (self.gl.win[0] + x, self.gl.win[1] + y);
+        let (sx, sy) = (self.gl.win[0].wrapping_add(x), self.gl.win[1].wrapping_add(y));
         if !self.gl.pixel_visible(sx, sy) {
             return;
         }
@@ -2025,8 +2027,8 @@ impl Hq2Engine {
             return;
         }
         let rows = &a[BITMAP_HDR..BITMAP_HDR + block as usize];
-        let x0 = g.win[0] + (rx - xorig).floor() as i32;
-        let bottom = g.win[1] + (ry - yorig).floor() as i32;
+        let x0 = g.win[0].wrapping_add((rx - xorig).floor() as i32);
+        let bottom = g.win[1].wrapping_add((ry - yorig).floor() as i32);
         let wmask = if w >= 32 { u32::MAX } else { !(u32::MAX >> w) };
         let c = g.to_fixed(g.cpos_color);
         self.gl_setup(out);
@@ -2036,10 +2038,10 @@ impl Hq2Engine {
             if bits == 0 {
                 continue;
             }
-            let y = bottom + h - 1 - r;
-            let (pieces, np) = self.gl.span_pieces(y, x0, x0 + w);
+            let y = bottom.wrapping_add(h - 1 - r);
+            let (pieces, np) = self.gl.span_pieces(y, x0, x0.saturating_add(w));
             for &(s, e) in &pieces[..np] {
-                let sh = (s - x0) as u32;
+                let sh = s.wrapping_sub(x0) as u32;
                 self.span(s, y, (e - s) as u32, Some(if sh >= 32 { 0 } else { bits << sh }), out);
             }
         }
@@ -2053,8 +2055,8 @@ impl Hq2Engine {
         let (w, h) = (hi(b[0]), lo(b[0]));
         let (xorig, yorig) = (hi(b[1]), lo(b[1]));
         let (cx, cy, invalid) = (g.cpos[0], g.cpos[1], g.cpos[2]);
-        g.cpos[0] += hi(b[2]);
-        g.cpos[1] += lo(b[2]);
+        g.cpos[0] = g.cpos[0].wrapping_add(hi(b[2]));
+        g.cpos[1] = g.cpos[1].wrapping_add(lo(b[2]));
         if invalid != 0 || w <= 0 || h <= 0 {
             return;
         }
@@ -2065,7 +2067,7 @@ impl Hq2Engine {
             let skip = (b[3] & 1 == 0) as usize;
             data.iter().flat_map(|&v| [(v & 0xffff) << 16, v & 0xffff_0000]).skip(skip).collect()
         };
-        let (x0, top) = (g.win[0] + cx - xorig, g.win[1] + cy - yorig + h - 1);
+        let (x0, top) = (g.win[0].wrapping_add(cx).wrapping_sub(xorig), g.win[1].wrapping_add(cy).wrapping_add(h - 1 - yorig));
         let wmask = if w >= 32 { u32::MAX } else { !(u32::MAX >> w) };
         let c = g.to_fixed(g.color);
         self.gl_setup(out);
@@ -2075,10 +2077,10 @@ impl Hq2Engine {
             if bits == 0 {
                 continue;
             }
-            let y = top - r as i32;
-            let (pieces, np) = self.gl.span_pieces(y, x0, x0 + w);
+            let y = top.wrapping_sub(r as i32);
+            let (pieces, np) = self.gl.span_pieces(y, x0, x0.saturating_add(w));
             for &(a, e) in &pieces[..np] {
-                let sh = (a - x0) as u32;
+                let sh = a.wrapping_sub(x0) as u32;
                 self.span(a, y, (e - a) as u32, Some(if sh >= 32 { 0 } else { bits << sh }), out);
             }
         }
@@ -2178,7 +2180,7 @@ impl Hq2Engine {
             out.reg(re3::REG_XMAX, (r[2] - 1) as u32);
             out.reg(re3::REG_YMIN, r[1] as u32);
             out.reg(re3::REG_YMAX, (r[3] - 1) as u32);
-            out.copy(wx + sx, wy + sy, w, h, wx + dx, wy + dy, mode);
+            out.copy(wx.wrapping_add(sx), wy.wrapping_add(sy), w, h, wx.wrapping_add(dx), wy.wrapping_add(dy), mode);
         }
         out.reg(re3::REG_XMIN, 0);
         out.reg(re3::REG_XMAX, re3::FB_W as u32 - 1);
