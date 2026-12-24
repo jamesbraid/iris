@@ -167,6 +167,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   O2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
+- VPro: reading a colour-index window back (the X server's GetImage) no longer returns zeros when another window's
+  pixel mode was selected last, and reads across windows of different visuals decode each pixel by its own window.
+- VPro: uploads of RGBA32, 5-6-5, 10-10-10-2, BGRA and single-component images into textures store the right texels,
+  16-bit luminance-alpha keeps its alpha, and float colours on integer-vertex primitives are no longer one step off.
 - VPro: a guest store to the board status word no longer crashes the emulator, and a copy or DMA naming
   field-size code 7 no longer reads and writes the wrong bits (debug builds crashed).
 - VPro GPU raster (`raster = "wgpu"`): a large copy or a surface based past 4 GiB no longer stops the board, and
