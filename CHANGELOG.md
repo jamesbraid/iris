@@ -13,6 +13,16 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ## December 2026
 
+### Graphics
+
+- IMPACT (Indigo2, Octane): the X server's screen saver blanks the screen.
+- IMPACT: more of IRIX's standalone graphics diagnostic is answered as a board would (DAC, XMAP and VC3 registers,
+  the rows its triangles cover).
+- IMPACT: a guest-sized triangle or line can no longer stall the emulator, and a `glDrawPixels` row narrower than a
+  pixel no longer stops a debug build.
+- IMPACT: OpenGL pixels whose centre lies exactly on a triangle edge can come out differently (140 pixels
+  of glprim's depth scene).
+
 ### Machines
 
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
