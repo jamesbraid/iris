@@ -73,6 +73,9 @@ fn texel_word(a: u32) -> u32 {
 }
 
 fn texel_load(a: u32, n: u32) -> u32 {
+    if (a & 7u) + n > 8u {
+        return 0u;
+    }
     let w = texel_word(a);
     let shift = 64u - 8u * ((a & 7u) + n);
     let m = vram_mask(n);
@@ -88,6 +91,9 @@ fn texel_load(a: u32, n: u32) -> u32 {
 }
 
 fn texel_load64(a: u32, n: u32) -> vec2<u32> {
+    if (a & 7u) + n > 8u {
+        return vec2<u32>(0u);
+    }
     let w = texel_word(a);
     let shift = 64u - 8u * ((a & 7u) + n);
     let lo = vram_texels[w];
