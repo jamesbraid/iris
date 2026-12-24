@@ -114,6 +114,9 @@ pub struct Dac {
 
 /// DAC register: the pixel read mask; zero blanks the screen.
 pub const DAC_PIXMASK: u32 = 4;
+/// DAC registers: the part's ID and revision, read only.
+const DAC_ID: u32 = 0x03;
+const DAC_REVISION: u32 = 0x0B;
 /// DAC registers: the pixel clock PLL's control, reference divider and
 /// feedback divider.
 const DAC_PLL_CONTROL: u32 = 0x09;
@@ -187,6 +190,9 @@ impl Dac {
         match t.crs {
             // The halfword reads as it is written, register number in bits 15:8.
             0 => (self.addr & 0xFF) << 8 | (self.addr >> 8 & 0xFF),
+            // The pair IRIX's diagnostic accepts without a warning: an ADV7162.
+            2 if self.addr == DAC_ID => 0x79,
+            2 if self.addr == DAC_REVISION => 1,
             2 => self.regs.get(self.addr),
             3 => self.mode,
             _ => 0,
@@ -724,5 +730,16 @@ mod tests {
         store(&mut dcb, DAC_ADDR + 1, 8, DAC_PIXMASK as u64);
         store(&mut dcb, DAC_DATA, 8, 0);
         assert_eq!(dcb.dac.pixmask(), 0);
+    }
+
+    #[test]
+    fn the_dac_answers_its_id_and_revision() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        for (number, want) in [(DAC_ID, 0x79), (DAC_REVISION, 1)] {
+            store(&mut dcb, DAC_ADDR, 16, (number << 8) as u64);
+            store(&mut dcb, DAC_DATA, 8, 0);
+            let t = Txn::decode(DAC_DATA);
+            assert_eq!(dcb.read(t) & 0xFF, want, "register {number:#x}");
+        }
     }
 }
