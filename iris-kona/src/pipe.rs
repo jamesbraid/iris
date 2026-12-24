@@ -22,6 +22,7 @@ use super::flash::{Action as FlashAction, Flash, FlashOp};
 use super::frame::{tables, Packet, Port, Step, FrameTables};
 use super::front::Host;
 use super::ident::{self, KonaConfig};
+use super::back::display::channels::POWER_UP_DEPTH;
 use super::back::KonaBackend;
 use super::job::{BackPort, ContextEvent, Grammar, Job, Reply};
 use crate::devlog::LogModule;
@@ -194,6 +195,8 @@ pub(super) struct Core {
     pub failed: Option<String>,
 
     pub managed: (u32, u32),
+    /// The pixel depth the last firmware start picked, a code of the configuration block's.
+    pub pixel_depth: u32,
 
     pub map_ram: Box<[u32]>,
     pub flash: Flash,
@@ -246,6 +249,7 @@ impl Core {
             context_page_pending: false,
             failed: None,
             managed: (1280, 1024),
+            pixel_depth: POWER_UP_DEPTH,
             map_ram: vec![0u32; MAPRAM_ENTRIES].into_boxed_slice(),
             flash,
             dma: Dma::new(),
@@ -276,7 +280,7 @@ impl Core {
     /// are the build's. A loaded stream starts with every framer idle.
     pub(super) fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { cfg: _, tables: _, input: _, saved: _, kernel: _, dma_fifo: _, kernel_input: _, kernel_privileged: _, suspended_owner: _, gl_grammar: _, swapin: _, return_page: _, reason_page: _, reason_unread: _, reason_posted: _, reason_queue: _, contexts: _, context_count: _, current: _, context_page_pending: _, failed: _, managed: _, map_ram: _, flash: _, dma: _, dma_fault: _, port_addr: _, icu_control: _, arm_low: _, arm_high: _, load_open: _, load_count: _, load_sections: _, load_record: _, indirect_select: _ } = self;
+        let Self { cfg: _, tables: _, input: _, saved: _, kernel: _, dma_fifo: _, kernel_input: _, kernel_privileged: _, suspended_owner: _, gl_grammar: _, swapin: _, return_page: _, reason_page: _, reason_unread: _, reason_posted: _, reason_queue: _, contexts: _, context_count: _, current: _, context_page_pending: _, failed: _, managed: _, pixel_depth: _, map_ram: _, flash: _, dma: _, dma_fault: _, port_addr: _, icu_control: _, arm_low: _, arm_high: _, load_open: _, load_count: _, load_sections: _, load_record: _, indirect_select: _ } = self;
         self.input.visit(s);
         s.len(self.saved.len());
         let t = self.tables;
@@ -326,6 +330,7 @@ impl Core {
         }
         s.u32(&mut self.managed.0);
         s.u32(&mut self.managed.1);
+        s.u32(&mut self.pixel_depth);
         s.u32s(&mut self.map_ram);
         self.flash.visit(s);
         self.dma.visit(s);
@@ -380,6 +385,7 @@ impl Core {
         self.context_page_pending = false;
         self.failed = None;
         self.managed = (1280, 1024);
+        self.pixel_depth = POWER_UP_DEPTH;
         self.map_ram.fill(0);
         self.dma.reset();
         self.dma_fault = false;
@@ -993,7 +999,7 @@ impl Core {
             CONTEXT_DEACTIVATE => self.context_deactivate(h, be, a[0]),
             SET_UP_OUTPUT_DMA_FOR_HOST_READ => self.register_return_page(h, a[0], a[1]),
             QUERY_BOARD_CONFIGURATION_BLOCK => {
-                let block = ident::config_block(&self.cfg, self.managed.0, self.managed.1);
+                let block = ident::config_block(&self.cfg, self.managed, self.pixel_depth);
                 self.post_return(h, p.selector, ident::CONFIG_OFFSET, &block);
             }
             EEPROM_OPERATION => {

@@ -1247,7 +1247,8 @@ impl KonaBackend {
                 if frame != self.cfg.managed {
                     crate::dlog!(LogModule::Kona, "kona: the combination set a managed area of {}x{}; the board keeps {}x{}", frame.0, frame.1, self.cfg.managed.0, self.cfg.managed.1);
                 }
-                port.set_managed_size(self.cfg.managed.0, self.cfg.managed.1)
+                port.set_managed_size(self.cfg.managed.0, self.cfg.managed.1);
+                port.set_pixel_depth(self.channels.depth);
             }
             Job::Command { grammar: Grammar::Gl, selector: CONFIGURE_FRAME_BUFFER_LAYOUT, args, .. } => {
                 self.buffer_config(args);

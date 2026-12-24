@@ -325,6 +325,8 @@ const REPLY_WORDS: &[(usize, u32)] = &[
     // The option type of a DG5 with no option board, as the display firmware's init_config stores it.
     (0x18, 7),
     (0x48, 1),
+    // Medium pixel depth, which the display firmware's SetupFrameBuffer picks at its start.
+    (0x8c, 1),
 ];
 
 /// The writes to guest memory the recording shows, with `REPLY_WORDS` as this board answers them.
