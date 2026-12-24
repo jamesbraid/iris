@@ -434,6 +434,30 @@ fn a_dma_pixel_write_takes_the_packet_that_follows() {
     assert!(text.contains("1 writes (1 by DMA)") && text.contains("1 with no write waiting"), "{text}");
 }
 
+/// A set-up that arrives between a DMA write and its packet can name an image of another size. The rows of the
+/// write then draw nothing, the packet still completes, and the next write draws.
+#[test]
+fn a_set_up_changed_before_the_rows_arrive_draws_nothing() {
+    let (mut b, mut r) = (backend(), Rig::new());
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &INDEX_GC);
+    r.ram.put_words(0x40_0000, &[0x0102_0304, 0x0506_0708]);
+    let announced = [0x10, 0, 1, 8, 4, 2, 0];
+    let packet = || Job::DmaIn { io: 0x40_0000, physical: true, lines: 2, per_line: 4, pitch: 4 };
+    // A row more, a row less, a word more in a row, and a source packing the model does not know.
+    for later in [[0x10, 0, 1, 8, 4, 3, 0], [0x10, 0, 1, 8, 4, 1, 0], [0x10, 0, 1, 8, 5, 2, 0], [0x10, 9, 1, 8, 4, 2, 0]] {
+        r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &announced);
+        r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[0, 0]);
+        r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &later);
+        assert_eq!(r.send(&mut b, packet()), Reply::Done, "{later:?}");
+        assert_eq!(b.store.read(0, 1023, 1), 0, "{later:?}");
+    }
+    assert!(run(&mut b, &["status"]).1.contains("0 writes (0 by DMA)"));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &announced);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[0, 0]);
+    assert_eq!(r.send(&mut b, packet()), Reply::Done);
+    assert_eq!([b.store.read(0, 1023, 1), b.store.read(3, 1022, 1)], [0x100, 0x800]);
+}
+
 /// A read answers on the return page after its first word, which is set
 /// last; with no context current it is not answered.
 #[test]

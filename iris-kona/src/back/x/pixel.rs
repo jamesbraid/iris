@@ -667,20 +667,21 @@ impl XState {
         self.pixel.counts.unexpected += 1;
     }
 
-    /// The rows of the open write, as the words of the data run or the DMA
-    /// packet. A count that is not what the setup announced draws nothing.
+    /// The rows of the open write, as the data run's or the DMA packet's words. A count that is not what the
+    /// setup announced, or announces now, draws nothing.
     pub fn pixel_rows(&mut self, surface: &Surface<'_>, words: &[u32]) {
         let Some(p) = self.pixel.pending.take() else {
             self.pixel.counts.unexpected += 1;
             return;
         };
-        if words.len() != p.words {
+        // The set-up can change while the rows are on their way: they must fit the image it names now.
+        let setup = self.pixel.setup.filter(|s| s.words().is_some_and(|(_, all)| all == words.len()));
+        let (true, Some(setup)) = (words.len() == p.words, setup) else {
             self.pixel.counts.short += 1;
             return;
-        }
+        };
         self.pixel.counts.writes += 1;
         self.pixel.counts.dma_writes += p.dma as u64;
-        let Some(setup) = self.pixel.setup else { return };
         let Some((stride, _)) = setup.words() else { return };
         let gc = match decode_write(&self.gc, &setup) {
             Ok(gc) => gc,
