@@ -606,17 +606,24 @@ impl SessionController {
             });
         }
         if s.has_audio || !live {
+            let muted = iris::host_audio::muted();
             lights.push(DeviceLight {
                 id: ids::status::AUDIO.into(),
                 icon: Icon::Audio,
-                state: if !live {
+                state: if !live || muted {
                     LightState::Off
                 } else if s.audio_moving {
                     LightState::Active
                 } else {
                     LightState::Idle
                 },
-                tooltip: if s.audio_moving { t!("status-audio-playing-tip") } else { t!("status-audio-tip") },
+                tooltip: if muted {
+                    t!("status-audio-muted-tip")
+                } else if s.audio_moving {
+                    t!("status-audio-playing-tip")
+                } else {
+                    t!("status-audio-tip")
+                },
                 badge: None,
                 target: LightTarget::Audio,
             });
