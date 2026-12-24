@@ -623,6 +623,26 @@ fn ddx_draw_image_and_copy_rect() {
     assert_eq!(copied, vec![0x11, 0x12, 0x13, 0x14, 0x15, 0x16]);
 }
 
+/// Slot 303 takes (x, y) pairs in X's top-down y.
+#[test]
+fn ddx_point_list_draws_one_pixel_per_pair() {
+    use super::hq2::*;
+    let g = &live_gr2(Gr2Variant::Xz);
+    cmd(g, HQ2_2D_BEGIN, 0);
+    cmd(g, HQ2_2D_MODE, 0x1009);
+    cmd(g, HQ2_2D_ROP, 7);
+    for v in [0xff, 3, 0] { data(g, v); }
+    cmd(g, 303, 0); // the slot gr2.so expDrawPoints stores to
+    let on = [(0x30, 0x40), (0x31, 0x41), (0x300, 0x50)];
+    let off = [(0x500, 0x10), (0x20, 0x400), (-5, 0x60), (0x70, -5)];
+    for (x, y) in on.into_iter().chain(off) { data(g, x as u32); data(g, y as u32); }
+    cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+    g.wait_idle();
+    let px = |x: usize, y: usize| g.vram()[(1023 - y) * FB_W + x] & 0xff_ffff;
+    for (x, y) in on { assert_eq!(px(x as usize, y as usize), 7, "({x:#x}, {y:#x})"); }
+    assert_eq!(g.vram().iter().filter(|&&p| p & 0xff_ffff != 0).count(), on.len());
+}
+
 /// Terminal glyphs, spans, lines and stipples as Xsgi sends them (trace
 /// replays), plus overlay composition through the aux CLUT block.
 #[test]

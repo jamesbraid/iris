@@ -177,6 +177,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - GR2 (XZ/Elan/Extreme): points, bitmaps, characters and IRIS GL boxes are now depth-tested, stencilled and
   blended like filled polygons; pixel rows (glDrawPixels, lrectwrite) are stencilled and blended, not depth-tested.
 - GR2: the bottom screen line is shown in its window's display mode, not in mode 0.
+- GR2: points drawn by the X server (point lists, thin arcs) now appear.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
