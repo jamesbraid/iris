@@ -588,7 +588,7 @@ impl DevicePlacement {
                     GraphicsBoard::Newport => NEWPORT_POINTS,
                     GraphicsBoard::Xz | GraphicsBoard::Elan | GraphicsBoard::Extreme => &["gr2"],
                     GraphicsBoard::V6 | GraphicsBoard::V8 | GraphicsBoard::V10 | GraphicsBoard::V12 => &["odyssey"],
-                    GraphicsBoard::Ir2 | GraphicsBoard::Ir2e | GraphicsBoard::Ir3 => &["kona"],
+                    GraphicsBoard::Ir2 | GraphicsBoard::Ir2e | GraphicsBoard::Ir3 | GraphicsBoard::Ir4 => &["kona"],
                     _ => &[],
                 },
                 _ => &[],

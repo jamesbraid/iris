@@ -335,7 +335,7 @@ fn pipe_commands(hub: &Arc<Hub>, words: &[u32]) {
 fn a_two_node_onyx2_builds_with_a_pipe_that_answers_its_widget_identity() {
     use crate::config::GraphicsBoard;
     big_stack(|| {
-        for (model, raster_managers) in [(GraphicsBoard::Ir2, 1), (GraphicsBoard::Ir2, 2), (GraphicsBoard::Ir3, 1)] {
+        for (model, raster_managers) in [(GraphicsBoard::Ir2, 1), (GraphicsBoard::Ir2, 2), (GraphicsBoard::Ir3, 1), (GraphicsBoard::Ir4, 2)] {
             let board = crate::devices::BoardConfig { model, raster_managers, ..Default::default() };
             let dir = TempPath::dir("ip27-pipe");
             let m = test_support::machine(&onyx2_with(&dir, 2, board)).unwrap();
@@ -364,11 +364,11 @@ fn without_a_board_the_graphics_slot_holds_the_test_widget() {
 fn the_deskside_takes_an_ir2_ir2e_or_ir3_pipe_with_one_or_two_raster_managers() {
     use crate::config::{GraphicsBoard, MachineConfig};
     use crate::devices::{ConfiguredDevice, DeviceModel};
-    for (arg, model, rms) in [("kona,model=ir2", GraphicsBoard::Ir2, 1), ("kona,model=ir2,raster_managers=2", GraphicsBoard::Ir2, 2), ("kona,model=ir2e,raster_managers=2", GraphicsBoard::Ir2e, 2), ("kona,model=ir3", GraphicsBoard::Ir3, 1)] {
+    for (arg, model, rms) in [("kona,model=ir2", GraphicsBoard::Ir2, 1), ("kona,model=ir2,raster_managers=2", GraphicsBoard::Ir2, 2), ("kona,model=ir2e,raster_managers=2", GraphicsBoard::Ir2e, 2), ("kona,model=ir3", GraphicsBoard::Ir3, 1), ("kona,model=ir4", GraphicsBoard::Ir4, 1)] {
         let DeviceModel::Board(b) = ConfiguredDevice::from_arg(arg).unwrap().device else { panic!("{arg}") };
         assert_eq!((b.model, b.raster_managers), (model, rms), "{arg}");
     }
-    assert_eq!(MachineProfile::Onyx2Ip27.graphics_boards(), [GraphicsBoard::Ir2, GraphicsBoard::Ir2e, GraphicsBoard::Ir3]);
+    assert_eq!(MachineProfile::Onyx2Ip27.graphics_boards(), [GraphicsBoard::Ir2, GraphicsBoard::Ir2e, GraphicsBoard::Ir3, GraphicsBoard::Ir4]);
     for other in [MachineProfile::OctaneIp30, MachineProfile::Origin2000Ip27, MachineProfile::Origin200Ip29, MachineProfile::IndyIp24, MachineProfile::Indigo2Ip22] {
         assert!(other.graphics_boards().iter().all(|b| crate::dev::kona::KonaProduct::of_board(*b).is_none()), "{other:?}");
     }

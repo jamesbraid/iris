@@ -65,6 +65,7 @@
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
+use crate::back::store::layout::{managed_pixels, FrameMemory};
 use crate::defs::*;
 use crate::stream::Stream;
 use crate::devlog::LogModule;
@@ -80,12 +81,6 @@ pub const FB: (u32, u32) = (1280, 1024);
 
 /// The largest width or height a command may name.
 const MAX_DIM: u32 = 16384;
-
-/// The raster managers' pixel memory, and the width the budget rounds up to: a combination is within budget
-/// when managers x 20,971,520 / (height x width to a multiple of 160) is at least 8 for Small
-/// pixels and 16 for Medium.
-const RM_PIXEL_BYTES: u64 = 20_971_520;
-const TILE_WIDTH: u64 = 160;
 
 /// One channel's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +153,8 @@ pub struct Channels {
     /// A setter raised the error flag, which stops a stored combination.
     pub error: bool,
     rm_count: u32,
+    /// The pixel memory each raster manager has.
+    memory: FrameMemory,
     /// The board's channels: those past it do not exist.
     count: usize,
 }
@@ -176,7 +173,7 @@ impl Channels {
         c.loaded = true;
         c.format = FB;
         c.input = [0, FB.1 - 1, FB.0, FB.1];
-        Channels { channel, blanked: false, frame: FB, error: false, rm_count, count: CHANNELS }
+        Channels { channel, blanked: false, frame: FB, error: false, rm_count, memory: FrameMemory::Mb80, count: CHANNELS }
     }
 
     /// The channels of a board that drives `count`.
@@ -185,17 +182,22 @@ impl Channels {
         self
     }
 
+    pub fn with_memory(mut self, memory: FrameMemory) -> Channels {
+        self.memory = memory;
+        self
+    }
+
     pub fn count(&self) -> usize {
         self.count
     }
 
     pub fn reset(&mut self) {
-        *self = Channels::new(self.rm_count).with_count(self.count);
+        *self = Channels::new(self.rm_count).with_count(self.count).with_memory(self.memory);
     }
 
     /// The state, as the stream module reads and writes it.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
-        let Self { channel: _, blanked: _, frame: _, error: _, rm_count: _, count: _ } = self;
+        let Self { channel: _, blanked: _, frame: _, error: _, rm_count: _, memory: _, count: _ } = self;
         self.channel.iter_mut().for_each(|c| c.visit(s));
         s.bool(&mut self.blanked);
         s.u32(&mut self.frame.0);
@@ -203,22 +205,12 @@ impl Channels {
         s.bool(&mut self.error);
     }
 
-    /// Raster-manager pixel budget at a managed size: how many bytes a pixel may take.
-    fn budget(&self, width: u32, height: u32) -> u64 {
-        let area = (width as u64).div_ceil(TILE_WIDTH) * TILE_WIDTH * height as u64;
-        if area == 0 {
-            0
-        } else {
-            self.rm_count.max(1) as u64 * RM_PIXEL_BYTES / area
-        }
-    }
-
     /// SetupFrameBuffer [width, height, pixel depth], as the firmware runs it: a budget below
     /// Small's, or a named depth (0 to 3) the budget does not cover, raises the error flag; -1,
     /// -2 and other values pick a depth within budget. It never replies.
     fn setup_frame_buffer(&mut self, width: u32, height: u32, depth: u32) {
         const NEED: [u64; 4] = [8, 16, 32, 64];
-        let budget = self.budget(width, height);
+        let budget = self.memory.words_each(self.rm_count.max(1), managed_pixels(width, height));
         if budget < NEED[0] {
             crate::dlog!(LogModule::Kona, "kona: not enough raster managers for Small pixels at {width}x{height}");
             self.error = true;
@@ -612,7 +604,7 @@ mod tests {
         c.set(VIDEO_SETUP_FRAME_BUFFER, &[1280, 1024, u32::MAX]);
         assert!(!c.error);
         assert_eq!(c.frame, (1280, 1024));
-        // Two managers hold 1280x1024 at a budget of 32 bytes a pixel: depth 2 is within it, depth 3 is not.
+        // Two managers hold 1280x1024 at a budget of 32 words a pixel: depth 2 is within it, depth 3 is not.
         c.set(VIDEO_SETUP_FRAME_BUFFER, &[1280, 1024, 2]);
         assert!(!c.error);
         c.set(VIDEO_SETUP_FRAME_BUFFER, &[1280, 1024, 3]);
@@ -620,6 +612,10 @@ mod tests {
         let mut one = Channels::new(1);
         one.set(VIDEO_SETUP_FRAME_BUFFER, &[4096, 4096, u32::MAX]);
         assert!(one.error, "not even Small pixels are within budget");
+        // An InfiniteReality4's raster manager holds 1920x1200 at the deepest pixels.
+        let mut ir4 = Channels::new(1).with_memory(FrameMemory::Gb2_5);
+        ir4.set(VIDEO_SETUP_FRAME_BUFFER, &[1920, 1200, 3]);
+        assert!(!ir4.error);
     }
 
     #[test]

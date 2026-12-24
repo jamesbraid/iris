@@ -38,7 +38,7 @@ fn tm_part_and_name(block: &[u8]) -> (String, String) {
 #[test]
 fn the_board_set_and_texture_size_follow_the_product() {
     // (product, board set, texture size code, texture MiB)
-    for (product, set, code, mb) in [(Product::Ir2, 1, 2, 64), (Product::Ir2e, 4, 2, 64), (Product::Ir3, 5, 4, 256)] {
+    for (product, set, code, mb) in [(Product::Ir2, 1, 2, 64), (Product::Ir2e, 4, 2, 64), (Product::Ir3, 5, 4, 256), (Product::Ir4, 6, 6, 1024)] {
         let block = read_config(&pipe(product, 2));
         let name = product.spec().name;
         assert_eq!(word(&block, 0x00), set, "{name} board set");
@@ -90,6 +90,14 @@ fn the_records_name_each_products_boards() {
     assert_eq!((word(&ir3, 0x114) >> 9) & 0x7f, 0xb, "slot board type");
     assert_eq!(tm_part_and_name(&ir3), ("030-1588-001".into(), "TM8".into()));
     assert_eq!(field(&ir3, 0x564 + 0x32, 0x564 + 0x36), "");
+    // The 4's RM11 answers with the name RM10, type 0xe, and has ten image processors.
+    let ir4 = read_config(&pipe(Product::Ir4, 1));
+    assert_eq!(rm_part_and_name(&ir4), ("030-1651-004".into(), "RM10".into()));
+    assert_eq!(tm_part_and_name(&ir4), ("030-1650-004".into(), "TM9-1024".into()));
+    assert_eq!(word(&ir4, 0x114), 0x0306_1c04);
+    assert_eq!((word(&ir4, 0x118), word(&ir4, 0x11c)), (0x0503_2057, 0x3543_1057));
+    assert_eq!((word(&ir4, 0x150 + 4 * 9), word(&ir4, 0x150 + 4 * 10)), (0x5493_8057, 0));
+    assert_eq!(word(&ir4, 0x344), 0xf939_1002, "an IR4 needs a DG5-2");
     // Board set 3 has no producer: no product emits it.
     for row in &PRODUCTS {
         assert_ne!(word(&read_config(&pipe(row.product, 1)), 0), 3, "{}", row.name);
@@ -132,7 +140,7 @@ fn a_dg5_2_pipe_reports_two_channels() {
 #[test]
 fn the_geometry_boards_one_wire_record_is_the_products() {
     for (product, part, revision, name) in
-        [(Product::Ir2, "030-1129-002", "F", "GE14-4"), (Product::Ir2e, "030-1398-001", "E", "GE16-4"), (Product::Ir3, "030-1398-001", "E", "GE16-4")]
+        [(Product::Ir2, "030-1129-002", "F", "GE14-4"), (Product::Ir2e, "030-1398-001", "E", "GE16-4"), (Product::Ir3, "030-1398-001", "E", "GE16-4"), (Product::Ir4, "030-1398-002", "B", "GE16-4")]
     {
         let f = pipe(product, 1);
         let w = Wire::new(&f, ONEWIRE);
@@ -160,7 +168,7 @@ fn an_onyx_3000_pipe_carries_the_002_geometry_board() {
 /// 1 classes the pipe InfiniteReality3. After 0xb00 bit 10 stays clear for all.
 #[test]
 fn the_class_words_follow_the_product() {
-    for (product, low) in [(Product::Ir2, 0), (Product::Ir2e, 0), (Product::Ir3, 1)] {
+    for (product, low) in [(Product::Ir2, 0), (Product::Ir2e, 0), (Product::Ir3, 1), (Product::Ir4, 2)] {
         let f = pipe(product, 1);
         f.w(INDIRECT_SELECT, 0x8800);
         assert_eq!(f.r(INDIRECT_DATA) & 3, low, "{product:?}");

@@ -2,12 +2,12 @@
 
 Source: `iris-kona/src/`. Part of [Graphics boards](README.md).
 
-Iris models InfiniteReality2, InfiniteReality2E and InfiniteReality3 pipes with one or two
+Iris models InfiniteReality2, 2E, 3 and 4 pipes with one or two
 Raster Managers in the [Onyx2 deskside](../onyx2-ip27.md), and an
-InfiniteReality3 pipe with one, two or four Raster Managers on the
+InfiniteReality3 or 4 pipe with one, two or four Raster Managers on the
 [Onyx 3000 G-brick](../onyx3000-ip35.md). The pipe's window is the machine's
-display. Select the product with the `model` of a `kona` device entry: `ir2`, `ir2e` or `ir3`
-on Onyx2 (`raster_managers` 1 or 2), and `ir3` on Onyx 3000 (`raster_managers` 1, 2 or 4).
+display. Select the product with the `model` of a `kona` device entry: `ir2`, `ir2e`, `ir3` or `ir4`
+on Onyx2 (`raster_managers` 1 or 2), and `ir3` or `ir4` on Onyx 3000 (`raster_managers` 1, 2 or 4).
 
 The pipe is a crosstalk widget. The processor stores commands to one command page, in one of three grammars that share the page: the PROM's textport, the kernel and X server's commands, and the GL client's. A Host Interface Processor takes the words, answers the commands about the board itself (identity, configuration, flash, DMA, display lists) and passes everything that draws or changes display state on. The Geometry Distributor, Geometry Engines, Raster Managers and Display Generator behind it are the back end.
 
@@ -163,7 +163,7 @@ The code comments grade each choice. In short:
 - Fragment-operation order, blend and dither arithmetic, line and point rules, stipple, texture filtering and format rounding are unknown or the model's own. So are the fog table's steps and rounding (the model evaluates the function per fragment instead), the smoothing coverage rules and the edges a strip or fan draws in the line mode; the sampling-class values for smoothing and the state the pipe keeps are established.
 - Texture-coordinate generation and user clip planes use OpenGL's arithmetic and eye-space plane convention in single precision. The engines' own arithmetic and the pipe's handling of a plane under a singular matrix are unknown.
 - Completion is by draining the tiles. The retrace register changes when the token behind the work is reached (whether a pipe holds the host's view of it until the retrace is unknown), and the frame rate is a fixed 60 Hz.
-- One pixel store and one texture store stand in for the Raster Managers' memory. The products differ only in what they report (board set, board records, the class word the driver reads, texture size) and in the texture store's size; the three draw alike, because no source shows a difference in how the 2E or 3 renders. The 2E's raster slot word is the 2's (type 6, 64 MB), its geometry identity word is inferred, and its RM9 and TM7 revisions and chip words are unknown (the chip words are the 2's). The display generator is a DG5-8 with eight channels, or the two-channel DG5-2 when `display = "dg5-2"` asks for one. The board decides the identity word, the channel counts and which channels answer. The GL renderer string's letter for the 2E comes from the guest's own reading of board set 4, not from the model.
+- One pixel store and one texture store stand in for the Raster Managers' memory. The products differ only in what they report (board set, board records, the class word the driver reads, texture size) and in the texture store's size; the four draw alike, because no source shows a difference in how the 2E, 3 or 4 renders. The 4 also has 32 times the pixel memory, which raises the size and depth of screen it accepts, and needs IRIX 6.5.17 or later. The 2E's raster slot word is the 2's (type 6, 64 MB), its geometry identity word is inferred, and its RM9 and TM7 revisions and chip words are unknown (the chip words are the 2's). The display generator is a DG5-8 with eight channels, or the two-channel DG5-2 when `display = "dg5-2"` asks for one. The board decides the identity word, the channel counts and which channels answer. The GL renderer string's letter for the 2E comes from the guest's own reading of board set 4, not from the model.
 
 The pipe can save its own state, pixel store and cursor memory as snapshot
 chunks. Neither host machine supports whole-machine snapshots: Onyx2 lacks
@@ -179,9 +179,9 @@ profile = "onyx2_ip27"
 
 [[devices]]
 type  = "kona"
-model = "ir2"             # or "ir2e" for the 2E, "ir3" for the InfiniteReality3
+model = "ir2"             # or "ir2e" for the 2E, "ir3" for the InfiniteReality3, "ir4" for the 4
 # raster_managers = 2     # one Raster Manager by default
-# display = "dg5-2"       # two video channels; "dg5-8" (eight) by default
+# display = "dg5-2"       # two video channels; "dg5-8" (eight) by default, but for the ir4
 flash = "kona-flash.bin"  # optional; keeps the pipe's flash between runs
 
 # [onyx2]
@@ -190,7 +190,8 @@ flash = "kona-flash.bin"  # optional; keeps the pipe's flash between runs
 
 With no entry the slot holds a test widget. `flash` names a file of exactly the flash's size (512 KiB), made blank when absent. Unset, the flash lives in memory. The BaseIO's boot flash holds the I/O PROM built into iris, or the image `[onyx2] io_prom` names. The graphics console needs that PROM, because the node PROM's own copy has none. `threads` and `tile` set the tile workers. The [Onyx2 guide](../onyx2-ip27.md) and `FEATURES.md` have the rest.
 
-For an Onyx 3000, select `profile = "onyx3000_ip35"` and a `kona` entry with `model = "ir3"`.
+For an Onyx 3000, select `profile = "onyx3000_ip35"` and a `kona` entry with `model = "ir3"`
+or `"ir4"`.
 That profile defaults to IR3 and uses the I-brick rather than an Onyx2 BaseIO
 card. Its firmware, storage and graphics-console setup are described in the
 [Onyx 3000 guide](../onyx3000-ip35.md).
