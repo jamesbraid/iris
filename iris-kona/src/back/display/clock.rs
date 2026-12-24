@@ -10,8 +10,8 @@
 //! mark activity for the driver's watchdog. The head holds only the handle the
 //! front end gave it, nothing of the pipe's state.
 //!
-//! Grades. The frame rate is 60 Hz until a video format's refresh rate can be
-//! parsed from its load (approximated).
+//! The frames run at the rate of the video format loaded
+//! (`Channels::retrace_timing`), 60 Hz until one is.
 
 use super::super::super::handle::DisplayHandle;
 use crate::display::{Composed, Head, HeadHandle, VideoTiming, Want};

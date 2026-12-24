@@ -9,8 +9,9 @@
 //!
 //! - DisableChannel [channel]: the channel stops and holds no format until the next LoadFormat.
 //! - LoadFormat [channel, 1, ...]: words 2 to 18 are the format file's name and its datestamp,
-//!   kept for GetChannelConfig; words 23 and 24 are the active lines and pixels, the output
-//!   size. The channel runs.
+//!   kept for GetChannelConfig; words 19 to 22 are the frame rate, fields a frame, total lines and
+//!   total pixels, which with the fields' first lines (words 319 on) time the retraces; words 23
+//!   and 24 are the active lines and pixels, the output size. The channel runs.
 //! - EnableChannel [channel, on, own timing]: word 1 nonzero runs a channel that holds a format.
 //! - Resize [channel, x, top row from the bottom, width, height, 1, flicker, 0]: the input
 //!   rectangle, and GetResize's pan rectangle when word 7 is 0.
@@ -62,7 +63,7 @@
 //! where a pipe's power-up also runs the stored image before the PROM.
 //!
 //! Approximated: a channel that takes another's timing (Vampire), one bound to an X window, the
-//! timing words of LoadFormat are kept or logged and change nothing on the screen; the board shows
+//! clock and sync words of LoadFormat are kept or logged and change nothing on the screen; the board shows
 //! one channel's worth of pixels at the managed size. Blanking (ChannelBlanking and
 //! TempBlankAllChannels) blacks the frame when it blanks channel 0 or every channel.
 //!
@@ -72,6 +73,7 @@ use crate::back::store::layout::{managed_pixels, FrameMemory};
 use crate::defs::*;
 use crate::stream::Stream;
 use crate::devlog::LogModule;
+use crate::display::VideoTiming;
 
 /// The most channels a display generator drives: the DG5-8's. A DG5-2 drives two.
 pub const CHANNELS: usize = 8;
@@ -84,6 +86,9 @@ pub const FB: (u32, u32) = (1280, 1024);
 
 /// The depth the firmware picks for that area when none is named: Medium with any number of raster managers.
 pub const POWER_UP_DEPTH: u32 = 1;
+
+/// The timing of the format it starts with, 1280x1024_60.vfo's.
+const FB_TIMING: [u32; 4] = [60 << 16, 1, 1065, 1680];
 
 /// The largest width or height a command may name.
 const MAX_DIM: u32 = 16384;
@@ -106,6 +111,8 @@ pub struct Channel {
     pub loaded: bool,
     /// The format's active size: pixels, then lines.
     pub format: (u32, u32),
+    /// The format's frames a second in 65536ths, its retraces a frame, total lines and total pixels a line.
+    pub timing: [u32; 4],
     /// The input rectangle: x, the top row counted from the bottom of the managed area, width,
     /// height.
     pub input: [u32; 4],
@@ -129,6 +136,7 @@ impl Channel {
             enabled: false,
             loaded: false,
             format: (0, 0),
+            timing: [0; 4],
             input: [0; 4],
             blanked: false,
             gamma_map: 0,
@@ -142,11 +150,12 @@ impl Channel {
 
     fn visit<S: Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { enabled: _, loaded: _, format: _, input: _, blanked: _, gamma_map: _, cursor_priority: _, source: _, name: _, pan: _, placement: _ } = self;
+        let Self { enabled: _, loaded: _, format: _, timing: _, input: _, blanked: _, gamma_map: _, cursor_priority: _, source: _, name: _, pan: _, placement: _ } = self;
         s.bool(&mut self.enabled);
         s.bool(&mut self.loaded);
         s.u32(&mut self.format.0);
         s.u32(&mut self.format.1);
+        s.u32s(&mut self.timing);
         s.u32s(&mut self.input);
         s.bool(&mut self.blanked);
         s.u32(&mut self.gamma_map);
@@ -190,6 +199,7 @@ impl Channels {
         c.enabled = true;
         c.loaded = true;
         c.format = FB;
+        c.timing = FB_TIMING;
         c.input = [0, FB.1 - 1, FB.0, FB.1];
         Channels { channel, blanked: false, frame: FB, depth: POWER_UP_DEPTH, error: false, rm_count, memory: FrameMemory::Mb80, count: CHANNELS }
     }
@@ -240,6 +250,19 @@ impl Channels {
             self.error = true;
         }
         self.frame = (width, height);
+    }
+
+    /// The video interrupt's timing: the lowest running channel's, None when none runs or its totals make no
+    /// rate. Approximated: a pipe has one interrupt for all of its channels, and which it follows is unknown.
+    pub fn retrace_timing(&self) -> Option<VideoTiming> {
+        let c = self.channel.iter().find(|c| c.enabled && c.loaded)?;
+        let [rate, retraces, lines, pixels] = c.timing;
+        if lines > 2 * MAX_DIM || pixels > 2 * MAX_DIM {
+            return None;
+        }
+        let clock = (rate as u64 * lines as u64 * pixels as u64) >> 16;
+        let timing = VideoTiming { h_total: pixels, v_total: lines, pixel_clock_hz: clock * retraces as u64, vblank_lines: lines.saturating_sub(c.format.1).max(1), fields: 1 };
+        timing.valid().then_some(timing)
     }
 
     /// The reply to a video Get, as the bytes that go on the return page from byte 8: the reply id,
@@ -381,6 +404,13 @@ impl Channels {
                     return;
                 }
                 ch.format = (d(24), d(23));
+                // Words 319 on are the line each field starts on. Interlaced fields differ there and each is a
+                // retrace; stereo, field-sequential and repeated ones do not, and the frame is one (inferred).
+                let starts = |i: &u32| (0..*i).all(|j| d(319 + j as usize) != d(319 + *i as usize));
+                ch.timing = match d(20) {
+                    fields @ 1..=8 => [d(19), (0..fields).filter(starts).count() as u32, d(21), d(22)],
+                    _ => FB_TIMING,
+                };
                 for (i, w) in ch.name.iter_mut().enumerate() {
                     *w = d(2 + i);
                 }
@@ -785,6 +815,41 @@ mod tests {
         assert_eq!(name[18], 0x31ea_4b22);
         let two = words(&c.reply(VIDEO_GET_RESIZE, &[1]).unwrap());
         assert_eq!(&two[9..17], &[4, 1, 4, 1, 2048, 2048, 640, 486], "PlacementRes of channel 1");
+    }
+
+    /// The retraces run at the loaded format's rate, one a field when interlaced and one a frame when every
+    /// field is a whole picture. The words are those of formats SGI shipped, but for the pixels a line. Some
+    /// words make no rate.
+    #[test]
+    fn the_loaded_format_sets_the_retrace_rate() {
+        let hz = |c: &Channels| c.retrace_timing().map(|t| (1e11 / t.field_period_ns() as f64).round() / 100.0);
+        let mut c = Channels::new(2);
+        assert_eq!(hz(&c), Some(60.0));
+        let mut load = |rate: f64, starts: &[u32], lines: u32, pixels: u32| {
+            let mut f = format(0, "x.vfo", 1, 640, 480);
+            (f[19], f[20], f[21], f[22]) = ((rate * 65536.0) as u32, starts.len() as u32, lines, pixels);
+            f[319..][..starts.len()].copy_from_slice(starts);
+            c.set(VIDEO_LOAD_FORMAT, &f);
+            hz(&c)
+        };
+        for (name, rate, starts, lines, hz) in [
+            ("1280x1024_72", 72.0, &[0][..], 1065, 72.0),
+            ("640x486_30i", 29.97, &[1, 0], 525, 59.94),
+            ("768x576_25i", 25.0, &[0, 1], 625, 50.0),
+            ("1920x1080_24psf", 24.0, &[0, 540], 1125, 48.0),
+            ("1280x1024_30r2", 29.97, &[0, 0], 2130, 29.97),
+            ("1280x1024_25r3", 25.0, &[0, 0, 0], 3195, 25.0),
+            ("1024x768_96s", 48.0, &[0, 0], 1614, 48.0),
+            ("1280x1024_120s", 60.0, &[0, 0], 2186, 60.0),
+            ("640x480_180q", 60.0, &[0, 0, 0], 1560, 60.0),
+            ("1280x1024_180qi", 30.0, &[1, 1, 1, 0, 0, 0], 3270, 60.0),
+        ] {
+            assert_eq!(load(rate, starts, lines, 1680), Some(hz), "{name}");
+        }
+        assert_eq!(load(0.0, &[0], 1065, 1680), None);
+        assert_eq!(load(60.0, &[0], u32::MAX, u32::MAX), None);
+        c.set(VIDEO_DISABLE_CHANNEL, &[0]);
+        assert_eq!(hz(&c), None);
     }
 
     #[test]

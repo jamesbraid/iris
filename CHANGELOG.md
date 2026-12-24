@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- Kona pipes run at the refresh rate of the video format `setmon` or `ircombine` loads, not always at 60 Hz.
 - A video combination stored in the pipe's flash (`setmon -x`, `ircombine -destination eeprom`) sets the screen size when the graphics next start; keep the flash with `flash = "FILE"`. InfiniteReality.
 - The X server on an InfiniteReality pipe is told the frame buffer's real pixel depth, Medium on a 1280x1024 screen, not always Small.
 - `hinv -v` on an Onyx 3000 with an InfiniteReality pipe lists the KTOWN2 link board.
