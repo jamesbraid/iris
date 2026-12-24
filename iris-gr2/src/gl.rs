@@ -8,12 +8,8 @@
 //! LOADV, transforms, maps through the viewport and window origin (0x1E5) and
 //! rasterizes into RE3 spans.
 //!
-//! Blending: the real board blends in the GE7 microcode (RE3 has no blend
-//! unit); here the GE hands the blend state and a per-pixel alpha plane to
-//! an emulator-only RE3 extension (re3::RE3_OP_BLEND / RE3_OP_ALPHA).
-//! Alpha test: there is none in the hardware and none here on purpose.
-//! libglcore rasterizes alpha-tested primitives on the CPU and sends the
-//! surviving fragments (T_FRAGMENT). See GR2.h "BLENDING AND ALPHA TEST".
+//! Blending runs in RE3, from emulator-only ops (re3::RE3_OP_BLEND / RE3_OP_ALPHA). Alpha test is not
+//! modelled: libglcore does it on the CPU and sends the surviving fragments (T_FRAGMENT).
 //!
 //! Transform, view-volume and user clipping, the viewport mapping, lighting
 //! and fog use the board-independent GL core (`crate::gl`); this file
