@@ -5,6 +5,7 @@ use super::display_fifo::DisplayFifoSnapshot;
 use super::interface::HostInterfaceSnapshot;
 use super::reader::DisplayRegsSnapshot;
 use super::Odyssey;
+use crate::traits::{BoardParts, SaveableBoard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -93,10 +94,10 @@ fn decode_state(bytes: &[u8]) -> Result<OdysseyState, String> {
     Ok(state)
 }
 
-impl Odyssey {
+impl SaveableBoard for Odyssey {
     /// Architectural state and VRAM split into named word streams. The
     /// board and raster workers must already be stopped.
-    pub fn snapshot_parts(&self) -> Result<(String, Vec<(String, Vec<u32>)>), String> {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
         if self.running.load(Ordering::Acquire) {
             return Err("VPro workers must be stopped before taking a snapshot".into());
         }
@@ -148,7 +149,7 @@ impl Odyssey {
 
     /// Restore a complete VPro snapshot after the machine's power-on reset.
     /// Every named payload is decoded and validated before live state changes.
-    pub fn restore_snapshot_parts(
+    fn restore_snapshot_parts(
         &self,
         metadata: &str,
         parts: &[(String, Vec<u32>)],
