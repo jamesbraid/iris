@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::Error;
 use crate::format::DeviceFormat;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, unix)))]
 pub mod aaudio;
 #[cfg(all(target_os = "macos", feature = "coreaudio"))]
 pub mod coreaudio;
