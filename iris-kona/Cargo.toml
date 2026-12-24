@@ -34,5 +34,6 @@ cbindgen = { version = "0.29", optional = true, default-features = false }
 sgi-engine = { path = "../crates/sgi-engine", features = ["conformance", "fault-injection"] }
 pollster = "0.4"
 blake3 = "1"
+flate2 = "1"
 iris-base = { path = "../iris-base", features = ["test-support"] }
 iris-display = { path = "../iris-display", features = ["test-support"] }

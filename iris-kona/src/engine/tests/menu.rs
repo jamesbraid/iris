@@ -4,6 +4,7 @@
 //! through its Rust interface. The replay is the old QEMU model's recorded register stream and frame.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -118,13 +119,22 @@ fn num(s: &str) -> u64 {
     s.strip_prefix("0x").map_or_else(|| s.parse().unwrap(), |h| u64::from_str_radix(h, 16).unwrap())
 }
 
+/// BLAKE3 of the menu's recorded frame, as a binary PPM file.
+const MENU_FRAME: &str = "fa2dc693770828ceed2a72a547441ee34942f2274ce55387d2963c0d359f5d01";
+
+fn menu_replay() -> String {
+    let gz = include_bytes!("data/maintenance-menu.replay.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut text).expect("the menu replay");
+    text
+}
+
 /// The PROM's System Maintenance Menu: every register access of one boot to the pipe, as QEMU's old model
 /// answered it. All reads match but the one-wire data bit (the old model's placeholder Ktown record), and
-/// the frame is the model's recorded one, byte for byte.
+/// the frame is the model's recorded one, by its hash.
 #[test]
 fn the_prom_maintenance_menu_replays_to_its_recorded_frame() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/tests/data");
-    let text = std::fs::read_to_string(dir.join("maintenance-menu.replay")).expect("the menu replay");
+    let text = menu_replay();
     let ram = Ram::default();
     let mut e = engine(ram);
     let (mut reads, mut wrong) = (0, Vec::new());
@@ -166,11 +176,14 @@ fn the_prom_maintenance_menu_replays_to_its_recorded_frame() {
     assert_eq!(reads, 9106);
     assert!(wrong.is_empty(), "{wrong:#?}");
     let (w, h, words) = e.compose();
-    let ppm = std::fs::read(dir.join("maintenance-menu.ppm")).expect("the recorded frame");
-    let header = format!("P6\n{w} {h}\n255\n").into_bytes();
-    assert_eq!(&ppm[..header.len()], &header[..]);
-    let frame: Vec<u8> = words.iter().flat_map(|p| [*p as u8, (*p >> 8) as u8, (*p >> 16) as u8]).collect();
-    assert!(ppm[header.len()..] == frame[..], "the menu frame differs from the recorded one");
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    ppm.extend(words.iter().flat_map(|p| [*p as u8, (*p >> 8) as u8, (*p >> 16) as u8]));
+    if blake3::hash(&ppm).to_hex().as_str() != MENU_FRAME {
+        // Beside the test binary, so under the target directory.
+        let actual = std::env::current_exe().expect("the test binary").with_file_name("maintenance-menu.actual.ppm");
+        std::fs::write(&actual, &ppm).expect("write the frame");
+        panic!("the menu frame differs from the recorded one, see {}", actual.display());
+    }
 }
 
 /// Records of the menu replay taken as one frame by the damage test.
@@ -180,8 +193,7 @@ const FRAME_RECORDS: usize = 500;
 /// compose does, and most frames mark a part of the picture.
 #[test]
 fn composing_the_marked_rows_of_the_menu_gives_the_frame_a_whole_compose_does() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/tests/data");
-    let text = std::fs::read_to_string(dir.join("maintenance-menu.replay")).expect("the menu replay");
+    let text = menu_replay();
     let mut e = engine(Ram::default());
     let (mut shown, mut whole) = (Vec::new(), Vec::new());
     let (mut frames, mut full, mut named) = (0, 0, 0);

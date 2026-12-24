@@ -3254,6 +3254,7 @@ dependencies = [
  "bytemuck",
  "cbindgen",
  "crossbeam-queue",
+ "flate2",
  "iris-base",
  "iris-display",
  "iris-env",
