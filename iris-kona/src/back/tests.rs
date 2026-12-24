@@ -2164,6 +2164,21 @@ fn a_stop_from_the_main_thread_leaves_the_renderer_alone() {
     assert_eq!(run("other"), 1, "the display thread releases it");
 }
 
+/// A running board's frames follow a format loaded into its channel.
+#[test]
+fn a_loaded_format_retimes_the_display() {
+    use crate::traits::Device;
+    let host = TestHost::new();
+    let kona = Kona::new(test_cfg(), host.clone(), host.clone(), crate::tests::test_status(), None).unwrap();
+    kona.start();
+    let head = kona.with_backend(|b| b.display()).head().clone();
+    let mut f = [0u32; 383];
+    (f[1], f[19], f[20], f[21], f[22], f[23], f[24]) = (1, 72 << 16, 1, 1065, 1680, 1024, 1280);
+    kona.with_backend(|b| Rig::new().send(b, Job::Video { command: VIDEO_LOAD_FORMAT, data: &f }));
+    assert_eq!(1_000_000_000 / head.timing().field_period_ns(), 72);
+    kona.stop();
+}
+
 /// The machine may take the window before or after wiring in its status
 /// source: it is the same window.
 #[test]

@@ -387,9 +387,13 @@ impl KonaBackend {
     }
 
     /// Tell the display whether channel 0, the frame it shows, is blanked: by its own blanking or by
-    /// a temporary blank of every channel.
-    fn sync_blank(&self) {
+    /// a temporary blank of every channel. The frames follow the loaded format, and keep their rate
+    /// while no channel gives one.
+    fn sync_video(&self) {
         self.tables.lock().set_blank(self.channels.blanked || self.channels.channel[0].blanked);
+        if let (Some(_), Some(timing)) = (&self.thread, self.channels.retrace_timing()) {
+            self.display.head().set_timing(timing);
+        }
     }
 
     /// The small state the back end holds, as the stream module reads and writes it: the
@@ -407,7 +411,7 @@ impl KonaBackend {
         self.textport.visit(s);
         self.contexts.visit(s);
         self.channels.visit(s);
-        self.sync_blank();
+        self.sync_video();
         let mut area = self.area();
         s.u32(&mut area.0);
         s.u32(&mut area.1);
@@ -651,6 +655,7 @@ impl KonaBackend {
         let sink = Compositor::new(self.shown.clone(), textport::COLOUR_WORD, self.map.clone(), self.tables.clone(), self.display.clone());
         self.thread = Some(DisplayThread::spawn(self.clock.clone(), handle.clone(), FRAME_PERIOD, sink));
         self.handle = Some(handle);
+        self.sync_video();
     }
 
     pub fn reset(&mut self) {
@@ -672,7 +677,7 @@ impl KonaBackend {
         self.dac_cursor_loads = 0;
         self.dac_cursor_refused = 0;
         self.channels.reset();
-        self.sync_blank();
+        self.sync_video();
         self.tex_counts = Default::default();
         self.pix_counts = Default::default();
         self.query_counts = Default::default();
@@ -1276,7 +1281,7 @@ impl KonaBackend {
             Job::FirmwareStart { combination } => {
                 port.set_retrace_tag(0);
                 let frame = self.channels.start(combination);
-                self.sync_blank();
+                self.sync_video();
                 self.set_area(frame);
                 port.set_managed_size(frame.0, frame.1);
                 port.set_pixel_depth(self.channels.depth);
@@ -1485,7 +1490,7 @@ impl KonaBackend {
             }
             Job::Video { command, data } => {
                 self.channels.set(command, data);
-                self.sync_blank();
+                self.sync_video();
                 // A Get's reply: the id, the data and their sum from byte 8, then the ready word.
                 if let Some(reply) = self.channels.reply(command, data) {
                     port.post_return(VIDEO_REPLY_OFFSET, &reply);
