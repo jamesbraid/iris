@@ -3504,3 +3504,31 @@ fn a_copy_of_the_largest_rectangle_visits_only_the_screen() {
         assert_eq!([(0, 0), (254, 254), (255, 0), (0, 255)].map(|(x, y)| gl_px(g, x, y)), [0xff, 0xff, 0, 0]);
     });
 }
+
+/// A zoomed pixel draw walks the rows and columns on the screen, whatever the zoom: a zoom of 1e9 stepped a billion
+/// rows a pixel. A pixel wider or higher than the screen covers it from wherever it starts.
+#[test]
+fn a_pixel_draw_of_any_zoom_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        gl_setup_window(g);
+        cmd(g, 0x004, 10);
+        cmd(g, 0x005, 0xfff);
+        let draw = |zoom: f32, x: i32, y: i32, rows: &[u32]| {
+            for v in [0.0, zoom, zoom] { cmd(g, 0x0bb, v.to_bits()); }
+            w32(g, 0x6a04c, 0);
+            cmd(g, 0x0b8, x as u32);
+            for v in [y as u32, 2, rows.len() as u32, 1, 0, 0] { w32(g, 0x40000, v); }
+            for &v in rows { w32(g, 0x6a068, v); }
+            assert_eq!(r32(g, 0x6a040) & 2, 2, "FIN2");
+            g.wait_idle();
+            [(0, 0), (399, 0), (0, 299), (399, 299)].map(|(x, y)| gl_px(g, x, y) & 0xfff)
+        };
+        assert_eq!(draw(1e9, 0, 0, &[0x0300_0301; 64]), [0x300; 4]);
+        assert_eq!(draw(4000.0, -3000, 0, &[0x0302_0303]), [0x302; 4], "x -3000 to 999");
+        assert_eq!(draw(4000.0, -4100, -4100, &[0x0304_0305, 0x0306_0307]), [0x307; 4], "the second pixel of the second row");
+        assert_eq!(draw(2.0, 0, i32::MAX, &[0x0308_0309; 64]), [0x307; 4], "above the screen");
+        assert_eq!(draw(200.0, -200, 100, &[0x0308_0309]), [0x307, 0x307, 0x309, 0x307], "a block in the middle");
+        assert_eq!([(0, 100), (199, 298), (200, 100), (0, 99)].map(|(x, y)| gl_px(g, x, y) & 0xfff), [0x309, 0x309, 0x307, 0x307]);
+    });
+}
