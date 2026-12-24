@@ -191,6 +191,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - Losing the host GPU during an upload no longer crashes iris (Metal, Direct3D 12 and software Vulkan).
 - A host GPU that makes no progress for 30 seconds counts as hung (a software renderer: 5 minutes). It then stops the
   machine instead of freezing a board in a large upload, or every board when the window is resized.
+- With `[graphics] raster = "wgpu"`, a machine opens one GPU device for all the boards that draw on the GPU, instead of
+  one for each IMPACT and VPro.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in

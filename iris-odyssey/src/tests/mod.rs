@@ -89,13 +89,21 @@ impl Recorder {
 /// A started-board handle on the Octane's widget windows, as the machine
 /// builds one, with a recorder for the interrupt controller and 128 MB of
 /// guest RAM.
-pub(crate) fn octane_board(widget: u8, product: &str, raster: crate::gfx_display::RasterUnit) -> Result<Arc<super::Odyssey>, String> {
-    octane_board_with(widget, product, raster, Arc::new(Recorder::default()))
+pub(crate) fn octane_board(widget: u8, product: &str, gpu: Option<Arc<crate::gfx_display::Gpu>>) -> Result<Arc<super::Odyssey>, String> {
+    octane_board_with(widget, product, gpu, Arc::new(Recorder::default()))
 }
 
 /// `octane_board` with the interrupt controller given.
-pub(crate) fn octane_board_with(widget: u8, product: &str, raster: crate::gfx_display::RasterUnit, irq: Arc<dyn InterruptController>) -> Result<Arc<super::Odyssey>, String> {
-    super::Odyssey::new(widget, product, irq, Ram::new(128 << 20), crate::status::MachineStatus::detached(), (2, 32), (raster, "auto"))
+pub(crate) fn octane_board_with(widget: u8, product: &str, gpu: Option<Arc<crate::gfx_display::Gpu>>, irq: Arc<dyn InterruptController>) -> Result<Arc<super::Odyssey>, String> {
+    super::Odyssey::new(widget, product, irq, Ram::new(128 << 20), crate::status::MachineStatus::detached(), (2, 32), gpu)
+}
+
+/// `octane_board` on the tests' GPU, or None after
+/// `iris_display::wgpu::test_gpu::skip`.
+#[cfg(feature = "wgpu")]
+pub(crate) fn gpu_board(product: &str) -> Option<Arc<super::Odyssey>> {
+    use iris_display::wgpu::test_gpu;
+    test_gpu::or_skip(octane_board(VPRO_WIDGET as u8, product, Some(test_gpu::gpu()?)))
 }
 
 pub(super) fn board(product: &str) -> (Box<Board>, Arc<Recorder>) {

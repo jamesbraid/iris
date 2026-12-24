@@ -168,8 +168,8 @@ impl Odyssey {
     /// A board of `product` (v12, v10, v8, v6) at `widget` on the Octane:
     /// the processor reaches it through the IP30 widget windows, its
     /// interrupt packets reach `irq` (HEART), its DMA reaches `mem`. `pool`
-    /// is the CPU raster unit's workers and tile size, `raster` which unit
-    /// draws and, for the GPU, the wgpu backend (`[graphics]`).
+    /// is the CPU raster unit's workers and tile size, `gpu` the device
+    /// its raster unit draws on instead, `None` for the CPU's.
     #[allow(clippy::too_many_arguments, reason = "the board's wiring")]
     pub fn new(
         widget: u8,
@@ -178,10 +178,10 @@ impl Odyssey {
         mem: Arc<dyn BusDevice>,
         status: Arc<crate::status::MachineStatus>,
         pool: (usize, u32),
-        raster: (crate::gfx_display::RasterUnit, &str),
+        gpu: Option<Arc<crate::gfx_display::Gpu>>,
     ) -> Result<Arc<Self>, String> {
         let aperture = Aperture::Ip30Windows { small: widget_small_base(widget), large: widget_large_base(widget) };
-        Self::build(widget, product, interface::heart_sender(irq), aperture, mem, status, pool, raster)
+        Self::build(widget, product, interface::heart_sender(irq), aperture, mem, status, pool, gpu)
     }
 
     /// A board of `product` at `widget` on a machine that hands the board
@@ -195,9 +195,9 @@ impl Odyssey {
         mem: Arc<dyn BusDevice>,
         status: Arc<crate::status::MachineStatus>,
         pool: (usize, u32),
-        raster: (crate::gfx_display::RasterUnit, &str),
+        gpu: Option<Arc<crate::gfx_display::Gpu>>,
     ) -> Result<Arc<Self>, String> {
-        Self::build(widget, product, packets, Aperture::Offsets, mem, status, pool, raster)
+        Self::build(widget, product, packets, Aperture::Offsets, mem, status, pool, gpu)
     }
 
     #[allow(clippy::too_many_arguments, reason = "the board's wiring")]
@@ -209,16 +209,18 @@ impl Odyssey {
         mem: Arc<dyn BusDevice>,
         status: Arc<crate::status::MachineStatus>,
         pool: (usize, u32),
-        raster: (crate::gfx_display::RasterUnit, &str),
+        gpu: Option<Arc<crate::gfx_display::Gpu>>,
     ) -> Result<Arc<Self>, String> {
         let mut s = Board::new(product, widget as u32)?;
         // The fragment pipeline's workers and tile size (`[graphics]`).
         s.raster.set_pool(pool.0, pool.1);
-        if raster.0 == crate::gfx_display::RasterUnit::Wgpu {
-            #[cfg(feature = "wgpu")]
-            s.enable_gpu(&iris_display::wgpu::GpuOptions { backend: raster.1.to_string(), ..Default::default() })?;
-            #[cfg(not(feature = "wgpu"))]
-            return Err("graphics.raster = \"wgpu\" needs a build with the wgpu feature".into());
+        #[cfg(feature = "wgpu")]
+        if let Some(gpu) = &gpu {
+            s.enable_gpu(gpu)?;
+        }
+        #[cfg(not(feature = "wgpu"))]
+        if gpu.is_some() {
+            return Err("the VPro board was built without its GPU raster (the wgpu feature)".into());
         }
         // The recorder's slot is there whether or not a recording runs, so
         // the monitor can start one (`vpro rec`); the DMA path records

@@ -55,7 +55,7 @@ mod widget {
 
     fn board() -> (Arc<Recorder>, Arc<Odyssey>) {
         let rec = Arc::new(Recorder::default());
-        let v = crate::tests::octane_board_with(WIDGET, "v12", crate::gfx_display::RasterUnit::Cpu, rec.clone()).expect("board");
+        let v = crate::tests::octane_board_with(WIDGET, "v12", None, rec.clone()).expect("board");
         (rec, v)
     }
 

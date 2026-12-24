@@ -135,7 +135,7 @@ minutes later when `iris-ci quit` ended them; they were scratch copies.
 - **iOS.** The simulator's GPU reports no indirect dispatch (a
   `DownlevelFlags::INDIRECT_EXECUTION` validation error at the first batch
   buffer) and 15 inter-stage variables. `Caps::below_default` now carries
-  "no indirect dispatch" and `open_raster_gpu` refuses with a sentence, so
+  "no indirect dispatch" and `gate::check_device` refuses with a sentence, so
   the machine fails to start cleanly. wgpu grants indirect dispatch from
   `iOS_GPUFamily3` (A9) on, and the simulator offered 256 MiB buffers, which
   a 128 MiB VPro board fits; no device has tried.

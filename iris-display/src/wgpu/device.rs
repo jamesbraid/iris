@@ -77,7 +77,7 @@ pub struct Caps {
     /// units need that it lacks (indirect dispatch); `None` on an adapter
     /// that has it all. The device opens either way (a window only draws a
     /// quad), but a board's GPU raster is written against the defaults and
-    /// refuses one that does not (`gate::open_raster_gpu`). Limits that
+    /// refuses one that does not (`gate::check_device`). Limits that
     /// bound only what a render pipeline passes between its stages are left
     /// out: the raster units are compute kernels, and the scan-out and the
     /// window pass a texture coordinate.
