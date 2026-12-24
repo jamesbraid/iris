@@ -22,7 +22,7 @@
 
 // The modules here were written as part of `iris` and name the layers
 // below through `crate::`; these keep those paths.
-pub(crate) use iris_base::{devlog, gfifo, gl, host_simd, state_toml, trace_sink, traits};
+pub(crate) use iris_base::{devlog, gfifo, gl, host_simd, trace_sink, traits};
 #[cfg(feature = "perfetto")]
 pub(crate) use iris_base::perfetto;
 #[cfg(test)]
@@ -45,7 +45,6 @@ pub mod re3_jit;
 mod snapshot;
 pub mod vc1;
 pub mod xmap5;
-
 
 #[cfg(test)]
 #[path = "re3_tests.rs"]
@@ -71,8 +70,7 @@ use crate::disp::Screen;
 use crate::gfifo::GFifo;
 use crate::traits::CyclesPtr;
 use crate::display::Renderer;
-use crate::state_toml::{get_field, hex_u32, load_u32_slice, load_u8_slice, toml_u32, u32_slice_to_toml, u8_slice_to_toml};
-use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, Saveable, BUS_BUSY, BUS_OK};
+use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, BUS_BUSY, BUS_OK};
 
 use bt457::Bt457;
 use ge7::Ge7;
@@ -1329,61 +1327,6 @@ impl Device for Gr2 {
             _ => return Err(format!("unknown gr2 command: {cmd}")),
         }
         .map_err(|e| e.to_string())
-    }
-}
-
-impl Saveable for Gr2 {
-    // Registers, microcode, SRAMs and colour tables. VRAM is not saved yet.
-    fn save_state(&self) -> toml::Value {
-        let r = self.regs();
-        let mut t = toml::map::Map::new();
-        t.insert("shram".into(), u32_slice_to_toml(&r.shram));
-        t.insert("hq_ucode".into(), u32_slice_to_toml(&r.hq.ucode));
-        t.insert("hq_attrjmp".into(), u32_slice_to_toml(&r.hq.attrjmp));
-        t.insert("hq_gepc".into(), hex_u32(r.hq.gepc));
-        t.insert("hq_numge".into(), hex_u32(r.hq.numge));
-        t.insert("hq_running".into(), hex_u32(r.hq.running));
-        t.insert("vc1_regs".into(), u8_slice_to_toml(&r.vc1.regs));
-        t.insert("vc1_sram".into(), u8_slice_to_toml(&r.vc1.sram));
-        t.insert("vc1_sysctl".into(), hex_u32(r.vc1.sysctl as u32));
-        for (i, x) in r.xmap.iter().enumerate() {
-            t.insert(format!("xmap{i}_mode"), u32_slice_to_toml(&x.mode));
-            t.insert(format!("xmap{i}_clut"), u32_slice_to_toml(&x.clut));
-            t.insert(format!("xmap{i}_misc"), u8_slice_to_toml(&x.misc));
-        }
-        for (i, d) in r.dac.iter().enumerate() {
-            t.insert(format!("dac{i}_palette"), u8_slice_to_toml(&d.palette));
-            t.insert(format!("dac{i}_ctrl"), u8_slice_to_toml(&[d.readmask, d.blinkmask, d.cmd, d.test]));
-        }
-        toml::Value::Table(t)
-    }
-
-    fn load_state(&self, v: &toml::Value) -> Result<(), String> {
-        let r = self.regs();
-        if let Some(x) = get_field(v, "shram") { load_u32_slice(x, &mut r.shram); }
-        if let Some(x) = get_field(v, "hq_ucode") { load_u32_slice(x, &mut r.hq.ucode); }
-        if let Some(x) = get_field(v, "hq_attrjmp") { load_u32_slice(x, &mut r.hq.attrjmp); }
-        if let Some(x) = get_field(v, "hq_gepc") { r.hq.gepc = toml_u32(x).unwrap_or(0); }
-        if let Some(x) = get_field(v, "hq_numge") { r.hq.numge = toml_u32(x).unwrap_or(0); }
-        if let Some(x) = get_field(v, "hq_running") { r.hq.running = toml_u32(x).unwrap_or(0); }
-        if let Some(x) = get_field(v, "vc1_regs") { load_u8_slice(x, &mut r.vc1.regs); }
-        if let Some(x) = get_field(v, "vc1_sram") { load_u8_slice(x, &mut r.vc1.sram); }
-        if let Some(x) = get_field(v, "vc1_sysctl") { r.vc1.sysctl = toml_u32(x).unwrap_or(0) as u8; }
-        for (i, xm) in r.xmap.iter_mut().enumerate() {
-            if let Some(x) = get_field(v, &format!("xmap{i}_mode")) { load_u32_slice(x, &mut xm.mode); }
-            if let Some(x) = get_field(v, &format!("xmap{i}_clut")) { load_u32_slice(x, &mut xm.clut); }
-            if let Some(x) = get_field(v, &format!("xmap{i}_misc")) { load_u8_slice(x, &mut xm.misc); }
-        }
-        for (i, d) in r.dac.iter_mut().enumerate() {
-            if let Some(x) = get_field(v, &format!("dac{i}_palette")) { load_u8_slice(x, &mut d.palette); }
-            if let Some(x) = get_field(v, &format!("dac{i}_ctrl")) {
-                let mut c = [0u8; 4];
-                load_u8_slice(x, &mut c);
-                (d.readmask, d.blinkmask, d.cmd, d.test) = (c[0], c[1], c[2], c[3]);
-            }
-        }
-        self.head.damage();
-        Ok(())
     }
 }
 
