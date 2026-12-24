@@ -293,7 +293,7 @@ impl KonaBackend {
             regions: RegionCounts::default(),
             dac_cursor_loads: 0,
             dac_cursor_refused: 0,
-            channels: display::channels::Channels::new(cfg.rm_count).with_count(cfg.display().channels as usize),
+            channels: display::channels::Channels::new(cfg.rm_count).with_count(cfg.display().channels as usize).with_memory(cfg.spec().frame_memory),
             tex_counts: Default::default(),
             pix_counts: Default::default(),
             query_counts: Default::default(),

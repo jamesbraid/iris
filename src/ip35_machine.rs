@@ -38,7 +38,7 @@
 //! - The I-brick's controller lists the G-brick at port 2 of its attached-brick reply, letter `G`, at
 //!   [`G_BRICK_BAY`] (the model's choice; the PROM needs a name there or takes the port for a second host).
 //! - The status bar's activity bits and clock blink are not wired: the pipe's status has its own counters.
-//! - Which products an Onyx 3000 takes follows `KonaHost::Onyx3000`: InfiniteReality3 only on a G-brick.
+//! - Which products an Onyx 3000 takes follows `KonaHost::Onyx3000`: InfiniteReality3 and 4 on a G-brick.
 //! - The I-brick has no PS/2 path (observed in the PROM run), so without a USB keyboard in its OHCI the
 //!   PROM prints "Cannot connect to keyboard" and the board draws nothing; with one, `console = g` works.
 //!
@@ -346,18 +346,18 @@ const V_BRICK: AttachedBrick = AttachedBrick { bay: 11, type_code: b'X' as u32, 
 
 /// With no slot named a V12 takes the V-brick's port and a pipe the I-brick's; the other boards need the slot named.
 fn graphics_slots(s: &mut Vec<crate::topology::MachineSlot>) {
-    use crate::config::GraphicsBoard::{Ir3, V12};
+    use crate::config::GraphicsBoard::{Ir3, Ir4, V12};
     let at = format!("node1/xio{VPRO_WIDGET}");
     crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &[]);
     crate::topology::boards(s, &at, &[V12], None);
-    crate::topology::named_boards(s, &at, &[Ir3]);
+    crate::topology::named_boards(s, &at, &[Ir3, Ir4]);
     let at = format!("xio{PIPE_WIDGET}");
     crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &["graphics"]);
-    crate::topology::boards(s, &at, &[Ir3], Some(Ir3));
+    crate::topology::boards(s, &at, &[Ir3, Ir4], Some(Ir3));
     for widget in (8..HEAD_E).filter(|&w| w != HOST_WIDGET && w != VPRO_WIDGET) {
         let at = format!("node1/xio{widget}");
         crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &[]);
-        crate::topology::named_boards(s, &at, &[Ir3, V12]);
+        crate::topology::named_boards(s, &at, &[Ir3, Ir4, V12]);
     }
 }
 

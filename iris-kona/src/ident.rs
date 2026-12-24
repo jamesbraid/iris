@@ -6,7 +6,7 @@
 //! The configuration is a product of the table below, the InfiniteReality2
 //! of the Onyx2 deskside by default: a GE14-4 geometry board, one or two RM7
 //! raster managers each with a TM7 texture board of 64 MB, and a DG5 display
-//! generator of eight channels. The InfiniteReality2E and InfiniteReality3
+//! generator of eight channels. The InfiniteReality2E, 3 and 4
 //! change the boards, the board set and the texture size. A configuration may
 //! fit the two-channel DG5-2 instead of the DG5-8. The deskside has no second
 //! host-interface record, so the one-wire chain holds the geometry board's
@@ -18,6 +18,7 @@
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
+use super::back::store::layout::FrameMemory;
 use super::defs::*;
 use crate::w1::sgi::BoardRecord;
 use crate::w1::{slot, Bus, Ds2502};
@@ -126,12 +127,25 @@ impl Host {
     }
 }
 
+/// The identification words of a raster manager's chips, in the configuration block's order: pixel and
+/// texture-address generators, texture filters, texture memory controllers, image processors.
+#[derive(Clone, Copy)]
+struct RasterChips {
+    pg: u32,
+    tg: u32,
+    tf: u32,
+    tm: u32,
+    imp: u32,
+    imps: usize,
+}
+
 /// The products of the pipe the model presents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Product {
     Ir2,
     Ir2e,
     Ir3,
+    Ir4,
 }
 
 /// One row of the product table: everything the model reports that
@@ -160,6 +174,9 @@ pub struct ProductSpec {
     /// The geometry board's identity word and the raster manager's.
     board_word: u32,
     raster_word: u32,
+    chips: RasterChips,
+    /// The pixel memory on each raster manager.
+    pub(super) frame_memory: FrameMemory,
     /// Where the product shipped.
     pub hosts: &'static [Host],
 }
@@ -191,7 +208,7 @@ impl ProductSpec {
 }
 
 /// The product table, in the order of [`Product`].
-pub const PRODUCTS: [ProductSpec; 3] = [
+pub const PRODUCTS: [ProductSpec; 4] = [
     // The Onyx2 deskside's InfiniteReality2 (GE14-4 with RM7 and TM7): the
     // deskside capture's values.
     ProductSpec {
@@ -208,6 +225,8 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         texture_code: 2,
         board_word: 0x8016_0a04,
         raster_word: IR2_RASTER_WORD,
+        chips: IR2_CHIPS,
+        frame_memory: FrameMemory::Mb80,
         hosts: &[Host::Onyx2Deskside],
     },
     // InfiniteReality2E: the GE16-4 geometry board with RM9 raster managers
@@ -233,6 +252,8 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         texture_code: 2,
         board_word: GE16_BOARD_WORD,
         raster_word: IR2_RASTER_WORD,
+        chips: IR2_CHIPS,
+        frame_memory: FrameMemory::Mb80,
         hosts: &[Host::Onyx2Deskside, Host::Onyx2Rack, Host::Onyx300],
     },
     // InfiniteReality3: the GE16-4 and RM9 records with a 256 MB TM8 texture
@@ -254,7 +275,29 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         texture_code: 4,
         board_word: GE16_BOARD_WORD,
         raster_word: IR3_RASTER_WORD,
+        chips: IR2_CHIPS,
+        frame_memory: FrameMemory::Mb80,
         // The deskside is inferred: the Onyx2 upgrade errata name no chassis, and the IR4 addendum fits GE16-4 boards there.
+        hosts: &[Host::Onyx2Deskside, Host::Onyx2Rack, Host::Onyx300, Host::Onyx3000],
+    },
+    // InfiniteReality4: board set 6 and class 2, the RM11's record reading RM10, as published Onyx 350
+    // captures have it. The display board is not theirs, a 030-1242-001 rev K with a TVO, but the plain DG5-2.
+    ProductSpec {
+        product: Product::Ir4,
+        name: "ir4",
+        label: "InfiniteReality4",
+        board_set: 6,
+        display: DisplayBoard::Dg5_2,
+        class_word: 2,
+        geometry: BoardSpec { name: "GE16-4", part: "030-1398-002", revision: "B" },
+        raster: BoardSpec { name: "RM10", part: "030-1651-004", revision: "A" },
+        texture: BoardSpec { name: "TM9-1024", part: "030-1650-004", revision: "B" },
+        texture_mb: 1024,
+        texture_code: 6,
+        board_word: GE16_BOARD_WORD,
+        raster_word: 0x0306_1c04,
+        chips: RasterChips { pg: 0x0503_2057, tg: 0x3543_1057, tf: 0x3463_1057, tm: 0x34d3_1057, imp: 0x5493_8057, imps: 10 },
+        frame_memory: FrameMemory::Gb2_5,
         hosts: &[Host::Onyx2Deskside, Host::Onyx2Rack, Host::Onyx300, Host::Onyx3000],
     },
 ];
@@ -267,6 +310,7 @@ const GE16_BOARD_WORD: u32 = 0x80f6_1806;
 /// type 0xb (a TM8) with code 4 (the 3).
 const IR2_RASTER_WORD: u32 = 0x0302_0c06;
 const IR3_RASTER_WORD: u32 = 0x0304_1606;
+const IR2_CHIPS: RasterChips = RasterChips { pg: 0x1503_2057, tg: 0x1543_1057, tf: 0x2463_1057, tm: 0x24d3_1057, imp: 0x5493_8057, imps: 20 };
 
 impl Product {
     /// The InfiniteReality product a configured board model names, if it
@@ -277,6 +321,7 @@ impl Product {
             GraphicsBoard::Ir2 => Some(Product::Ir2),
             GraphicsBoard::Ir2e => Some(Product::Ir2e),
             GraphicsBoard::Ir3 => Some(Product::Ir3),
+            GraphicsBoard::Ir4 => Some(Product::Ir4),
             _ => None,
         }
     }
@@ -416,7 +461,7 @@ impl KonaConfig {
 
     /// The most words a pixel's record may take at the managed size.
     pub fn record_words(&self) -> u32 {
-        super::back::store::layout::record_words(self.rm_count, self.managed.0, self.managed.1)
+        super::back::store::layout::record_words(self.spec().frame_memory, self.rm_count, self.managed.0, self.managed.1)
     }
 
     /// Texture memory on each raster manager's texture board, in bytes.
@@ -646,11 +691,11 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8>
         put(&mut b, CFG_RM_PRESENT + 8 * i, 1);
         put(&mut b, CFG_RM_TEXTURE + 8 * i, spec.texture_code);
         put(&mut b, chips, spec.raster_word);
-        put(&mut b, chips + 0x04, 0x1503_2057);
-        put(&mut b, chips + 0x08, 0x1543_1057);
-        put_words(&mut b, chips + 0x0c, 4, 0x2463_1057);
-        put_words(&mut b, chips + 0x1c, 8, 0x24d3_1057);
-        put_words(&mut b, chips + 0x3c, 20, 0x5493_8057);
+        put(&mut b, chips + 0x04, spec.chips.pg);
+        put(&mut b, chips + 0x08, spec.chips.tg);
+        put_words(&mut b, chips + 0x0c, 4, spec.chips.tf);
+        put_words(&mut b, chips + 0x1c, 8, spec.chips.tm);
+        put_words(&mut b, chips + 0x3c, spec.chips.imps, spec.chips.imp);
         put_record(&mut b[CFG_NIC_RM + 0x4c * i..][..0x4c], &spec.raster, base + 2 + i as u32);
         put_record(&mut b[CFG_NIC_TM + 0x4c * i..][..0x4c], &spec.texture, base + 6 + i as u32);
     }

@@ -112,7 +112,8 @@ impl Refusal {
 // the managed area's pixels (the width rounded up to a multiple of 160, times
 // the height), divides a budget of 32-bit words by that count and maps the
 // quotient to a class of 64, 32, 16, 8 or 4 words. The budget is
-// `rm_count * 5 * 2^22` words on an InfiniteReality. That the budget counts
+// `rm_count * 5 * 2^22` words on an InfiniteReality and 5 * 2^27 a manager on
+// an InfiniteReality4. That the budget counts
 // 32-bit words is inferred; the worked case agrees with it: one raster manager
 // at 1280 x 1024 gives 20,971,520 words over 1,310,720 pixels, 16 words, the
 // published 512 bits per pixel. The back end does not report a class (the guest
@@ -125,24 +126,36 @@ const WIDTH_UNIT: u32 = 160;
 /// The classes, in words per pixel, largest first.
 const CLASSES: [u32; 5] = [64, 32, 16, 8, 4];
 
-/// The budget in 32-bit words for `rm_count` raster managers.
-fn budget_words(rm_count: u32) -> u64 {
-    (5u64 << 22) * rm_count as u64
+/// The pixel memory a raster manager has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameMemory {
+    /// 80 MB: the InfiniteReality2, 2E and 3.
+    Mb80,
+    /// 2.5 GB: the InfiniteReality4's RM11.
+    Gb2_5,
+}
+
+impl FrameMemory {
+    /// The 32-bit words `rm_count` raster managers have for each of `pixels`, 0 for no pixels.
+    pub fn words_each(self, rm_count: u32, pixels: u64) -> u64 {
+        let rms = rm_count as u64;
+        match self {
+            FrameMemory::Mb80 => (rms * (5 << 22)).checked_div(pixels).unwrap_or(0),
+            // The firmware divides before it multiplies here, which drops a remainder.
+            FrameMemory::Gb2_5 => (rms << 23).checked_div(pixels).unwrap_or(0) * 80,
+        }
+    }
 }
 
 /// The managed area's pixels as the host counts them.
-fn managed_pixels(width: u32, height: u32) -> u64 {
+pub fn managed_pixels(width: u32, height: u32) -> u64 {
     width.div_ceil(WIDTH_UNIT) as u64 * WIDTH_UNIT as u64 * height as u64
 }
 
 /// The words a pixel's record may take, or 0 when the budget gives less than the
 /// smallest class (which the hardware documents do not cover).
-pub fn record_words(rm_count: u32, width: u32, height: u32) -> u32 {
-    let pixels = managed_pixels(width, height);
-    if pixels == 0 {
-        return 0;
-    }
-    let quotient = budget_words(rm_count) / pixels;
+pub fn record_words(memory: FrameMemory, rm_count: u32, width: u32, height: u32) -> u32 {
+    let quotient = memory.words_each(rm_count, managed_pixels(width, height));
     CLASSES.into_iter().find(|&c| quotient >= c as u64).unwrap_or(0)
 }
 
@@ -246,16 +259,17 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    use super::FrameMemory::{Gb2_5, Mb80};
     use super::*;
 
     /// The worked case: one raster manager, 1280 x 1024, 16 words, 512 bits.
     #[test]
     fn one_raster_manager_at_1280_by_1024_is_sixteen_words() {
-        assert_eq!(budget_words(1), 20_971_520);
+        assert_eq!(Mb80.words_each(1, 1), 20_971_520);
         assert_eq!(managed_pixels(1280, 1024), 1_310_720);
-        assert_eq!(record_words(1, 1280, 1024), 16);
-        assert_eq!(record_words(2, 1280, 1024), 32);
-        assert_eq!(record_words(4, 1280, 1024), 64);
+        assert_eq!(record_words(Mb80, 1, 1280, 1024), 16);
+        assert_eq!(record_words(Mb80, 2, 1280, 1024), 32);
+        assert_eq!(record_words(Mb80, 4, 1280, 1024), 64);
     }
 
     /// The width rounds up to a multiple of 160 before the division, and a
@@ -267,10 +281,19 @@ mod tests {
         assert_eq!(managed_pixels(1920, 1080), 1920 * 1080);
         assert_eq!(managed_pixels(1921, 1080), 2080 * 1080);
         // 2048 rounds up to 2080: 20,971,520 / 4,259,840 = 4.9, the 4-word class.
-        assert_eq!(record_words(1, 2048, 2048), 4);
+        assert_eq!(record_words(Mb80, 1, 2048, 2048), 4);
         // 1920 x 1200: 20,971,520 / 2,304,000 = 9, so the 8-word class.
-        assert_eq!(record_words(1, 1920, 1200), 8);
-        assert_eq!(record_words(1, 0, 1024), 0);
+        assert_eq!(record_words(Mb80, 1, 1920, 1200), 8);
+        assert_eq!(record_words(Mb80, 1, 0, 1024), 0);
+    }
+
+    /// Two InfiniteReality4 raster managers at 1920 x 1200: 1,342,177,280 / 2,304,000 is 582, which the
+    /// firmware's order of division makes 560.
+    #[test]
+    fn an_infinitereality4_raster_manager_has_thirty_two_times_the_memory() {
+        assert_eq!(Gb2_5.words_each(2, managed_pixels(1920, 1200)), 560);
+        assert_eq!((Gb2_5.words_each(1, 1), Mb80.words_each(1, 1)), (5 << 27, 5 << 22));
+        assert_eq!((record_words(Gb2_5, 1, 1920, 1200), record_words(Mb80, 1, 1920, 1200)), (64, 8));
     }
 
     fn cfg(w: [u32; 10]) -> BufferConfig {
