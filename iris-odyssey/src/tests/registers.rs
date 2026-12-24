@@ -664,3 +664,99 @@ fn a_snapshot_with_boot_size_polygon_marks_loads() {
     assert_eq!(to.stream.poly_marks[(3 * ODSY_WIDTH + 7) as usize], 1);
     assert_eq!(to.stream.poly_marks.iter().filter(|&&m| m != 0).count(), 1);
 }
+
+/// A back-end word at `index`, as the diagnostic writes one: a type-3 header for one word, then the word.
+fn display_write(s: &mut Board, index: u32, word: u32) {
+    backend_push(s, backend_header(index, 1));
+    backend_push(s, word);
+}
+
+/// The register walk of SGI's VPro diagnostic (ignore/odsy video-sync-hooks.md section 4).
+#[test]
+fn the_diagnostics_register_walk_reads_back_the_four_registers_bits() {
+    let (mut s, _) = board("v12");
+    for (reg, bits) in [(0x28u64, 20u32), (0x30, 32), (0x38, 32), (0x1070, 25)] {
+        let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+        for k in 0..bits {
+            for v in [1u32 << k, !(1u32 << k)] {
+                reg_write(&mut s, reg, v);
+                assert_eq!(reg_read(&mut s, reg) & mask, v & mask, "{reg:#x} bit {k} value {v:#x}");
+            }
+        }
+    }
+}
+
+/// The diagnostic's walk of display register 0x2700.
+#[test]
+fn the_diagnostics_dcb_walk_reads_back_display_register_0x2700() {
+    let (mut s, _) = board("v12");
+    for v in (0..8).map(|k| 1u32 << k).chain((0..8).map(|k| !(1u32 << k) & 0xff)) {
+        display_write(&mut s, 0x2700, v);
+        assert_eq!(backend_readback(&mut s, 0x2700) & 0xff, v);
+    }
+}
+
+/// The diagnostic writes clock-part registers over I2C and reads them back with a receive word.
+#[test]
+fn the_diagnostics_i2c_test_reads_back_the_clock_parts_registers_on_both_ports() {
+    for (port, index, status) in [(1, i2c::OPT_CMD_INDEX, i2c::OPT_STATUS_READ), (0, i2c::MAIN_CMD_INDEX, i2c::MAIN_STATUS_READ)] {
+        for address in [0x26u32, 0x58] {
+            let (mut s, _) = board("v12");
+            let word = |s: &mut Board, w: u32| display_write(s, index, w);
+            for register in [0u32, 1] {
+                for v in (0..8).map(|k| 1u32 << k).chain((0..8).map(|k| !(1u32 << k) & 0xff)) {
+                    for w in [0x1300 + 2 * address, 0x1200 + register, 0x1a00 + v] {
+                        word(&mut s, w);
+                    }
+                    for w in [0x1300 + 2 * address, 0x1200 + register, 0x1300 + 2 * address + 1, 0x0e00] {
+                        word(&mut s, w);
+                    }
+                    let st = reg_read(&mut s, status);
+                    assert_eq!(st & 0xff, v, "port {port} part {address:#x} register {register}");
+                    assert!(matches!((st >> 10) & 0xf, 0 | 0xa), "the controller is idle");
+                }
+            }
+        }
+    }
+}
+
+/// The DAC test input drives comparator bits 4 to 6 of 0x26c0; only 0 and full scale are sourced.
+#[test]
+fn the_dac_test_input_drives_the_comparator_bits_of_0x26c0() {
+    let (mut s, _) = board("v12");
+    for (index, v) in [(0x26c0, 0), (0x2600, 0), (0x2680, 0x0002_0000), (0x2481, 0), (0x2482, 0xffff_ffff), (0x2483, 0)] {
+        display_write(&mut s, index, v);
+        assert_eq!(backend_readback(&mut s, index) & if index == 0x26c0 { !0x70 } else { !0 }, v);
+    }
+    // Input word, then the {red, green, blue} comparator bits the tool expects back.
+    for (input, expect) in [(0x0000_0000u32, [1, 1, 1]), (0xffff_fffc, [0, 0, 0]), (0x0000_0ffc, [0, 1, 1]), (0xffc0_0000, [1, 0, 1]), (0x003f_f000, [1, 1, 0])] {
+        display_write(&mut s, 0x2601, input);
+        let status = backend_readback(&mut s, 0x26c0);
+        assert_eq!([status >> 4 & 1, status >> 5 & 1, status >> 6 & 1], expect, "input {input:#010x}");
+    }
+}
+
+/// No reference is attached, so the genlock state reads 0 whatever is written.
+#[test]
+fn the_genlock_block_reads_back_and_its_state_word_reads_zero_whatever_is_written() {
+    let (mut s, _) = board("v12");
+    for (i, index) in (0x27c0..=0x27cc).enumerate() {
+        display_write(&mut s, index, 0x1234_0000 + i as u32);
+    }
+    for (i, index) in (0x27c0..=0x27cc).enumerate() {
+        assert_eq!(backend_readback(&mut s, index), 0x1234_0000 + i as u32, "{index:#x}");
+    }
+    assert_eq!(backend_readback(&mut s, 0x27cd), 0);
+    display_write(&mut s, 0x27cd, 3);
+    assert_eq!(backend_readback(&mut s, 0x27cd), 0, "read only");
+}
+
+/// The kernel's register read pulses force-idle (bit 14) before its repeated start (ignore/odsy i2c-controller.md).
+#[test]
+fn a_force_idle_pulse_keeps_the_register_of_a_read() {
+    let (mut s, _) = board("v12");
+    for w in [0x134c, 0x1201, 0x1a5a, 0x0800, 0x134c, 0x1201, 0x4000, 0x134d, 0x0e00] {
+        display_write(&mut s, i2c::OPT_CMD_INDEX, w);
+    }
+    assert_eq!(reg_read(&mut s, i2c::OPT_STATUS_READ) & 0xff, 0x5a);
+}
