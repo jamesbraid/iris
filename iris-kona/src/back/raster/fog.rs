@@ -72,8 +72,8 @@ impl Fog {
 /// is taken as 0.
 #[inline(always)]
 pub fn exp_neg(x: f32) -> f32 {
-    const LN2: f32 = 0.693_147_2;
-    const LOG2E: f32 = 1.442_695;
+    const LN2: f32 = std::f32::consts::LN_2;
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
     if !(x < 12.0f32) {
         return 0.0;
     }

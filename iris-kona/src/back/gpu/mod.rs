@@ -797,11 +797,8 @@ impl State {
         if let Some((d, m, i)) = &self.last {
             if *d == key.0 && *m == key.1 {
                 let i = *i;
-                loop {
-                    match self.batch.prim(rec(i), b.0, b.1, b.2, b.3) {
-                        Ok(_) => return true,
-                        Err(Full) => break,
-                    }
+                if self.batch.prim(rec(i), b.0, b.1, b.2, b.3).is_ok() {
+                    return true;
                 }
                 // Full: submit, which forgets the slot, and take the slow way.
                 if !self.flush_batch() {
