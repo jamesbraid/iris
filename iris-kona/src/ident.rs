@@ -83,8 +83,8 @@ pub(super) const DG5_8: Display = Display {
 /// "4MB external" FIFO RAM, as the ported model reports.
 const FIFO_RAM_4MB_EXTERNAL: u32 = 1;
 
-/// The chassis a pipe installs in. Iris builds the Onyx2 deskside alone; the
-/// others are recorded so a row says where its product shipped.
+/// The chassis a pipe installs in. A product row lists where it shipped, and
+/// the chassis can change the part a board presents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
     Onyx2Deskside,
@@ -277,6 +277,8 @@ impl Product {
 pub struct KonaConfig {
     /// The product the pipe is, a row of `PRODUCTS`.
     pub product: Product,
+    /// The chassis: the Onyx 3000 carries another part of the GE16-4.
+    pub host: Host,
     /// Raster managers: the deskside holds one or two.
     pub rm_count: u32,
     /// Which pipe slot the machine puts this on, 0 to 3: each slot's
@@ -332,6 +334,12 @@ impl KonaConfig {
         Ok(self)
     }
 
+    /// The chassis the pipe is in.
+    pub fn with_host(mut self, host: Host) -> Self {
+        self.host = host;
+        self
+    }
+
     /// The widget the pipe's DMA goes to out of reset (bits 25:22 of the
     /// widget control register).
     pub fn with_host_widget(mut self, widget: u8) -> Result<Self, String> {
@@ -380,7 +388,7 @@ impl KonaConfig {
 
 impl Default for KonaConfig {
     fn default() -> Self {
-        KonaConfig { product: Product::Ir2, rm_count: 2, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
+        KonaConfig { product: Product::Ir2, host: Host::Onyx2Deskside, rm_count: 2, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
     }
 }
 
@@ -414,7 +422,10 @@ pub(super) struct Identity {
 impl Identity {
     pub fn new(cfg: &KonaConfig) -> Self {
         let n = cfg.base();
-        let geometry = &cfg.spec().geometry;
+        let mut geometry = cfg.spec().geometry;
+        if cfg.host == Host::Onyx3000 && geometry.part == GE16_4.part {
+            geometry = BoardSpec { part: "030-1398-002", revision: "B", ..geometry };
+        }
         let record = BoardRecord {
             barcode: &barcode('G', n),
             part: geometry.part,

@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- `hinv` and `gfxinfo` on the Onyx 3000 list geometry board 030-1398-002, not the Onyx2's -001.
 - GL visuals with an auxiliary buffer draw; windows using one stayed blank. InfiniteReality.
 - GL picking reports every hit of a selection pass; only the first came back. InfiniteReality.
 - `glGet` of the raster position's colour index and texture coordinates returns them instead of 0. InfiniteReality.
