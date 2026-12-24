@@ -552,7 +552,7 @@ impl HostInterface {
                 self.route_vectors = value as u32;
                 self.deliver_held_flag();
             }
-            Some(ODSY_IDENTITY | ODSY_STATUS | ODSY_ERROR_ADDR_UPPER | ODSY_ERROR_ADDR_LOWER) => {
+            Some(ODSY_IDENTITY | ODSY_STATUS | ODSY_ERROR_ADDR_UPPER | ODSY_ERROR_ADDR_LOWER | ODSY_STATUS0) => {
                 crate::dlog!(LogModule::Odyssey, "sgi-odyssey: write of {:#x} to the read-only register at {:#x}", value, addr);
             }
             _ => unreachable!("odyssey_front_register() admits only these"),

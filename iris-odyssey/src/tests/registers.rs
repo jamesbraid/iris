@@ -648,3 +648,27 @@ fn the_alpha_reference_field_is_a_fraction_of_4096() {
     let w = s.fragment_words().shader;
     assert!(w.alpha_func().test(fixed::alpha12(fixed::from_f64(1.0)), w.alpha_ref() as u32), "1.0 passes the top field");
 }
+
+/// The front registers are listed by hand twice; every offset and width the list admits must have an arm.
+#[test]
+fn every_register_the_front_admits_takes_a_read_and_a_write() {
+    use crate::interface::front_register;
+    let (s, _) = board("v12");
+    let mut f = s.front.lock();
+    let status = f.read(ODSY_STATUS0, 4);
+    f.write(ODSY_STATUS0, 0xffff_ffff, 4);
+    assert_eq!(f.read(ODSY_STATUS0, 4), status, "a store to the status word changes nothing");
+    let mut admitted = 0;
+    for addr in (0..0x24_0000u64).step_by(4) {
+        for size in [1, 2, 4, 8] {
+            if front_register(addr, size, true) {
+                f.write(addr, 0xffff_ffff_ffff_ffff, size);
+                admitted += 1;
+            }
+            if front_register(addr, size, false) {
+                f.read(addr, size);
+            }
+        }
+    }
+    assert!(admitted > 20, "{admitted} registers");
+}
