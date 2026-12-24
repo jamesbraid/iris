@@ -3,7 +3,7 @@
 //! selects, block headers, the copy and image templates, DMA descriptors over random tables) as
 //! well as plain noise, so the decoders past the first word are reached.
 
-use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
+use sgi_engine::fuzz::{progress, Case, LimitAlloc, Rng};
 use sgi_engine::{BoardEngine, HostMem, MemFault, Swap, Write};
 use crate::engine::{Config, Mode, VproEngine};
 
@@ -48,6 +48,7 @@ fn word(r: &mut Rng) -> u32 {
 }
 
 fn run(seed: u64, mode: Mode, ops: usize) {
+    let _case = Case::begin();
     let mut r = Rng::new(seed);
     let config = Config { product: "v10".into(), widget: 11, mode, pool: (0, 0), params: Default::default(), gpu: None };
     let mut e = VproEngine::new(config, None, Noise(seed), None).unwrap();

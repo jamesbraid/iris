@@ -88,8 +88,42 @@ impl Rng {
 }
 
 static PROGRESS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static WHERE: Mutex<String> = Mutex::new(String::new());
 static WATCHING: std::sync::Once = std::sync::Once::new();
+
+/// Counts the seconds a running case has gone without advancing. Seconds with no case running do not count:
+/// the watchdog outlives the fuzz cases, and the rest of a long suite must not read as one of them stuck.
+struct Stall {
+    last: u64,
+    stuck: u64,
+}
+
+impl Stall {
+    fn tick(&mut self, now: u64, active: bool) -> u64 {
+        self.stuck = if active && now == self.last { self.stuck + 1 } else { 0 };
+        self.last = now;
+        self.stuck
+    }
+}
+
+/// A case is running while this is held. Take one at the top of every function that calls `progress`.
+pub struct Case(());
+
+impl Case {
+    pub fn begin() -> Case {
+        ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Case(())
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        // A finished case is progress, so the next one starts its count from zero.
+        PROGRESS.fetch_add(1, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Note that a case advanced, and where it is. A case that stops advancing for `secs` seconds is
 /// a hang a guest could cause: the watchdog prints where and ends the process, as a panic would
@@ -97,13 +131,11 @@ static WATCHING: std::sync::Once = std::sync::Once::new();
 pub fn progress(secs: u64, at: impl FnOnce() -> String) {
     WATCHING.call_once(|| {
         std::thread::spawn(move || {
-            let (mut last, mut stuck) = (u64::MAX, 0);
+            let mut stall = Stall { last: u64::MAX, stuck: 0 };
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                let now = PROGRESS.load(Ordering::Relaxed);
-                stuck = if now == last { stuck + 1 } else { 0 };
-                last = now;
-                if stuck >= secs {
+                let active = ACTIVE.load(Ordering::Relaxed) > 0;
+                if stall.tick(PROGRESS.load(Ordering::Relaxed), active) >= secs {
                     eprintln!("HANG: no progress for {secs} s at {}", WHERE.lock().unwrap());
                     std::process::exit(2);
                 }
@@ -112,5 +144,29 @@ pub fn progress(secs: u64, at: impl FnOnce() -> String) {
     });
     if PROGRESS.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
         *WHERE.lock().unwrap() = at();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Stall;
+
+    #[test]
+    fn seconds_with_no_case_running_never_count_as_a_stall() {
+        let mut s = Stall { last: 5, stuck: 0 };
+        for _ in 0..1000 {
+            assert_eq!(s.tick(5, false), 0);
+        }
+    }
+
+    #[test]
+    fn a_running_case_that_stops_advancing_counts_up_and_an_advance_resets_it() {
+        let mut s = Stall { last: 5, stuck: 0 };
+        assert_eq!([s.tick(5, true), s.tick(5, true), s.tick(5, true)], [1, 2, 3]);
+        assert_eq!(s.tick(6, true), 0);
+        assert_eq!(s.tick(6, true), 1);
+        // A pause between cases clears the count.
+        assert_eq!(s.tick(6, false), 0);
+        assert_eq!(s.tick(6, true), 1);
     }
 }

@@ -1,7 +1,7 @@
 //! Inputs a guest or a shell can send that once panicked or never came back: each found by the
 //! random-input test (fuzz.rs) and kept as a case of its own.
 
-use sgi_engine::fuzz::progress;
+use sgi_engine::fuzz::{progress, Case};
 use sgi_engine::{BoardEngine, HostMem, MemFault, Swap};
 use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
 use crate::hq3::host;
@@ -39,6 +39,7 @@ fn push_words_takes_a_port_by_index_or_offset_and_refuses_any_other() {
 /// came back), so it now walks only the framebuffer's.
 #[test]
 fn a_triangle_that_reaches_far_off_the_framebuffer_walks_only_the_framebuffer() {
+    let _case = Case::begin();
     let mut e = MgrasEngine::new(Config::new(Board::High, Mode::Inline), Noise(1), None, None).unwrap();
     let f = |v: f64| ((v + 49151.5) as f32).to_bits() as u64;
     let reg = |n: u32| host::RASTER + 4 * n;

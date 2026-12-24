@@ -2,7 +2,7 @@
 //! hang it, or take unbounded memory. Words go to the command FIFO ports and the raster window,
 //! as the shell's bus would, beside register stores and reads anywhere in the aperture.
 
-use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
+use sgi_engine::fuzz::{progress, Case, LimitAlloc, Rng};
 use sgi_engine::{BoardEngine, HostMem, MemFault, Swap, Write};
 use crate::engine::engine::{Board, Config, MgrasEngine, Mode};
 use crate::hq3::host;
@@ -32,6 +32,7 @@ impl HostMem for Noise {
 const PORTS: [u32; 3] = [host::CFIFO, host::CFIFO_GL, host::CFIFO_PRIVILEGED];
 
 fn run(seed: u64, board: Board, mode: Mode, ops: usize) {
+    let _case = Case::begin();
     let mut r = Rng::new(seed);
     let mut e = MgrasEngine::new(Config::new(board, mode), Noise(seed), None, None).unwrap();
     let mut now = 0u64;

@@ -3,7 +3,7 @@
 //! selector opens a command, so the generator mixes selectors (GL and kernel) with edge-valued
 //! operands, after the context activation that opens the GL grammar.
 
-use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
+use sgi_engine::fuzz::{progress, Case, LimitAlloc, Rng};
 use sgi_engine::{BoardEngine, HostMem, MemFault, Source, Swap, Write};
 use crate::defs::*;
 use crate::engine::engine::{KonaEngine, Options};
@@ -62,6 +62,7 @@ fn pixel_command(r: &mut Rng) -> Vec<u32> {
 }
 
 fn run(seed: u64, threads: usize, ops: usize) {
+    let _case = Case::begin();
     let mut r = Rng::new(seed);
     let config = KonaConfig::ir2(1).unwrap().with_pool(threads, 32);
     let mut e = KonaEngine::new(config, Noise(seed), Options::default(), None).unwrap();
@@ -133,7 +134,7 @@ mod config {
     use std::ptr::{null, null_mut};
 
     use sgi_engine::ffi::*;
-    use sgi_engine::fuzz::{progress, Rng};
+    use sgi_engine::fuzz::{progress, Case, Rng};
     use crate::engine::ffi::*;
 
     unsafe extern "C" fn ram_read(_: *mut c_void, _: u64, buf: *mut u8, len: usize, _: u32) -> c_int {
@@ -150,6 +151,7 @@ mod config {
     /// must run a few stores, without spinning or taking guest-sized memory.
     #[test]
     fn a_random_configuration_is_refused_or_built_without_spinning() {
+        let _case = Case::begin();
         let words = ["ir2", "ir2e", "ir3", "ir9", "", "ge14-2", "ge16-4", "ge14-4", "rm9", "rm10", "dg5-2", "dg5-8", "dg5-2-gvo", "small", "medium", "030-1067-001", "030-9999-001", "\u{e9}"];
         let strings: Vec<CString> = words.iter().map(|w| CString::new(*w).unwrap()).collect();
         let host = IrisEngineHost { abi_version: IRIS_ENGINE_ABI_VERSION, struct_size: std::mem::size_of::<IrisEngineHost>() as u32, user: null_mut(), ram_read: Some(ram_read), ram_write: Some(ram_write), bus_read: None, bus_write: None, notify: None };

@@ -2,7 +2,7 @@
 //! unbounded memory. Words go to the HQ2 FIFO window by token index, the data ports and the RE3 window,
 //! beside stores and reads anywhere in the slot.
 
-use sgi_engine::fuzz::{progress, LimitAlloc, Rng};
+use sgi_engine::fuzz::{progress, Case, LimitAlloc, Rng};
 use sgi_engine::shell::drain_stalls;
 use sgi_engine::{BoardEngine, HostMem, Idle, MemFault, Swap, Write};
 use crate::engine::engine::{Config, Gr2Engine};
@@ -26,6 +26,7 @@ impl HostMem for Ram {
 
 /// Run one seed; what went wrong, if anything.
 fn run(n: u64, variant: Gr2Variant, ops: usize) -> Option<String> {
+    let _case = Case::begin();
     let seed = n * 0x9e37_79b9;
     let mut r = Rng::new(seed);
     let mut config = Config::new(variant.probe());
