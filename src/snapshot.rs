@@ -904,6 +904,7 @@ pub fn read<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str) -> Result<
 /// A failure leaves it stopped, with its devices reset or part loaded, wanting a reset or another load.
 pub fn restore<W: Workstation + ?Sized>(m: &mut W, kept: &Kept, run: bool) -> Result<(), String> {
     m.stop();
+    m.monitor().set_power_off(None);
     m.apply_image(&kept.image)?;
     m.with_disk_buses(&mut |buses| import_overlays(&kept.dir, buses, &kept.overlays))?;
     m.restart_peripherals();

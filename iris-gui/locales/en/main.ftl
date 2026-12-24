@@ -532,3 +532,4 @@ modal-grant-open-privacy = Open Privacy & Security…
 modal-grant-recheck = Check again
 modal-grant-start-anyway = Start without merging
 toast-nvram-reset-octane = NVRAM cleared; the Octane starts with a blank one. The old file is kept as a .bak.
+toast-guest-off-unflushed = IRIX powered off, but the disks could not be written. Make room on the host, then stop the machine.
