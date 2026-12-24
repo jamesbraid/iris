@@ -62,6 +62,20 @@ pub(super) struct Display {
 }
 
 impl Display {
+    /// Bits 4 to 1 of the identity word's low half-word, which the block carries at +0x48.
+    fn id(&self) -> u32 {
+        (self.word() >> 1) & 0xf
+    }
+
+    /// The block's option kind: 2 for a TVO, 3 for a GVO, 0 for none. The driver stores it from the option type.
+    fn option_kind(&self) -> u32 {
+        match self.option {
+            3 => 2,
+            6 => 3,
+            _ => 0,
+        }
+    }
+
     pub(super) fn word(&self) -> u32 {
         (self.high << 24)
             | (self.external_gamma as u32) << 23
@@ -916,6 +930,8 @@ const CFG_GAMMA: usize = 0x20;
 const CFG_RM_PRESENT: usize = 0x24;
 const CFG_RM_TEXTURE: usize = 0x28;
 const CFG_DG_CHANNEL_COUNT: usize = 0x44;
+const CFG_DG_ID: usize = 0x48;
+const CFG_OPTION_KIND: usize = 0x4c;
 const CFG_ACTIVE_ENGINES: usize = 0x54;
 const CFG_ACTIVE_RMS: usize = 0x58;
 const CFG_OCCUPANCY: usize = 0x5c;
@@ -981,11 +997,13 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32, depth: Dep
     put(&mut b, CFG_RMS, cfg.rm_count);
     put(&mut b, CFG_FIFO_RAM, FIFO_RAM_4MB_EXTERNAL);
     put(&mut b, CFG_CHANNELS, display.channels);
-    put(&mut b, CFG_VIDEO_OPTION, 0);
+    put(&mut b, CFG_VIDEO_OPTION, display.option);
     put(&mut b, CFG_GAMMA, display.external_gamma as u32);
     // The display generator's own channel count, which the combination
     // checker compares a combination's enabled channels against.
     put(&mut b, CFG_DG_CHANNEL_COUNT, display.channels);
+    put(&mut b, CFG_DG_ID, display.id());
+    put(&mut b, CFG_OPTION_KIND, display.option_kind());
     put(&mut b, CFG_ACTIVE_ENGINES, geometry.engines);
     put(&mut b, CFG_ACTIVE_RMS, cfg.rm_count);
     put(&mut b, CFG_OCCUPANCY, geometry.occupancy);
@@ -1096,6 +1114,21 @@ pub(in crate) mod tests {
         assert_eq!(part(Product::Ir3, HostBoard::Ktown), "030-1398-001", "the Onyx2 rack's");
         assert_eq!(part(Product::Ir3, HostBoard::Ktown2), "030-1398-002", "the IP35 hosts'");
         assert_eq!(part(Product::Ir2, HostBoard::Ktown2), "030-1129-002", "other boards do not change");
+    }
+
+    #[test]
+    fn the_block_reports_the_display_option_and_its_kind() {
+        let kind = |name: &str, slave: bool| {
+            let mut cfg = KonaConfig::new(Product::Ir3, 1).unwrap();
+            if slave {
+                cfg = cfg.with_option_slave();
+            }
+            let block = config_block(&cfg.with_display(name, 2).unwrap(), 1280, 1024, Depth::Small);
+            (word(&block, CFG_VIDEO_OPTION), word(&block, CFG_DG_ID), word(&block, CFG_OPTION_KIND))
+        };
+        assert_eq!(kind("dg5-2-tvo", true), (3, 1, 2));
+        assert_eq!(kind("dg5-2-gvo", true), (6, 1, 3));
+        assert_eq!(kind("dg5-2", false), (7, 1, 0));
     }
 
     #[test]
