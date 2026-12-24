@@ -472,6 +472,12 @@ impl DevicePlacement {
             slots.retain(|s| s.path.xio_port().is_none_or(|(node, _)| node < bricks));
         }
         let mut devices = devices.to_vec();
+        // `graphics` is the machine's own board, whichever slot that board goes in: an Onyx 3000's V12 has another than its pipe.
+        for d in devices.iter_mut().filter(|d| matches!(d.device, DeviceModel::Board(_)) && d.at.as_deref() == Some("graphics")) {
+            if !slots.iter().any(|s| s.aliases.iter().any(|a| a == "graphics") && s.takes(&d.device, true)) && slots.iter().any(|s| s.takes(&d.device, false)) {
+                d.at = None;
+            }
+        }
         for slot in slots.iter().filter(|s| s.default.is_some()) {
             let at_slot = |at: &str, board| expand(machine, &slots, at, &mut |_| Ok(None)).is_ok_and(|p| p == slot.path) || names_main_slot(&slots, at, board);
             let named = devices.iter().any(|d| match &d.device {

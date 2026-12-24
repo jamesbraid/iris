@@ -5124,6 +5124,8 @@ newport_mode = \"readback\"
         assert!(onyx(2, board("vpro", "v12", "node1/xio12")).unwrap_err().contains("builds one graphics board"), "beside the default pipe");
         let v12 = onyx(2, "[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\n".into()).unwrap();
         assert_eq!(DevicePlacement::new(&v12).unwrap().graphics().unwrap().to_string(), "node1/xio8", "a V12 with no slot takes the V-brick");
+        let v12 = onyx(2, board("vpro", "v12", "graphics")).unwrap();
+        assert_eq!(DevicePlacement::new(&v12).unwrap().graphics().unwrap().to_string(), "node1/xio8", "and so does one at graphics");
         let tezro = |rest: String| load("tezro_ip53", "", &rest);
         tezro(board("vpro", "v12", "xio13")).unwrap();
         assert!(tezro(board("vpro", "v12", "xio11")).unwrap_err().contains("has no slot xio11"), "11 is the second PIC");
