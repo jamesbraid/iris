@@ -853,6 +853,22 @@ unsafe fn errno_location() -> *mut libc::c_int {
 #[cfg(test)]
 pub(crate) static EXIT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+static GUEST_RESETS: AtomicU64 = AtomicU64::new(0);
+static GUEST_POWER_OFFS: AtomicU64 = AtomicU64::new(0);
+
+/// How many resets the guest has asked its hardware for in this process. A
+/// host's own [`Workstation::reset`] is not one.
+pub fn guest_resets() -> u64 {
+    GUEST_RESETS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// How many times the guest has powered itself off in this process, each
+/// counted once the machine has stopped and its disks are flushed. A CPU that
+/// is not running is no sign of one: a monitor command stops it too.
+pub fn guest_power_offs() -> u64 {
+    GUEST_POWER_OFFS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Files a process that ends through [`exit_process`] removes first: the
 /// Unix sockets it serves, whose owners' `Drop` that exit skips.
 #[cfg(unix)]
@@ -958,6 +974,7 @@ pub(crate) fn register_system_controller(
                             println!("Machine: SIN hard reset");
                             machine.reset();
                             machine.cpu_start();
+                            GUEST_RESETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             Ok(())
                         });
                         if let Err(e) = done {
@@ -984,6 +1001,7 @@ pub(crate) fn register_system_controller(
                             #[cfg(test)]
                             EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
+                        GUEST_POWER_OFFS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
                 }
             }
