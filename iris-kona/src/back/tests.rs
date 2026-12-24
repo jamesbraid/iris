@@ -2111,6 +2111,38 @@ fn draw_pixels_lands_at_the_raster_position_and_zooms() {
     assert!(run(&mut b, &["gl"]).1.contains("1 with no valid raster position"));
 }
 
+/// A negative zoom draws left of and below the raster position, the image turned round.
+#[test]
+fn a_negative_zoom_draws_back_from_the_raster_position() {
+    use crate::defs::pixel::*;
+    let mut b = pixel_window();
+    command(&mut b, Grammar::Gl, SET_PIXEL_ZOOM_FACTORS, &[(-2.0f32).to_bits(), (-1.0f32).to_bits()]);
+    at(&mut b, 30, 30);
+    draw_pixels(&mut b, 2, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0xff00_00ff, 0x00ff_00ff]);
+    let row = [25, 26, 27, 28, 29, 30].map(|x| colour_at(&mut b, x, 29));
+    assert_eq!(row, [0, 0xff00_ff00, 0xff00_ff00, 0xffff_0000, 0xffff_0000, 0]);
+    assert_eq!([colour_at(&mut b, 28, 28), colour_at(&mut b, 28, 30)], [0, 0], "one row");
+}
+
+/// A zoom that is not finite draws nothing, and a huge one costs no more than the window.
+#[test]
+fn a_nonfinite_or_huge_zoom_cannot_spin_a_draw() {
+    crate::test_board::finishes(|| {
+        use crate::defs::pixel::*;
+        let mut b = pixel_window();
+        for zoom in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
+            command(&mut b, Grammar::Gl, SET_PIXEL_ZOOM_FACTORS, &[zoom.to_bits(), 1.0f32.to_bits()]);
+            at(&mut b, 10, 10);
+            draw_pixels(&mut b, 2, 2, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0xffff_ffff; 4]);
+            assert_eq!(colour_at(&mut b, 10, 10), 0, "a zoom of {zoom} draws nothing");
+        }
+        command(&mut b, Grammar::Gl, SET_PIXEL_ZOOM_FACTORS, &[1.0e9f32.to_bits(), 1.0e9f32.to_bits()]);
+        at(&mut b, 0, 0);
+        draw_pixels(&mut b, 1, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0xff00_00ff]);
+        assert_eq!(colour_at(&mut b, 63, 63), 0xffff_0000, "the window is filled");
+    });
+}
+
 /// The pixel-store tokens set the unpack record that sizes the next draw; the transfer scale
 /// and bias, and a pixel map under its flag, change what is drawn.
 #[test]

@@ -1020,16 +1020,22 @@ fn emit(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, img: &Image) {
     let pos = p.pos;
     let (rx, ry) = (pos.x.floor() as i64, pos.y.floor() as i64);
     let [zx, zy] = p.zoom;
-    let span = |origin: i64, i: usize, z: f32| {
+    if !zx.is_finite() || !zy.is_finite() {
+        c.refused += 1;
+        return;
+    }
+    // Spans are cut to the clip rectangle, so a huge zoom costs no more than the window.
+    let span = |origin: i64, i: usize, z: f32, lo: i32, hi: i32| {
         let (a, b) = ((origin as f32 + i as f32 * z).floor() as i64, (origin as f32 + (i + 1) as f32 * z).floor() as i64);
-        (a.min(b), a.max(b))
+        (a.min(b).max(lo as i64), a.max(b).min(hi as i64))
     };
+    let (clip, [ox, oy]) = (canvas.ds.clip, canvas.ds.origin);
     let (rc, rz) = (pos.colour, pos.z);
     let index_window = gl.ci.is_some();
     for j in 0..img.h {
-        let (y0, y1) = span(ry, j, zy);
+        let (y0, y1) = span(ry, j, zy, clip.y0 - oy, clip.y1 - oy);
         for i in 0..img.w {
-            let (x0, x1) = span(rx, i, zx);
+            let (x0, x1) = span(rx, i, zx, clip.x0 - ox, clip.x1 - ox);
             let k = j * img.w + i;
             for y in y0..y1.max(y0) {
                 for x in x0..x1.max(x0) {
