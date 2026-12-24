@@ -477,7 +477,7 @@ impl ScsiBus {
                 break;
             }
             progress(done, total, 0.0);
-            folded = crate::chd_disk::flatten_diff(&base, &diff, &mut |f| progress(done, total, f), cancel);
+            folded = crate::chd_disk::flatten_locked(&base, &diff, &mut |f| progress(done, total, f), cancel);
             if folded.is_err() {
                 break;
             }

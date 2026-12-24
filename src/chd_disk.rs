@@ -17,6 +17,8 @@ use libchdman_rs::hd::HdImage;
 use libchdman_rs::metadata::tags::HARD_DISK_METADATA_TAG;
 use libchdman_rs::Chd;
 
+use crate::cow_disk::OverlayLock;
+
 fn map_err<E: std::fmt::Debug>(e: E) -> io::Error {
     io::Error::new(io::ErrorKind::Other, format!("{:?}", e))
 }
@@ -46,6 +48,8 @@ pub struct ChdHd {
     /// base is never written in-session) and we NEVER auto-fold on exit — the
     /// user commits or rolls back deliberately via `cow commit` / `cow reset`.
     cow: bool,
+    /// Keeps every other disk off the diff.
+    pub(crate) lock: Option<OverlayLock>,
 }
 
 // The underlying MAME chd_file holds a raw pointer (`*mut ChdFile`), making it
@@ -62,9 +66,20 @@ impl ChdHd {
 
     /// [`Self::open`] with the diff at `diff` instead of [`diff_path_for`]'s place.
     pub fn open_with_diff(path: &str, cow: bool, diff: Option<&Path>) -> io::Result<Self> {
+        Self::open_locked(path, cow, diff, None)
+    }
+
+    /// [`Self::open_with_diff`] with the lock on the diff, if the caller holds it.
+    pub(crate) fn open_locked(path: &str, cow: bool, diff: Option<&Path>, mut lock: Option<OverlayLock>) -> io::Result<Self> {
         let p = Path::new(path);
         let diff = diff.map_or_else(|| diff_path_for(p), Path::to_path_buf);
-        finish_interrupted_fold(p, &diff);
+        // Another iris may be at work on the marker: nothing is done about it without the lock.
+        if fold_marker_for(&diff).exists() {
+            if lock.is_none() {
+                lock = crate::cow_disk::lock_diff(&diff)?;
+            }
+            finish_interrupted_fold(p, &diff);
+        }
 
         // Cases:
         //  - a diff already exists → reattach to it; it carries changes from a
@@ -73,25 +88,21 @@ impl ChdHd {
         //    never written in-session (protect + rollback).
         //  - no diff, base opens writable in place (uncompressed, COW off) → no diff.
         //  - no diff, base won't open writable (compressed) → create a fresh diff.
-        let (chd, parent, file, diff_path, dirty) = if diff.exists() {
-            let (chd, parent, file) = open_diff(p, &diff)?;
-            (chd, Some(parent), file, Some(diff), true)
-        } else if cow {
-            let (chd, parent, file) = create_diff(p, &diff)?;
-            (chd, Some(parent), file, Some(diff), false)
+        let in_place = if cow || diff.exists() { None } else { open_writable(p, None).ok() };
+        let (chd, parent, file, diff_path, dirty) = if let Some((chd, file)) = in_place {
+            (chd, None, file, None, false)
         } else {
-            match open_writable(p, None) {
-                Ok((chd, file)) => (chd, None, file, None, false),
-                Err(_) => {
-                    let (chd, parent, file) = create_diff(p, &diff)?;
-                    (chd, Some(parent), file, Some(diff), false)
-                }
+            if lock.is_none() {
+                lock = crate::cow_disk::lock_diff(&diff)?;
             }
+            let dirty = diff.exists();
+            let (chd, parent, file) = if dirty { open_diff(p, &diff)? } else { create_diff(p, &diff)? };
+            (chd, Some(parent), file, Some(diff), dirty)
         };
 
         let sector_size = sector_bytes(&chd)?;
         let total_bytes = chd.logical_bytes() / u64::from(sector_size) * u64::from(sector_size);
-        Ok(Self { chd, parent, file, sector_size, total_bytes, base_path: p.to_path_buf(), diff_path, dirty, cow })
+        Ok(Self { chd, parent, file, sector_size, total_bytes, base_path: p.to_path_buf(), diff_path, dirty, cow, lock })
     }
 
     /// The file this disk's writes go to, for a thread that makes them
@@ -602,8 +613,20 @@ impl Read for MergedReader {
 ///
 /// `progress(fraction)` receives 0.0..=1.0; `cancel()` aborts cleanly. The caller
 /// MUST have dropped any open [`ChdHd`] for this base first (so the files are
-/// closed) before calling this.
+/// closed) before calling this. The diff's lock is held to the end, so nothing
+/// else can open the diff while its base is rebuilt.
 pub fn flatten_diff(
+    base: &Path,
+    diff: &Path,
+    progress: &mut dyn FnMut(f32),
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    let _lock = crate::cow_disk::lock_diff(diff)?;
+    flatten_locked(base, diff, progress, cancel)
+}
+
+/// [`flatten_diff`] for a disk closed for the fold, which holds the lock itself.
+pub(crate) fn flatten_locked(
     base: &Path,
     diff: &Path,
     progress: &mut dyn FnMut(f32),
@@ -926,9 +949,15 @@ mod tests {
         assert!(d.exists(), "diff sidecar exists");
         drop(hd); // close the CHD before flattening
 
-        // Flatten: fold the diff back into the base.
+        // Flatten: fold the diff back into the base, with every other disk kept off the diff.
         let mut last = 0.0f32;
-        flatten_diff(&b, &d, &mut |f| last = f, &|| false).unwrap();
+        let lock = || File::create(format!("{}.lock", d.display())).unwrap();
+        let mut progress = |f| {
+            last = f;
+            assert!(lock().try_lock().is_err(), "another iris can take the diff at {f}");
+        };
+        flatten_diff(&b, &d, &mut progress, &|| false).unwrap();
+        lock().try_lock().expect("the lock goes with the fold");
         assert_eq!(last, 1.0, "progress reaches 100%");
         assert!(!d.exists(), "diff removed after a successful flatten");
 
@@ -1085,6 +1114,11 @@ mod tests {
         drop(hd);
         let marker = fold_marker_for(&d);
         std::fs::write(&marker, [0u8; 20]).unwrap();
+        // While another iris has the diff, the marker is that one's.
+        let theirs = File::create(format!("{}.lock", d.display())).unwrap();
+        theirs.try_lock().unwrap();
+        assert!(ChdHd::open(base.to_str().unwrap(), false).is_err() && marker.exists());
+        drop(theirs);
         let mut hd = ChdHd::open(base.to_str().unwrap(), false).unwrap();
         assert_eq!(hd.read_blocks(3, 1, 512).unwrap(), vec![0x33u8; 512], "the diff's data is kept");
         assert!(!marker.exists());

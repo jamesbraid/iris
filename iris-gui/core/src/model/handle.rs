@@ -968,15 +968,9 @@ fn worker_loop(
             }
             Ok(Cmd::CowReset { base, diff }) => {
                 // Roll back: discard the overlay. File-level; stopped-only.
-                let target = diff.unwrap_or_else(|| {
-                    let _ = std::fs::remove_file(format!("{base}.overlay.dirty"));
-                    std::path::PathBuf::from(format!("{base}.overlay"))
-                });
-                match std::fs::remove_file(&target) {
+                let target = diff.unwrap_or_else(|| format!("{base}.overlay").into());
+                match iris::cow_disk::discard(&target) {
                     Ok(()) => { let _ = evt_tx.send(Evt::CowDone { committed: false }); }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let _ = evt_tx.send(Evt::CowDone { committed: false });
-                    }
                     Err(e) => { let _ = evt_tx.send(Evt::Error(t!("emu-rollback-failed", error = e.to_string()))); }
                 }
             }

@@ -1118,6 +1118,8 @@ struct ClosedChd {
     overlay: Option<(PathBuf, PathBuf)>,
     pending: Option<(PathBuf, PathBuf)>,
     dirty: bool,
+    /// Keeps another iris off the disk until it is open again.
+    lock: Option<crate::cow_disk::OverlayLock>,
 }
 
 impl ChdNode {
@@ -1139,7 +1141,7 @@ impl ChdNode {
     /// Open the CHD again if a commit or rollback closed it and could not.
     fn ensure_open(&mut self) -> io::Result<()> {
         if let Some(c) = &self.closed {
-            let hd = ChdHd::open_with_diff(&c.base, c.cow, self.diff.as_deref())?;
+            let hd = ChdHd::open_locked(&c.base, c.cow, self.diff.as_deref(), c.lock.clone())?;
             self.bg.set_durable(Some(hd.file()));
             self.hd = Some(hd);
             self.closed = None;
@@ -1152,8 +1154,8 @@ impl ChdNode {
     fn close(&mut self, closed: ClosedChd) {
         // The background thread's handle would keep the file open.
         self.bg.set_durable(None);
-        self.hd = None;
-        self.closed = Some(closed);
+        let lock = self.hd.take().and_then(|hd| hd.lock.clone());
+        self.closed = Some(ClosedChd { lock, ..closed });
     }
 
     fn hd(&self) -> &ChdHd {
@@ -1286,6 +1288,7 @@ impl BlockNode for ChdNode {
             overlay: hd.overlay_paths(),
             pending: Some(pending.clone()),
             dirty: true,
+            lock: None,
         };
         self.close(closed);
         Some(pending)
@@ -1337,8 +1340,9 @@ impl BlockNode for ChdNode {
             overlay: Some((base.clone(), diff.clone())),
             pending: None,
             dirty: true,
+            lock: None,
         });
-        let folded = crate::chd_disk::flatten_diff(&base, &diff, &mut |_| {}, &|| false);
+        let folded = crate::chd_disk::flatten_locked(&base, &diff, &mut |_| {}, &|| false);
         // A fold that went in left nothing to commit, even if the reopen fails.
         if let (Ok(()), Some(c)) = (&folded, &mut self.closed) {
             c.dirty = false;
@@ -1371,10 +1375,11 @@ impl BlockNode for ChdNode {
             overlay: Some((base.clone(), diff.clone())),
             pending: None,
             dirty: false,
+            lock: None,
         });
-        let _ = std::fs::remove_file(&diff);
+        let discarded = crate::cow_disk::discard_locked(&diff);
         self.ensure_open()?;
-        Ok(())
+        discarded
     }
 }
 
@@ -1778,6 +1783,59 @@ mod tests {
         assert!(!crate::chd_disk::diff_path_for(&base).exists());
     }
 
+    #[test]
+    fn a_chd_diff_another_iris_has_open_is_refused() {
+        let dir = TempPath::dir("chd-lock");
+        let base = compressed_chd(&dir, 0xAB);
+        // A lock through a file of its own is what another process has.
+        let theirs = File::create(format!("{}.lock", crate::chd_disk::diff_path_for(&base).display())).unwrap();
+        theirs.try_lock().unwrap();
+        let open = || ChdNode::open(base.to_str().unwrap(), false);
+        assert_eq!(open().err().expect("held elsewhere").kind(), io::ErrorKind::ResourceBusy);
+        drop(theirs);
+        // Nor may a second disk of this process have it.
+        let _first = open().unwrap();
+        assert_eq!(open().err().expect("held here").kind(), io::ErrorKind::ResourceBusy);
+    }
+
+    /// The guest is stopped and the disk closed from before the fold until the guest's next access.
+    #[test]
+    fn no_other_iris_can_write_to_a_disk_closed_for_a_fold() {
+        for outcome in ["folded", "failed", "cancelled"] {
+            let dir = TempPath::dir("chd-gap");
+            let base = compressed_chd(&dir, 0xAB);
+            let mut node = ChdNode::open(base.to_str().unwrap(), false).unwrap();
+            node.write(SECTOR_SIZE, &[0x5A; SECTOR_BYTES]).unwrap();
+            let (b, d) = node.release_for_sync().unwrap();
+            // Another iris: it writes and ends if it gets the lock.
+            let other = || {
+                let theirs = File::create(format!("{}.lock", d.display())).unwrap();
+                if theirs.try_lock().is_ok() {
+                    drop(theirs);
+                    let mut disk = ChdNode::open(base.to_str().unwrap(), false).unwrap();
+                    disk.write(SECTOR_SIZE, &[0x77; SECTOR_BYTES]).unwrap();
+                }
+            };
+            other();
+            let in_the_way = PathBuf::from(format!("{}.synctmp.chd", b.display()));
+            if outcome == "failed" {
+                std::fs::create_dir(&in_the_way).unwrap();
+            }
+            let folded = crate::chd_disk::flatten_locked(&b, &d, &mut |_| {}, &|| outcome == "cancelled");
+            assert_eq!(folded.is_ok(), outcome == "folded", "{outcome}: {folded:?}");
+            other();
+            node.reattach().unwrap();
+            other();
+            let mut got = [0; SECTOR_BYTES];
+            node.read(SECTOR_SIZE, &mut got).unwrap();
+            assert_eq!(got, [0x5A; SECTOR_BYTES], "{outcome}");
+            drop(node);
+            other();
+            ChdNode::open(base.to_str().unwrap(), false).unwrap().read(SECTOR_SIZE, &mut got).unwrap();
+            assert_eq!(got, [0x77; SECTOR_BYTES], "{outcome}: free again once the disk is gone");
+        }
+    }
+
     /// A node left behind by `process::exit` is never closed. `mem::forget`
     /// stands in for that exit; a write that a flush, a data sync or the
     /// background thread has made durable must still be there when the CHD
@@ -1800,6 +1858,7 @@ mod tests {
                         "flush_data" => node.flush_data().unwrap(),
                         _ => assert!(node.background().unwrap().sync_pending().unwrap()),
                     }
+                    node.hd_mut().lock = None; // the lock goes with a process
                     std::mem::forget(node);
 
                     let mut node = ChdNode::open(base.to_str().unwrap(), cow).unwrap();

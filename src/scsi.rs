@@ -1383,7 +1383,7 @@ impl ScsiTarget for ScsiDevice {
     }
 
     /// Take the pending-sync paths and close the disk's files, so the base
-    /// can be atomically rebuilt by `chd_disk::flatten_diff`. `None` when
+    /// can be atomically rebuilt by `chd_disk::flatten_locked`. `None` when
     /// there's nothing to sync. The disk's media is kept aside, and the drive
     /// answers with its tray empty, until [`ScsiTarget::reattach_chd`].
     fn take_pending_chd_sync(&mut self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {

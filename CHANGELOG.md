@@ -253,6 +253,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Storage
 
+- A second iris is refused a CHD's `.diff.chd` that another has open or is folding into its base, as it is a raw
+  disk's overlay.
 - `chd_diff_path` on an `overlay` CHD disk names the file its writes go to, for an image in a folder iris cannot write
   to or one several machines share; `cow commit` refuses such a disk.
 - A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and

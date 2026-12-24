@@ -219,7 +219,7 @@ pub(crate) fn save_dirty_sidecar(path: &Path, dirty: &HashSet<u64>) -> io::Resul
 
 /// A held lock on an overlay. The lock goes with the last clone, or with the
 /// process however it ends, so a crash leaves nothing to clean up.
-pub(crate) type OverlayLock = Arc<File>;
+pub type OverlayLock = Arc<File>;
 
 /// The locks this process holds, by overlay. A lock belongs to an open file,
 /// not a process, so without this the emulator would be shut out by itself
@@ -236,8 +236,41 @@ static HELD_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<File>>>> = LazyLock::new
 /// Fails with `ResourceBusy` if another process holds it. A filesystem that
 /// cannot lock gets a warning and no protection (`None`), not a refusal to run.
 pub(crate) fn lock_overlay(overlay_path: &Path) -> io::Result<Option<OverlayLock>> {
+    lock(overlay_path, true)
+}
+
+/// [`lock_overlay`] for a CHD's diff, which a second disk of this process may not have open either.
+pub fn lock_diff(diff: &Path) -> io::Result<Option<OverlayLock>> {
+    lock(diff, false)
+}
+
+/// Discard the writes in `overlay`, a raw image's or a CHD's diff, unless a disk or a fold is using it.
+pub fn discard(overlay: &Path) -> io::Result<()> {
+    let _lock = lock_diff(overlay)?;
+    discard_locked(overlay)
+}
+
+/// [`discard`] for a caller that holds the lock.
+pub(crate) fn discard_locked(overlay: &Path) -> io::Result<()> {
+    // The record first: one without its overlay would name sectors that read as zeros.
+    for file in [sidecar_path_for(overlay).as_path(), overlay] {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn lock(overlay_path: &Path, shared: bool) -> io::Result<Option<OverlayLock>> {
     let mut held = HELD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(lock) = held.get(overlay_path).and_then(Weak::upgrade) {
+        if !shared {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} is in use by another disk of this iris", overlay_path.display()),
+            ));
+        }
         return Ok(Some(lock));
     }
     let lock_path = PathBuf::from(format!("{}.lock", overlay_path.display()));
@@ -396,6 +429,23 @@ mod tests {
         for p in [&src, &dst] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn an_overlay_in_use_is_not_discarded() {
+        let overlay = unique_tmp("discard", "overlay");
+        let record = sidecar_path_for(&overlay);
+        for f in [&overlay, &record] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let lock = lock_overlay(&overlay).unwrap();
+        assert_eq!(discard(&overlay).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert!(overlay.exists() && record.exists());
+        drop(lock);
+        discard(&overlay).unwrap();
+        assert!(!overlay.exists() && !record.exists());
+        discard(&overlay).expect("nothing to discard");
+        let _ = std::fs::remove_file(format!("{}.lock", overlay.display()));
     }
 
     /// The sidecar is created, then replaced while an append handle to the old

@@ -148,6 +148,7 @@ pub fn convert(
     cancel: &dyn Fn() -> bool,
 ) -> io::Result<u64> {
     let name = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path is not UTF-8"))?;
+    let _lock = iris::cow_disk::lock_diff(diff_path)?;
     let base = Chd::open(name, false, None).map_err(other)?;
     let info = base.info().map_err(other)?;
     if !info.is_hd {

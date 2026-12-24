@@ -209,7 +209,7 @@ Monitor commands:
 - `cow reset [id]` - discard all overlay writes
 
 A compressed CHD gets the same protection automatically: writes go to a
-`.diff.chd` sidecar. `iris-ci chd-sync` (or `iris-ci quit --sync-chd`, or the
+`.diff.chd` sidecar, with a `.diff.chd.lock` beside it. `iris-ci chd-sync` (or `iris-ci quit --sync-chd`, or the
 GUI's "Commit changes to disk") folds the diff back into the base. An
 uncompressed CHD is written in place unless `overlay = true`, which puts its
 writes in a diff too; that diff is kept apart until `cow commit`, and the
@@ -228,6 +228,8 @@ gets its empty diff then, not before. One whose fold failed or was
 cancelled is reopened on its base and diff as they were, so a guest
 resumed afterwards still has its disks and its writes.
 
+The disk keeps the diff's lock all the while, until the machine ends, so another
+iris is refused it during the fold and also before the guest uses it again.
 
 ## Snapshots and rollback
 
