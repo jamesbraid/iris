@@ -92,18 +92,36 @@ impl Default for Screen {
     fn default() -> Self { Self::new() }
 }
 
-/// Write `data`, tightly packed 8-bit `color` rows of `w` x `h`, as a PNG. It is
-/// written to a temporary name and renamed, so a reader never sees half a file.
+/// Write tightly packed 8-bit `color` rows of `w` x `h` as a PNG, through a temporary name, so a
+/// reader never sees half a file and a failed write (seen by `finish`) keeps the old one.
 pub fn write_png(path: &std::path::Path, w: u32, h: u32, color: png::ColorType, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    {
+    let written = (|| -> std::io::Result<()> {
         let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&tmp)?), w, h);
         enc.set_color(color);
         enc.set_depth(png::BitDepth::Eight);
-        enc.write_header()?.write_image_data(data)?;
+        let mut out = enc.write_header()?;
+        out.write_image_data(data)?;
+        out.finish()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    written
+}
+
+/// Write `w` x `h` words from `px`, rows `stride` words apart, as an RGB PNG.
+/// Each word is `0xAABBGGRR`: red is the low byte.
+pub fn write_png_words(path: impl AsRef<std::path::Path>, px: &[u32], stride: usize, w: usize, h: usize) -> std::io::Result<()> {
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for &p in &px[y * stride..y * stride + w] {
+            rgb.extend_from_slice(&[p as u8, (p >> 8) as u8, (p >> 16) as u8]);
+        }
+    }
+    write_png(path.as_ref(), w as u32, h as u32, png::ColorType::Rgb, &rgb)
 }
 
 /// Save the composited rgba buffer as a PNG file.
@@ -137,4 +155,28 @@ pub fn save_png(path: &str, px: &[u32], w: usize, h: usize, crop: Option<(usize,
     write_png(std::path::Path::new(path), cw as u32, ch as u32, png::ColorType::Rgb, &rgb)
         .map_err(|e| format!("{path}: {e}"))?;
     Ok((cw, ch))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod png_tests {
+    use super::*;
+
+    // /dev/full behind the temporary name fails the last buffered write.
+    #[test]
+    fn a_write_that_fails_at_the_last_flush_keeps_the_old_file() {
+        let path = std::env::temp_dir().join(format!("iris-png-full-{}.png", std::process::id()));
+        let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+        std::fs::write(&path, b"old").unwrap();
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        let written = write_png(&path, 1, 1, png::ColorType::Rgb, &[0, 0, 0]);
+        // Never read through a symlink: /dev/full returns zeros without end.
+        let regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+        let kept = regular.then(|| std::fs::read(&path).unwrap());
+        let left = std::fs::symlink_metadata(&tmp).is_ok();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(written.is_err(), "the failed flush is reported");
+        assert_eq!(kept.as_deref(), Some(&b"old"[..]));
+        assert!(!left, "no temporary behind");
+    }
 }
