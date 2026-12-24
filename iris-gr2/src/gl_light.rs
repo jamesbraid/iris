@@ -61,8 +61,9 @@ pub const T_NORMALIZE: u32 = 0x0e3;
 pub const T_NORMALIZE_B: u32 = 0x082;
 pub const T_FOG_ON: u32 = 0x027;
 pub const T_FOG: u32 = 0x028;
-/// Scale libglcore applies to the EXP fog density (__glExpPassFog).
+/// Scales libglcore applies to the EXP and EXP2 fog densities.
 const FOG_EXP_SCALE: f32 = 0.180_464_26;
+const FOG_EXP2_SCALE: f32 = 0.424_810_85;
 
 
 /// Where the GE's lighting loads are going: the selected light (0x080 5),
@@ -196,8 +197,11 @@ impl Loader {
             T_FOG => {
                 lt.fog_mode = b[0];
                 let a = f(b[1]);
-                // EXP2: density scale constant not yet confirmed (unverified).
-                lt.fog_a = if b[0] == 0 { a } else { a / FOG_EXP_SCALE };
+                lt.fog_a = match b[0] {
+                    0 => a,
+                    1 => a / FOG_EXP_SCALE,
+                    _ => a / FOG_EXP2_SCALE,
+                };
                 lt.fog_b = f(b[2]);
                 lt.fog_color = v3(&b[3..]);
             }
@@ -301,5 +305,17 @@ mod tests {
         assert_eq!(red(-2.0, 1.0), 0.5);
         assert_eq!(red(2.0, 1.0), 0.0);
         assert_eq!(red(-2.0, 2.0), 0.5);
+    }
+
+    #[test]
+    fn exp2_fog_undoes_its_own_density_scale() {
+        let mut lt: Lighting = unsafe { std::mem::zeroed() };
+        let mut ld: Loader = unsafe { std::mem::zeroed() };
+        lt.init();
+        ld.init(&mut lt);
+        ld.port(&mut lt, T_FOG, &[2, fw(0.5 * 0.424_810_85), 0, 0, 0, 0]);
+        for z in [0.5f32, 1.0, 2.0] {
+            assert!((lt.fog_factor(z) - (-(0.5 * z).powi(2)).exp()).abs() < 1e-5, "z {z}");
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Real Indy XZ against the emulated XZ
 
-Status: open, 2026-11-24. Both IRIX 6.5.22m, R5000, GR3-XZ (4 GE7: GL
+Status: open, 2026-11-24; EXP2 fog density fixed 2026-12-24, not yet rerun against the board. Both IRIX 6.5.22m, R5000, GR3-XZ (4 GE7: GL
 says GR3-Elan on both), the same `test/gltest` sources built with MIPSpro
 7.4.4m on each, the same `run-xz.sh` (glsuite with
 `PIGLIT_LIST=express.list`, vissweep over XZ's visuals, then `xsweep.sh`
@@ -38,9 +38,9 @@ dlist, points and stencil, and within 1-2 elsewhere, except below.
 
 ## Still different (emulator side)
 
-- **EXP2 fog** (`fogexp2`): 22 % of pixels differ by more than 2 over the
-  denser half. EXP and linear agree within rounding. `fogtest` prints the
-  factor curve on both machines.
+- **EXP2 fog** (`fogexp2`): 22 % of pixels differed by more than 2 over the
+  denser half. The loader divided the density by the EXP scale; it now uses
+  the EXP2 one. Rerun `fogtest`, which prints the factor curve, to confirm.
 - **Local light with spot** (`litlocal`): 13 %, two wedges, green.
 - Smooth interpolation is 1-2 off on 10-35 % of pixels of shaded scenes:
   GE slope / iterator precision.
