@@ -372,7 +372,11 @@ impl Board {
         // of a colour-index image (traced: LightWave's software-drawn
         // viewports, into the screen with an index pixel mode selected).
         let ci16 = bpp == 2 && (hdr[dma::HDR_CONTROL] & image::CODE_MASK) == image::CODE_CI16;
-        if bpp != 4 && bpp != 3 && bpp != 1 && !texel12 && !lum_alpha && !raw && !ci16 {
+        // Word 7's format and type pair (bits 4:0 and 8:5) for an object source the codes above do
+        // not name, when its pixel is this many bytes.
+        let known = pixel_bytes(hdr[dma::HDR_CONTROL] & image::CODE_MASK) == bpp || texel12 || lum_alpha || raw;
+        let form = if obj.is_some() && !known { write_form(hdr[dma::HDR_CONTROL] & write::CODE_MASK).filter(|f| f.bytes == bpp) } else { None };
+        if bpp != 4 && bpp != 3 && bpp != 1 && !texel12 && !lum_alpha && !raw && !ci16 && form.is_none() {
             if !self.diag.dma_bpp_reported {
                 self.diag.dma_bpp_reported = true;
                 crate::dlog!(
@@ -384,7 +388,7 @@ impl Board {
             }
             return;
         }
-        let code = if texel12 || raw {
+        let code = if texel12 || raw || form.is_some() {
             hdr[dma::HDR_CONTROL] & image::CODE_MASK
         } else {
             self.dma_code(hdr, bpp)
@@ -444,6 +448,10 @@ impl Board {
                     }
                     if let (true, Some(())) = (texel12, obj) {
                         to.store_word(ox, oy, decode_texel12(code, px, bpp != comps));
+                        continue;
+                    }
+                    if let (Some(form), true) = (&form, obj.is_some()) {
+                        to.store_word(ox, oy, form.decode(px));
                         continue;
                     }
                     if obj.is_some() {
