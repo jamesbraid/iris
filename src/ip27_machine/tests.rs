@@ -474,6 +474,56 @@ fn the_pipe_sends_dma_and_interrupts_to_the_hub_the_guest_names() {
         m.stop();
     });
 }
+/// Which nodes hold the pipe's interrupt pending once it posts one to `node` through the Hub at `widget`.
+fn pipe_interrupt_heard(m: &Machine<Hub, NodeFlash>, widget: u32, node: u32) -> Vec<bool> {
+    use crate::dev::hub::regs;
+    const VECTOR: u32 = 0x11;
+    let hub = &m.nodes[0].chip;
+    let heard = || m.nodes.iter().map(|n| n.chip.read64(regs::PI_INT_PEND0::OFFSET).data >> VECTOR & 1 != 0).collect::<Vec<_>>();
+    // Widget control, the interrupt destination (I/O view and the node, above the widget), the vectors.
+    for (off, v) in [(0x24, widget << 22), (0x34, widget << 16 | 0x8000 | node << 6), (0x3c, 0x180_0090), (0x5c, 0x3e_2210)] {
+        pipe_store(hub, off, v);
+    }
+    pipe_commands(hub, &[0x1f1, 0x1000_0300, 0, 0x4000, 0x1f8, 0x103]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !heard().contains(&true) {
+        assert!(std::time::Instant::now() < deadline, "the pipe posted nothing");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    heard()
+}
+/// The kernel can place the pipe's interrupts on either node, and names it in the packet's address: the
+/// Hub at the pipe's widget passes them on.
+#[test]
+fn a_pipe_interrupt_reaches_the_node_its_address_names() {
+    use crate::dev::hub::regs;
+    use crate::traits::Device;
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-pipe-node");
+        let board = crate::devices::BoardConfig::new(crate::config::GraphicsBoard::Ir2);
+        let mut m = test_support::machine(&onyx2_with(&dir, 2, board)).unwrap();
+        m.restart_peripherals();
+        // As the PROM numbers an Onyx2: the first slot's node holds 1, the second's, at widget 9, holds 0.
+        for (slot, number) in [(0, 1u64), (1, 0)] {
+            assert_eq!(m.nodes[slot].chip.write64(regs::NI_STATUS_REV_ID::OFFSET, number << 8), BUS_OK);
+        }
+        assert_eq!(pipe_interrupt_heard(&m, 9, 1), [true, false], "node 1 did not hear it");
+        m.stop();
+    });
+}
+/// With one node board the Hub is at widget 10, and the address names its node.
+#[test]
+fn a_pipe_interrupt_reaches_the_only_node() {
+    use crate::traits::Device;
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-pipe-one-node");
+        let board = crate::devices::BoardConfig::new(crate::config::GraphicsBoard::Ir2);
+        let mut m = test_support::machine(&onyx2_with(&dir, 1, board)).unwrap();
+        m.restart_peripherals();
+        assert_eq!(pipe_interrupt_heard(&m, 10, 0), [true]);
+        m.stop();
+    });
+}
 /// With an I/O PROM image named, the Bridge's flash window at widget offset
 /// 0xc0_0000 shows it; without one it shows the I/O PROM built into iris.
 #[cfg(feature = "embedded-proms")]

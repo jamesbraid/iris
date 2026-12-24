@@ -120,6 +120,11 @@ impl InterruptController for PipeHosts {
             h.irq.set_line(line, level);
         }
     }
+
+    /// The Hub forwards the packet to the node its address names.
+    fn packet(&self, source: u8, address: u64, line: u32, level: bool) -> bool {
+        self.host().is_some_and(|h| h.irq.packet(source, address, line, level))
+    }
 }
 
 impl PipeHosts {

@@ -448,16 +448,15 @@ pub(super) struct InterruptPacket {
 /// the board's thread both hold.
 pub(super) struct Host {
     pub front: Mutex<Front>,
-    /// Where interrupt packets go: each is one `set_line(vector, true)`, which
-    /// the controller takes as setting pending bit `vector`, never as an edge.
+    /// Where interrupt packets go, each with its address (`InterruptController::packet`). The controller
+    /// sets the pending bit its vector names, and never takes it as an edge.
     pub irq: Arc<dyn InterruptController>,
     /// Host physical memory, as the board's DMA reaches it.
     pub mem: Arc<dyn BusDevice>,
     /// Packets with no receiver. A packet is delivered when it names the widget
     /// the pipe's DMA goes to (the widget control register's field, which host
     /// software fills with its interrupt target); any other is counted and
-    /// dropped. A multi-node machine needs a destination-to-controller map in the
-    /// machine, not in the board.
+    /// dropped. The machine finds the node from the packet's address.
     pub unrouted: AtomicU64,
     /// Words the framers hold of commands still arriving, published by the
     /// board's thread at the end of each run: the credit register's count.
