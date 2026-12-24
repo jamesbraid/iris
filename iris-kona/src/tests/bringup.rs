@@ -40,7 +40,6 @@ const KERNEL_INT_VECTORS: u32 = 0x3e2210;
 const KERNEL_INT_DEST_UPPER: u32 = 0x98000;
 const KERNEL_INT_DEST_LOWER: u32 = 0x180_0090;
 const GE_VECTOR: u8 = 0x11;
-const GENERAL_VECTOR: u8 = 0x10;
 
 const REASON_PAGE: u64 = 0x30_0000;
 const OTHER_PAGE: u64 = 0x31_0000;
@@ -1082,26 +1081,19 @@ fn a_suspend_answers_with_no_words() {
     assert_eq!(f.host.word(REASON_PAGE + 4), 0);
 }
 
-/// New: a retrace request completes through the back end: the tag register
-/// reads the tag, the video cause rises and, once the driver enabled it, one
-/// interrupt goes out on the general vector, not another until the cause is
-/// acknowledged.
+/// New: the pipe stores each retrace token's word in the tag register as it reaches the token, a
+/// lower word over a higher one too, and raises nothing.
 #[test]
-fn a_retrace_completes_the_tag_and_raises_video_once() {
+fn a_retrace_token_sets_the_tag_and_raises_nothing() {
     let f = Fixture::hooked();
     f.program_interrupts();
     f.w(INT_ENABLE, 0xf7c);
-    f.cmd(&[0x1e7, 0x77]);
-    assert_eq!(f.r(RETRACE_TAG), 0x77);
-    assert_eq!(f.r(INT_CAUSE) & 8, 8);
-    assert_eq!(f.host.sent().len(), 1);
-    assert_eq!(f.host.sent()[0].vector, GENERAL_VECTOR);
-    f.cmd(&[0x1e7, 0x78]);
-    assert_eq!(f.r(RETRACE_TAG), 0x78);
-    assert_eq!(f.host.sent().len(), 1, "not again before the acknowledge");
-    f.w(INT_CAUSE, 8);
-    f.cmd(&[0x1e7, 0x79]);
-    assert_eq!(f.host.sent().len(), 2);
+    for tag in [0x77, 0x78, 0x20, 0xffff_ffff] {
+        f.cmd(&[0x1e7, tag]);
+        assert_eq!(f.r(RETRACE_TAG), tag);
+    }
+    assert_eq!(f.r(INT_CAUSE) & 8, 0);
+    assert!(f.host.sent().is_empty());
 }
 
 /// New: the GL grammar. Once a context is active, a word whose low 16 bits are

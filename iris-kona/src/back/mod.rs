@@ -181,14 +181,14 @@ pub(super) struct TestHook {
 }
 
 /// A hook that answers every job as nothing, as a board with no drawing does:
-/// retrace requests complete at once, DMA rows are unclaimed.
+/// retrace tags are stored, DMA rows are unclaimed.
 #[cfg(test)]
 pub(super) fn null_hook() -> TestHook {
     TestHook {
         job: Box::new(|port, job| {
             Some(match job {
                 Job::Retrace { tag } => {
-                    port.retrace_done(*tag);
+                    port.set_retrace_tag(*tag);
                     Reply::Done
                 }
                 Job::DmaIn { .. } => Reply::Unclaimed,
@@ -437,7 +437,7 @@ impl KonaBackend {
         writeln!(w, "managed area      {} x {}", c.managed.0, c.managed.1)?;
         writeln!(w, "record bound      {} words per pixel", c.record_words())?;
         writeln!(w, "display handle    {}", if self.handle.is_some() { "attached" } else { "detached" })?;
-        writeln!(w, "display           {} frames, {} retraces completed, thread {}", self.clock.frames(), self.clock.completed(), if self.thread.is_some() { "running" } else { "stopped" })?;
+        writeln!(w, "display           {} frames, thread {}", self.clock.frames(), if self.thread.is_some() { "running" } else { "stopped" })?;
         writeln!(w, "pixel store       {} word arrays of {} x {}", self.store.allocated().len(), self.store.width(), self.store.height())?;
         writeln!(w, "textport          colour {} raster {:?}, {} drawn, {} unmodelled", self.textport.colour(), self.textport.raster(), self.textport.drawn, self.textport.unmodelled)?;
         let x = &self.contexts.current().x;
@@ -603,8 +603,8 @@ impl KonaBackend {
         reply
     }
 
-    /// The board is starting: spawn the display thread, which completes retrace
-    /// requests and raises the video interrupt through `handle`.
+    /// The board is starting: spawn the display thread, which raises the
+    /// video interrupt through `handle`.
     pub fn attach(&mut self, handle: DisplayHandle) {
         #[cfg(test)]
         if let Some(hook) = &mut self.hook {
@@ -626,7 +626,6 @@ impl KonaBackend {
             return;
         }
         self.resets += 1;
-        self.clock.cancel();
         // Jobs queued before the reset finish first: they write the store it clears.
         self.drain();
         // SAFETY: the tiles are drained, and nothing draws until the reset returns.
@@ -670,7 +669,6 @@ impl KonaBackend {
         // The display thread joins first: it may be inside a handle call.
         self.thread = None;
         self.handle = None;
-        self.clock.cancel();
     }
 
     pub fn quiesce(&mut self) {
@@ -1238,15 +1236,10 @@ impl KonaBackend {
                 self.gl.command(&mut c.gl, selector, args, packed, &mut self.prims);
                 self.flush();
             }
-            // With the display thread running, a retrace completes at its next
-            // frame boundary; with none (before the board starts, in a test)
-            // there is no boundary, so it completes at once.
-            Job::Retrace { tag } => match &self.handle {
-                Some(h) if self.thread.is_some() => self.clock.request(h.epoch(), tag),
-                _ => port.retrace_done(tag),
-            },
+            Job::Retrace { tag } => port.set_retrace_tag(tag),
             Job::DmaIn { io, physical, lines, per_line, pitch } => return self.dma_rows(port, io, physical, lines, per_line, pitch),
             Job::FirmwareStart { combination } => {
+                port.set_retrace_tag(0);
                 // The store keeps the configured size; a combination that sets another is logged and the
                 // configured size is what the configuration request reports.
                 let frame = self.channels.start(combination);

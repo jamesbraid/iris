@@ -284,25 +284,8 @@ impl Front {
         None
     }
 
-    /// A retrace the back end counted: the tag register reads the request's
-    /// tag, and the video cause rises.
-    pub fn retrace(&mut self, tag: u32) -> Option<InterruptPacket> {
-        self.retrace_tag = tag;
-        self.int_cause |= CAUSE_VIDEO;
-        self.video_deliver()
-    }
-
-    /// A retrace the back end counted in `epoch`: as `retrace`, unless a
-    /// reset has begun a later epoch.
-    pub fn retrace_in(&mut self, epoch: u64, tag: u32) -> Option<InterruptPacket> {
-        if epoch != self.epoch {
-            return None;
-        }
-        self.retrace(tag)
-    }
-
-    /// A frame the display announced in `epoch`: the video cause rises, with
-    /// no tag, unless a reset has begun a later epoch.
+    /// A frame the display announced in `epoch`: the video cause rises,
+    /// unless a reset has begun a later epoch.
     pub fn video_frame(&mut self, epoch: u64) -> Option<InterruptPacket> {
         if epoch != self.epoch {
             return None;

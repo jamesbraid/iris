@@ -59,7 +59,7 @@ pub enum Job<'a> {
     /// A video command whose checksum verified: the command number and its
     /// data words.
     Video { command: u32, data: &'a [u32] },
-    /// A retrace request: complete it with `BackPort::retrace_done`.
+    /// The kernel's mark behind a swap or a wait: store it with `BackPort::set_retrace_tag`.
     Retrace { tag: u32 },
     /// A context change.
     Context(ContextEvent),
@@ -123,10 +123,10 @@ impl BackPort<'_> {
         self.core.reason_page.is_some()
     }
 
-    /// A retrace request was honoured: the tag register reads `tag` and the
-    /// video interrupt rises.
-    pub fn retrace_done(&mut self, tag: u32) {
-        self.host.with_front(|f| ((), f.retrace(tag)));
+    /// The pipe reached a retrace token: the tag register reads its word, lower than the last or not, and no
+    /// interrupt rises. When the host sees it is unknown; the model shows it at once.
+    pub fn set_retrace_tag(&mut self, tag: u32) {
+        self.host.front.lock().retrace_tag = tag;
     }
 
     /// The managed area's size, which the configuration request reports.
