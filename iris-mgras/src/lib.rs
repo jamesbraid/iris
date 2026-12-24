@@ -93,7 +93,7 @@ use crate::gfx_display::GraphicsBoard;
 use crate::display::Renderer;
 use crate::gfifo::GFifo;
 use crate::locks::SpinLock;
-use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_BUSY, BUS_ERR, BUS_OK, Device, Saveable};
+use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_BUSY, BUS_ERR, BUS_OK, BoardParts, Device, Saveable, SaveableBoard};
 
 use ge11::Ge11;
 use hq3::{host, Hq3Engine, Hq3Regs, Hq3Sink};
@@ -727,10 +727,12 @@ impl Mgras {
         m.head.attach(Arc::downgrade(&head));
         Ok(m)
     }
+}
 
+impl SaveableBoard for Mgras {
     /// Architectural board state split into named word streams for the
     /// snapshot chunk store. Engine threads must already be stopped.
-    pub fn snapshot_parts(&self) -> Result<(String, Vec<(String, Vec<u32>)>), String> {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
         if self.engines.load(Ordering::Acquire) {
             return Err("IMPACT engines must be stopped before taking a snapshot".into());
         }
@@ -792,7 +794,7 @@ impl Mgras {
 
     /// Restore a complete set of named architectural parts. Every part is
     /// decoded and checked before any live board state is changed.
-    pub fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+    fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
         if self.engines.load(Ordering::Acquire) {
             return Err("IMPACT engines must be stopped before restoring a snapshot".into());
         }
@@ -907,7 +909,9 @@ impl Mgras {
         self.refresh_general();
         Ok(())
     }
+}
 
+impl Mgras {
     /// Put the board's locks in the `locks` monitor listing.
     pub fn register_locks(self: &Arc<Self>) {
         use crate::locks::{register_mutex_fn, register_spin};

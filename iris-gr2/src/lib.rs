@@ -46,7 +46,6 @@ mod snapshot;
 pub mod vc1;
 pub mod xmap5;
 
-pub use snapshot::Gr2SnapshotParts;
 
 #[cfg(test)]
 #[path = "re3_tests.rs"]

@@ -30,6 +30,7 @@ use crate::ip35::{attach_ioc3, attach_usb, attach_vpro, xbridge_on};
 use crate::ip35::node::NodeSpec;
 use crate::dev::serial_dev::connect_l1_board;
 use crate::sn::BoardIo;
+use crate::snapshot::BoardList;
 use crate::pci::DevFn;
 use crate::topology::MachineSlotKind;
 use crate::sn::NodeBoard;
@@ -77,7 +78,7 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     eprintln!("iris: {}", graphics.map_or("no graphics", GraphicsBoard::label));
     let mut io = build_baseio(cfg, &l1s[0], &xbridge, clock, timers, heartbeat, vpro.clone())?;
     if let (Some(s), Some(v)) = (io.snapshot.as_mut(), &vpro) {
-        s.vpro.push(("vpro".into(), v.clone()));
+        s.boards.push(("vpro".into(), BoardList::Vpro, v.clone()));
     }
     io.status = Some(status);
     io.fasttick = Some(fasttick);
@@ -201,7 +202,7 @@ fn build_baseio(
         refusal: None,
         blockers: vec![Arc::new(move || blocking_usb.snapshot_blocker())],
         cards: None,
-        vpro: Vec::new(),
+        boards: Vec::new(),
     };
     let devices: Vec<Arc<dyn crate::traits::Device>> = vec![ioc3.clone(), scsi.clone(), usb];
     Ok(BoardIo {

@@ -170,6 +170,10 @@ pub trait Device: Send + Sync {
 }
 
 pub trait Saveable   { fn save_state(&self) -> toml::Value; fn load_state(&self, v: &toml::Value) -> Result<(), String>; }
+pub trait SaveableBoard {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String>;
+    fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String>;
+}
 pub trait Resettable { fn power_on(&self); }
 ```
 
@@ -187,11 +191,12 @@ pub trait Resettable { fn power_on(&self); }
   `audio_report` (the monitor's `audio status`) and `audio_frames`, a count of
   frames moved that only goes up while sound plays or records.
 - **Saveable** is snapshot state. A device that implements it gets a
-  save → load → save round-trip test. State too big for a TOML table goes to the
-  chunk store instead: the machine calls the device's own `save_chunks` and
-  `load_chunks` (as for the framebuffers), keeps the hash lists in `ChunksManifest`
-  (`kona_chunks` for KONA, `mgras_chunks` for IMPACT and `odyssey_chunks` for
-  VPro) and lists them in `referenced_hashes`, so `gc` keeps them. A new field
+  save → load → save round-trip test. A graphics board's state is too big for a
+  TOML table, so it implements **SaveableBoard** instead: metadata kept as a
+  device state, and named parts of words for the chunk store. The machine names
+  its boards in one list (`saved_boards`), and `src/snapshot.rs` saves and loads
+  them through it. A kind of board has its own hash lists in `ChunksManifest`
+  (`BoardList`), also listed in `referenced_hashes`, so `gc` keeps them. A new field
   in `ChunksManifest` changes `chunks.bin`, so it bumps `SCHEMA_VERSION`. A
   field appended at the end can keep the older snapshots readable:
   `ChunksManifest::from_bytes` decodes the previous layouts too and
