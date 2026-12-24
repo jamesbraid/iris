@@ -59,6 +59,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::{Gl, Hq3Board, Mgras, MGRAS_SLOT_GFX_BASE};
+use crate::chunk_store::{pack_bytes, unpack_bytes};
 use crate::gfx_display::GraphicsBoard;
 use crate::w1;
 use crate::w1::sgi::{board_record_part, BoardRecord};
@@ -872,7 +873,7 @@ impl SaveableBoard for ImpactXio {
         };
         drop(s);
         let bytes = postcard::to_allocvec(&state).map_err(|e| format!("encode HQ4 snapshot: {e}"))?;
-        parts.push(("hq4".into(), super::pack_snapshot_bytes(&bytes)));
+        parts.push(("hq4".into(), pack_bytes(&bytes)?));
         let metadata = toml::to_string(&ImpactSnapshot {
             version: 1,
             board: self.board.name.to_string(),
@@ -907,7 +908,7 @@ impl SaveableBoard for ImpactXio {
             }
         }
         let hq4_words = hq4_words.ok_or("IMPACT snapshot part hq4 is missing")?;
-        let bytes = super::unpack_snapshot_bytes("hq4", hq4_words)?;
+        let bytes = unpack_bytes("hq4", hq4_words)?;
         let state: Hq4Snapshot =
             postcard::from_bytes(&bytes).map_err(|e| format!("decode HQ4 snapshot: {e}"))?;
         if state.version != 1 {
