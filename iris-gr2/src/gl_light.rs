@@ -89,6 +89,16 @@ fn refold(lt: &mut Lighting) {
     lt.ambient_folded = (!per_light) as u32;
 }
 
+/// Fog a vertex colour. The GE7 takes -eye z, with no divide or abs (inferred), unlike the shared core.
+pub fn fog_color(lt: &Lighting, eye: [f32; 4], c: [f32; 4]) -> [f32; 4] {
+    if lt.fog_on == 0 {
+        return c;
+    }
+    let f = lt.fog_factor(-eye[2]);
+    let fc = lt.fog_color;
+    [f * c[0] + (1.0 - f) * fc[0], f * c[1] + (1.0 - f) * fc[1], f * c[2] + (1.0 - f) * fc[2], c[3]]
+}
+
 /// Words a lighting/fog port takes (None: not a lighting port).
 pub fn port_words(tok: u32) -> Option<u32> {
     Some(match tok {
@@ -280,5 +290,16 @@ mod tests {
         for k in 0..3 {
             assert!((c[k] - want[k]).abs() < 1e-4, "channel {k}: {c:?} vs {want:?}");
         }
+    }
+
+    #[test]
+    fn fog_uses_the_signed_undivided_eye_z() {
+        let mut lt: Lighting = unsafe { std::mem::zeroed() };
+        lt.init();
+        (lt.fog_on, lt.fog_mode, lt.fog_a, lt.fog_b, lt.fog_color) = (1, 0, 3.0, 0.5, [1.0; 3]);
+        let red = |z: f32, w: f32| fog_color(&lt, [0.0, 0.0, z, w], [0.0, 0.0, 0.0, 1.0])[0];
+        assert_eq!(red(-2.0, 1.0), 0.5);
+        assert_eq!(red(2.0, 1.0), 0.0);
+        assert_eq!(red(-2.0, 2.0), 0.5);
     }
 }
