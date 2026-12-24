@@ -62,10 +62,10 @@
 //! rejects the image; a Get in the image runs for no effect; and a system reset runs nothing,
 //! where a pipe's power-up also runs the stored image before the PROM.
 //!
-//! Approximated: a channel that takes another's timing (Vampire), one bound to an X window, the
-//! clock and sync words of LoadFormat are kept or logged and change nothing on the screen; a board
-//! with one output shows the managed area up to 2048x2048, black when channel 0 or every channel is blanked
-//! (ChannelBlanking and TempBlankAllChannels). With more, output n shows channel n (`picture`).
+//! Approximated: a channel bound to an X window is logged and not followed, and the clock and sync
+//! words of LoadFormat change nothing on the screen; a board with one output shows the managed area up
+//! to 2048x2048, black when channel 0 or every channel is blanked (ChannelBlanking and
+//! TempBlankAllChannels). With more, output n shows channel n (`picture`).
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
@@ -78,6 +78,9 @@ use super::{Part, Picture};
 
 /// The most channels a display generator drives: the DG5-8's. A DG5-2 drives two.
 pub const CHANNELS: usize = 8;
+
+/// The physical channel the encoder shares with the second monitor.
+const ENCODER_CHANNEL: usize = 1;
 
 /// The words a channel's format is named by: sixteen of the file's name and its datestamp.
 pub const NAME_WORDS: usize = 17;
@@ -256,7 +259,8 @@ impl Channels {
     /// The video interrupt's timing: the lowest running channel's, None when none runs or its totals make no
     /// rate. Approximated: a pipe has one interrupt for all of its channels, and which it follows is unknown.
     pub fn retrace_timing(&self) -> Option<VideoTiming> {
-        let c = self.channel.iter().find(|c| c.enabled && c.loaded)?;
+        let first = self.channel.iter().position(|c| c.enabled && c.loaded)?;
+        let c = &self.channel[self.shown(first)];
         let [rate, retraces, lines, pixels] = c.timing;
         if lines > 2 * MAX_DIM || pixels > 2 * MAX_DIM {
             return None;
@@ -266,10 +270,17 @@ impl Channels {
         timing.valid().then_some(timing)
     }
 
+    /// The channel whose picture and timing channel `n` has: the one Vampire named, if it is on, else its own.
+    /// One hop: a source that copies another shows its own.
+    fn shown(&self, n: usize) -> usize {
+        let source = self.channel[n].source as usize;
+        if source < self.count && self.channel[source].enabled { source } else { n }
+    }
+
     /// What output `n` shows of a managed area `area`: its channel's input rectangle, or black of that size while
     /// off or blanked. Approximated: a pipe scales it to the format's size, with a filter no source describes.
     pub fn picture(&self, n: usize, area: (u32, u32)) -> Picture {
-        let c = &self.channel[n];
+        let c = &self.channel[self.shown(n)];
         let [x, top, w, h] = c.input;
         // The rectangle names its top row from the bottom of the area.
         let y = (area.1 - 1).saturating_sub(top);
@@ -278,7 +289,10 @@ impl Channels {
             let (w, h) = if c.loaded { c.format } else { FB };
             return Picture::Black(w as usize, h as usize);
         }
-        if !c.enabled || c.blanked || self.blanked {
+        // While the encoder copies, its blank is for the monitor on the same channel, not its own output (inferred).
+        let own = &self.channel[n];
+        let blanked = c.blanked || self.blanked || own.blanked && n != ENCODER_CHANNEL;
+        if !own.enabled || !c.enabled || blanked {
             return Picture::Black(w as usize, h as usize);
         }
         Picture::Part(Part { x: x as usize, y: y as usize, w: w as usize, h: h as usize })
@@ -470,8 +484,8 @@ impl Channels {
             VIDEO_CURSOR_PRIORITY => ch.cursor_priority = d(1),
             VIDEO_VAMPIRE => {
                 ch.source = d(1);
-                if d(1) as usize != channel {
-                    crate::dlog!(LogModule::Kona, "kona: channel {channel} taking channel {}'s timing is not modelled", d(1));
+                if d(1) as usize >= self.count {
+                    crate::dlog!(LogModule::Kona, "kona: channel {channel} copies channel {}, which the board lacks: it shows its own", d(1));
                 }
             }
             VIDEO_BIND_TO_X_WINDOW => {
@@ -892,6 +906,35 @@ mod tests {
         c.set(VIDEO_CHANNEL_BLANKING, &[0, 0]);
         c.set(VIDEO_TEMP_BLANK, &[1]);
         assert_eq!(c.picture(0, area), Picture::Black(720, 576));
+    }
+
+    /// A channel copying another shows that one's rectangle and blanking, until it names itself or its source
+    /// stops. The encoder's own blanking does not matter then; another channel's does.
+    #[test]
+    fn a_dependent_channel_shows_its_source() {
+        let mut c = Channels::new(2);
+        let area = (1280, 1024);
+        let part = |x, w| Picture::Part(Part { x, y: 0, w, h: 1024 });
+        c.set(VIDEO_LOAD_FORMAT, &format(1, "640x486_30i.vfo", 1, 640, 486));
+        c.set(VIDEO_RESIZE, &[1, 640, 1023, 640, 1024, 1, 1, 0]);
+        assert_eq!(c.picture(1, area), part(640, 640));
+        c.set(VIDEO_VAMPIRE, &[1, 0, 640, 486, 1, 5, 3]);
+        c.set(VIDEO_CHANNEL_BLANKING, &[1, 1]);
+        assert_eq!(c.picture(1, area), part(0, 1280));
+        c.set(VIDEO_CHANNEL_BLANKING, &[0, 1]);
+        assert_eq!(c.picture(1, area), Picture::Black(1280, 1024));
+        c.set(VIDEO_CHANNEL_BLANKING, &[1, 0]);
+        c.set(VIDEO_DISABLE_CHANNEL, &[0]);
+        assert_eq!(c.picture(1, area), part(640, 640));
+        c.set(VIDEO_VAMPIRE, &[1, 9]);
+        assert_eq!(c.picture(1, area), part(640, 640));
+        c.start(&[]);
+        c.set(VIDEO_LOAD_FORMAT, &format(2, "a.vfo", 1, 640, 486));
+        c.set(VIDEO_CHANNEL_BLANKING, &[2, 0]);
+        c.set(VIDEO_VAMPIRE, &[2, 0]);
+        assert_eq!(c.picture(2, area), part(0, 1280));
+        c.set(VIDEO_CHANNEL_BLANKING, &[2, 1]);
+        assert_eq!(c.picture(2, area), Picture::Black(1280, 1024));
     }
 
     #[test]

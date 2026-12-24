@@ -2176,7 +2176,9 @@ fn a_two_headed_pipe_shows_each_channel() {
     let pictures = |b: &KonaBackend| b.outputs.iter().map(|(_, p)| *p.lock()).collect::<Vec<_>>();
     r.send(&mut b, Job::FirmwareStart { combination: &[] });
     let first = Picture::Part(Part { x: 0, y: 0, w: 1280, h: 1024 });
-    assert_eq!(pictures(&b), [first, Picture::Black(1280, 1024)], "the built-in combination blanks channel 1");
+    assert_eq!(pictures(&b), [first, first], "the built-in combination makes channel 1 copy channel 0");
+    sent(&mut b, &mut r, VIDEO_VAMPIRE, &[1, 1]);
+    assert_eq!(pictures(&b), [first, Picture::Black(1280, 1024)], "whose own picture is blanked");
     b.set_area((2560, 1024));
     sent(&mut b, &mut r, VIDEO_RESIZE, &[1, 1280, 1023, 1280, 1024, 1, 1, 0]);
     sent(&mut b, &mut r, VIDEO_CHANNEL_BLANKING, &[1, 0]);
