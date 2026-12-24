@@ -3532,3 +3532,77 @@ fn a_pixel_draw_of_any_zoom_walks_only_the_screen() {
         assert_eq!([(0, 100), (199, 298), (200, 100), (0, 99)].map(|(x, y)| gl_px(g, x, y) & 0xfff), [0x309, 0x309, 0x307, 0x307]);
     });
 }
+
+/// Operands at the ends of their range, sent as a guest could: each used to overflow on the HQ2
+/// thread in a debug build, or keep it walking rows off the screen.
+#[test]
+fn operands_at_the_ends_of_their_range_are_bounded() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        tp_init(g);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 0);
+        for v in [0xff, 3, 0] { data(g, v); }
+        cmd(g, HQ2_2D_BUF_SELECT, 2);
+        data(g, 0);
+        // A screen-to-host read, a text-port copy and fills at the ends of the i32 range.
+        cmd(g, HQ2_2D_READ_IMAGE, 2);
+        for v in [0x7fff_fff0, 0x8000_0000, 40, 3] { data(g, v); }
+        cmd(g, hq2::PUC_RECTCOPY, 0);
+        for v in [0, 0, 0x8000_0000, 10, 10, 0, 0] { data(g, v); }
+        cmd(g, hq2::PUC_COLOR, 1);
+        cmd(g, hq2::PUC_RECTI2D, 0x8000_0000);
+        for v in [0, 0x7fff_ffff, 5] { data(g, v); }
+        cmd(g, hq2::PUC_RECTI2D, 0);
+        for v in [0, 10, 0x7fff_ffff] { data(g, v); }
+        // A copy of the largest rectangle, a tile of the largest sides and a fill with it.
+        cmd(g, HQ2_2D_COPY_RECT, 0);
+        for v in [0, 0, 32767, 32767, 0, 0, 0] { data(g, v); }
+        cmd(g, HQ2_2D_TILE_SETUP, 0x40);
+        for v in [u32::MAX, u32::MAX, 3, 0xd022] { data(g, v); }
+        cmd(g, HQ2_2D_TILE_RECT, 0);
+        for v in [0x8000_0000, 0, 0x7fff_ffff, 0, 0x7fff_ffff, 0x7fff_ffff] { data(g, v); }
+        // A GL window and scissor of the largest words, then a box.
+        gl_setup_window(g);
+        cmd(g, 0x1e5, 0x7fff_ffff);
+        for v in [0x7fff_ffff, 0x7fff_ffff, 0x7fff_ffff, 0x10, 0, 0] { data(g, v); }
+        for v in 0..8 { data(g, v & 1); }
+        cmd(g, 0x4052, 10);
+        for v in [10, 20, 20] { cmd(g, 0x41df, v); }
+        g.wait_idle();
+        // And the board draws after them.
+        cmd(g, hq2::PUC_COLOR, 7);
+        cmd(g, hq2::PUC_RECTI2D, 10);
+        data(g, 20);
+        data(g, 12);
+        data(g, 21);
+        g.wait_idle();
+        assert_eq!(pixel(g, 11, 20), 7);
+    });
+}
+
+/// A window or a scissor whose far edge is past i32::MAX reaches the screen's edge. The wrapped edge clipped
+/// everything away.
+#[test]
+fn a_window_whose_far_edge_is_past_any_coordinate_still_draws() {
+    crate::test_board::finishes(|| {
+        let fl = |v: f32| v.to_bits();
+        for (what, size, scissor) in [("window", i32::MAX as u32, None), ("scissor", 400, Some([1, 0, i32::MAX as u32, i32::MAX as u32]))] {
+            let g = &live_gr2(Gr2Variant::Xz);
+            gl_setup_window(g);
+            cmd(g, 0x1e5, 64);
+            for v in [660, size, size, 0x10, 0, 1, (463 << 11) | 64, (959 << 10) | 660, 0, 0, 0, 0, 0, 0] { data(g, v); }
+            if let Some([x, y, x1, y1]) = scissor {
+                cmd(g, 0x03c, x);
+                for v in [y, x1, y1] { data(g, v); }
+            }
+            cmd(g, 0x6913, 0x00ff_ffff);
+            cmd(g, 0x052, fl(10.0));
+            for v in [100.0f32, 30.0, 120.0] { data(g, fl(v)); }
+            g.wait_idle();
+            assert_eq!([gl_px(g, 20, 100), gl_px(g, 20, 120), gl_px(g, 20, 110)], [0xffffff, 0xffffff, 0], "{what}");
+        }
+    });
+}
