@@ -558,6 +558,11 @@ impl Dcb {
         self.bdvers = bdvers;
     }
 
+    /// What `init` was last given.
+    pub(crate) fn identity(&self) -> ([u32; 2], [u32; 2]) {
+        (self.bdvers, [self.cmap[0].rev, self.cmap[1].rev])
+    }
+
     /// The video timing the guest programmed: the VC3's totals and the
     /// DAC's pixel clock. None until both are loaded.
     pub fn video_timing(&self) -> Option<crate::display::VideoTiming> {

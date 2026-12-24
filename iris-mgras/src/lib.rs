@@ -2164,6 +2164,64 @@ impl Saveable for Mgras {
     }
 }
 
+/// Memories and registers as `with_raster_at` left them; the slot's identity and wiring stay.
+impl crate::traits::Resettable for Mgras {
+    fn power_on(&self) {
+        debug_assert!(!self.engines.load(Ordering::Acquire));
+        let _submit = self.submit.lock();
+        let (bdvers, cmap_rev, ge_revision) = {
+            let _front = self.front_lock.lock();
+            // SAFETY: Front is plain data; cleared in place so a reset cannot overflow the stack.
+            unsafe {
+                let f = self.front.get();
+                let (bdvers, cmap_rev) = (*f).dcb.identity();
+                let ge_revision = (*f).ge_revision;
+                std::ptr::write_bytes(f, 0, 1);
+                (*f).init(self.kind);
+                (bdvers, cmap_rev, ge_revision)
+            }
+        };
+        self.set_identity(bdvers, cmap_rev, ge_revision);
+        // SAFETY: the engine threads are stopped and submit excludes producers. Planes is valid zeroed.
+        unsafe {
+            (*self.eng.get()).power_on(if self.kind == GraphicsBoard::MaxImpact { 2 } else { 1 });
+            let planes = self.planes.get();
+            std::ptr::write_bytes(planes, 0, 1);
+            for id in 0..self.nrss {
+                (*self.engine_cell(id).get()).power_on();
+            }
+            #[cfg(feature = "wgpu")]
+            if let Some(unit) = (*self.gpu_unit.get()).as_mut() {
+                unit.attach(&(*planes).mem, &(*planes).cid, &mut (*planes).te);
+                (*self.rss.get()).gpu = wgpu::GpuLink::new(unit);
+                (*self.rss.get()).gpu_fault = Arc::as_ptr(&self.gpu_fault);
+            }
+        }
+        for word in [&self.fifo_cfg, &self.flags] {
+            word.store(0, Ordering::Release);
+        }
+        for word in [&self.pio_advances, &self.busy_since, &self.frame_start] {
+            word.store(0, Ordering::Release);
+        }
+        for word in &self.ge_upload_fingerprint {
+            word.store(0, Ordering::Release);
+        }
+        for busy in std::iter::once(&self.hq_busy).chain(&self.rss_busy) {
+            busy.store(false, Ordering::Release);
+        }
+        if std::mem::take(&mut *self.fifo_line.lock()) {
+            self.set_line(Line::Fifo, false);
+        }
+        self.fifo_asserted.store(false, Ordering::Release);
+        self.drop_retrace();
+        self.refresh_general();
+        self.timing_stale.store(true, Ordering::Release);
+        self.marks.mark_all();
+        self.head.damage();
+        self.blank_screen();
+    }
+}
+
 fn read_status(v: Option<u64>) -> (u32, u64) {
     match v {
         Some(v) => (BUS_OK, v),

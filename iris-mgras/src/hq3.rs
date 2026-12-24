@@ -759,6 +759,12 @@ impl Hq3Engine {
         Ok(s)
     }
 
+    /// As `new` built it, keeping what the board was configured with.
+    pub(super) fn power_on(&mut self, ges: usize) {
+        let board = self.board.take();
+        *self = Hq3Engine { board, kick_starts_read: self.kick_starts_read, ..Hq3Engine::new(ges) };
+    }
+
     pub(super) fn apply_snapshot(&mut self, s: Hq3Snapshot) {
         self.context_words = s.context_words;
         self.context_image.copy_from_slice(&s.context_image);

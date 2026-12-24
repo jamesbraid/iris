@@ -2679,3 +2679,39 @@ mod headless_tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod impact_test {
+    use crate::traits::BusDevice;
+
+    /// Raster registers that fill pixel (25, 35) with colour index 0x12, as (register, value).
+    const FILL_ONE_PIXEL: [(u32, u32); 10] = [
+        (0x112, 0xCAC),           // CONFIG: both pixel engines
+        (0x115, 1023 << 16),      // XYWIN: origin at the top row
+        (0x16E, 0x31E),           // DRBSIZE
+        (0x16D, 0x240),           // DRBPOINTERS: main buffer page
+        (0x163, 0xFFF),           // write mask
+        (0x161, 0x0C00_4504),     // PP1 fill mode: colour index
+        (0x110, 1 << 20),         // FILLMODE: fast fill
+        (0x176, 0x12),            // fill colour
+        (0x045, 0x18),            // instruction: block
+        (0x046, 25 << 16 | 35),   // block start
+    ];
+
+    /// Draw that pixel on a stopped board and leave the board stopped.
+    pub(crate) fn draw_one_pixel(board: &std::sync::Arc<crate::dev::mgras::Mgras>) {
+        board.start_engines();
+        let write = |reg: u32, value: u32, exec: u32| {
+            let addr = crate::dev::mgras::MGRAS_SLOT_GFX_BASE + 0x7C000 + 4 * reg + exec;
+            while board.write32(addr as u64, value) == crate::traits::BUS_BUSY {
+                std::thread::yield_now();
+            }
+        };
+        for (reg, value) in FILL_ONE_PIXEL {
+            write(reg, value, 0);
+        }
+        write(0x047, 25 << 16 | 35, 0x1000); // block end, execute
+        assert_eq!(board.fb_pixel(25, 35), 0x12);
+        board.stop_engines();
+    }
+}
