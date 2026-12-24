@@ -456,6 +456,24 @@ fn free_udp_port() -> u16 {
 // ── TCP ──────────────────────────────────────────────────────────────────────
 
 #[test]
+fn an_isolated_guest_does_not_reach_host_loopback() {
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    for (isolated, to) in [(false, None), (true, None), (true, Some(Ipv4Addr::UNSPECIFIED))] {
+        let cfg = crate::config::MachineConfig::from_toml_str(&format!("[network]\nisolate_host_loopback = {isolated}\n")).unwrap();
+        let mut net = TestNet::new(GatewayConfig::from_network(&cfg.network()));
+        let to = to.unwrap_or(net.gw_ip);
+        let (_, flags) = GuestTcp::connect(&mut net, to, tcp.local_addr().unwrap().port(), 40000);
+        assert_eq!(flags.rst(), isolated, "TCP to {to}");
+        let id = net.next_id();
+        let f = net.route_to(to).udp(id, 50000, udp.local_addr().unwrap().port(), b"probe");
+        net.send(f);
+        assert_eq!(udp.recv_from(&mut [0; 16]).is_err(), isolated, "UDP to {to}");
+    }
+}
+
+#[test]
 fn tcp_echo_through_the_gateway() {
     let (port, h) = host_server(|mut s| {
         let mut buf = [0u8; 8192];

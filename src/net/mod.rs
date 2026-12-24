@@ -99,6 +99,8 @@ pub struct GatewayConfig {
     pub dns_upstream: Option<SocketAddr>,
     /// Answers every guest DNS query instead of a server; DNS over TCP is refused then.
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+    /// Keep the guest off the services on the host's loopback, which it otherwise reaches at the gateway.
+    pub isolate_host_loopback: bool,
     /// NFS configuration; if Some, portmap and NAT redirection for NFS/mountd are enabled.
     pub nfs: Option<NfsConfig>,
     /// Port forwarding rules: host listens and forwards to the guest.
@@ -135,6 +137,7 @@ impl Default for GatewayConfig {
             netmask:      subnet.netmask,
             dns_upstream: None,
             dns_resolver: None,
+            isolate_host_loopback: false,
             nfs:          None,
             port_forwards: vec![],
             mode:         NetMode::Nat,
@@ -158,6 +161,7 @@ impl GatewayConfig {
             client_ip: subnet.client_ip,
             netmask: subnet.netmask,
             dns_resolver: net.dns_resolver.clone(),
+            isolate_host_loopback: net.isolate_host_loopback,
             nfs: net.nfs.clone(),
             port_forwards: net.port_forward.clone(),
             mode: net.mode,

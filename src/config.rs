@@ -398,6 +398,7 @@ impl Default for NetMode {
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
     pub dns_resolver: Option<std::sync::Arc<dyn crate::net::DnsResolver>>,
+    pub isolate_host_loopback: bool,
     pub nfs:          Option<NfsConfig>,
     pub port_forward: Vec<PortForwardConfig>,
     /// Parsed subnet; None means use the built-in default (192.168.0.0/24).
@@ -430,6 +431,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             dns_resolver: None,
+            isolate_host_loopback: false,
             nfs: None,
             port_forward: Vec::new(),
             nat_subnet: None,
@@ -470,6 +472,10 @@ pub struct NetworkSection {
     /// driver's interrupt pass. Default true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rx_hold: Option<bool>,
+    /// Keep the guest off the services on the host's loopback, which NAT mode
+    /// otherwise gives it at the gateway. Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolate_host_loopback: bool,
     /// The older `mode`, `pcap_interface`, `stream` and `mac`, until `legacy` turns them into a `net` entry.
     #[serde(default, rename = "mode", skip_serializing)]
     pub legacy_mode: Option<NetMode>,
@@ -3658,6 +3664,7 @@ impl MachineConfig {
             .unwrap_or_else(|| self.default_station_mac());
         NetworkConfig {
             dns_resolver: self.dns_resolver.clone(),
+            isolate_host_loopback: self.network.isolate_host_loopback,
             nfs:          self.nfs.clone(),
             port_forward: self.port_forward.clone(),
             nat_subnet,

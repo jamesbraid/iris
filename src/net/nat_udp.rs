@@ -147,7 +147,7 @@ impl NatEngine {
                               if to_gw { "relayed to the host's port 69: tftp_dir is not set" }
                               else { "relayed to that address: it is not the gateway" });
                 }
-                let (ip, port) = self.gateway_to_host(dst_ip, dport);
+                let Some((ip, port)) = self.gateway_to_host(dst_ip, dport) else { return };
                 self.udp_relay(src_mac, src_ip, sport, visible, SocketAddrV4::new(ip, port), payload);
             }
         }
@@ -219,14 +219,16 @@ impl NatEngine {
     /// gateway is virtual: traffic to it goes to host loopback on the same port
     /// (the guest reaches any host service on 127.0.0.1), except an XDMCP
     /// session's X11 port, which goes to the real X server the ALG recorded.
-    pub(super) fn gateway_to_host(&self, dst_ip: Ipv4Addr, dport: u16) -> (Ipv4Addr, u16) {
-        if dst_ip != self.config.gateway_ip {
-            return (dst_ip, dport);
-        }
-        if let Some(&xserver) = self.xdmcp_sessions.get(&dport) {
-            return (xserver, dport);
-        }
-        (Ipv4Addr::LOCALHOST, dport)
+    /// `None` when `isolate_host_loopback` keeps the guest from there.
+    pub(super) fn gateway_to_host(&self, dst_ip: Ipv4Addr, dport: u16) -> Option<(Ipv4Addr, u16)> {
+        let ip = match self.xdmcp_sessions.get(&dport) {
+            _ if dst_ip != self.config.gateway_ip => dst_ip,
+            Some(&xserver) => xserver,
+            None => Ipv4Addr::LOCALHOST,
+        };
+        // 0.0.0.0 is the host itself too.
+        let host = ip.is_loopback() || ip.is_unspecified();
+        (!(host && self.config.isolate_host_loopback)).then_some((ip, dport))
     }
 
     /// The reverse of `gateway_to_host`: what the guest should see as the source.
