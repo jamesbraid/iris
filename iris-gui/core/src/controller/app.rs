@@ -436,7 +436,7 @@ impl AppController {
                 // `IRIS_CHD_DIFF_DIR` is set, so the browser and the guest
                 // then write the same diff.
                 let path = d.path.clone();
-                Some((key, super::disk_browser::BrowseTarget { machine: name.to_string(), label, path, cdrom: d.is_cdrom(), overlay: d.overlay }))
+                Some((key, super::disk_browser::BrowseTarget { machine: name.to_string(), label, path, cdrom: d.is_cdrom(), overlay: d.overlay, chd_diff: d.chd_diff_path.clone() }))
             })
             .collect()
     }
@@ -2013,6 +2013,62 @@ mod tests {
         app.config_mut().set_disk(1, iris::config::ScsiDeviceConfig { path: "empty.raw".into(), ..Default::default() });
         app.apply(AppAction::ConfigEdited);
         assert!(matches!(dot_of(&app, "alpha"), Some(RowDot::Problem(_))));
+        app.shutdown();
+    }
+
+    #[test]
+    fn a_named_diff_is_rolled_back_but_never_committed_or_converted() {
+        use super::super::session::SessionAction;
+        let root = TempRoot::new("named-diff");
+        let mut app = app_in(&root, &["m"]);
+        let (base, diff) = (root.0.join("base.chd"), root.0.join("writes.chd"));
+        std::fs::write(&diff, b"writes").unwrap();
+        crate::model::hardware::clear_disks(app.config_mut());
+        let disk = iris::config::ScsiDeviceConfig {
+            path: base.to_string_lossy().into_owned(),
+            overlay: true,
+            chd_diff_path: Some(diff.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        app.config_mut().set_disk(1, disk);
+        app.apply(AppAction::ConfigEdited);
+        assert_eq!(app.overlays().len(), 1, "the named diff is the disk's overlay");
+        assert_eq!(app.session_enabled(&SessionAction::ApplyChanges { key: 1 }), Enabled::No(t!("session-named-diff")));
+        assert_eq!(app.session_enabled(&SessionAction::RollBack { key: 1 }), Enabled::Yes);
+        assert!(app.named_diff(1));
+    }
+
+    #[test]
+    fn the_disk_browser_opens_the_named_diff() {
+        use libchdman_rs::hd::{create_from_reader, HdCreateOptions};
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempRoot::new("browse-named-diff");
+        let mut app = app_in(&root, &["alpha"]);
+        let (base, diff) = (root.0.join("base.chd"), root.0.join("writes.chd"));
+        let opts = HdCreateOptions {
+            logical_size: 1 << 20,
+            hunk_size: 4096,
+            unit_size: 512,
+            codecs: [libchdman_rs::CHD_CODEC_ZLIB, 0, 0, 0],
+            geometry: None,
+            ident: None,
+        };
+        let mut disk = vec![0u8; 1 << 20];
+        let label = iris::sgi_vh::VolumeHeader::new();
+        disk[..label.as_bytes().len()].copy_from_slice(label.as_bytes());
+        create_from_reader(&disk[..], &base, opts, &mut |_| {}, &|| false).unwrap();
+        crate::model::hardware::clear_disks(app.config_mut());
+        app.config_mut().set_disk(1, iris::config::ScsiDeviceConfig {
+            path: base.to_string_lossy().into_owned(),
+            overlay: true,
+            chd_diff_path: Some(diff.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        app.apply(AppAction::ConfigEdited);
+        app.command(&format!("{}1", super::super::ids::item::BROWSE_DISK));
+        assert_eq!(app.browser().expect("browser").error(), None, "the disk did not open");
+        assert!(diff.exists(), "the browser did not open the named diff");
+        assert!(!iris::chd_disk::diff_path_for(&base).exists());
         app.shutdown();
     }
 }

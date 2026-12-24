@@ -141,6 +141,7 @@ pub fn visit_paths(cfg: &mut MachineConfig, mut visit: impl FnMut(&mut String)) 
         match &mut d.device {
             DeviceModel::Scsi(dev) => {
                 visit(&mut dev.path);
+                dev.chd_diff_path.iter_mut().for_each(&mut visit);
                 for disc in &mut dev.discs {
                     visit(disc);
                 }
@@ -196,12 +197,12 @@ pub fn makes_blank(path: &str) -> bool {
     in_machine_folder(path) && Format::of(Path::new(path)) != Some(Format::Chd)
 }
 
-/// Where the emulator keeps the `.diff.chd` of the CHD the machine's TOML
-/// names as `path`. With `IRIS_CHD_DIFF_DIR` set (the App Store build) the
-/// diff's name hashes the path as spelled, so this must start from the
+/// Where the emulator keeps the diff of the CHD disk `dev`, in the machine
+/// folder `base`. With `IRIS_CHD_DIFF_DIR` set (the App Store build) the
+/// default name hashes the path as spelled, so this must start from the
 /// TOML's spelling, not from the resolved path.
-pub fn chd_diff(base: &Path, path: &str) -> PathBuf {
-    base.join(iris::chd_disk::diff_path_for(Path::new(path)))
+pub fn chd_diff(base: &Path, dev: &iris::config::ScsiDeviceConfig) -> PathBuf {
+    base.join(dev.chd_diff())
 }
 
 /// Express `path` relative to `base` only when it lives inside `base`. Paths
@@ -479,7 +480,7 @@ pub fn migrate(root: &Path, name: &str, cfg: &MachineConfig, old_cwd: &Path) -> 
     // spelling for the hash. Keep the original for rollback.
     #[cfg(feature = "appstore")]
     for (dev, moved) in cfg.devices.iter().zip(&migrated.devices).filter_map(|(d, m)| Some((d.device.scsi()?, m.device.scsi()?))) {
-        if !iris::chd_disk::is_chd(&dev.path) {
+        if !iris::chd_disk::is_chd(&dev.path) || dev.chd_diff_path.is_some() {
             continue;
         }
         let source = root.join("chd-diffs").join(diff_name(&dev.path));
@@ -924,6 +925,24 @@ pub(crate) mod tests {
             .join(diff_name(&migrated.disk(1).unwrap().path));
         assert_eq!(std::fs::read(new_diff).unwrap(), b"guest writes");
         assert!(old_diff.exists());
+    }
+
+    #[test]
+    fn a_duplicate_keeps_the_named_diff() {
+        let root = testing::TempRoot::new("duplicate-diff");
+        let mut cfg = MachineConfig::default();
+        crate::model::hardware::clear_disks(&mut cfg);
+        cfg.set_disk(1, iris::config::ScsiDeviceConfig {
+            path: "base.chd".into(),
+            overlay: true,
+            chd_diff_path: Some("writes.chd".into()),
+            ..Default::default()
+        });
+        save(&root.0, "a", &mut cfg).unwrap();
+        std::fs::write(directory(&root.0, "a").unwrap().join("writes.chd"), b"writes").unwrap();
+        let (copy, _) = duplicate(&root.0, "a", "b").unwrap();
+        let diff = copy.disk(1).unwrap().chd_diff_path.clone().unwrap();
+        assert_eq!(std::fs::read(resolve(&directory(&root.0, "b").unwrap(), &diff)).unwrap(), b"writes");
     }
 }
 

@@ -53,10 +53,10 @@ pub enum Cmd {
     /// level (no machine) — only valid while stopped. `chd` picks the `.diff.chd`
     /// vs raw `.overlay` path. A CHD commit streams `SyncProgress`/`SyncDone`
     /// (it recompresses); a raw commit ends with `CowDone`.
-    CowCommit { base: String, chd: bool },
+    CowCommit { base: String, chd_diff: Option<std::path::PathBuf> },
     /// Discard a single disk's COW overlay ("roll back") — delete the
     /// `.diff.chd` / `.overlay`. File-level; only valid while stopped.
-    CowReset { base: String, chd: bool },
+    CowReset { base: String, chd_diff: Option<std::path::PathBuf> },
     /// Load a disc image into a CD-ROM device (live hot-swap).
     /// Valid only while running. The path is loaded as the active disc.
     LoadDisc { id: u8, path: String, remount: bool },
@@ -917,12 +917,11 @@ fn worker_loop(
                 let _ = evt_tx.send(Evt::Stopped);
                 let _ = evt_tx.send(Evt::SyncDone(synced));
             }
-            Ok(Cmd::CowCommit { base, chd }) => {
+            Ok(Cmd::CowCommit { base, chd_diff }) => {
                 // File-level commit (the GUI only offers this while stopped, so
                 // the disk files are closed). CHD recompresses with progress; raw
                 // applies the overlay in place.
-                if chd {
-                    let diff = iris::chd_disk::diff_path_for(std::path::Path::new(&base));
+                if let Some(diff) = chd_diff {
                     if diff.exists() {
                         let _ = evt_tx.send(Evt::SyncProgress { disk: 0, total: 1, fraction: 0.0 });
                         match iris::chd_disk::flatten_diff(
@@ -965,10 +964,10 @@ fn worker_loop(
                     }
                 }
             }
-            Ok(Cmd::CowReset { base, chd }) => {
+            Ok(Cmd::CowReset { base, chd_diff }) => {
                 // Roll back: discard the overlay. File-level; stopped-only.
-                let target = if chd {
-                    iris::chd_disk::diff_path_for(std::path::Path::new(&base))
+                let target = if let Some(diff) = chd_diff {
+                    diff
                 } else {
                     let _ = std::fs::remove_file(format!("{base}.overlay.dirty"));
                     std::path::PathBuf::from(format!("{base}.overlay"))
