@@ -386,12 +386,17 @@ pub struct Vc3 {
     pub regs: [u16; 32],
     pub sram: [u16; 0x8000],
     line_counter: u16,
+    /// Register 0xb holds what was written until the display is enabled.
+    line_held: bool,
 }
 
 pub const VC3_SRAM_POINTER: usize = 7;
 /// Line table, a run's first word: the line is in the picture.
 const VC3_LINE_VISIBLE: u8 = 1 << 5;
 const VC3_CURRENT_LINE: usize = 0xB;
+/// VC3 display control, and its bit that starts the display.
+const VC3_DISPLAY_CONTROL: usize = 0x1E;
+const VC3_DISPLAY_ENABLE: u16 = 1 << 2;
 
 impl Vc3 {
     /// The hardware cursor, when shown: the screen position of its top-left
@@ -479,19 +484,26 @@ impl Vc3 {
         self.sram[a]
     }
 
+    fn store(&mut self, v: u16) {
+        let index = self.index as usize;
+        self.regs[index] = v;
+        if index == VC3_CURRENT_LINE {
+            self.line_held = self.regs[VC3_DISPLAY_CONTROL] & VC3_DISPLAY_ENABLE == 0;
+        } else if index == VC3_DISPLAY_CONTROL && v & VC3_DISPLAY_ENABLE != 0 {
+            self.line_held = false;
+        }
+        crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_WRITE, (index as u64) << 16 | v as u64);
+    }
+
     fn write(&mut self, t: Txn, d: u32) {
         match (t.crs, t.width) {
             (0, 1) => self.index = d & 0x1F,
             // Index and 16-bit value in one three-byte transfer.
             (0, _) => {
                 self.index = (d >> 16) & 0x1F;
-                self.regs[self.index as usize] = d as u16;
-                crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_WRITE, (self.index as u64) << 16 | (d & 0xFFFF) as u64);
+                self.store(d as u16);
             }
-            (1, _) => {
-                self.regs[self.index as usize] = d as u16;
-                crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_WRITE, (self.index as u64) << 16 | (d & 0xFFFF) as u64);
-            }
+            (1, _) => self.store(d as u16),
             (3, 4) => { self.sram_write((d >> 16) as u16); self.sram_write(d as u16); }
             (3, _) => self.sram_write(d as u16),
             _ => {}
@@ -501,7 +513,7 @@ impl Vc3 {
     fn read(&mut self, t: Txn) -> u32 {
         match (t.crs, t.width) {
             (0, _) => self.index,
-            (1, _) if self.index as usize == VC3_CURRENT_LINE => {
+            (1, _) if self.index as usize == VC3_CURRENT_LINE && !self.line_held => {
                 // Keep moving so vertical-blank polls terminate.
                 self.line_counter = (self.line_counter + 1) % 1066;
                 crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_LINE, self.line_counter);
@@ -749,5 +761,31 @@ mod tests {
         store(&mut dcb, 0x61C88, 8, XMAP_MODE_ROOM_INDEX as u64);
         let t = Txn::decode(0x61D00);
         assert_eq!(dcb.read(t) & 0xF, 1);
+    }
+
+    /// A byte to the VC3's index port, then 16 bits to or from its data port.
+    fn vc3_write(dcb: &mut Dcb, index: u64, v: u64) {
+        store(dcb, 0x62008, 8, index);
+        store(dcb, 0x620B0, 16, v);
+    }
+
+    fn vc3_read(dcb: &mut Dcb, index: u64) -> u64 {
+        store(dcb, 0x62008, 8, index);
+        load16(dcb, 0x620B0)
+    }
+
+    #[test]
+    fn a_stopped_vc3_reads_registers_0_to_0x13_back_whole() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        for pattern in [1, 0xFFFE, 0, 0xFFFF] {
+            for index in 0..=0x13 {
+                vc3_write(&mut dcb, index, pattern);
+                assert_eq!(vc3_read(&mut dcb, index), pattern, "register {index:#x}");
+            }
+        }
+        vc3_write(&mut dcb, 0x1E, VC3_DISPLAY_ENABLE as u64);
+        assert_ne!(vc3_read(&mut dcb, 0xB), vc3_read(&mut dcb, 0xB), "the line count runs again");
+        vc3_write(&mut dcb, 0xB, 5);
+        assert_ne!(vc3_read(&mut dcb, 0xB), vc3_read(&mut dcb, 0xB), "a running display keeps counting");
     }
 }
