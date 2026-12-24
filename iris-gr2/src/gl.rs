@@ -2324,12 +2324,11 @@ impl Hq2Engine {
         let mut i1 = total;
         // Major axis.
         let first_ok = |p: f32| p >= 0.0 && p < lim_maj;
+        // The far end by arithmetic: a guest's viewport can put it two billion pixels off the screen.
+        i1 = i1.min((if dir > 0.0 { lim_maj - p0 } else { p0 + 1.0 }) as i32);
         while i0 < i1 && !first_ok(p0 + dir * i0 as f32) {
             i0 += 1;
             if i0 > 4096 { return; }
-        }
-        while i1 > i0 && !first_ok(p0 + dir * (i1 - 1) as f32) {
-            i1 -= 1;
         }
         // Minor axis (slope <= 1, so a bounded walk).
         let minor_ok = |i: i32| { let m = minor_at(p0 + dir * i as f32); m >= 0.0 && m < lim_min };
