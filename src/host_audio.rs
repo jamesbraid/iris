@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iris_audio::{Audio, BackendChoice, OutputConfig};
-pub use iris_audio::Output;
+pub use iris_audio::{set_muted, Output};
 
 use crate::config::{AudioConfig, AudioHost};
 
