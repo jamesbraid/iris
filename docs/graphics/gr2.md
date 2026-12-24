@@ -111,6 +111,7 @@ The display thread reads the frame buffer with no lock. Tearing is tolerated.
 
 The interpreter is the reference. `draw_shaded_span` runs each pixel in order:
 clip, pattern, window-ID test, Z and stencil tests, colour with blend, then store.
+A FLAT span with a test or blending on runs the same stages per pixel (`flat_span_tested`).
 The file header calls it generic and unoptimised.
 
 The span JIT (`re3_jit/`) compiles the same pipeline per shape. It is not in the
@@ -120,7 +121,7 @@ default build: `gr2-jit` is a separate feature. The mode comes from `IRIS_GR2_JI
 
 - The key is `SpanKey` (`re3_jit/key.rs`). It names the instruction (SHADED, FLAT
   or FLAT4), the pixel format and dither, the raster op, the pattern mode, the WID
-  test, and for SHADED spans the depth, stencil and blend. Fields that cannot change
+  test, depth, stencil and blend. Fields that cannot change
   the result are zeroed, so equivalent configurations share one shader.
 - `run` looks the key up. A hit calls the shader, which takes the `Re3` as its only
   argument and reads its registers and iterators at fixed offsets. A miss runs the
