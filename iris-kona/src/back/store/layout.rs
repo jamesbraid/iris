@@ -5,8 +5,9 @@
 //! count, depth bits, stencil bits, accumulation bits and auxiliary buffers.
 //! From them the planes follow one another in a pixel's record in this order:
 //! colour buffers, depth, 8-bit stencil, multisample colour, accumulation.
-//! Sizes are in words; `S` is the sample count. The layout is the same for 1,
-//! 2 and 4 raster managers.
+//! An auxiliary buffer follows them; the model gives it no words. Sizes are in
+//! words; `S` is the sample count. The layout is the same for 1, 2 and 4
+//! raster managers.
 //!
 //! Grades. The order, the word counts per plane and the worked check below
 //! are established from the pipe's firmware as software expectation; that the
@@ -25,8 +26,8 @@
 //! guessed: a depth width other than 16, 24 or 32 bits once rounded up to a
 //! multiple of 8, a sample count other than 0, 1, 4 or 8, a stencil width
 //! other than 0, 1 or 8, a colour size above 11 bits other than 12 or 16, a
-//! level below 0, an auxiliary buffer, and an accumulation buffer on a 16-bit
-//! colour size (its words depend on a firmware mode value nothing defines).
+//! level below 0, and an accumulation buffer on a 16-bit colour size (its
+//! words depend on a firmware mode value nothing defines).
 
 use std::ops::Range;
 
@@ -84,8 +85,6 @@ pub enum Refusal {
     DepthWidth,
     /// A stencil width other than 0, 1 or 8.
     StencilWidth,
-    /// An auxiliary buffer: the hardware documents give it no words.
-    Auxiliary,
     /// An accumulation buffer on a 16-bit colour size.
     Accumulation16,
     /// A colour size of 13 to 15 bits, or above 16.
@@ -95,12 +94,11 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 8] = [
+    pub const ALL: [Refusal; 7] = [
         Refusal::Underlay,
         Refusal::Samples,
         Refusal::DepthWidth,
         Refusal::StencilWidth,
-        Refusal::Auxiliary,
         Refusal::Accumulation16,
         Refusal::ColourWidth,
         Refusal::OverBudget,
@@ -158,6 +156,8 @@ pub struct Layout {
     pub accumulation: Range<u32>,
     /// The last word the window uses.
     pub last: u32,
+    /// Auxiliary buffers the visual has; the model keeps no planes for them. Not saved.
+    pub aux: u32,
 }
 
 impl Layout {
@@ -172,9 +172,6 @@ impl Layout {
     pub fn new(cfg: &BufferConfig, window_offset: u32, bound: u32) -> Result<Layout, Refusal> {
         if cfg.level < 0 {
             return Err(Refusal::Underlay);
-        }
-        if cfg.aux != 0 {
-            return Err(Refusal::Auxiliary);
         }
         if cfg.colour_bits >= 12 && !matches!(cfg.colour_bits, 12 | 16) {
             return Err(Refusal::ColourWidth);
@@ -239,7 +236,7 @@ impl Layout {
         let accumulation = multisample.end..multisample.end + accum_words;
 
         let last = accumulation.end - 1;
-        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, last };
+        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, last, aux: cfg.aux };
         if layout.words() > bound {
             return Err(Refusal::OverBudget);
         }
@@ -350,6 +347,14 @@ mod tests {
         assert_eq!(overlay.words(), 1);
     }
 
+    /// An auxiliary buffer gets no words: the planes lie as they do without it.
+    #[test]
+    fn an_auxiliary_buffer_takes_no_words() {
+        let plain = Layout::new(&cfg([0, 10, 0, 1, 0, 0, 23, 8, 0, 0]), 0, 16).unwrap();
+        let aux = Layout::new(&cfg([0, 10, 0, 1, 0, 0, 23, 8, 0, 1]), 0, 16).unwrap();
+        assert_eq!(Layout { aux: 0, ..aux }, plain);
+    }
+
     #[test]
     fn what_the_documents_do_not_cover_is_refused() {
         let r = |w: [u32; 10]| Layout::new(&cfg(w), 0, 64).unwrap_err();
@@ -357,7 +362,6 @@ mod tests {
         assert_eq!(r([0, 8, 0, 0, 0, 2, 0, 0, 0, 0]), Refusal::Samples);
         assert_eq!(r([0, 8, 0, 0, 0, 0, 8, 0, 0, 0]), Refusal::DepthWidth);
         assert_eq!(r([0, 8, 0, 0, 0, 0, 0, 4, 0, 0]), Refusal::StencilWidth);
-        assert_eq!(r([0, 8, 0, 0, 0, 0, 0, 0, 0, 1]), Refusal::Auxiliary);
         assert_eq!(r([0, 16, 0, 0, 0, 0, 0, 0, 25, 0]), Refusal::Accumulation16);
         for bits in [13, 15, 17, 32] {
             assert_eq!(r([0, bits, 0, 0, 0, 0, 0, 0, 0, 0]), Refusal::ColourWidth, "{bits}");

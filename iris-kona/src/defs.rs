@@ -424,6 +424,7 @@ pub mod gl {
     pub const BACK: u32 = 0x405;
     pub const RIGHT: u32 = 0x406;
     pub const FRONT_AND_BACK: u32 = 0x408;
+    pub const AUX0: u32 = 0x409;
     pub const INVALID_ENUM: u32 = 0x500;
     pub const INVALID_OPERATION: u32 = 0x502;
     pub const STACK_OVERFLOW: u32 = 0x503;
