@@ -1009,8 +1009,7 @@ impl ImpactXio {
     }
 
     /// Cold reset of the HQ4's own state: control, thresholds, interrupt
-    /// routing and the context-switch handshake. The raster pipeline keeps
-    /// its state, as `Mgras` has no reset of its own.
+    /// routing and the context-switch handshake. `power_on` resets the rest.
     pub fn reset(&self) {
         // The HQ3 model's side of the interrupt lines first: its flags and
         // enables back to what `new` set, and the FIFO marks cleared. The
@@ -1450,8 +1449,9 @@ impl Device for ImpactXio {
 
 impl Resettable for ImpactXio {
     fn power_on(&self) {
+        // The raster pipeline first: `reset` then sets the HQ3 enable this front needs.
+        self.mgras.power_on();
         self.reset();
-        self.mgras.blank_screen();
     }
 }
 

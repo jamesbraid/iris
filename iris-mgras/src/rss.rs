@@ -1417,6 +1417,30 @@ impl Rss {
         std::ptr::addr_of_mut!((*p).jit.mode).write(super::rss_jit::default_mode());
     }
 
+    /// Everything the guest can write, as `init` leaves it. Call with the engines stopped.
+    pub fn power_on(&mut self) {
+        self.regs.fill(0);
+        self.regs[reg::CONFIG as usize] = CONFIG_DEST_RE_ALL;
+        self.device.clear();
+        self.device.overflowed = false;
+        self.tex_lut.fill(0);
+        self.line_buf.fill(0);
+        self.stipple.set(None);
+        self.xfer.set(None);
+        // SAFETY: counters only.
+        self.stats = unsafe { std::mem::zeroed() };
+        self.gl_line_stipple_pos = 0;
+        self.gl_stash.fill(0);
+        self.fillmodes.fill(0);
+        self.fillmodes_n = 0;
+        self.stale_events = 0;
+        self.stale_last = [0; 2];
+        self.te_load = 0;
+        self.te_read = [0; 3];
+        #[cfg(feature = "gr4-jit")]
+        self.jit.invalidate();
+    }
+
     /// Whether CONFIG.DestRE routes the next raster operation to this RE4.
     pub fn accepts_destination(&self) -> bool {
         let dest = self.reg(reg::CONFIG) & CONFIG_DEST_RE_MASK;

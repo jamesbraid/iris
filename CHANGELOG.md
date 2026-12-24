@@ -180,6 +180,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
 - VPro screen clears store whole tile rows at once instead of a pixel at a time (about twice the clear rate on a
   small host). Octane, Fuel, Tezro and the other VPro machines.
+- IMPACT (Octane): a machine reset returns the board to its power-on state.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in

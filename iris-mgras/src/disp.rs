@@ -444,10 +444,8 @@ impl crate::display::Head for Mgras {
     }
 
     fn vblank_end(&self, _field: u32, _t_ns: u64) {
+        self.drop_retrace();
         let mut scan = self.scan.lock();
-        if std::mem::take(&mut scan.retrace) {
-            self.set_line(Line::Retrace, false);
-        }
         if scan.last_rec_flush.elapsed() >= std::time::Duration::from_millis(500) {
             if let Some(rec) = self.mem_rec.lock().clone() {
                 rec.lock().flush();
@@ -519,6 +517,13 @@ impl Mgras {
         }
         let _ = (rss, out);
         None
+    }
+
+    /// Lower the retrace line if the display left it up.
+    pub(crate) fn drop_retrace(&self) {
+        if std::mem::take(&mut self.scan.lock().retrace) {
+            self.set_line(Line::Retrace, false);
+        }
     }
 
     /// Start the engines and the display.
