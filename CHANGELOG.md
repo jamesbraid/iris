@@ -16,6 +16,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 ### Settings
 
 - `no_monitor` serves no monitor console.
+- `nat_dns` names the server NAT sends the guest's UDP DNS queries to.
 
 ### Machines
 

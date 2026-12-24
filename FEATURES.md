@@ -276,6 +276,7 @@ the first `[section]`, because TOML tables continue until the next header.
 | `load_elf` | `unset` | Load a static big-endian MIPS ELF32 binary before starting the CPU. |
 | `cheritest_dump_hook` | `false` | CP0 register 26 dump convention; needs a `test_device` device, unsafe for normal PROM boot. |
 | `nat_subnet` | `192.168.0.0/24 when unset` | CIDR; NAT gateway network+1 and guest network+2. |
+| `nat_dns` | `the host's DNS server` | IPv4 `IP:PORT` that NAT sends the guest's UDP DNS queries to. DHCP still advertises `8.8.8.8`; queries to any address are relayed. |
 | `ci` | `false` | CI server/serial backend; hides host window unless ci_display, keeps offscreen graphics. |
 | `ci_socket` | `iris.sock` in `$TMPDIR` (else `/tmp`) on Unix; `127.0.0.1:19851` on Windows | Unix path, host:port, or tcp:host:port. |
 | `ci_display` | `false` | Keep host graphics window visible in CI mode. |
