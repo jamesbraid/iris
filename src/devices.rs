@@ -87,6 +87,9 @@ pub struct BoardConfig {
     /// The pipe's display generator; unset is the model's usual one.
     #[serde(default)]
     pub display: Option<crate::dev::kona::KonaDisplay>,
+    /// The pipe's video channels with a window each; unset is one window over the managed area.
+    #[serde(default)]
+    pub heads: Option<u8>,
 }
 
 fn one() -> u8 {
@@ -95,7 +98,7 @@ fn one() -> u8 {
 
 impl Default for BoardConfig {
     fn default() -> Self {
-        BoardConfig { model: GraphicsBoard::default(), raster_managers: 1, resolution: NewportResolution::default(), flash: None, display: None }
+        BoardConfig { model: GraphicsBoard::default(), raster_managers: 1, resolution: NewportResolution::default(), flash: None, display: None, heads: None }
     }
 }
 
@@ -158,7 +161,7 @@ pub const DEVICE_TYPES: &[DeviceTypeSpec] = &[
     DeviceTypeSpec { name: "express", family: DeviceFamily::Gfx, keys: &["model"], parse: board, slots: None },
     DeviceTypeSpec { name: "impact", family: DeviceFamily::Gfx, keys: &["model"], parse: board, slots: None },
     DeviceTypeSpec { name: "vpro", family: DeviceFamily::Gfx, keys: &["model"], parse: board, slots: None },
-    DeviceTypeSpec { name: "kona", family: DeviceFamily::Gfx, keys: &["model", "raster_managers", "flash", "display"], parse: board, slots: None },
+    DeviceTypeSpec { name: "kona", family: DeviceFamily::Gfx, keys: &["model", "raster_managers", "flash", "display", "heads"], parse: board, slots: None },
     DeviceTypeSpec { name: "none", family: DeviceFamily::Empty, keys: &[], parse: |_, _| Ok(DeviceModel::Empty), slots: None },
     DeviceTypeSpec { name: "keyboard", family: DeviceFamily::Keyboard, keys: &[], parse: |_, _| Ok(DeviceModel::Keyboard), slots: None },
     DeviceTypeSpec {
@@ -659,6 +662,8 @@ mod tests {
         let k = entry("type = \"kona\"\nmodel = \"ir3\"\ndisplay = \"dg5-2\"").unwrap();
         assert!(matches!(&k.device, DeviceModel::Board(b) if b.display == Some(crate::dev::kona::KonaDisplay::Dg5_2)));
         assert!(entry("type = \"kona\"\nmodel = \"ir3\"\ndisplay = \"dg4\"").is_err());
+        let k = entry("type = \"kona\"\nmodel = \"ir3\"\nheads = 2").unwrap();
+        assert!(matches!(&k.device, DeviceModel::Board(b) if b.heads == Some(2)));
         assert!(entry("type = \"newport\"\nresolution = \"1280x1024\"").is_ok());
     }
 

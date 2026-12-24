@@ -63,15 +63,16 @@ impl Clock {
 /// goes through, and the compositor.
 struct Scan {
     clock: Arc<Clock>,
-    handle: DisplayHandle,
+    /// None for an output past the first: the pipe has one video interrupt.
+    handle: Option<DisplayHandle>,
     sink: Mutex<super::Compositor>,
 }
 
 impl Head for Scan {
     fn vblank_start(&self, _field: u32, _t_ns: u64) {
         let _busy = self.clock.busy.lock();
-        if !self.clock.paused.load(Acquire) {
-            self.clock.frame(&self.handle);
+        if let (Some(handle), false) = (&self.handle, self.clock.paused.load(Acquire)) {
+            self.clock.frame(handle);
         }
     }
 
@@ -96,10 +97,11 @@ pub struct DisplayThread {
 }
 
 impl DisplayThread {
-    /// Start frames every `period` on the refresh thread of `sink`'s display.
-    pub fn spawn(clock: Arc<Clock>, handle: DisplayHandle, period: Duration, sink: super::Compositor) -> DisplayThread {
+    /// Start frames every `period` on the refresh thread of `sink`'s display, raising the video
+    /// interrupt when given the handle.
+    pub fn spawn(clock: Arc<Clock>, handle: impl Into<Option<DisplayHandle>>, period: Duration, sink: super::Compositor) -> DisplayThread {
         let head = sink.display().head().clone();
-        let scan = Arc::new(Scan { clock, handle, sink: Mutex::new(sink) });
+        let scan = Arc::new(Scan { clock, handle: handle.into(), sink: Mutex::new(sink) });
         let weak: std::sync::Weak<dyn Head> = Arc::downgrade(&(scan.clone() as Arc<dyn Head>));
         head.attach(weak);
         if period != FRAME_PERIOD {

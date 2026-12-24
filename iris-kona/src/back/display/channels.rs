@@ -63,9 +63,9 @@
 //! where a pipe's power-up also runs the stored image before the PROM.
 //!
 //! Approximated: a channel that takes another's timing (Vampire), one bound to an X window, the
-//! clock and sync words of LoadFormat are kept or logged and change nothing on the screen; the board shows
-//! one channel's worth of pixels at the managed size. Blanking (ChannelBlanking and
-//! TempBlankAllChannels) blacks the frame when it blanks channel 0 or every channel.
+//! clock and sync words of LoadFormat are kept or logged and change nothing on the screen; a board
+//! with one output shows the managed area up to 2048x2048, black when channel 0 or every channel is blanked
+//! (ChannelBlanking and TempBlankAllChannels). With more, output n shows channel n (`picture`).
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
@@ -74,6 +74,7 @@ use crate::defs::*;
 use crate::stream::Stream;
 use crate::devlog::LogModule;
 use crate::display::VideoTiming;
+use super::{Part, Picture};
 
 /// The most channels a display generator drives: the DG5-8's. A DG5-2 drives two.
 pub const CHANNELS: usize = 8;
@@ -263,6 +264,24 @@ impl Channels {
         let clock = (rate as u64 * lines as u64 * pixels as u64) >> 16;
         let timing = VideoTiming { h_total: pixels, v_total: lines, pixel_clock_hz: clock * retraces as u64, vblank_lines: lines.saturating_sub(c.format.1).max(1), fields: 1 };
         timing.valid().then_some(timing)
+    }
+
+    /// What output `n` shows of a managed area `area`: its channel's input rectangle, or black of that size while
+    /// off or blanked. Approximated: a pipe scales it to the format's size, with a filter no source describes.
+    pub fn picture(&self, n: usize, area: (u32, u32)) -> Picture {
+        let c = &self.channel[n];
+        let [x, top, w, h] = c.input;
+        // The rectangle names its top row from the bottom of the area.
+        let y = (area.1 - 1).saturating_sub(top);
+        let (w, h) = (w.min(area.0.saturating_sub(x)), h.min(area.1 - y));
+        if w == 0 || h == 0 {
+            let (w, h) = if c.loaded { c.format } else { FB };
+            return Picture::Black(w as usize, h as usize);
+        }
+        if !c.enabled || c.blanked || self.blanked {
+            return Picture::Black(w as usize, h as usize);
+        }
+        Picture::Part(Part { x: x as usize, y: y as usize, w: w as usize, h: h as usize })
     }
 
     /// The reply to a video Get, as the bytes that go on the return page from byte 8: the reply id,
@@ -850,6 +869,29 @@ mod tests {
         assert_eq!(load(60.0, &[0], u32::MAX, u32::MAX), None);
         c.set(VIDEO_DISABLE_CHANNEL, &[0]);
         assert_eq!(hz(&c), None);
+    }
+
+    /// `ircombine`'s two-screen combination: each output shows its half, a channel past them is off, and a
+    /// blank of one or of all keeps its size.
+    #[test]
+    fn an_output_shows_its_channels_rectangle() {
+        let mut c = Channels::new(2);
+        let area = (2560, 1024);
+        c.set(VIDEO_LOAD_FORMAT, &format(1, "1280x1024_60.vfo", 1, 1280, 1024));
+        c.set(VIDEO_RESIZE, &[1, 1280, 1023, 1280, 1024, 1, 1, 0]);
+        let half = |x| Picture::Part(Part { x, y: 0, w: 1280, h: 1024 });
+        assert_eq!([c.picture(0, area), c.picture(1, area), c.picture(2, area)], [half(0), half(1280), Picture::Black(1280, 1024)]);
+        // Rows count from the bottom, and a rectangle past the area is cut to it.
+        c.set(VIDEO_RESIZE, &[1, 2000, 99, 1280, 1024, 1, 1, 0]);
+        assert_eq!(c.picture(1, area), Picture::Part(Part { x: 2000, y: 924, w: 560, h: 100 }));
+        c.set(VIDEO_RESIZE, &[1, 2560, 1023, 1280, 1024, 1, 1, 0]);
+        assert_eq!(c.picture(1, area), Picture::Black(1280, 1024));
+        c.set(VIDEO_RESIZE, &[0, 0, 1023, 720, 576, 1, 1, 0]);
+        c.set(VIDEO_CHANNEL_BLANKING, &[0, 1]);
+        assert_eq!(c.picture(0, area), Picture::Black(720, 576));
+        c.set(VIDEO_CHANNEL_BLANKING, &[0, 0]);
+        c.set(VIDEO_TEMP_BLANK, &[1]);
+        assert_eq!(c.picture(0, area), Picture::Black(720, 576));
     }
 
     #[test]

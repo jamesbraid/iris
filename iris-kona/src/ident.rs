@@ -350,6 +350,8 @@ pub struct KonaConfig {
     pub rm_count: u32,
     /// The display generator, when not the product's usual one.
     pub display: Option<DisplayBoard>,
+    /// Video outputs with a window of their own, from channel 0 up. One shows the managed area up to 2048x2048.
+    pub heads: u32,
     /// Which pipe slot the machine puts this on, 0 to 3: each slot's
     /// records take sixteen synthetic serial instances.
     pub identity_index: u8,
@@ -407,6 +409,16 @@ impl KonaConfig {
     pub fn with_display(mut self, display: Option<DisplayBoard>) -> Self {
         self.display = display;
         self
+    }
+
+    /// A window for each of the first `heads` channels; none is one window over the managed area.
+    pub fn with_heads(mut self, heads: Option<u8>) -> Result<Self, String> {
+        self.heads = heads.unwrap_or(1).into();
+        let channels = self.display().channels;
+        if !(1..=channels).contains(&self.heads) {
+            return Err(format!("kona: heads {}: the display generator has {channels} channels", self.heads));
+        }
+        Ok(self)
     }
 
     /// The display generator the pipe presents.
@@ -481,7 +493,7 @@ impl KonaConfig {
 
 impl Default for KonaConfig {
     fn default() -> Self {
-        KonaConfig { product: Product::Ir2, host: Host::Onyx2Deskside, rm_count: 2, display: None, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
+        KonaConfig { product: Product::Ir2, host: Host::Onyx2Deskside, rm_count: 2, display: None, heads: 1, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
     }
 }
 

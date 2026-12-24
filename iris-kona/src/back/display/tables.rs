@@ -55,7 +55,8 @@
 //! nothing.
 
 use crate::defs::*;
-use super::dac_cursor::{Dac, DacCursor, DacDraw};
+use super::Part;
+use super::dac_cursor::{Dac, DacCursor, DacDraw, CHANNELS};
 use std::sync::Arc;
 
 /// Entries in the X colour map.
@@ -127,8 +128,8 @@ pub struct Baked {
     /// Some popup or overlay window is decoded, so a frame has layers to compose.
     layers: bool,
     cursor: Option<Cursor>,
-    /// The DAC cursor, drawn after everything else and past the gamma RAM.
-    dac_cursor: Option<DacDraw>,
+    /// Each channel's DAC cursor, drawn after everything else and past the gamma RAM.
+    dac_cursor: [Option<DacDraw>; CHANNELS],
     /// Channel 0 is blanked: the frame is black.
     blank: bool,
 }
@@ -185,7 +186,7 @@ impl Default for Tables {
             cursor_pos: 0,
             dac: Dac::default(),
             blank: false,
-            baked: Arc::new(Baked { cmap: vec![BLACK; ENTRIES], lut: [[0; 256]; 3], windows: [Window::Textport; IDS], default: true, layers: false, cursor: None, dac_cursor: None, blank: false }),
+            baked: Arc::new(Baked { cmap: vec![BLACK; ENTRIES], lut: [[0; 256]; 3], windows: [Window::Textport; IDS], default: true, layers: false, cursor: None, dac_cursor: Default::default(), blank: false }),
             dropped: 0,
         };
         t.rebake_all();
@@ -343,7 +344,7 @@ impl Tables {
     fn rebake_dac(&mut self) {
         // The DAC is after gamma: 10-bit components, narrowed to the eight the screen shows.
         let narrow10 = |c: [u16; 3]| BLACK | (c[2] as u32 >> 2) << 16 | (c[1] as u32 >> 2) << 8 | c[0] as u32 >> 2;
-        let draw = self.dac.draw(narrow10);
+        let draw = std::array::from_fn(|channel| self.dac.draw(channel, narrow10));
         let b = Arc::make_mut(&mut self.baked);
         b.dac_cursor = draw;
         b.blank = self.blank;
@@ -370,7 +371,7 @@ impl Tables {
     }
 
     fn refresh_default(&mut self) {
-        let default = self.baked.cursor.is_none() && self.baked.dac_cursor.is_none() && !self.baked.blank && !self.gamma_loaded && self.channel0 == 0 && self.did.iter().all(Option::is_none) && self.mode.iter().all(|&m| m == 0);
+        let default = self.baked.cursor.is_none() && self.baked.dac_cursor[0].is_none() && !self.baked.blank && !self.gamma_loaded && self.channel0 == 0 && self.did.iter().all(Option::is_none) && self.mode.iter().all(|&m| m == 0);
         Arc::make_mut(&mut self.baked).default = default;
     }
 
@@ -574,14 +575,14 @@ impl Baked {
         self.blank
     }
 
-    /// A DAC cursor is drawn.
+    /// Channel 0's DAC cursor is drawn.
     pub fn has_dac_cursor(&self) -> bool {
-        self.dac_cursor.is_some()
+        self.dac_cursor[0].is_some()
     }
 
-    /// Draw the DAC cursor over the composed frame, as `draw_cursor` does the XMAP's.
-    pub fn draw_dac_cursor(&self, out: &mut [u32], stride: usize, w: usize, h: usize) {
-        if let Some(d) = &self.dac_cursor {
+    /// Draw `channel`'s DAC cursor over the composed frame, as `draw_cursor` does the XMAP's.
+    pub fn draw_dac_cursor(&self, channel: usize, out: &mut [u32], stride: usize, w: usize, h: usize) {
+        if let Some(d) = &self.dac_cursor[channel] {
             d.draw(out, stride, w, h);
         }
     }
@@ -632,10 +633,12 @@ impl Baked {
     /// The glyph cursor as the host draws a pointer: its 64 x 64 box's top-left and
     /// which pixels are opaque (any of the pixel's source and mask bits, as
     /// `draw_cursor` shows it). None with the cursor off or the crosshair, whose shape
-    /// is unknown, so the host keeps its own pointer.
-    pub fn hw_cursor(&self) -> Option<crate::gfx_display::HwCursor> {
+    /// is unknown, so the host keeps its own pointer. The position is from `corner`, the
+    /// top-left of what `channel`'s window shows, and can be outside the window. A DAC
+    /// cursor is already placed in its channel's pixels.
+    pub fn hw_cursor(&self, channel: usize, corner: (i32, i32)) -> Option<crate::gfx_display::HwCursor> {
         let Some(c) = self.cursor.as_ref() else {
-            let d = self.dac_cursor.as_ref()?;
+            let d = self.dac_cursor[channel].as_ref()?;
             let mask = (0..super::dac_cursor::SIZE).map(|y| (0..super::dac_cursor::SIZE).fold(0u64, |m, x| m | ((d.cursor.pixel(x, y) >= 2) as u64) << x)).collect();
             return Some(crate::gfx_display::HwCursor { x: d.x0, y: d.y0, size: 64, mask });
         };
@@ -648,11 +651,11 @@ impl Baked {
                 })
             })
             .collect();
-        Some(crate::gfx_display::HwCursor { x: c.x0 as i32, y: c.y0 as i32, size: 64, mask })
+        Some(crate::gfx_display::HwCursor { x: c.x0 as i32 - corner.0, y: c.y0 as i32 - corner.1, size: 64, mask })
     }
 
     /// Draw the glyph cursor into `out`, a frame `stride` pixels a row, top row
-    /// first, `w` x `h` of it the screen. A glyph is 64 rows of four words, the
+    /// first, `part` of the managed area. A glyph is 64 rows of four words, the
     /// first two the row's source bits and the next two its mask bits, most
     /// significant bit leftmost; words 256 to 258 are the third colour, the
     /// foreground and the background, 10:10:10. A pixel with only its mask bit
@@ -667,17 +670,17 @@ impl Baked {
     /// (0, 0) leaving the screen, is what one recorded arrow showed, and the two
     /// disagree about transparency. The crosshair (mode 1) is not drawn. The DAC
     /// cursor is drawn by `draw_dac_cursor`.
-    pub fn draw_cursor(&self, out: &mut [u32], stride: usize, w: usize, h: usize) {
+    pub fn draw_cursor(&self, out: &mut [u32], stride: usize, part: Part) {
         let Some(c) = &self.cursor else { return };
         for r in 0..64usize {
-            let y = c.y0 + r as i64;
-            if y < 0 || y >= h as i64 {
+            let y = c.y0 + r as i64 - part.y as i64;
+            if y < 0 || y >= part.h as i64 {
                 continue;
             }
             let row = &c.rows[4 * r..4 * r + 4];
             for col in 0..64usize {
-                let x = c.x0 + col as i64;
-                if x < 0 || x >= w as i64 {
+                let x = c.x0 + col as i64 - part.x as i64;
+                if x < 0 || x >= part.w as i64 {
                     continue;
                 }
                 let bit = |hi: u32, lo: u32| if col < 32 { hi >> (31 - col) & 1 } else { lo >> (63 - col) & 1 };
@@ -817,7 +820,7 @@ mod cursor_tests {
         t.indirect(0x103, 2);
         let (w, h) = (80usize, 80usize);
         let mut out = vec![7u32; w * h];
-        t.snapshot().draw_cursor(&mut out, w, w, h);
+        t.snapshot().draw_cursor(&mut out, w, Part { x: 0, y: 0, w, h });
         let at = |x: usize, y: usize| out[y * w + x];
         assert_eq!(at(2, 1), 0xff00_00ff, "source only: the foreground");
         assert_eq!(at(3, 1), 0xffff_ffff, "mask only: the background");
@@ -828,11 +831,11 @@ mod cursor_tests {
         // A cursor off, or the crosshair, draws nothing; a glyph off the frame is clipped.
         t.indirect(0x103, 1);
         let mut out = vec![7u32; w * h];
-        t.snapshot().draw_cursor(&mut out, w, w, h);
+        t.snapshot().draw_cursor(&mut out, w, Part { x: 0, y: 0, w, h });
         assert!(out.iter().all(|&p| p == 7));
         t.indirect(0x103, 2);
         t.indirect(0x102, 0);
-        t.snapshot().draw_cursor(&mut out, w, w, h);
+        t.snapshot().draw_cursor(&mut out, w, Part { x: 0, y: 0, w, h });
         assert_eq!(at_of(&out, w, 0, 0), 7, "its corner is 32 left of the frame");
         assert!(t.dropped == 0);
         t.load_cursor(CURSOR_WORDS as u32 - 1, &[1, 2]);
@@ -848,22 +851,22 @@ mod cursor_tests {
     #[test]
     fn the_host_cursor_is_read_from_the_registers() {
         let mut t = Tables::default();
-        assert_eq!(t.snapshot().hw_cursor(), None, "out of reset the cursor is off");
+        assert_eq!(t.snapshot().hw_cursor(0, (0, 0)), None, "out of reset the cursor is off");
         t.load_cursor(260, &glyph());
         t.indirect(0x101, 260);
         t.indirect(0x102, 34 | 33 << 13);
-        assert_eq!(t.snapshot().hw_cursor(), None, "loaded but not enabled");
+        assert_eq!(t.snapshot().hw_cursor(0, (0, 0)), None, "loaded but not enabled");
         t.indirect(0x103, 1);
-        assert_eq!(t.snapshot().hw_cursor(), None, "the crosshair keeps the host's pointer");
+        assert_eq!(t.snapshot().hw_cursor(0, (0, 0)), None, "the crosshair keeps the host's pointer");
         t.indirect(0x103, 2);
-        let c = t.snapshot().hw_cursor().expect("enabled");
+        let c = t.snapshot().hw_cursor(0, (0, 0)).expect("enabled");
         assert_eq!((c.x, c.y, c.size, c.mask.len()), (2, 1, 64, 64));
         assert_eq!(c.mask[0], 0b11, "row 0: pixel 0 source only and pixel 1 mask only are both opaque");
         assert_eq!(c.mask[1], 1, "row 1: pixel 0 both");
         assert_eq!(c.mask[2], 1 << 63, "row 2: the last pixel, in the second word of the pair");
         assert_eq!(c.mask[3], 0);
         t.indirect(0x102, 0);
-        let c = t.snapshot().hw_cursor().expect("enabled");
+        let c = t.snapshot().hw_cursor(0, (0, 0)).expect("enabled");
         assert_eq!((c.x, c.y), (-32, -32), "the box starts 32 left of and above the frame");
     }
 

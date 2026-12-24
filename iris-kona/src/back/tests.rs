@@ -2164,6 +2164,57 @@ fn a_stop_from_the_main_thread_leaves_the_renderer_alone() {
     assert_eq!(run("other"), 1, "the display thread releases it");
 }
 
+/// A pipe with two outputs shows each channel's rectangle of a two-screen combination, and says so.
+#[test]
+fn a_two_headed_pipe_shows_each_channel() {
+    use display::{Part, Picture};
+    let mut b = KonaBackend::new(test_cfg().with_heads(Some(2)).unwrap());
+    let mut r = Rig::new();
+    let sent = |b: &mut KonaBackend, r: &mut Rig, command, data: &[u32]| {
+        r.send(b, Job::Video { command, data });
+    };
+    let pictures = |b: &KonaBackend| b.outputs.iter().map(|(_, p)| *p.lock()).collect::<Vec<_>>();
+    r.send(&mut b, Job::FirmwareStart { combination: &[] });
+    let first = Picture::Part(Part { x: 0, y: 0, w: 1280, h: 1024 });
+    assert_eq!(pictures(&b), [first, Picture::Black(1280, 1024)], "the built-in combination blanks channel 1");
+    b.set_area((2560, 1024));
+    sent(&mut b, &mut r, VIDEO_RESIZE, &[1, 1280, 1023, 1280, 1024, 1, 1, 0]);
+    sent(&mut b, &mut r, VIDEO_CHANNEL_BLANKING, &[1, 0]);
+    assert_eq!(pictures(&b), [first, Picture::Part(Part { x: 1280, y: 0, w: 1280, h: 1024 })]);
+    assert!(run(&mut b, &["status"]).1.contains("output 1          Part"));
+    assert_eq!(*backend().outputs[0].1.lock(), Picture::Whole, "one output shows the whole area");
+    let kona = Kona::new(test_cfg().with_heads(Some(2)).unwrap(), TestHost::new(), TestHost::new(), crate::tests::test_status(), None).unwrap();
+    assert_eq!(kona.displays().len(), 2);
+    assert!(test_cfg().with_heads(Some(0)).is_err() && test_cfg().with_heads(Some(9)).is_err());
+}
+
+/// Each display gives the glyph cursor from its own window's corner, and none while its channel is blanked.
+#[test]
+fn a_display_gives_the_cursor_in_its_own_window() {
+    use crate::gfx_display::GfxDisplay;
+    let mut b = KonaBackend::new(test_cfg().with_heads(Some(2)).unwrap());
+    let mut r = Rig::new();
+    r.send(&mut b, Job::FirmwareStart { combination: &[] });
+    b.set_area((2560, 1024));
+    for (command, data) in [
+        (VIDEO_VAMPIRE, &[1, 1][..]),
+        (VIDEO_RESIZE, &[0, 0, 1023, 1280, 1024, 1, 1, 0]),
+        (VIDEO_RESIZE, &[1, 1280, 973, 1280, 900, 1, 1, 0]),
+        (VIDEO_CHANNEL_BLANKING, &[1, 0]),
+    ] {
+        r.send(&mut b, Job::Video { command, data });
+    }
+    // The registers hold the position plus 32.
+    b.tables.lock().indirect(0x102, 1332 | 132 << 13);
+    b.tables.lock().indirect(XMAP_CURSOR_MODE, 2);
+    let at = |b: &KonaBackend, n: usize| b.outputs[n].0.hw_cursor().map(|c| (c.x, c.y));
+    assert_eq!((at(&b, 0), at(&b, 1)), (Some((1300, 100)), Some((20, 50))));
+    r.send(&mut b, Job::Video { command: VIDEO_RESIZE, data: &[0, 1280, 1023, 1280, 1024, 1, 1, 0] });
+    assert_eq!(at(&b, 0), Some((20, 100)), "the first display follows its channel too");
+    r.send(&mut b, Job::Video { command: VIDEO_CHANNEL_BLANKING, data: &[1, 1] });
+    assert_eq!(at(&b, 1), None);
+}
+
 /// A running board's frames follow a format loaded into its channel.
 #[test]
 fn a_loaded_format_retimes_the_display() {
