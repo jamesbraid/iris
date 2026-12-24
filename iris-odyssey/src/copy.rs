@@ -140,7 +140,7 @@ impl CopyOperands {
             stride: w[2] & PITCH_MASK,
             pixel_log2: ((w[4] >> 16) & 0xf) as u8 + 1,
             at: 2 * (if front { (w[4] >> 20) & 0xf } else { (w[4] >> 24) & 0xf }) as u8,
-            bytes: 2 << ((w[4] >> 13) & 7),
+            bytes: field_bytes(w[4] >> 13),
             format: w[4] & 0xff,
         }
     }
@@ -173,7 +173,7 @@ impl CopyOperands {
             stride: (w[2] >> 16) & PITCH_MASK,
             pixel_log2: ((w[7] >> 16) & 0xf) as u8 + 1,
             at: 2 * ((w[2] >> 12) & 0xf) as u8,
-            bytes: 2 << ((w[7] >> 13) & 7),
+            bytes: field_bytes(w[7] >> 13),
             format: 0,
         }
     }
@@ -189,6 +189,12 @@ pub(super) fn codec_bytes(c: Codec) -> u8 {
         Codec::Byte => 1,
         Codec::Texel { bytes, .. } => bytes,
     }
+}
+
+/// Bytes of the field the 3-bit size code in bits 2:0 of `v` names, 2 << code. Code 7 (256) wrapped
+/// to 0 in a byte, so it reads as 128; every size from 8 up takes the same 8-byte field.
+pub(super) fn field_bytes(v: u32) -> u8 {
+    (2u32 << (v & 7)).min(128) as u8
 }
 
 pub(super) fn source_codec(bytes: u8, format: u32) -> Codec {

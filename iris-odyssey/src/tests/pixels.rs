@@ -1649,3 +1649,16 @@ fn a_copy_of_a_field_across_two_words_leaves_the_same_memory_on_both_units() {
         }
     }
 }
+
+/// Code 7 names 256 bytes, which wrapped to 0 in a byte and shifted out of range.
+#[test]
+fn a_field_size_code_of_seven_is_the_largest_field_not_zero() {
+    use crate::copy::field_bytes;
+    assert_eq!([0, 1, 2, 3, 4, 7].map(field_bytes), [2, 4, 8, 16, 32, 128]);
+    assert_eq!(field_bytes(15), 128, "only the low three bits are the code");
+    // In a debug build the copy panicked.
+    let (mut s, _) = window();
+    pixel_write(&mut s, 30, 40, 0x1100_00ff);
+    s.draw_mask = 4;
+    copy_block(&mut s, [0x3000_0019, 40 << 16 | 30, 0x0050_2050, 1 << 16 | 1, 0x9263_e042, 0x3000_0010, 70 << 16 | 60, 0x3863_e04b]);
+}
