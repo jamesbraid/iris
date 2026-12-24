@@ -16,7 +16,7 @@ mod tests {
     use crate::dev::eeprom_93c56::Eeprom93c56;
     use crate::dev::ioc::{Ioc, IOC_BASE, IOC_SYS_ID, l1_regs, IOC_INT3_L1_STAT};
     use crate::dev::mgras::{Mgras, GIO_ID, MGRAS_SLOT_GFX_BASE};
-    use crate::traits::{BusDevice, Saveable};
+    use crate::traits::{BusDevice, SaveableBoard};
     use crate::dev::gr2::{Gr2, Gr2Variant, GR2_BASE};
 
     fn minimal_cfg() -> MachineConfig {
@@ -269,12 +269,12 @@ mod tests {
     }
 
     #[test]
-    fn gr2_save_state_round_trips_shram() {
+    fn gr2_snapshot_round_trips_shram() {
         let g = gr2(Gr2Variant::Xz);
         g.write32(GR2_BASE + 0x7fff * 4, 1);
-        let saved = g.save_state();
+        let (metadata, parts) = g.snapshot_parts().unwrap();
         let h = gr2(Gr2Variant::Xz);
-        h.load_state(&saved).unwrap();
+        h.restore_snapshot_parts(&metadata, &parts).unwrap();
         assert_eq!(h.read32(GR2_BASE + 0x7fff * 4).data, 1);
     }
 
