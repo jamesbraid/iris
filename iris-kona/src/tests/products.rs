@@ -164,6 +164,25 @@ fn an_onyx_3000_pipe_carries_the_002_geometry_board() {
     assert_eq!((format!("{}{}", text(21, 9), text(35, 3)), text(38, 1)), ("030-1398-002".into(), "B".into()));
 }
 
+/// The link board between an Onyx 3000 and its graphics module has a record of its own on the
+/// first pipe's chain; the second pipe and the deskside show none.
+#[test]
+fn an_onyx_3000_pipes_chain_holds_the_ktown2_record() {
+    let deskside = pipe(Product::Ir3, 1);
+    assert_eq!(Wire::new(&deskside, ONEWIRE).search(), [geometry_rom()]);
+    let f = Fixture::with(KonaConfig::new(Product::Ir3, 1).unwrap().with_host(Host::Onyx3000), Recorder::default());
+    let w = Wire::new(&f, ONEWIRE);
+    let mut roms = w.search();
+    roms.retain(|r| *r != geometry_rom());
+    assert_eq!(roms.len(), 1);
+    assert!(w.match_rom(&roms[0]));
+    let (_, mem) = w.read_memory(0, 64);
+    let text = |a: usize, n: usize| String::from_utf8(mem[a..a + n].to_vec()).unwrap();
+    assert_eq!((format!("{}{}", text(21, 9), text(35, 3)), text(38, 1), text(48, 6)), ("030-1593-001".into(), "H".into(), "KTOWN2".into()));
+    let second = KonaConfig::new(Product::Ir3, 1).unwrap().with_host(Host::Onyx3000).in_slot(1).unwrap();
+    assert_eq!(Wire::new(&Fixture::with(second, Recorder::default()), ONEWIRE).search().len(), 1);
+}
+
 /// After selecting 0x8800 the attach reads the product in the low two bits:
 /// 1 classes the pipe InfiniteReality3. After 0xb00 bit 10 stays clear for all.
 #[test]
