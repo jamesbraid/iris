@@ -1308,6 +1308,11 @@ telnet 127.0.0.1 8888
 nc 127.0.0.1 8888
 ```
 
+`no_monitor = true` serves no monitor at all, neither the port nor the
+terminal console: stop iris with Ctrl-C or by closing its window. The serial
+ports' TCP listeners are separate; a `serial` device with only a `unix:` end
+listens on no port.
+
 `help` lists every command the running build registered. Commands you are
 likely to need while just using IRIS:
 

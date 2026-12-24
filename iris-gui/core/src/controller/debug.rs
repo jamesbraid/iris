@@ -47,13 +47,24 @@ pub fn diagnostics_text() -> String {
     build_features().iter().map(|f| t!("menu-help-feature", name = f.name, state = f.state.as_str())).collect::<Vec<_>>().join("\n")
 }
 
-/// The monitor console's TCP port for `cfg`.
-pub fn monitor_port(cfg: &MachineConfig) -> u16 {
-    cfg.monitor_port.unwrap_or(iris::monitor::DEFAULT_PORT)
+/// The monitor console's TCP port for `cfg`, or `None` when it serves none.
+pub fn monitor_port(cfg: &MachineConfig) -> Option<u16> {
+    cfg.monitor_listen_port()
 }
 
 /// Whether this build has the debug paths (the monitor's breakpoints, GDB):
 /// a lightning build compiles them out.
 pub fn debug_available() -> bool {
     !iris::build_features::LIGHTNING
+}
+
+#[cfg(test)]
+mod monitor_port_tests {
+    #[test]
+    fn a_machine_with_no_monitor_shows_no_port() {
+        let mut cfg = iris::config::MachineConfig::default();
+        assert_eq!(super::monitor_port(&cfg), Some(iris::monitor::DEFAULT_PORT));
+        cfg.no_monitor = true;
+        assert_eq!(super::monitor_port(&cfg), None);
+    }
 }

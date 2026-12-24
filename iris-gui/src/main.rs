@@ -2088,7 +2088,7 @@ impl App {
                     ui.label(RichText::new(t!("help-network-serial-heading")).strong());
                     ui.label(t!("help-network-serial",
                         serial = serial_console::console_port(&self.app.config()).map_or("-".into(), |p| p.to_string()),
-                        monitor = config_ui::monitor_port(&self.app.config()).to_string()));
+                        monitor = config_ui::monitor_port(&self.app.config()).map_or("-".into(), |p| p.to_string())));
                     ui.add_space(6.0);
                     ui.label(RichText::new(t!("help-privacy")).strong());
                     ui.label(t!("help-network-privacy"));

@@ -108,7 +108,7 @@ pub struct O2Machine {
     /// The shared monitor (telnet, `monitor_port`): the CPU's commands and
     /// every O2 device's, through the bus.
     monitor: Arc<crate::monitor::Monitor>,
-    monitor_port: u16,
+    monitor_port: Option<u16>,
     /// The console UART's in-process host end in CI mode (`--ci`), which the
     /// CI socket types into and reads.
     ci_serial: Option<Arc<crate::dev::serial_host::CiSerialBackend>>,
@@ -329,7 +329,7 @@ impl O2Machine {
             crate::perfetto::set_guest_cycles(Some(cpu.cycles_ptr()));
             monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
         }
-        let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
+        let monitor_port = cfg.monitor_listen_port();
 
         let (events, event_rx) = crate::traits::MachineEvents::channel(4);
         // A cold reset through CRIME (NetBSD's reboot) is a hard reset: the
@@ -443,7 +443,9 @@ impl O2Machine {
             self.lifecycle = starting;
         }
         self.timer_manager.clock().start();
-        self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
+        if let Some(port) = self.monitor_port {
+            self.monitor.clone().start_server(format!("127.0.0.1:{port}"));
+        }
         self.display.head.start();
         self.start_scsi();
         self.run_uarts(true);
