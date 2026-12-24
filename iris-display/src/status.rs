@@ -161,7 +161,7 @@ impl MachineStatus {
     /// A status reporting through `heartbeat`, whose first CPU's clock
     /// ticks are counted in `ticks`.
     pub fn new(heartbeat: Arc<AtomicU64>, ticks: Arc<AtomicU64>) -> Arc<Self> {
-        let s = Self::build(heartbeat);
+        let s = Self::without_ticks(heartbeat);
         let _ = s.cpus[0].ticks.set(ticks);
         s
     }
@@ -170,10 +170,13 @@ impl MachineStatus {
     /// [`set_cpu_ticks`](Self::set_cpu_ticks): for boards built before
     /// their CPUs.
     pub fn without_ticks(heartbeat: Arc<AtomicU64>) -> Arc<Self> {
-        Self::build(heartbeat)
+        Self::with_refresh(heartbeat, crate::display::Refresh::new())
     }
 
-    fn build(heartbeat: Arc<AtomicU64>) -> Arc<Self> {
+    /// As [`without_ticks`](Self::without_ticks), with the boards' heads on
+    /// `refresh`: the builder picks the display clock
+    /// ([`Refresh::manual`](crate::display::Refresh::manual)).
+    pub fn with_refresh(heartbeat: Arc<AtomicU64>, refresh: Arc<crate::display::Refresh>) -> Arc<Self> {
         let s = Self {
             heartbeat,
             scsi_wide: AtomicBool::new(false),
@@ -186,7 +189,7 @@ impl MachineStatus {
             uncached: Arc::new(AtomicU64::new(0)),
             jit: &JIT_FEEDBACK,
             sampler: Mutex::new(Sampler::default()),
-            refresh: crate::display::Refresh::new(),
+            refresh,
         };
         Arc::new(s)
     }

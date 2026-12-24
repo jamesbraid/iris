@@ -363,8 +363,7 @@ pub struct Mgras {
     /// `fifo_line`'s level, for checking without the lock.
     fifo_asserted: AtomicBool,
     /// When the refresh thread began the current frame (its retrace pulse),
-    /// in ns since `epoch`: STATUS reads vertical blank for 1 ms after it.
-    epoch: std::time::Instant,
+    /// on the display clock: STATUS reads vertical blank for 1 ms after it.
     frame_start: AtomicU64,
     /// The GE11 programs' fingerprints as a front-end that keeps its own
     /// copy of the download (the Octane's HQ4) reports them; 0 when it
@@ -429,7 +428,7 @@ pub struct Mgras {
     /// `bound_busy_status`: STATUS reads idle once the board has been busy
     /// for `BUSY_STATUS_BOUND` without a break.
     busy_bound: AtomicBool,
-    /// When the current busy stretch began, in ns since `epoch` plus one;
+    /// When the current busy stretch began, in ns on the display clock plus one;
     /// zero while idle (or before anyone looked).
     busy_since: AtomicU64,
     threads: SpinLock<Vec<thread::JoinHandle<()>>>,
@@ -674,7 +673,6 @@ impl Mgras {
             addr_of_mut!((*p).fifo_cfg).write(AtomicU32::new(0));
             addr_of_mut!((*p).fifo_line).write(SpinLock::new(false));
             addr_of_mut!((*p).fifo_asserted).write(AtomicBool::new(false));
-            addr_of_mut!((*p).epoch).write(std::time::Instant::now());
             addr_of_mut!((*p).front_lock).write(SpinLock::new(()));
             (*(*p).front.get()).init(board);
             addr_of_mut!((*p).unhandled).write(SpinLock::new(HashSet::new()));
@@ -1495,7 +1493,7 @@ impl Mgras {
             self.busy_since.store(0, Ordering::Relaxed);
             return false;
         }
-        let now = self.epoch.elapsed().as_nanos() as u64 + 1;
+        let now = self.head.now_ns() + 1;
         let since = match self.busy_since.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => now,
             Err(t) => t,
@@ -1599,13 +1597,13 @@ impl Mgras {
     /// STATUS's vertical blank bit: the first 1 ms of the refresh thread's
     /// frame, the time of the retrace pulse.
     fn vblank(&self) -> u32 {
-        let now = self.epoch.elapsed().as_nanos() as u64;
+        let now = self.head.now_ns();
         if now.wrapping_sub(self.frame_start.load(Ordering::Relaxed)) < 1_000_000 { host::STATUS_VBLANK } else { 0 }
     }
 
     /// Mark the start of a displayed frame (`vblank`).
     fn begin_frame(&self) {
-        self.frame_start.store(self.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.frame_start.store(self.head.now_ns(), Ordering::Relaxed);
     }
 
     /// At or above the high-water mark (a mark of 0 is not programmed yet).
@@ -1816,7 +1814,7 @@ impl Mgras {
         // A store into an idle board may start a busy stretch: time the
         // bound from here, not from some earlier stretch no STATUS read saw end.
         if self.busy_bound.load(Ordering::Relaxed) && self.idle() {
-            self.busy_since.store(self.epoch.elapsed().as_nanos() as u64 + 1, Ordering::Relaxed);
+            self.busy_since.store(self.head.now_ns() + 1, Ordering::Relaxed);
         }
         let ok = self.write_locked(off, bits, val);
         crate::pf_level!(self.pf_fifo_full, crate::perfetto::events::MGRAS_FIFO_FULL, !ok);
