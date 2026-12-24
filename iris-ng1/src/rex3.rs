@@ -1410,6 +1410,12 @@ pub struct Rex3 {
     /// Original coarse dirty flag, retained verbatim when partial uploads are
     /// not compiled in.
     fb_dirty: AtomicBool,
+    /// Test hook: while set the processor parks with a GFIFO entry peeked, and
+    /// `test_held` says it has.
+    #[cfg(test)]
+    test_hold: AtomicBool,
+    #[cfg(test)]
+    test_held: AtomicBool,
     /// Framebuffer tiles published by writers after their stores complete.
     /// The display channel: screen, renderer slot and frame requests, run
     /// by the machine's refresh thread (`crate::display`).
@@ -1613,6 +1619,10 @@ impl Rex3 {
             #[cfg(feature = "wgpu")]
             resident_unparker: Mutex::new(None),
             fb_dirty: AtomicBool::new(true),
+            #[cfg(test)]
+            test_hold: AtomicBool::new(false),
+            #[cfg(test)]
+            test_held: AtomicBool::new(false),
             head: status.refresh().head(status.clone()),
             display: Mutex::new(Ng1Display::new()),
             head_shim: std::sync::OnceLock::new(),
@@ -3188,7 +3198,13 @@ impl Rex3 {
                     continue;
                 }
 
-                self.fb_dirty.store(true, Ordering::Relaxed);
+                #[cfg(test)]
+                if self.test_hold.load(Ordering::SeqCst) {
+                    self.test_held.store(true, Ordering::SeqCst);
+                    while self.test_hold.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
 
                 if !is_busy {
                     self.gfxbusy.store(true, Ordering::Relaxed);
@@ -3215,6 +3231,9 @@ impl Rex3 {
                         self.execute_go();
                     }
                 }
+
+                // After the entry's effect, so a frame that takes the mark reads its pixels.
+                self.fb_dirty.store(true, Ordering::Release);
 
                 // Advance head and release busy atomically — CPU thread sees all writes
                 // (context registers + FB) only after both process_register and execute_go
