@@ -760,3 +760,15 @@ fn a_force_idle_pulse_keeps_the_register_of_a_read() {
     }
     assert_eq!(reg_read(&mut s, i2c::OPT_STATUS_READ) & 0xff, 0x5a);
 }
+
+/// No compositor is fitted, so its address bytes 0xaa and 0xab are not acknowledged (status bit 8).
+#[test]
+fn the_two_wire_ports_refuse_the_compositors_address_bytes() {
+    let (mut s, _) = board("v12");
+    for (index, status) in [(i2c::OPT_CMD_INDEX, i2c::OPT_STATUS_READ), (i2c::MAIN_CMD_INDEX, i2c::MAIN_STATUS_READ)] {
+        for (word, refused) in [(0x13aa, true), (0x13ab, true), (0x134c, false), (0x12aa, false)] {
+            display_write(&mut s, index, word);
+            assert_eq!(reg_read(&mut s, status) & 0x100 != 0, refused, "command {word:#x}");
+        }
+    }
+}
