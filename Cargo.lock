@@ -5858,10 +5858,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sgi-crime"
-version = "0.1.0"
-
-[[package]]
 name = "sgi-crime-re"
 version = "0.1.0"
 dependencies = [
