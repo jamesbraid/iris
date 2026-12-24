@@ -138,6 +138,10 @@ impl Pair {
         st &= !(0xffff_f << 28);
         st |= (rng.below(16) << 28) | (rng.below(16) << 32) | (rng.below(16) << 36);
         let blend = rng.below(2) as u32 | (rng.below(8) as u32) << 1 | (rng.below(8) as u32) << 4;
+        // Blending runs only with COPY, so give it that logic op most of the time.
+        if blend & 1 != 0 && rng.chance(0.75) {
+            regs[0] = (REG_FUNC, ROP_COPY);
+        }
         let (a, da) = (rng.below(0x8_0000), rng.range(-0x2000, 0x2000));
         for (r, v) in regs {
             self.reg(r, v);
@@ -310,6 +314,22 @@ fn state_changes_drop_the_memoised_shader() {
         let k = p.span();
         p.assert_same(1, &k);
         assert_eq!(SpanKey::unpack(p.jit.jit.last_key()).fmt, Fmt::of(fmt));
+    }
+}
+
+#[test]
+fn logic_op_replaces_blending_in_shaders() {
+    if re3_jit::forbidden() {
+        return;
+    }
+    let mut p = Pair::new(seed(4));
+    p.configure();
+    p.both(|r| r.set_blend(1));
+    p.reg(REG_FUNC, 6);
+    for _ in 0..8 {
+        let k = p.span();
+        assert!(k.blend.is_none());
+        p.assert_same(0, &k);
     }
 }
 

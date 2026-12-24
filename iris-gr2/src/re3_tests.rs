@@ -128,6 +128,23 @@ fn shaded_span_steps_colour() {
     assert_eq!(got, vec![10, 11, 12, 13]);
 }
 
+/// One shaded pixel of 0xf0 over 0xff with ZERO/ZERO blending (alone it gives 0) and a logic op.
+#[test]
+fn logic_op_replaces_blending() {
+    let pixel = |op: u32| {
+        let mut r = bare_re3();
+        setup(&mut r);
+        r.set_blend(1);
+        r.vram[0] = 0xff;
+        for (reg, v) in [(REG_FUNC, op), (REG_R, 0xf0 << 11), (REG_DX, 1 << 14), (REG_NUMPIX, 1), (REG_IR, IR_SHADED)] {
+            r.write_reg(reg, v);
+        }
+        px(&r, 0, 0)
+    };
+    assert_eq!(pixel(6), 0x0f, "XOR, not XOR of the blend");
+    assert_eq!(pixel(ROP_COPY), 0);
+}
+
 #[test]
 fn copy_rect_handles_overlap_both_ways() {
     let mut r = bare_re3();
