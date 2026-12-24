@@ -16,7 +16,7 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { sed -n '2p' "$0" >&2; exit 2; }
 
-crates="-p sgi-engine -p sgi-gl-math -p sgi-gpu-core -p sgi-gr2 -p sgi-mgras -p sgi-odyssey -p sgi-kona"
+crates="-p sgi-crime-re -p sgi-engine -p sgi-gl-math -p sgi-gpu-core -p sgi-gr2 -p sgi-mgras -p sgi-odyssey -p sgi-kona"
 # The optional Cranelift JITs (src/dev/gr2/re3_jit, the IMPACT span JIT) are built per host.
 jits=sgi-gr2/gr2-jit,sgi-mgras/gr4-jit
 
