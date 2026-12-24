@@ -122,9 +122,9 @@ pub const TP_PROBE_ID: usize = 0x7fff;
 
 pub const HQ_FIFO_DEPTH: usize = 65536;
 pub const RE3_FIFO_DEPTH: usize = 65536;
-/// Words the HQ2_GEDMA read port holds ahead of its reader (power of two).
+/// Words the HQ2_GEDMA read port holds ahead of its reader (power of two), a size of ours.
 pub const GEDMA_OUT_WORDS: usize = 16384;
-/// How long the HQ2 waits for a reader when the read port is full.
+/// How long the HQ2 waits for a reader when the read port is full, a limit of ours.
 const GEDMA_OUT_STALL_LIMIT_NS: u64 = 2_000_000_000;
 
 /// Which board is installed. Same hardware family; only the probe answers differ.
@@ -473,15 +473,15 @@ impl Gr2 {
         }
     }
 
-    /// HQ2 thread: a new HQ2_GEDMA read transfer starts. Words an earlier
-    /// one left unread would shift this one, so drop them.
+    /// HQ2 thread: a new HQ2_GEDMA read transfer starts, or one is given
+    /// up. Words left unread would shift the next one, so drop them.
     fn gedma_begin(&self) {
         let head = self.gedma_out_head.load(Ordering::Relaxed);
-        let tail = self.gedma_out_tail.load(Ordering::Acquire);
+        // A swap: a compare fails when a reader takes a word meanwhile, and leaves the rest.
+        let tail = self.gedma_out_tail.swap(head, Ordering::AcqRel);
         if head != tail {
             crate::dlog_dev!(crate::devlog::LogModule::Gr2,
                 "GR2: GEDMA: {} words of the previous transfer never read, dropped", head.wrapping_sub(tail));
-            let _ = self.gedma_out_tail.compare_exchange(tail, head, Ordering::AcqRel, Ordering::Relaxed);
         }
     }
 
@@ -500,6 +500,8 @@ impl Gr2 {
                 since = now;
             } else if now - since > GEDMA_OUT_STALL_LIMIT_NS {
                 crate::dlog_dev!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read port full, no reader: transfer dropped");
+                // Emptied before FIN2 rises, or the next read takes these words for its own.
+                self.gedma_begin();
                 return false;
             }
             thread::yield_now();
