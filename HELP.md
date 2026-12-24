@@ -224,7 +224,7 @@ DHCP reply options provided:
 |--------|-------|
 | Subnet mask | `255.255.255.0` (or configured prefix) |
 | Router | Gateway IP (default `192.168.0.1`) |
-| DNS server | `8.8.8.8` (guest DNS queries are forwarded to the host's DNS server whatever address they are sent to) |
+| DNS server | `8.8.8.8` (guest UDP DNS queries are forwarded to the host's DNS server, or to `nat_dns`, whatever address they are sent to) |
 | Lease time | 86400 s (24 h) |
 
 ### TFTP (PROM network boot)
@@ -306,7 +306,9 @@ the host's configured DNS server — the first IPv4 `nameserver` in
 `/etc/resolv.conf` on macOS/Linux, or the DNS server of the active adapter on
 Windows — so a VPN's DNS is used when one is connected. It is re-read every few
 seconds, so connecting or disconnecting a VPN needs no restart. If the host has
-no IPv4 DNS server, `8.8.8.8` is used.
+no IPv4 DNS server, `8.8.8.8` is used.  `nat_dns = "IP:PORT"` names another
+server (IPv4, UDP only: a query the guest retries over TCP goes to the address
+it asked).
 
 ### Change the subnet
 

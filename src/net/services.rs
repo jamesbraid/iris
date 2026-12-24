@@ -244,12 +244,8 @@ impl NatEngine {
             // Not the host's DNS server: that is often loopback (a VPN or
             // systemd-resolved stub), which the guest would take as its own.
             // Guest queries to any address are relayed, so this still works.
-            let dns = match self.config.dns_upstream.map(|a| a.ip()) {
-                Some(IpAddr::V4(ip)) => ip,
-                _ => DNS_FALLBACK,
-            };
             for (tag, value) in [(1u8, self.config.netmask.octets()), (3, self.config.gateway_ip.octets()),
-                                 (6, dns.octets()), (51, 86400u32.to_be_bytes()),
+                                 (6, DNS_FALLBACK.octets()), (51, 86400u32.to_be_bytes()),
                                  (54, self.config.gateway_ip.octets())] {
                 opts.extend_from_slice(&[tag, 4]);
                 opts.extend_from_slice(&value);

@@ -990,7 +990,9 @@ fn bootp_names_the_boot_file_and_answers_the_client() {
 
 #[test]
 fn dhcp_offer_advertises_the_fallback_resolver() {
-    let mut net = TestNet::default();
+    // A forwarder on the host's loopback would be the guest's own address.
+    let nat_dns = "127.0.0.1:5353".parse().unwrap();
+    let mut net = TestNet::new(GatewayConfig { dns_upstream: Some(nat_dns), ..Default::default() });
     let mut req = vec![0u8; 244];
     req[0] = 1;
     req[28..34].copy_from_slice(&GUEST_MAC);
