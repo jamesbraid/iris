@@ -3404,3 +3404,72 @@ fn a_line_longer_than_a_coordinate_can_span_is_dropped() {
         assert!((200..=209).all(|x| px(x, 300) == 2), "the next one draws");
     });
 }
+
+/// The kernel's rectangle fill takes any two corners: it draws the part on the screen and walks no more.
+#[test]
+fn a_rectangle_of_any_size_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        tp_init(g);
+        cmd(g, hq2::PUC_COLOR, 7);
+        cmd(g, hq2::PUC_RECTI2D, i32::MIN as u32);
+        for v in [5, 9, 6] { data(g, v); }
+        g.wait_idle();
+        assert_eq!([(0, 5), (9, 6), (10, 5), (0, 7)].map(|(x, y)| pixel(g, x, y)), [7, 7, 0, 0], "from off the left edge");
+        for _ in 0..64 {
+            cmd(g, hq2::PUC_RECTI2D, 20);
+            for v in [i32::MIN as u32, i32::MAX as u32, i32::MAX as u32] { data(g, v); }
+        }
+        g.wait_idle();
+        assert_eq!([(20, 0), (1279, 1023), (19, 0)].map(|(x, y)| pixel(g, x, y)), [7, 7, 0], "to off every other edge");
+    });
+}
+
+/// An image row as wide as its word can say draws its pixels on the screen, the ones past its data as 0, and walks
+/// no more.
+#[test]
+fn an_image_row_of_any_width_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 0);
+        for v in [0xff, 3, 0] { data(g, v); }
+        for (x, y) in [(100u32, 50), (-3i32 as u32, 200)] {
+            cmd(g, HQ2_2D_DRAW_IMAGE, x);
+            for v in [y, u32::MAX, 64, 2, 2, 0] { data(g, v); }
+            for _ in 0..64 { for v in [0x0102_0304, 0x0506_0708] { data(g, v); } }
+            cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+        }
+        g.wait_idle();
+        let px = |x: usize, y: usize| pixel(g, x, 1023 - y) & 0xff;
+        assert_eq!([100, 107, 108].map(|x| px(x, 50)), [1, 8, 0]);
+        assert_eq!([0, 4, 5].map(|x| px(x, 263)), [4, 8, 0], "from off the left edge");
+    });
+}
+
+/// A stippled span ends at the screen's edge and keeps its pattern's phase from off the left one. One that reached
+/// i32::MAX stepped past it and never ended.
+#[test]
+fn a_stippled_span_of_any_width_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 0);
+        for v in [0xff, 3, 0] { data(g, v); }
+        cmd(g, HQ2_2D_COLOR_ON, 5);
+        cmd(g, HQ2_2D_STIPPLED_SPAN_A, 0);
+        for (x, y) in [(0i32, 100), (-40, 110), (i32::MIN, 120)] {
+            for v in [x as u32, y, i32::MAX as u32, 0x8000_0001] { data(g, v); }
+        }
+        cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+        g.wait_idle();
+        let px = |x: usize, y: usize| pixel(g, x, 1023 - y) & 0xff;
+        assert_eq!([0, 1, 31, 32, 1248, 1279].map(|x| px(x, 100)), [5, 0, 5, 5, 5, 5]);
+        assert_eq!([22, 23, 24, 25, 55, 56].map(|x| px(x, 110)), [0, 5, 5, 0, 5, 5]);
+        assert_eq!(px(0, 120), 0);
+    });
+}

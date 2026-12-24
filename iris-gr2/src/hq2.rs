@@ -1231,19 +1231,18 @@ impl Hq2Engine {
             if bits == 32 { row[wi] } else { (row[wi] >> sh) & ((1 << bits) - 1) }
         };
         let gy = SCREEN_H - 1 - y;
-        let (start, end) = (skip as usize, skip as usize + w as usize);
-        let mut n = start;
+        // The width is a guest's word: only the pixels on the screen are walked.
+        let start = skip as usize;
+        let end = start + (w as i64).min(re3::FB_W as i64 - x as i64).max(0) as usize;
+        let mut n = start + (-(x as i64)).max(0) as usize;
         while n < end {
             let c = px(n);
             let mut e = n + 1;
             while e < end && px(e) == c {
                 e += 1;
             }
-            let sx = x + (n - start) as i32;
-            if sx < re3::FB_W as i32 && sx + (e - n) as i32 > 0 {
-                self.image2d(c, out);
-                self.span(sx, gy, (e - n) as u32, None, out);
-            }
+            self.image2d(c, out);
+            self.span((x as i64 + (n - start) as i64) as i32, gy, (e - n) as u32, None, out);
             n = e;
         }
     }
@@ -1315,14 +1314,14 @@ impl Hq2Engine {
             self.span(x, gy, w as u32, None, out);
             self.value2d(on, out);
         }
-        let mut i = 0;
-        while i < w {
+        // From the pattern's first repeat that reaches the screen to the screen's edge.
+        let w = w.min((re3::FB_W as i32).saturating_sub(x));
+        for i in ((x.saturating_neg().max(0) & !31)..w).step_by(32) {
             let n = (w - i).min(32);
             let p = if n < 32 { pat & !(u32::MAX >> n) } else { pat };
             if p != 0 {
                 self.span(x + i, gy, n as u32, Some(p), out);
             }
-            i += 32;
         }
     }
 
@@ -1678,8 +1677,10 @@ impl Hq2Engine {
             PUC_RECTI2D => {
                 let (x1, y1, x2, y2) = (a[0] as i32, a[1] as i32, a[2] as i32, a[3] as i32);
                 let (xl, xr) = (x1.min(x2), x1.max(x2));
-                for y in y1.min(y2)..=y1.max(y2) {
-                    self.span(xl, y, (xr - xl + 1) as u32, None, out);
+                // Only the rows and columns on the screen: the corners are a guest's.
+                let (xl, xr) = (xl.max(0), xr.min(re3::FB_W as i32 - 1));
+                for y in y1.min(y2).max(0)..=y1.max(y2).min(re3::FB_H as i32 - 1) {
+                    self.span(xl, y, (xr - xl + 1).max(0) as u32, None, out);
                 }
             }
             PUC_CMOV2I => {
