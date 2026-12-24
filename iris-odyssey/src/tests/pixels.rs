@@ -1662,3 +1662,53 @@ fn a_field_size_code_of_seven_is_the_largest_field_not_zero() {
     s.draw_mask = 4;
     copy_block(&mut s, [0x3000_0019, 40 << 16 | 30, 0x0050_2050, 1 << 16 | 1, 0x9263_e042, 0x3000_0010, 70 << 16 | 60, 0x3863_e04b]);
 }
+
+/// A copy larger than the GPU unit's scratch goes to the CPU, after the draws already queued for the
+/// unit, and leaves the unit working.
+#[test]
+fn a_large_copy_on_a_gpu_board_runs_after_the_queued_draws() {
+    #[cfg(feature = "wgpu")]
+    {
+        if iris_display::wgpu::test_gpu::gpu().is_none() {
+            return;
+        }
+        let (mut s, _) = window();
+        s.enable_gpu(&iris_display::wgpu::test_gpu::options()).expect("the GPU unit");
+        // The source is memory the GPU has not written, so the copy's readbacks submit nothing.
+        let src = 0x50_0000;
+        let field = Field { at: 12, codec: Codec::Texel { bytes: 4, field: 5 } };
+        Rows::new(s.vram_ptr(), View::colour(&Surface::new(src, 0x50, 4), field, MAX_DIM)).store_word(300, 600, 0x5566_7788);
+        // A queued draw of the 2x2 texture at `base`, as `zoom_2x2_sized` draws it.
+        let base = 0x16b000;
+        for (x, y, t) in [(0, 0, 0x1100_00ffu32), (1, 0, 0x2200_00ff), (0, 1, 0x3300_00ff), (1, 1, 0x4400_00ff)] {
+            scratch8(&s, base).store_word(x, y, t);
+        }
+        s.tex_mut().path = tex::MODE_2D;
+        s.tex_mut().level0 = 60;
+        s.tex_mut().levels[180..183].copy_from_slice(&[base, 0x8210_0020, 0]);
+        s.tex_mut().sampler = [(9 << 10) | (6 << 5), 512, 64, 0, 0x0364_0000, 0, 0];
+        s.tex_mut().env = [1, 0, 0, 0, 0];
+        cmd(&mut s, select(reg::GL_BEGIN));
+        cmd(&mut s, gl_cmd::QUADS);
+        cmd(&mut s, gl_cmd::TEX_RECT);
+        for f in [0.0f32, 0.0, 0.0, 1.0, 20.0, 10.0, 0.0, 24.0, 12.0, 0.0, 0.0, 0.0, 2.0 / 512.0, 1.0 / 64.0] {
+            cmd(&mut s, f.to_bits());
+        }
+        cmd(&mut s, select(reg::GL_END));
+        // 1024 x 2100 pixels, blank but for one, onto the texture.
+        copy_block(&mut s, [src, 100 << 16, 0x8040_0050, 2100 << 16 | 1024, 0x9263_3042, base, 0, 0x3802_204b]);
+        s.gpu_sync_result(crate::gpu_unit::Observation::Validation).expect("the unit has not faulted");
+        assert_eq!(pixel(&s, 0, 20, 10), 0x1100_00ff, "the draw sampled the texture from before the copy");
+        let moved = scratch(&s, base, 0x40, 3, Codec::Texel { bytes: 4, field: 5 }).load_word(300, 500);
+        assert_eq!(moved, Some(0x5566_7788), "the copy moved the pixel");
+    }
+}
+
+/// A copy one row past this goes to the CPU.
+#[test]
+fn the_gpu_scratch_holds_2048_by_1024_pixels() {
+    use crate::gpu_unit::copy_fits;
+    assert!(copy_fits(2048, 1024));
+    assert!(!copy_fits(2048, 1025));
+    assert!(!copy_fits(MAX_DIM, MAX_DIM));
+}
