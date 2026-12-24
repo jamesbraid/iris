@@ -5896,6 +5896,7 @@ dependencies = [
  "cbindgen",
  "crossbeam-queue",
  "crossbeam-utils",
+ "iris-base",
  "log",
  "parking_lot",
  "sgi-engine",

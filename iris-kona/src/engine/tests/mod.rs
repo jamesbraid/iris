@@ -10,4 +10,5 @@ mod reader_order;
 mod registers;
 mod row_damage;
 mod scanout;
+mod shell_log;
 mod worker;

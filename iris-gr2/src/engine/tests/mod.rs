@@ -7,3 +7,4 @@ mod gpu;
 mod park;
 mod park_bench;
 mod row_damage;
+mod shell_log;
