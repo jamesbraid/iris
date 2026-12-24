@@ -352,6 +352,21 @@ fn a_two_node_onyx2_builds_with_a_pipe_that_answers_its_widget_identity() {
         }
     });
 }
+/// A pipe with `heads` gives the machine a display for each, up to what its display generator drives.
+#[test]
+fn the_pipe_gives_a_display_for_each_head() {
+    use crate::devices::BoardConfig;
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-heads");
+        let board = |heads| BoardConfig { heads: Some(heads), display: Some(crate::dev::kona::KonaDisplay::Dg5_2), ..BoardConfig::new(crate::config::GraphicsBoard::Ir2) };
+        let m = test_support::machine(&onyx2_with(&dir, 1, board(2))).unwrap();
+        let shown: Vec<_> = (0..3).map(|n| crate::workstation::Workstation::display(&m, n).is_some()).collect();
+        assert_eq!(shown, [true, true, false]);
+        drop(m);
+        let e = test_support::machine(&onyx2_with(&dir, 1, board(3))).err().unwrap();
+        assert!(e.contains("2 channels"), "{e}");
+    });
+}
 #[test]
 fn without_a_board_the_graphics_slot_holds_the_test_widget() {
     big_stack(|| {

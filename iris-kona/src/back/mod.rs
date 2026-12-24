@@ -45,7 +45,7 @@ use display::clock::{Clock, DisplayThread, FRAME_PERIOD};
 use crate::gfx_display::GfxDisplay;
 use display::screen::Display;
 use display::tables::Tables;
-use display::{ColourMap, Compositor};
+use display::{ColourMap, Compositor, Picture};
 use store::layout::{BufferConfig, Layout, Refusal};
 use textport::Textport;
 use context::Contexts;
@@ -210,9 +210,11 @@ pub struct KonaBackend {
     /// What the display thread completes, and the thread while the board runs.
     clock: Arc<Clock>,
     thread: Option<DisplayThread>,
-    /// The window the board shows the guest, which the machine keeps a clone
-    /// of (`KonaBackend::display`).
-    display: Arc<Display>,
+    /// The windows the board shows the guest, one a video output, which the machine keeps clones
+    /// of (`KonaBackend::displays`), with what each shows. The first times the board.
+    outputs: Vec<(Arc<Display>, Arc<parking_lot::Mutex<Picture>>)>,
+    /// The threads of the outputs past the first.
+    other_threads: Vec<DisplayThread>,
     /// The textport's colour map, copied by the display once a frame.
     map: Arc<parking_lot::Mutex<ColourMap>>,
     /// The X server's colour map and display-ID table, which the display
@@ -282,15 +284,18 @@ impl KonaBackend {
         let map = Arc::new(parking_lot::Mutex::new(ColourMap::default()));
         let store = Arc::new(PixelStore::with_texture(cfg.managed.0, cfg.managed.1, TextureStore::with_capacity_bytes(cfg.texture_bytes_per_rm())));
         let tables = Arc::<parking_lot::Mutex<Tables>>::default();
-        let display = Arc::new(Display::detached());
-        display.set_tables(tables.clone());
+        let outputs: Vec<(Arc<Display>, Arc<parking_lot::Mutex<Picture>>)> = (0..cfg.heads).map(|_| (Arc::new(Display::detached()), Arc::default())).collect();
+        for (n, (display, picture)) in outputs.iter().enumerate() {
+            display.set_source(tables.clone(), n, picture.clone());
+        }
         KonaBackend {
             store: store.clone(),
             shown: store.into(),
             textport: Textport::with_map(map.clone()),
             map,
             tables,
-            display,
+            outputs,
+            other_threads: Vec::new(),
             contexts: Contexts::default(),
             regions: RegionCounts::default(),
             dac_cursor_loads: 0,
@@ -358,17 +363,22 @@ impl KonaBackend {
         self.drain();
         self.tiles = None;
         self.store = Arc::new(self.store.resized(area.0, area.1));
-        if area.0 as usize > crate::disp::FB_STRIDE || area.1 as usize > crate::disp::FB_MAX_H {
-            eprintln!("iris: kona: the window shows the top left {}x{} of the pipe's {}x{} frame buffer", crate::disp::FB_STRIDE, crate::disp::FB_MAX_H, area.0, area.1);
+        if self.outputs.len() == 1 && (area.0 as usize > crate::disp::FB_STRIDE || area.1 as usize > crate::disp::FB_MAX_H) {
+            eprintln!("iris: kona: the window shows the top left {}x{} of the pipe's {}x{} frame buffer; heads = N gives each video channel its own", crate::disp::FB_STRIDE, crate::disp::FB_MAX_H, area.0, area.1);
         }
         self.shown.set(self.store.clone());
         self.gl.set_screen(area);
     }
 
-    /// The window this board shows the guest, to hand to the machine so
-    /// `get_display` can return it.
+    /// The first window this board shows the guest.
+    #[cfg(test)]
     pub fn display(&self) -> Arc<Display> {
-        self.display.clone()
+        self.outputs[0].0.clone()
+    }
+
+    /// Every window this board shows the guest, to hand to the machine.
+    pub fn displays(&self) -> impl Iterator<Item = Arc<Display>> + '_ {
+        self.outputs.iter().map(|(display, _)| display.clone())
     }
 
     /// Parse the small state over throwaway objects, to see that it parses, changing nothing.
@@ -392,7 +402,14 @@ impl KonaBackend {
     fn sync_video(&self) {
         self.tables.lock().set_blank(self.channels.blanked || self.channels.channel[0].blanked);
         if let (Some(_), Some(timing)) = (&self.thread, self.channels.retrace_timing()) {
-            self.display.head().set_timing(timing);
+            self.outputs.iter().for_each(|(display, _)| {
+                display.head().set_timing(timing);
+            });
+        }
+        if self.outputs.len() > 1 {
+            for (n, (_, picture)) in self.outputs.iter().enumerate() {
+                *picture.lock() = self.channels.picture(n, self.area());
+            }
         }
     }
 
@@ -411,12 +428,12 @@ impl KonaBackend {
         self.textport.visit(s);
         self.contexts.visit(s);
         self.channels.visit(s);
-        self.sync_video();
         let mut area = self.area();
         s.u32(&mut area.0);
         s.u32(&mut area.1);
         if s.loading() {
             self.set_area(area);
+            self.sync_video();
             self.drain();
             self.last_layout = None;
             self.pending_config = None;
@@ -453,8 +470,8 @@ impl KonaBackend {
 
     /// Wire the machine's status-bar inputs into the display.
     pub fn set_status(&self, status: Arc<crate::status::MachineStatus>) {
-        // The same window, whether the machine took `display()` before or after.
-        self.display.set_status(status);
+        // The same window, whether the machine took `displays()` before or after.
+        self.outputs.iter().for_each(|(display, _)| display.set_status(status.clone()));
     }
 
     /// A reader of the store that needs no access to the back end's state.
@@ -516,6 +533,11 @@ impl KonaBackend {
             "memory regions    {} placed, {} copied down, {} swapped out ({} bytes), {} swapped in ({} bytes)",
             r.placed, r.copy_downs, r.swapped_out, r.bytes_out, r.swapped_in, r.bytes_in
         )?;
+        if self.outputs.len() > 1 {
+            for (n, (_, picture)) in self.outputs.iter().enumerate() {
+                writeln!(w, "output {n}          {:?}", *picture.lock())?;
+            }
+        }
         writeln!(w, "display tables    {}", self.tables.lock().describe())?;
         let on: Vec<usize> = (0..self.channels.count()).filter(|&c| self.channels.channel[c].enabled).collect();
         let blanked: Vec<usize> = (0..self.channels.count()).filter(|&c| self.channels.channel[c].blanked).collect();
@@ -652,8 +674,13 @@ impl KonaBackend {
             }
             return;
         }
-        let sink = Compositor::new(self.shown.clone(), textport::COLOUR_WORD, self.map.clone(), self.tables.clone(), self.display.clone());
-        self.thread = Some(DisplayThread::spawn(self.clock.clone(), handle.clone(), FRAME_PERIOD, sink));
+        let draws: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let mut threads = self.outputs.iter().enumerate().map(|(n, (display, picture))| {
+            let sink = Compositor::new(self.shown.clone(), textport::COLOUR_WORD, self.map.clone(), self.tables.clone(), display.clone()).for_output(n, picture.clone(), draws.clone());
+            DisplayThread::spawn(self.clock.clone(), (n == 0).then(|| handle.clone()), FRAME_PERIOD, sink)
+        });
+        self.thread = threads.next();
+        self.other_threads = threads.collect();
         self.handle = Some(handle);
         self.sync_video();
     }
@@ -705,9 +732,10 @@ impl KonaBackend {
         // renderer to the main thread (the macOS hang `DisplayStop` exists for),
         // so the request is made before the display thread, which releases the
         // renderer as its last act, is joined.
-        self.display.display_stop().request();
+        self.outputs.iter().for_each(|(display, _)| display.display_stop().request());
         // The display thread joins first: it may be inside a handle call.
         self.thread = None;
+        self.other_threads.clear();
         self.handle = None;
     }
 
@@ -1281,8 +1309,8 @@ impl KonaBackend {
             Job::FirmwareStart { combination } => {
                 port.set_retrace_tag(0);
                 let frame = self.channels.start(combination);
-                self.sync_video();
                 self.set_area(frame);
+                self.sync_video();
                 port.set_managed_size(frame.0, frame.1);
                 port.set_pixel_depth(self.channels.depth);
             }

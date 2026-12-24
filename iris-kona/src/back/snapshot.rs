@@ -313,8 +313,8 @@ mod tests {
             t.indirect(0x103, 2);
         }
         b.load_chunks(&cs, &list).unwrap();
-        assert_eq!(b.tables.lock().snapshot().hw_cursor(), a.tables.lock().snapshot().hw_cursor());
-        assert!(b.tables.lock().snapshot().hw_cursor().is_some());
+        assert_eq!(b.tables.lock().snapshot().hw_cursor(0, (0, 0)), a.tables.lock().snapshot().hw_cursor(0, (0, 0)));
+        assert!(b.tables.lock().snapshot().hw_cursor(0, (0, 0)).is_some());
     }
 
     #[test]

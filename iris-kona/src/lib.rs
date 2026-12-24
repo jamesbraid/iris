@@ -156,8 +156,8 @@ struct Shared {
     ring: Box<Ring>,
     /// The back end's pixel reads, which need not wait for the state.
     pixels: back::display::Pixels,
-    /// The window the back end draws the screen into.
-    display: Arc<dyn crate::gfx_display::GfxDisplay>,
+    /// The windows the back end draws the screen into, one a video output.
+    displays: Vec<Arc<dyn crate::gfx_display::GfxDisplay>>,
     /// How long a monitor command that reads state waits for it: a test shortens it.
     #[cfg(test)]
     monitor_wait: AtomicU64,
@@ -321,7 +321,7 @@ impl Kona {
         let backend = KonaBackend::new(cfg);
         backend.set_status(status);
         let pixels = backend.pixels();
-        let display: Arc<dyn crate::gfx_display::GfxDisplay> = backend.display();
+        let displays = backend.displays().map(|d| d as Arc<dyn crate::gfx_display::GfxDisplay>).collect();
         let mut front = Front::new(&cfg);
         front.probe_value = cfg.probe;
         let host = Arc::new(Host::new(front, irq, mem));
@@ -333,7 +333,7 @@ impl Kona {
                 pipe: Mutex::new(Pipe { core: Core::new(cfg, flash), backend }),
                 ring,
                 pixels,
-                display,
+                displays,
                 #[cfg(test)]
                 monitor_wait: AtomicU64::new(MONITOR_WAIT.as_nanos() as u64),
                 dead: AtomicBool::new(false),
@@ -571,9 +571,9 @@ impl Kona {
         }
     }
 
-    /// The window the pipe shows the guest, for the machine's `get_display`.
-    pub fn display(&self) -> Arc<dyn crate::gfx_display::GfxDisplay> {
-        self.shared.display.clone()
+    /// The windows the pipe shows the guest, one a video output, for the machine's displays.
+    pub fn displays(&self) -> &[Arc<dyn crate::gfx_display::GfxDisplay>] {
+        &self.shared.displays
     }
 
     /// The widget the pipe's DMA requests go to: bits 25:22 of the widget

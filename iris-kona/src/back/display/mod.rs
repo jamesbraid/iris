@@ -72,6 +72,7 @@ use tables::{Baked, Tables, Window};
 use parking_lot::Mutex;
 use screen::Display;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Entries in the textport's colour map.
@@ -141,6 +142,27 @@ pub fn compose_default(store: &PixelStore, word: usize, map: &ColourMap, out: &m
     }
 }
 
+/// A rectangle of the managed area, from its top-left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// What a video output shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Picture {
+    /// The managed area, whatever channel 0 shows of it: a pipe with one window.
+    #[default]
+    Whole,
+    /// Its channel's rectangle, inside the managed area.
+    Part(Part),
+    /// Its channel is off or blanked: black, of this width and height.
+    Black(usize, usize),
+}
+
 /// Compose the frame with the tables the X server loaded: each pixel's display
 /// ID (the ID plane's bits 7:2) names what its colour word is. A run of pixels
 /// with the same ID is resolved to its window kind, and for an index window to
@@ -160,6 +182,15 @@ pub fn compose(store: &PixelStore, word: usize, map: &ColourMap, tables: &Baked,
         return compose_default(store, word, map, out, stride);
     }
     let (w, h) = (store.width() as usize, store.height() as usize);
+    compose_part(store, word, map, tables, Part { x: 0, y: 0, w, h }, out, stride);
+    tables.draw_dac_cursor(0, out, stride, w, h);
+}
+
+/// `compose` for `part` of the managed area, which must be inside it, without the blank and the DAC
+/// cursor: those are a channel's own.
+fn compose_part(store: &PixelStore, word: usize, map: &ColourMap, tables: &Baked, part: Part, out: &mut [u32], stride: usize) {
+    let Part { w, h, .. } = part;
+    assert!(part.x + w <= store.width() as usize && part.y + h <= store.height() as usize, "outside the managed area");
     assert!(out.len() >= stride * h.saturating_sub(1) + w, "the frame buffer is too small");
     let (colour, back, did) = (store.array(word), store.array(word + 1), store.array(DID_PLANE));
     let pitch = store.width() as usize;
@@ -168,7 +199,7 @@ pub fn compose(store: &PixelStore, word: usize, map: &ColourMap, tables: &Baked,
         did.as_ref().map_or(0, |d| ((unsafe { d.load(at) } >> 2) & 0x3f) as usize)
     };
     for y in 0..h {
-        let src = (h - 1 - y) * pitch;
+        let src = (store.height() as usize - 1 - part.y - y) * pitch + part.x;
         let word_at = |i: usize| -> u32 {
             // SAFETY: `i` is inside the managed area.
             colour.as_ref().map_or(0, |c| unsafe { c.load(src + i) })
@@ -207,8 +238,7 @@ pub fn compose(store: &PixelStore, word: usize, map: &ColourMap, tables: &Baked,
             compose_layers(store, tables, &mut row[..w], src);
         }
     }
-    tables.draw_cursor(out, stride, w, h);
-    tables.draw_dac_cursor(out, stride, w, h);
+    tables.draw_cursor(out, stride, part);
 }
 
 /// The overlay and the popup over a composed row, `src` being the row's first
@@ -254,12 +284,25 @@ pub struct Compositor {
     map: Arc<Mutex<ColourMap>>,
     tables: Arc<Mutex<Tables>>,
     display: Arc<Display>,
+    /// The channel this output is, and what it shows, which the back end keeps current.
+    channel: usize,
+    picture: Arc<Mutex<Picture>>,
+    /// Times the store was drawn on, shared by the outputs of a pipe: the first to look clears the
+    /// store's flag. `shown` is the count this one last composed.
+    draws: Arc<AtomicU64>,
+    shown: u64,
     frame: Vec<u32>,
 }
 
 impl Compositor {
     pub fn new(store: impl Into<ShownStore>, word: usize, map: Arc<Mutex<ColourMap>>, tables: Arc<Mutex<Tables>>, display: Arc<Display>) -> Compositor {
-        Compositor { store: store.into(), word, map, tables, display, frame: Vec::new() }
+        Compositor { store: store.into(), word, map, tables, display, channel: 0, picture: Arc::default(), draws: Arc::default(), shown: 0, frame: Vec::new() }
+    }
+
+    /// The compositor of video output `channel`, showing `picture`; `draws` is common to the pipe's outputs.
+    pub fn for_output(mut self, channel: usize, picture: Arc<Mutex<Picture>>, draws: Arc<AtomicU64>) -> Compositor {
+        (self.channel, self.picture, self.draws) = (channel, picture, draws);
+        self
     }
 
     /// The window the frames go to.
@@ -270,7 +313,11 @@ impl Compositor {
     /// Whether something drew since the last call. The flag is cleared
     /// before the pixels are read.
     pub fn drawn(&mut self) -> bool {
-        self.store.get().take_touched()
+        if self.store.get().take_touched() {
+            self.draws.fetch_add(1, Relaxed);
+        }
+        let draws = self.draws.load(Relaxed);
+        std::mem::replace(&mut self.shown, draws) != draws
     }
 
     /// Compose the frame into `screen`.
@@ -279,13 +326,35 @@ impl Compositor {
         // is read as it is, without waiting for drawing.
         let map = self.map.lock().clone();
         let store = self.store.get();
-        let (w, h) = (store.width() as usize, store.height() as usize);
-        self.frame.resize(w * h, 0);
         let tables = self.tables.lock().snapshot();
-        compose(&store, self.word, &map, &tables, &mut self.frame, w);
+        let area = (store.width() as usize, store.height() as usize);
+        // A guest names a channel's size, so it is cut to the window before anything is allocated.
         let stride = crate::disp::FB_STRIDE;
-        let width = w.min(stride);
-        let height = h.min(screen.fb_rgb.len() / stride);
+        let cut = |w: usize, h: usize| (w.min(stride), h.min(screen.fb_rgb.len() / stride));
+        let picture = *self.picture.lock();
+        let (w, h) = match picture {
+            Picture::Whole => {
+                self.frame.resize(area.0 * area.1, 0);
+                compose(&store, self.word, &map, &tables, &mut self.frame, area.0);
+                area
+            }
+            // The area may have shrunk since the picture was set.
+            Picture::Part(p) if p.x + p.w <= area.0 && p.y + p.h <= area.1 => {
+                let (w, h) = cut(p.w, p.h);
+                let p = Part { w, h, ..p };
+                self.frame.resize(p.w * p.h, 0);
+                compose_part(&store, self.word, &map, &tables, p, &mut self.frame, p.w);
+                tables.draw_dac_cursor(self.channel, &mut self.frame, p.w, p.w, p.h);
+                (p.w, p.h)
+            }
+            Picture::Part(Part { w, h, .. }) | Picture::Black(w, h) => {
+                let (w, h) = cut(w, h);
+                self.frame.clear();
+                self.frame.resize(w * h, 0xff00_0000);
+                (w, h)
+            }
+        };
+        let (width, height) = cut(w, h);
         for (y, src) in self.frame.chunks_exact(w.max(1)).take(height).enumerate() {
             screen.fb_rgb[y * stride..y * stride + width].copy_from_slice(&src[..width]);
         }
@@ -388,6 +457,48 @@ mod tests {
         store.touch();
         assert!(c.drawn(), "a touched store is shown at once");
         assert!(!c.drawn(), "and only once");
+    }
+
+    /// Two outputs over one store each show their own rectangle with their own cursor, both see one draw,
+    /// and one whose channel is off is black.
+    #[test]
+    fn each_output_composes_its_own_part() {
+        let store = Arc::new(PixelStore::new(200, 100));
+        let map = Arc::new(Mutex::new(ColourMap::default()));
+        map.lock().load(&[1, 1020, 0, 0]);
+        let red = map.lock().get(1);
+        let tables: Arc<Mutex<Tables>> = Arc::default();
+        // Channel 1's DAC cursor, enabled where it was loaded: at 0, 0.
+        let mut cursor = dac_load();
+        cursor.channel = 1;
+        tables.lock().load_dac_cursor(cursor);
+        for (reg, value) in [(0, 4), (0, 2), (2, 5)] {
+            tables.lock().indirect(0xc00 + reg, value);
+        }
+        // The top row of the right half, second pixel from its left.
+        store.write(101, 99, 1, 1);
+        let draws = Arc::new(AtomicU64::new(0));
+        let show = |channel, picture| {
+            let c = Compositor::new(store.clone(), 1, map.clone(), tables.clone(), Arc::new(Display::detached()));
+            c.for_output(channel, Arc::new(Mutex::new(picture)), draws.clone())
+        };
+        let part = |x| Picture::Part(Part { x, y: 0, w: 100, h: 100 });
+        let mut outputs = [show(0, part(0)), show(0, part(100)), show(1, part(100)), show(3, Picture::Black(8, 4)), show(3, Picture::Black(16384, 16384))];
+        let mut frames = Vec::new();
+        for c in &mut outputs {
+            assert!(c.drawn(), "every output sees the draw");
+            let mut screen = crate::disp::Screen::new();
+            c.compose(&mut screen);
+            frames.push(screen);
+        }
+        assert!(outputs.iter_mut().all(|c| !c.drawn()));
+        assert_eq!(frames[0].fb_rgb[1], 0xff00_0000, "the left half");
+        assert_eq!((frames[1].width, frames[1].fb_rgb[1]), (100, red), "the right half");
+        assert_ne!(frames[2].fb_rgb[..64], frames[1].fb_rgb[..64], "channel 1's cursor is on its own output");
+        let pointer = |channel| tables.lock().snapshot().hw_cursor(channel, (100, 0)).map(|c| (c.x, c.y));
+        assert_eq!((pointer(0), pointer(1)), (None, Some((0, 0))), "a DAC cursor is placed in its channel's pixels");
+        assert_eq!((frames[3].width, frames[3].height, frames[3].fb_rgb[1]), (8, 4, 0xff00_0000));
+        assert_eq!((frames[4].width, frames[4].height, outputs[4].frame.len()), (2048, 2048, 2048 * 2048), "cut before it is allocated");
     }
 
     #[test]

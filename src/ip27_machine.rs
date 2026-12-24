@@ -427,6 +427,7 @@ fn onyx2(
             let pipe_hosts = Arc::new(PipeHosts { widget: OnceLock::new(), up: upstream() });
             let kona_cfg = KonaConfig::new(product, board.raster_managers.into())?
                 .with_display(board.display)
+                .with_heads(board.heads)?
                 .with_host_widget(owner_widget)?
                 .with_widget(GRAPHICS_WIDGET)?
                 .with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
@@ -476,7 +477,7 @@ fn onyx2(
     status.set_scsi_wide(true);
     io.status = Some(status);
     if let Some(p) = pipe {
-        io.displays.push(p.display());
+        io.displays.extend_from_slice(p.displays());
         io.devices.push(p.clone());
         io.monitor.push(p.clone());
         let reset = std::mem::replace(&mut io.reset, Box::new(|| {}));

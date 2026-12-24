@@ -493,7 +493,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
                 if let Some(s) = io.snapshot.as_mut() {
                     s.refusal.get_or_insert_with(|| "its InfiniteReality pipe has no saved state wired in".into());
                 }
-                io.displays.push(pipe.display());
+                io.displays.extend_from_slice(pipe.displays());
                 io.monitor.push(pipe.clone());
                 io.devices.push(pipe);
             }),
@@ -541,7 +541,7 @@ fn attach_ir3(
     status: &Arc<crate::status::MachineStatus>,
     widget: u8,
 ) -> Result<Arc<Kona>, String> {
-    let kona = kona.with_host(crate::dev::kona::KonaHost::Onyx3000).with_raster_managers(board.raster_managers.into())?.with_display(board.display).with_host_widget(HOST_WIDGET)?.with_widget(widget)?.with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
+    let kona = kona.with_host(crate::dev::kona::KonaHost::Onyx3000).with_raster_managers(board.raster_managers.into())?.with_display(board.display).with_heads(board.heads)?.with_host_widget(HOST_WIDGET)?.with_widget(widget)?.with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
     let flash = board.flash.as_deref().map(|p| crate::dev::kona::flash_file(Path::new(p))).transpose()?;
     // Its interrupt packets are the chip's inbound writes from that widget, to
     // the address the driver programmed.
