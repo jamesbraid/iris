@@ -28,6 +28,8 @@ pub struct Txn {
     pub crs: u32,
     /// Transfer width in bytes, 1-4.
     pub width: u32,
+    /// The access starts at an odd address: a byte in a halfword's second half.
+    pub odd: bool,
 }
 
 impl Txn {
@@ -35,7 +37,7 @@ impl Txn {
     pub fn decode(off: u32) -> Self {
         let w = off & 0x3FF;
         let width = match (w >> 3) & 3 { 0 => 4, n => n };
-        Txn { dev: (off - 0x60000) >> 10, crs: (w >> 7) & 7, width }
+        Txn { dev: (off - 0x60000) >> 10, crs: (w >> 7) & 7, width, odd: off & 1 != 0 }
     }
 
     /// The data a CPU store of `bits` carries for this transaction.
@@ -144,6 +146,8 @@ impl Dac {
 
     fn write(&mut self, t: Txn, d: u32) {
         match t.crs {
+            // A byte at +1 sets the register number; the other byte stays.
+            0 if t.odd => { self.addr = (self.addr & 0xFF00) | (d & 0xFF); self.gamma_comp = 0; }
             // 16 bits, low byte first; a single byte sets the low half.
             0 if t.width >= 2 => { self.addr = ((d & 0xFF) << 8) | (d >> 8 & 0xFF); self.gamma_comp = 0; }
             0 => { self.addr = d & 0xFF; self.gamma_comp = 0; }
@@ -169,8 +173,8 @@ impl Dac {
 
     /// The pixel clock the PLL is programmed for; None before it is.
     pub fn pixel_clock_hz(&self) -> Option<u64> {
-        // The kernel names these registers in the address's second byte,
-        // the PROM (as it does the others) in its first: whichever is set.
+        // State saved before the byte at +1 set the register number may hold
+        // these in the address's other byte: whichever is set.
         let reg = |r: u32| match self.regs.get(r << 8) {
             0 => self.regs.get(r),
             v => v,
@@ -181,7 +185,8 @@ impl Dac {
 
     fn read(&self, t: Txn) -> u32 {
         match t.crs {
-            0 => self.addr,
+            // The halfword reads as it is written, register number in bits 15:8.
+            0 => (self.addr & 0xFF) << 8 | (self.addr >> 8 & 0xFF),
             2 => self.regs.get(self.addr),
             3 => self.mode,
             _ => 0,
@@ -703,5 +708,21 @@ mod tests {
             store(&mut dcb, DAC_PAL, 16, 0x8002);
         }
         assert_eq!(load16(&mut dcb, DAC_ADDR), 0);
+    }
+
+    #[test]
+    fn the_dac_register_number_is_a_byte_at_plus_1_and_reads_back_in_the_high_byte() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        for pattern in [0x0100, 0x8000, 0x5500, 0xAA00] {
+            store(&mut dcb, DAC_ADDR + 1, 8, pattern >> 8);
+            assert_eq!(load16(&mut dcb, DAC_ADDR), pattern, "byte");
+            store(&mut dcb, DAC_ADDR, 16, pattern);
+            assert_eq!(load16(&mut dcb, DAC_ADDR), pattern, "halfword");
+        }
+        // The X server's screen saver: register 4, the pixel mask, then 0.
+        store(&mut dcb, DAC_ADDR, 16, 0);
+        store(&mut dcb, DAC_ADDR + 1, 8, DAC_PIXMASK as u64);
+        store(&mut dcb, DAC_DATA, 8, 0);
+        assert_eq!(dcb.dac.pixmask(), 0);
     }
 }
