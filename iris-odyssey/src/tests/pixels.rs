@@ -1712,3 +1712,12 @@ fn the_gpu_scratch_holds_2048_by_1024_pixels() {
     assert!(!copy_fits(2048, 1025));
     assert!(!copy_fits(MAX_DIM, MAX_DIM));
 }
+
+/// ignore/odsy devices/buzz/raster.md, "Colour as stored": floor(256 c) limited to 255.
+#[test]
+fn a_float_colour_channel_is_stored_as_floor_of_256_times_it() {
+    use crate::dma::float_channel;
+    for (bits, want) in [(0x3f40_0000u32, 0xc0), (0x3e80_0000, 0x40), (0x3f00_0000, 0x80), (0x3dcc_cccd, 0x19), (0x3f80_0000, 0xff), (0, 0)] {
+        assert_eq!(float_channel(bits), want, "{bits:#x}");
+    }
+}
