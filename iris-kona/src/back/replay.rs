@@ -27,7 +27,7 @@
 use crate::tests::TestHost;
 use crate::test_temp::TempPath;
 use super::super::defs::{ACTIVITY, CAUSE_VIDEO, CREDIT, INT_CAUSE, PROBE};
-use super::super::ident::{KonaConfig, Product};
+use super::super::ident::{KonaConfig, Product, CONFIG_SIZE};
 use super::super::Kona;
 use super::census::Census;
 use crate::traits::{Resettable, BUS_BUSY, BUS_OK};
@@ -320,6 +320,25 @@ pub(super) struct Report {
     pub exact_runs_lost: Vec<(u64, usize)>,
 }
 
+/// Words of the configuration reply that this board answers otherwise than the recorder, which left them 0.
+const REPLY_WORDS: &[(usize, u32)] = &[
+    // The option type of a DG5 with no option board, as the display firmware's init_config stores it.
+    (0x18, 7),
+    (0x48, 1),
+];
+
+/// The writes to guest memory the recording shows, with `REPLY_WORDS` as this board answers them.
+fn expected_writes(records: &[Rec]) -> Vec<(u8, u64, Vec<u8>)> {
+    let mut writes: Vec<_> = records.iter().filter_map(|r| if let Rec::DmaWrite { src, addr, bytes } = r { Some((*src, *addr, bytes.clone())) } else { None }).collect();
+    for (_, _, bytes) in writes.iter_mut().filter(|(_, _, b)| b.len() == CONFIG_SIZE) {
+        for &(at, word) in REPLY_WORDS {
+            assert_eq!(bytes[at..at + 4], [0; 4], "the recorder's word at {at:#x}");
+            bytes[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+    }
+    writes
+}
+
 /// Merge consecutive writes that touch end to start into runs.
 fn runs(writes: impl IntoIterator<Item = (u64, Vec<u8>)>) -> Vec<(u64, Vec<u8>)> {
     let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -473,11 +492,7 @@ pub(super) fn replay_into(rec: &Recording, behind: Behind) -> Result<(Report, Ce
 
     // Writes: as byte maps, so chunking does not matter, and as runs, so
     // order does.
-    let recorded: Vec<(u8, u64, Vec<u8>)> = rec
-        .records
-        .iter()
-        .filter_map(|r| if let Rec::DmaWrite { src, addr, bytes } = r { Some((*src, *addr, bytes.clone())) } else { None })
-        .collect();
+    let recorded = expected_writes(&rec.records);
     let board_all = host.recorded().writes.lock().clone();
     let board: Vec<(u64, Vec<u8>)> = board_all.iter().map(|(_, a, d)| (*a, d.clone())).collect();
     let mut rec_final: BTreeMap<u64, (u8, u8)> = BTreeMap::new();
@@ -548,10 +563,7 @@ pub(super) fn replay_into(rec: &Recording, behind: Behind) -> Result<(Report, Ce
     rep.exact_until = census.first_long_drop.unwrap_or(rep.records);
     let before = |at: usize| at < rep.exact_until;
     let exact_board = runs(board_all.iter().filter(|(at, ..)| before(*at)).map(|(_, a, d)| (*a, d.clone())));
-    let exact_rec = runs(rec.records.iter().enumerate().filter(|(at, _)| before(*at)).filter_map(|(_, r)| match r {
-        Rec::DmaWrite { addr, bytes, .. } => Some((*addr, bytes.clone())),
-        _ => None,
-    }));
+    let exact_rec = runs(expected_writes(&rec.records[..rep.exact_until]).into_iter().map(|(_, a, d)| (a, d)));
     let mut at = 0;
     for run in &exact_board {
         rep.exact_runs.1 += 1;
@@ -1438,6 +1450,8 @@ mod tests {
         let path = dir.join("onyx2-deskside-irix-4dwm.kona.rec");
         assert!(path.exists(), "{} is not there", path.display());
         let rec = Recording::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let replies = rec.records.iter().filter(|r| matches!(r, Rec::DmaWrite { bytes, .. } if bytes.len() == CONFIG_SIZE)).count();
+        assert_eq!(replies, 1, "the configuration replies that `REPLY_WORDS` changes");
         replay_into(&rec, Behind::Real).unwrap()
     }
 
@@ -1447,7 +1461,7 @@ mod tests {
     /// The whole IRIX stream, which the front end can now frame to its end: the
     /// back end sizes the pixel writes' rows, so no word is dropped. What the
     /// recording shows the board wrote to guest memory is what the back end
-    /// writes, byte for byte: the pixel reads' rows (about 250 KB of them, by
+    /// writes, byte for byte but for `REPLY_WORDS`: the pixel reads' rows (about 250 KB of them, by
     /// DMA into host buffers) come out of this store the same as out of the
     /// recorder's, and the two completions that follow them match. Both models
     /// are approximations of one board, so that agreement is a behaviour match

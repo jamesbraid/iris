@@ -603,6 +603,8 @@ const CFG_GAMMA: usize = 0x20;
 const CFG_RM_PRESENT: usize = 0x24;
 const CFG_RM_TEXTURE: usize = 0x28;
 const CFG_DG_CHANNEL_COUNT: usize = 0x44;
+/// The display board's revision: bits 4 to 1 of its identity word.
+const CFG_DG_LOW_BITS: usize = 0x48;
 const CFG_ACTIVE_ENGINES: usize = 0x54;
 const CFG_ACTIVE_RMS: usize = 0x58;
 const CFG_OCCUPANCY: usize = 0x5c;
@@ -666,11 +668,12 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8>
     put(&mut b, CFG_RMS, cfg.rm_count);
     put(&mut b, CFG_FIFO_RAM, FIFO_RAM_4MB_EXTERNAL);
     put(&mut b, CFG_CHANNELS, display.channels);
-    put(&mut b, CFG_VIDEO_OPTION, 0);
+    put(&mut b, CFG_VIDEO_OPTION, display.option);
     put(&mut b, CFG_GAMMA, display.external_gamma as u32);
     // The display generator's own channel count, which the combination
     // checker compares a combination's enabled channels against.
     put(&mut b, CFG_DG_CHANNEL_COUNT, display.channels);
+    put(&mut b, CFG_DG_LOW_BITS, (display.word() >> 1) & 0xf);
     put(&mut b, CFG_ACTIVE_ENGINES, ENGINES);
     put(&mut b, CFG_ACTIVE_RMS, cfg.rm_count);
     put(&mut b, CFG_OCCUPANCY, OCCUPANCY);
