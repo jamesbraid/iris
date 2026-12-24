@@ -1160,7 +1160,7 @@ impl Ui {
             Some(g) => g,
             None => {
                 let fatal = fatal.clone();
-                crate::wgpu::Gpu::new(&crate::wgpu::GpuOptions::default(), Box::new(move |e| fatal(e)))?
+                crate::wgpu::Gpu::open_any(&crate::wgpu::GpuOptions::default(), Box::new(move |e| fatal(e)))?
             }
         };
         #[allow(deprecated)]

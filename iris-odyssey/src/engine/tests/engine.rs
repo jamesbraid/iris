@@ -1065,3 +1065,15 @@ fn a_swap_lands_at_the_frame_boundary_in_a_two_field_mode() {
     e.advance(10_000_000 + 34_000_000);
     assert_eq!(get(&mut e, 0x10d4), 1, "at the frame");
 }
+
+#[test]
+fn a_rust_shell_is_told_why_an_adapter_is_refused() {
+    use iris_display::wgpu::test_gpu;
+    if test_gpu::gpu().is_none() {
+        return;
+    }
+    let mut cfg = config("v12", Mode::Inline);
+    cfg.gpu = Some("auto".into());
+    let why = test_gpu::with_short_adapter(|| VproEngine::new(cfg, None, Shared(Default::default()), None).err()).expect("refused");
+    assert!(why.contains("cannot run on"), "{why}");
+}

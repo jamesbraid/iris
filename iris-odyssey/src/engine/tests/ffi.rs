@@ -212,3 +212,18 @@ fn an_engine_built_on_the_shells_device_has_a_gpu_unit_on_it() {
     assert_eq!(unsafe { sgi_odyssey_gpu_counters(h, &mut counters) }, IRIS_ENGINE_OK, "a GPU unit, though gpu was 0 in the configuration");
     unsafe { iris_engine_free(h) };
 }
+
+#[test]
+fn an_adapter_below_the_default_limits_builds_no_gpu_engine() {
+    use iris_display::wgpu::test_gpu;
+    if test_gpu::gpu().is_none() {
+        return;
+    }
+    let v12 = CString::new("v12").unwrap();
+    let mut cfg = config(v12.as_ptr(), 0);
+    cfg.common.gpu = IRIS_ENGINE_GPU_AUTO;
+    let h = unsafe { sgi_odyssey_new(&cfg, &host()) };
+    assert!(!h.is_null(), "the control: it builds on this adapter");
+    unsafe { iris_engine_free(h) };
+    assert!(test_gpu::with_short_adapter(|| unsafe { sgi_odyssey_new(&cfg, &host()) }).is_null());
+}

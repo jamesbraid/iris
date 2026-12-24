@@ -366,3 +366,18 @@ fn the_gpu_counters_are_refused_without_a_gpu_store() {
     assert_eq!(unsafe { sgi_kona_gpu_counters(h, null_mut()) }, IRIS_ENGINE_ERROR);
     unsafe { iris_engine_free(h) };
 }
+
+#[test]
+fn an_adapter_below_the_default_limits_builds_no_gpu_engine() {
+    use iris_display::wgpu::test_gpu;
+    if test_gpu::gpu().is_none() {
+        return;
+    }
+    let ir2 = CString::new("ir2").unwrap();
+    let mut cfg = config(ir2.as_ptr());
+    cfg.common.gpu = IRIS_ENGINE_GPU_AUTO;
+    let h = unsafe { sgi_kona_new(&cfg, &host()) };
+    assert!(!h.is_null(), "the control: it builds on this adapter");
+    unsafe { iris_engine_free(h) };
+    assert!(test_gpu::with_short_adapter(|| unsafe { sgi_kona_new(&cfg, &host()) }).is_null());
+}

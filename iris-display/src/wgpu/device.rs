@@ -472,13 +472,21 @@ impl Gpu {
     /// Open the GPU `opts` asks for. Fails with the reasons each candidate
     /// backend gave when none works. `fatal` runs once, on the first error
     /// the device reports (or `fail` is given), from whichever thread saw it.
-    /// `new` for a caller with no machine to stop on a loss (a window's own device, a replay, a tool): the
+    /// `open_any` for a caller with no machine to stop on a loss (a window's own device, a replay, a tool): the
     /// loss is logged, and every later `check()` reports it.
     pub fn standalone(opts: &GpuOptions) -> Result<Arc<Gpu>, String> {
-        Self::new(opts, Box::new(|why| log::error!("wgpu: {why}")))
+        Self::open_any(opts, Box::new(|why| log::error!("wgpu: {why}")))
     }
 
+    /// The device a board's GPU units run on: `open_any`, refusing an adapter below what they need.
     pub fn new(opts: &GpuOptions, fatal: Box<dyn Fn(&str) + Send + Sync>) -> Result<Arc<Gpu>, String> {
+        let gpu = Self::open_any(opts, fatal)?;
+        crate::wgpu::gate::check_limits("the GPU raster", &gpu)?;
+        Ok(gpu)
+    }
+
+    /// As `new`, on any adapter that opens: enough to present, not to rasterise.
+    pub fn open_any(opts: &GpuOptions, fatal: Box<dyn Fn(&str) + Send + Sync>) -> Result<Arc<Gpu>, String> {
         // A test run that leaves the GPU to another job (CI's plain test
         // jobs): every device open fails, so each GPU test skips.
         if iris_env::TEST_GPU.get().is_some_and(|m| m.eq_ignore_ascii_case("skip")) {
@@ -596,6 +604,10 @@ impl Gpu {
         // iOS simulator's GPU has none (devices from the A9 on do).
         if !adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION) {
             below_default.get_or_insert_with(|| "no indirect dispatch".to_string());
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::wgpu::test_gpu::SHORT_ADAPTER.get() {
+            below_default.get_or_insert_with(|| "test adapter".to_string());
         }
         let mut required = wgpu::Limits::default().or_worse_values_from(&limits);
         required.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
@@ -1555,5 +1567,22 @@ mod policy_tests {
         }
         let why = Gpu::standalone(&GpuOptions::default()).err().expect("refused");
         assert!(why.contains("SGI_GPU=software"), "{why}");
+    }
+
+    /// An adapter short of the default limits opens to present, and no board's unit gets it.
+    #[test]
+    fn an_adapter_below_the_default_limits_presents_but_takes_no_board() {
+        use crate::wgpu::{gate, test_gpu};
+        if test_gpu::gpu().is_none() {
+            return;
+        }
+        test_gpu::with_short_adapter(|| {
+            let refused = |r: Result<Arc<Gpu>, String>| r.err().expect("refused");
+            let why = refused(Gpu::new(&test_gpu::options(), Box::new(|_| {})));
+            assert!(why.contains("the GPU raster cannot run on") && why.contains("test adapter"), "{why}");
+            let why = refused(gate::open_raster_gpu(gate::RasterBoard::Impact, &test_gpu::options()));
+            assert!(why.contains("GPU raster cannot run on"), "{why}");
+            assert!(Gpu::standalone(&test_gpu::options()).expect("presents").caps.below_default.is_some());
+        });
     }
 }

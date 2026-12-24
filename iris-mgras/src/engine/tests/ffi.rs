@@ -437,3 +437,18 @@ fn a_c_shell_reads_the_draw_route_counts() {
     assert_eq!(routes(1).0, n, "a short buffer still returns the route count");
     assert_eq!(unsafe { sgi_mgras_route_counts(null_mut(), null_mut(), 4) }, n, "NULL outputs are not written");
 }
+
+#[test]
+fn an_adapter_below_the_default_limits_builds_no_gpu_engine() {
+    use iris_display::wgpu::test_gpu;
+    if test_gpu::gpu().is_none() {
+        return;
+    }
+    let mem = Box::new(Mem::default());
+    let mut cfg = mgras_config(0, 1);
+    cfg.common.gpu = IRIS_ENGINE_GPU_AUTO;
+    let h = unsafe { sgi_mgras_new(&cfg, &host_of(&mem)) };
+    assert!(!h.is_null(), "the control: it builds on this adapter");
+    unsafe { iris_engine_free(h) };
+    assert!(test_gpu::with_short_adapter(|| unsafe { sgi_mgras_new(&cfg, &host_of(&mem)) }).is_null());
+}

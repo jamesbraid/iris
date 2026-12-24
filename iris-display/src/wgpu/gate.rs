@@ -96,17 +96,22 @@ pub fn check_opened(board: RasterBoard, requested: &str, gpu: &Gpu) -> Result<()
     ))
 }
 
+/// The device opens on an adapter below wgpu's default limits (a window
+/// needs little); the raster kernels are written against them.
+pub fn check_limits(who: &str, gpu: &Gpu) -> Result<(), String> {
+    match &gpu.caps.below_default {
+        Some(short) => Err(format!("{who} cannot run on {}: {short}; use graphics.raster = \"cpu\"", gpu.caps.adapter)),
+        None => Ok(()),
+    }
+}
+
 /// Open the device for `board`'s GPU raster: the backend gate, then the
 /// device's first health check. Every board's GPU raster opens through here.
 pub fn open_raster_gpu(board: RasterBoard, opts: &GpuOptions) -> Result<Arc<Gpu>, String> {
     check_backend_name(board, &opts.backend)?;
     let gpu = Gpu::standalone(opts).map_err(|e| format!("create {} GPU raster device: {e}", board.name()))?;
     check_opened(board, &opts.backend, &gpu)?;
-    // The device opens on an adapter below wgpu's default limits (a window
-    // needs little); the raster kernels are written against them.
-    if let Some(short) = &gpu.caps.below_default {
-        return Err(format!("{} GPU raster cannot run on {}: {short}; use graphics.raster = \"cpu\"", board.name(), gpu.caps.adapter));
-    }
+    check_limits(&format!("{} GPU raster", board.name()), &gpu)?;
     gpu.check().map_err(|e| format!("initialize {} GPU raster device: {e}", board.name()))?;
     Ok(gpu)
 }

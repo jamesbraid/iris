@@ -17,6 +17,18 @@ use std::sync::Arc;
 
 use super::device::{Gpu, GpuOptions};
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local!(pub(super) static SHORT_ADAPTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Run `f` with every device this thread opens reporting an adapter below wgpu's default limits.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_short_adapter<R>(f: impl FnOnce() -> R) -> R {
+    let was = SHORT_ADAPTER.replace(true);
+    let r = f();
+    SHORT_ADAPTER.set(was);
+    r
+}
+
 fn mode() -> String {
     iris_env::TEST_GPU.get().unwrap_or_default().to_ascii_lowercase()
 }
