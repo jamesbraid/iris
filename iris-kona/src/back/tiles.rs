@@ -36,8 +36,8 @@
 //!   drain finishes, and every later `submit_with` and `drain` says so.
 //!
 //! Tiles are a plain grid from the screen's origin. The wrapping 4096-pixel
-//! grid VPro's multi-window planes use is not needed: the managed area is at
-//! most 4096 wide.
+//! grid VPro's multi-window planes use is not needed: a window's
+//! planes are the managed area.
 
 use super::raster::pixel;
 use super::raster::setup::TriJob;

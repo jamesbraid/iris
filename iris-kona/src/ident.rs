@@ -366,7 +366,7 @@ pub struct KonaConfig {
     /// The value the probe register reads. Its bits 5:3 size the map RAM: `N << 15`
     /// entries, zero meaning 8.
     pub probe: u32,
-    /// The managed area in pixels, until a video format combination sets another.
+    /// The managed area in pixels, until the firmware starts and sets the one its video combination names.
     pub managed: (u32, u32),
     /// The tile workers and the tile size in pixels, `[graphics] threads` and
     /// `tile`. Zero workers runs every job inline.
@@ -459,9 +459,14 @@ impl KonaConfig {
         self
     }
 
-    /// The most words a pixel's record may take at the managed size.
+    /// The most words a pixel's record may take in the managed area it starts with.
     pub fn record_words(&self) -> u32 {
-        super::back::store::layout::record_words(self.spec().frame_memory, self.rm_count, self.managed.0, self.managed.1)
+        self.record_words_at(self.managed)
+    }
+
+    /// As `record_words`, in a managed area of `width` x `height`.
+    pub(super) fn record_words_at(&self, (width, height): (u32, u32)) -> u32 {
+        super::back::store::layout::record_words(self.spec().frame_memory, self.rm_count, width, height)
     }
 
     /// Texture memory on each raster manager's texture board, in bytes.

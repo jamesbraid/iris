@@ -132,9 +132,9 @@ pub struct Prepared {
     planes: Vec<(u16, Vec<Option<Box<Page>>>)>,
 }
 
-/// Read and check every chunk `save` wrote for a store and tables of the same configuration, and
-/// change nothing.
-pub fn prepare(store: &PixelStore, tables: &Tables, cs: &ChunkStore, list: &[KonaChunk]) -> Result<Prepared, String> {
+/// Read and check every chunk `save` wrote for a managed area of `area` pixels and the texture memory
+/// and tables of the same configuration, and change nothing.
+pub fn prepare(store: &PixelStore, area: (u32, u32), tables: &Tables, cs: &ChunkStore, list: &[KonaChunk]) -> Result<Prepared, String> {
     let mut arrays = Vec::new();
     let mut cursor = None;
     let mut texture = Vec::new();
@@ -156,7 +156,7 @@ pub fn prepare(store: &PixelStore, tables: &Tables, cs: &ChunkStore, list: &[Kon
             None => return Err(format!("unknown chunk {}", c.name)),
         }
     }
-    let entries = store.width() as usize * store.height() as usize;
+    let entries = area.0 as usize * area.1 as usize;
     let mut data = Vec::new();
     for (w, c) in arrays {
         data.push((w, get(cs, &c.hashes, entries).map_err(|e| format!("{}: {e}", c.name))?));
