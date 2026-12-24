@@ -23,6 +23,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - Android: the IndyCam can show the device's camera (Video In source **camera**: 0 is the front camera, 1 the back),
   and Camera Test is under More > Tools, with **Flip Camera**. IRIS asks for the camera when one is first needed.
 - Android: Camera Test shows its whole picture on a phone held sideways; the lower half was cut off.
+- Dark areas of a host camera's picture no longer turn green.
+- macOS: a camera that delivers BT.709, as HD ones do, has the right colours in the guest.
 - On the Indy, camera detection follows the digital input connection. IRIX capture clients can share one IndyCam field and record at multiple frame sizes.
 
 ### Builds
@@ -223,6 +225,9 @@ hashes are given where a change is easiest to understand by reading the commit.
   architecture specifies, not the aligned one. All MIPS machines.
 - A PS/2 keyboard keeps scanning after a Reset (0xFF), as a keyboard does; it stopped until an Enable (0xF4).
   Machines with PS/2 input.
+- With `idle-pause`, each machine parks its own CPUs: a second machine in the same process (the GUI, parallel
+  tests) no longer wakes them or shares their `idle status` counters and `idle on|off` switch, and the boot
+  warm-up restarts with each machine. `idle status` prints its CPU masks in hex. All MIPS machines.
 
 ### Storage
 
