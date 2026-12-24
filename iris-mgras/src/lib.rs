@@ -93,7 +93,7 @@ use crate::gfx_display::GraphicsBoard;
 use crate::display::Renderer;
 use crate::gfifo::GFifo;
 use crate::locks::SpinLock;
-use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_BUSY, BUS_ERR, BUS_OK, BoardParts, Device, Saveable, SaveableBoard};
+use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_BUSY, BUS_ERR, BUS_OK, BoardParts, Device, SaveableBoard};
 
 use ge11::Ge11;
 use hq3::{host, Hq3Engine, Hq3Regs, Hq3Sink};
@@ -2155,17 +2155,6 @@ impl Device for Mgras {
             "rss" => self.cmd_rss(args, &mut *w),
             _ => Err(format!("unknown command: {cmd}")),
         }
-    }
-}
-
-impl Saveable for Mgras {
-    // Bring-up: board state is not snapshotted yet.
-    fn save_state(&self) -> toml::Value {
-        toml::Value::Table(toml::map::Map::new())
-    }
-
-    fn load_state(&self, _v: &toml::Value) -> Result<(), String> {
-        Ok(())
     }
 }
 
