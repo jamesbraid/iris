@@ -648,3 +648,19 @@ fn the_alpha_reference_field_is_a_fraction_of_4096() {
     let w = s.fragment_words().shader;
     assert!(w.alpha_func().test(fixed::alpha12(fixed::from_f64(1.0)), w.alpha_ref() as u32), "1.0 passes the top field");
 }
+
+/// A snapshot taken with 1280x1024 planes loads, and an open polygon's marks keep their place.
+#[test]
+fn a_snapshot_with_boot_size_polygon_marks_loads() {
+    use crate::board::{BoardSnapshot, ODSY_BOOT_HEIGHT, ODSY_BOOT_WIDTH, ODSY_WIDTH};
+    let (from, _) = board("v12");
+    let mut old = from;
+    old.stream.poly_marks = vec![0; (ODSY_BOOT_WIDTH * ODSY_BOOT_HEIGHT) as usize];
+    old.stream.poly_marks[(3 * ODSY_BOOT_WIDTH + 7) as usize] = 1;
+    let snapshot = BoardSnapshot::capture(&old).unwrap();
+
+    let (mut to, _) = board("v12");
+    to.restore_snapshot(snapshot).unwrap();
+    assert_eq!(to.stream.poly_marks[(3 * ODSY_WIDTH + 7) as usize], 1);
+    assert_eq!(to.stream.poly_marks.iter().filter(|&&m| m != 0).count(), 1);
+}
