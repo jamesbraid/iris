@@ -2470,6 +2470,25 @@ impl Saveable for Hpc3 {
 mod tests {
     use super::*;
 
+    /// With its port emptied the SEEQ still answers the guest and has nothing at the other end.
+    #[test]
+    fn an_unplugged_seeq_keeps_its_registers() {
+        let mut cfg = crate::config::MachineConfig::default();
+        cfg.set_net(crate::config::NetMode::Off, None);
+        cfg.validate().unwrap();
+        let tm = Arc::new(TimerManager::new());
+        let hpc = Hpc3::with_net(
+            Arc::new(Mutex::new(Eeprom93c56::new())), Ioc::new(&tm, true), true,
+            Arc::new(AtomicU64::new(0)), cfg.network(), true, AudioConfig::default(),
+            String::new(), RtcOffset::default(), true, Hpc3::new_scsi_buses(true), &tm,
+        );
+        let seeq = hpc.seeq();
+        seeq.start();
+        assert!(seeq.read(crate::dev::seeq8003::SEEQ_RX_REG).is_ok());
+        assert!(!seeq.is_running(), "no network thread");
+        seeq.stop();
+    }
+
     /// INTSTAT as a controller: each SCSI channel's chip and DMA bits are
     /// ORed onto its IOC line; a chip-INT ack also settles the paired PDMA
     /// half; the SEEQ's level goes to Ethernet as it is.

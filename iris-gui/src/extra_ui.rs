@@ -178,9 +178,7 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
             if iris::build_features::PCAP {
                 modes.push(NetMode::Pcap);
             }
-            if !mc_machine(cfg.machine.profile) {
-                modes.push(NetMode::Off);
-            }
+            modes.push(NetMode::Off);
             let net = cfg.net_end();
             let (mode, arg) = net.end().map_or((NetMode::Nat, None), |(m, a)| (m, a.map(String::from)));
             let (mut new_mode, mut mac) = (mode, net.mac.clone());

@@ -151,9 +151,6 @@ pub fn switch_profile(cfg: &mut MachineConfig, from: MachineProfile) {
     if !matches!(p, MachineProfile::FuelIp34 | MachineProfile::TezroIp53) {
         cfg.machine.emu_id = 0;
     }
-    if mc_machine(p) && ethernet(cfg).mode == NetMode::Off {
-        cfg.set_net(NetMode::Nat, None);
-    }
     // A serial entry stays only where the new machine has its port.
     let ports: Vec<String> = iris::dev::serial_dev::ports(p).iter().map(|port| format!("serial{}", port.0)).collect();
     cfg.devices.retain(|d| !matches!(d.device, DeviceModel::Serial(_)) || d.at.as_ref().is_some_and(|at| ports.contains(at)));
@@ -348,6 +345,7 @@ mod tests {
                 cfg.validate().unwrap_or_else(|e| panic!("populated {from:?}: {e}"));
                 switch(&mut cfg, to);
                 cfg.validate().unwrap_or_else(|e| panic!("{from:?} -> {to:?}: {e}"));
+                assert_eq!(ethernet(&cfg).mode == NetMode::Off, from == MachineProfile::TezroIp53, "{from:?} -> {to:?}: the network");
             }
         }
     }

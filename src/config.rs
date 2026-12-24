@@ -3472,9 +3472,7 @@ impl MachineConfig {
         } else if self.machine.profile == MachineProfile::TezroIp53 {
             crate::ip53_machine::chip(self.cpu()).accepts_cpus(self.machine.cpus()).map_err(invalid("machine.cpus"))?;
         }
-        if self.net_end().end().map_err(invalid("devices"))?.0 == NetMode::Off && matches!(self.machine.profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) {
-            return Err(Problem::new(C::NotOnMachine, "devices", "the Indy and Indigo2 always have their Ethernet: an empty ethernet slot is not available on them"));
-        }
+        self.net_end().end().map_err(invalid("devices"))?;
         if let Some(ref s) = self.nat_subnet {
             if let Err(e) = parse_nat_subnet(s) {
                 return Err(Problem::new(C::InvalidValue, "nat_subnet", format!("nat_subnet \"{}\": {}", s, e)));
@@ -4996,7 +4994,7 @@ newport_mode = \"readback\"
         o2.validate().expect("an unplugged O2");
         let mut indy = MachineConfig::default();
         indy.set_net(NetMode::Off, None);
-        assert!(indy.validate().unwrap_err().contains("always have their Ethernet"));
+        indy.validate().expect("an unplugged Indy");
     }
 
     /// `try_load` returns a parse error, with the Windows backslash hint where
@@ -5299,11 +5297,8 @@ newport_mode = \"readback\"
     }
 
     #[test]
-    fn network_off_names_the_machines_that_take_it_and_a_second_controller_the_machine() {
-        let mut cfg = ip27_config("indy_ip24", "");
-        cfg.set_net(NetMode::Off, None);
-        let e = cfg.validate().unwrap_err();
-        assert!(e.contains("always have their Ethernet"), "{e}");
+    fn every_ethernet_can_be_unplugged_and_a_second_controller_names_the_machine() {
+        ip27_config("indy_ip24", "[[devices]]\ntype = \"none\"\nat = \"ethernet\"\n").validate().unwrap();
         ip27_config("onyx2_ip27", "[[devices]]\ntype = \"none\"\nat = \"ethernet\"\n").validate().unwrap();
         let e = ip27_config("indy_ip24", "[scsi.17]\npath = \"d.raw\"\n").validate().unwrap_err();
         assert!(e.contains("has no slot scsi1/t1"), "{e}");
