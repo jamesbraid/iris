@@ -53,9 +53,8 @@ use raster::setup::Shape;
 use raster::Rect;
 use tiles::{ClearJob, RasterJob, Tiles};
 use store::texture::{Exclusive, TextureStore, PAGE_WORDS};
-use store::PixelStore;
+use store::{PixelStore, ShownStore};
 use super::stream;
-use crate::devlog::LogModule;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -220,6 +219,8 @@ pub struct KonaBackend {
     /// reads a frame at a time.
     tables: Arc<parking_lot::Mutex<Tables>>,
     store: Arc<PixelStore>,
+    /// The same store, where the display and the monitor find it.
+    shown: ShownStore,
     textport: Textport,
     /// The X path's state, one copy per rendering context.
     contexts: Contexts,
@@ -285,6 +286,7 @@ impl KonaBackend {
         display.set_tables(tables.clone());
         KonaBackend {
             store: store.clone(),
+            shown: store.into(),
             textport: Textport::with_map(map.clone()),
             map,
             tables,
@@ -332,7 +334,7 @@ impl KonaBackend {
             return;
         };
         let config = BufferConfig::from_words(words);
-        match Layout::new(&config, 0, self.cfg.record_words()) {
+        match Layout::new(&config, 0, self.cfg.record_words_at(self.area())) {
             Ok(l) => {
                 self.layouts += 1;
                 self.pending_config = Some((config.level, config.double_buffer, l.clone(), config.samples));
@@ -342,6 +344,27 @@ impl KonaBackend {
         }
     }
 
+    /// The managed area the pixels are held for.
+    fn area(&self) -> (u32, u32) {
+        (self.store.width(), self.store.height())
+    }
+
+    /// Hold the pixels of another managed area: the frame buffer starts again empty, and texture memory stays.
+    fn set_area(&mut self, area: (u32, u32)) {
+        if area == self.area() || self.is_poisoned() {
+            return;
+        }
+        // The tile workers hold the old store, so they finish and go first.
+        self.drain();
+        self.tiles = None;
+        self.store = Arc::new(self.store.resized(area.0, area.1));
+        if area.0 as usize > crate::disp::FB_STRIDE || area.1 as usize > crate::disp::FB_MAX_H {
+            eprintln!("iris: kona: the window shows the top left {}x{} of the pipe's {}x{} frame buffer", crate::disp::FB_STRIDE, crate::disp::FB_MAX_H, area.0, area.1);
+        }
+        self.shown.set(self.store.clone());
+        self.gl.set_screen(area);
+    }
+
     /// The window this board shows the guest, to hand to the machine so
     /// `get_display` can return it.
     pub fn display(&self) -> Arc<Display> {
@@ -349,11 +372,18 @@ impl KonaBackend {
     }
 
     /// Parse the small state over throwaway objects, to see that it parses, changing nothing.
-    pub fn check_small<S: stream::Stream>(s: &mut S) {
+    pub fn check_small<S: stream::Stream>(s: &mut S) -> (u32, u32) {
         Tables::default().visit(s);
         Textport::default().visit(s);
         Contexts::default().visit(s);
         display::channels::Channels::new(0).visit(s);
+        let mut area = (0, 0);
+        s.u32(&mut area.0);
+        s.u32(&mut area.1);
+        if s.loading() && !display::channels::holds_area(area) {
+            s.fail(&format!("a managed area of {}x{} is past the model's", area.0, area.1));
+        }
+        area
     }
 
     /// Tell the display whether channel 0, the frame it shows, is blanked: by its own blanking or by
@@ -378,7 +408,11 @@ impl KonaBackend {
         self.contexts.visit(s);
         self.channels.visit(s);
         self.sync_blank();
+        let mut area = self.area();
+        s.u32(&mut area.0);
+        s.u32(&mut area.1);
         if s.loading() {
+            self.set_area(area);
             self.drain();
             self.last_layout = None;
             self.pending_config = None;
@@ -392,10 +426,10 @@ impl KonaBackend {
         snapshot::save(&self.store, &self.tables.lock(), cs)
     }
 
-    /// Read and check the bulk state from chunks, changing nothing.
-    pub fn prepare_chunks(&mut self, cs: &crate::chunk_store::ChunkStore, list: &[snapshot::KonaChunk]) -> Result<snapshot::Prepared, String> {
+    /// Read and check the bulk state of a board whose managed area is `area` from chunks, changing nothing.
+    pub fn prepare_chunks(&mut self, cs: &crate::chunk_store::ChunkStore, list: &[snapshot::KonaChunk], area: (u32, u32)) -> Result<snapshot::Prepared, String> {
         self.drain();
-        snapshot::prepare(&self.store, &self.tables.lock(), cs, list)
+        snapshot::prepare(&self.store, area, &self.tables.lock(), cs, list)
     }
 
     /// Put what `prepare_chunks` read into the store.
@@ -409,7 +443,7 @@ impl KonaBackend {
     /// Restore the bulk state from chunks.
     #[allow(dead_code, reason = "the snapshot restore half; only the tests and replays call it so far")]
     pub fn load_chunks(&mut self, cs: &crate::chunk_store::ChunkStore, list: &[snapshot::KonaChunk]) -> Result<(), String> {
-        let p = self.prepare_chunks(cs, list)?;
+        let p = self.prepare_chunks(cs, list, self.area())?;
         self.apply_chunks(p)
     }
 
@@ -421,7 +455,7 @@ impl KonaBackend {
 
     /// A reader of the store that needs no access to the back end's state.
     pub(super) fn pixels(&self) -> display::Pixels {
-        display::Pixels::new(self.store.clone(), self.map.clone(), self.tables.clone())
+        display::Pixels::new(self.shown.clone(), self.map.clone(), self.tables.clone())
     }
 
     #[allow(dead_code, reason = "for the machine and monitor; nothing reads it yet")]
@@ -434,8 +468,8 @@ impl KonaBackend {
         writeln!(w, "product           {}", c.spec().label)?;
         writeln!(w, "raster managers   {}", c.rm_count)?;
         writeln!(w, "texture per RM    {} MiB", c.texture_bytes_per_rm() >> 20)?;
-        writeln!(w, "managed area      {} x {}", c.managed.0, c.managed.1)?;
-        writeln!(w, "record bound      {} words per pixel", c.record_words())?;
+        writeln!(w, "managed area      {} x {}", self.area().0, self.area().1)?;
+        writeln!(w, "record bound      {} words per pixel", c.record_words_at(self.area()))?;
         writeln!(w, "display handle    {}", if self.handle.is_some() { "attached" } else { "detached" })?;
         writeln!(w, "display           {} frames, thread {}", self.clock.frames(), if self.thread.is_some() { "running" } else { "stopped" })?;
         writeln!(w, "pixel store       {} word arrays of {} x {}", self.store.allocated().len(), self.store.width(), self.store.height())?;
@@ -614,7 +648,7 @@ impl KonaBackend {
             }
             return;
         }
-        let sink = Compositor::new(self.store.clone(), textport::COLOUR_WORD, self.map.clone(), self.tables.clone(), self.display.clone());
+        let sink = Compositor::new(self.shown.clone(), textport::COLOUR_WORD, self.map.clone(), self.tables.clone(), self.display.clone());
         self.thread = Some(DisplayThread::spawn(self.clock.clone(), handle.clone(), FRAME_PERIOD, sink));
         self.handle = Some(handle);
     }
@@ -626,6 +660,7 @@ impl KonaBackend {
             return;
         }
         self.resets += 1;
+        self.set_area(self.cfg.managed);
         // Jobs queued before the reset finish first: they write the store it clears.
         self.drain();
         // SAFETY: the tiles are drained, and nothing draws until the reset returns.
@@ -1240,14 +1275,10 @@ impl KonaBackend {
             Job::DmaIn { io, physical, lines, per_line, pitch } => return self.dma_rows(port, io, physical, lines, per_line, pitch),
             Job::FirmwareStart { combination } => {
                 port.set_retrace_tag(0);
-                // The store keeps the configured size; a combination that sets another is logged and the
-                // configured size is what the configuration request reports.
                 let frame = self.channels.start(combination);
                 self.sync_blank();
-                if frame != self.cfg.managed {
-                    crate::dlog!(LogModule::Kona, "kona: the combination set a managed area of {}x{}; the board keeps {}x{}", frame.0, frame.1, self.cfg.managed.0, self.cfg.managed.1);
-                }
-                port.set_managed_size(self.cfg.managed.0, self.cfg.managed.1);
+                self.set_area(frame);
+                port.set_managed_size(frame.0, frame.1);
                 port.set_pixel_depth(self.channels.depth);
             }
             Job::Command { grammar: Grammar::Gl, selector: CONFIGURE_FRAME_BUFFER_LAYOUT, args, .. } => {

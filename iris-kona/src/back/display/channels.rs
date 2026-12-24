@@ -49,9 +49,12 @@
 //! error flag, rebuild again and run the built-in fallback combination. The stored words are
 //! video commands framed as on the command page: the command, its data words and their checksum;
 //! the image is accepted only whole, every command known with the table's data-word count and
-//! every checksum matching. The run records the size SetupFrameBuffer gave (`frame`), but the
-//! board keeps the managed size it was configured with and reports that one to the X server; a
-//! combination that names another is logged and the other size is ignored.
+//! every checksum matching. The run records the size SetupFrameBuffer gave (`frame`) and
+//! the board holds its pixels at that size and reports it to the X server.
+//!
+//! A SetupFrameBuffer the X server sends later changes `frame` alone. The firmware too reports a new
+//! size only from its next start. Approximated: a pipe lays its frame buffer out again at once, where
+//! the model keeps the pixels as they are.
 //!
 //! Approximated: the default-state rebuild is the model's reset channel state with every channel
 //! disabled and blanked and its format name cleared; a command the table gives no length for
@@ -84,6 +87,16 @@ pub const POWER_UP_DEPTH: u32 = 1;
 
 /// The largest width or height a command may name.
 const MAX_DIM: u32 = 16384;
+
+/// The longest side and the most pixels of a managed area iris holds, its own limits. The published
+/// largest screen of a pipe has 10.48 million pixels.
+const MAX_SIDE: u32 = 8192;
+const MAX_PIXELS: u32 = 1 << 24;
+
+/// Whether the model can hold the pixels of `area`.
+pub fn holds_area((width, height): (u32, u32)) -> bool {
+    (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height) && width * height <= MAX_PIXELS
+}
 
 /// One channel's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,7 +235,7 @@ impl Channels {
             u32::MAX => deepest.min(1),
             _ => deepest,
         };
-        if budget < NEED[self.depth as usize] {
+        if !holds_area((width, height)) || budget < NEED[self.depth as usize] {
             crate::dlog!(LogModule::Kona, "kona: not enough raster managers for {width}x{height} at depth {}", self.depth);
             self.error = true;
         }
@@ -303,6 +316,9 @@ impl Channels {
         let ran = !stored.is_empty() && image_valid(stored) && self.run(stored);
         if !ran {
             if !stored.is_empty() {
+                if !holds_area(self.frame) {
+                    eprintln!("iris: kona: the stored video combination's {}x{} frame buffer is past the {MAX_SIDE} pixels a side and {MAX_PIXELS} in all iris holds; running the built-in combination", self.frame.0, self.frame.1);
+                }
                 crate::dlog!(LogModule::Kona, "kona: stored combination of {} words failed to load; running the built-in one", stored.len());
                 self.default_state();
             }

@@ -705,8 +705,9 @@ impl Kona {
         let blob = back::snapshot::get_bytes(store, &c.hashes, n)?;
         let mut pipe = self.shared.pipe.lock();
         let p = &mut *pipe;
-        let prepared = p.backend.prepare_chunks(store, &rest)?;
-        self.load_state(p, &blob)?;
+        let area = Self::check_state(p, &blob)?;
+        let prepared = p.backend.prepare_chunks(store, &rest, area)?;
+        self.read_state(p, &blob)?;
         p.backend.apply_chunks(prepared)?;
         p.core.flash.write_through();
         self.shared.host.activity.store(false, Relaxed);
@@ -726,17 +727,27 @@ impl Kona {
         Ok(w.out)
     }
 
-    /// Read the small state from `blob`: parsed once over throwaway objects, which changes
-    /// nothing and refuses a blob that is cut short or has bytes left, then read into the board.
+    /// Parse the small state over throwaway objects, which changes nothing and refuses a blob that is
+    /// cut short or has bytes left. Returns the managed area its pixels are of.
+    fn check_state(p: &Pipe, blob: &[u8]) -> Result<(u32, u32), String> {
+        let cfg = p.core.cfg.clone();
+        let mut r = stream::Reader::new(blob);
+        Front::new(&cfg).visit(&mut r);
+        Core::new(cfg, flash::Flash::fresh()).visit(&mut r);
+        let area = KonaBackend::check_small(&mut r);
+        r.finish()?;
+        Ok(area)
+    }
+
+    /// Read the small state from `blob`, checked first, into the board.
+    #[cfg(test)]
     fn load_state(&self, p: &mut Pipe, blob: &[u8]) -> Result<(), String> {
-        {
-            let cfg = p.core.cfg.clone();
-            let mut r = stream::Reader::new(blob);
-            Front::new(&cfg).visit(&mut r);
-            Core::new(cfg, flash::Flash::fresh()).visit(&mut r);
-            KonaBackend::check_small(&mut r);
-            r.finish()?;
-        }
+        Self::check_state(p, blob)?;
+        self.read_state(p, blob)
+    }
+
+    /// Read the small state from `blob`, which `check_state` has accepted, into the board.
+    fn read_state(&self, p: &mut Pipe, blob: &[u8]) -> Result<(), String> {
         let mut r = stream::Reader::new(blob);
         self.shared.host.front.lock().visit(&mut r);
         p.core.visit(&mut r);

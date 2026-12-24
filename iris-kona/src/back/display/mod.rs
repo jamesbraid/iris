@@ -65,7 +65,7 @@ pub mod dac_cursor;
 pub mod screen;
 pub mod tables;
 
-use super::store::{PixelStore, DID_PLANE};
+use super::store::{PixelStore, ShownStore, DID_PLANE};
 use super::store::{OVERLAY0_PLANE, OVERLAY1_PLANE, POPUP_PLANE};
 use crate::defs::{OVERLAY_ID_FIRST, POPUP_ID};
 use tables::{Baked, Tables, Window};
@@ -249,7 +249,7 @@ fn compose_layers(store: &PixelStore, tables: &Baked, row: &mut [u32], src: usiz
 /// half-drawn store is replaced by the next, because whoever finishes
 /// drawing raises the store's flag after its writes.
 pub struct Compositor {
-    store: Arc<PixelStore>,
+    store: ShownStore,
     word: usize,
     map: Arc<Mutex<ColourMap>>,
     tables: Arc<Mutex<Tables>>,
@@ -258,9 +258,8 @@ pub struct Compositor {
 }
 
 impl Compositor {
-    pub fn new(store: Arc<PixelStore>, word: usize, map: Arc<Mutex<ColourMap>>, tables: Arc<Mutex<Tables>>, display: Arc<Display>) -> Compositor {
-        let n = store.width() as usize * store.height() as usize;
-        Compositor { store, word, map, tables, display, frame: vec![0; n] }
+    pub fn new(store: impl Into<ShownStore>, word: usize, map: Arc<Mutex<ColourMap>>, tables: Arc<Mutex<Tables>>, display: Arc<Display>) -> Compositor {
+        Compositor { store: store.into(), word, map, tables, display, frame: Vec::new() }
     }
 
     /// The window the frames go to.
@@ -271,7 +270,7 @@ impl Compositor {
     /// Whether something drew since the last call. The flag is cleared
     /// before the pixels are read.
     pub fn drawn(&mut self) -> bool {
-        self.store.take_touched()
+        self.store.get().take_touched()
     }
 
     /// Compose the frame into `screen`.
@@ -279,9 +278,11 @@ impl Compositor {
         // The tables are copied once per frame, under their lock; the store
         // is read as it is, without waiting for drawing.
         let map = self.map.lock().clone();
-        let (w, h) = (self.store.width() as usize, self.store.height() as usize);
+        let store = self.store.get();
+        let (w, h) = (store.width() as usize, store.height() as usize);
+        self.frame.resize(w * h, 0);
         let tables = self.tables.lock().snapshot();
-        compose(&self.store, self.word, &map, &tables, &mut self.frame, w);
+        compose(&store, self.word, &map, &tables, &mut self.frame, w);
         let stride = crate::disp::FB_STRIDE;
         let width = w.min(stride);
         let height = h.min(screen.fb_rgb.len() / stride);
@@ -298,44 +299,51 @@ impl Compositor {
 /// they run while the command stream does and never hold it up (a screenshot
 /// composes 1.3 million pixels, and the pipe's state is not taken out for that).
 pub struct Pixels {
-    store: Arc<PixelStore>,
+    store: ShownStore,
     map: Arc<parking_lot::Mutex<ColourMap>>,
     tables: Arc<parking_lot::Mutex<Tables>>,
 }
 
 impl Pixels {
-    pub fn new(store: Arc<PixelStore>, map: Arc<parking_lot::Mutex<ColourMap>>, tables: Arc<parking_lot::Mutex<Tables>>) -> Pixels {
+    pub fn new(store: ShownStore, map: Arc<parking_lot::Mutex<ColourMap>>, tables: Arc<parking_lot::Mutex<Tables>>) -> Pixels {
         Pixels { store, map, tables }
     }
 
     /// The words of one pixel that have an array, as the planes hold them.
     fn pix(&self, x: u32, y: u32, w: &mut dyn Write) -> io::Result<()> {
-        if self.store.word_slot(x, y, 0).is_none() {
-            return writeln!(w, "({x}, {y}) is outside the {} x {} managed area", self.store.width(), self.store.height());
+        let store = self.store.get();
+        if store.word_slot(x, y, 0).is_none() {
+            return writeln!(w, "({x}, {y}) is outside the {} x {} managed area", store.width(), store.height());
         }
-        let words = self.store.allocated();
+        let words = store.allocated();
         for i in &words {
-            writeln!(w, "word {i:2}  {:#010x}", self.store.read(x, y, *i))?;
+            writeln!(w, "word {i:2}  {:#010x}", store.read(x, y, *i))?;
         }
         writeln!(w, "{} word arrays allocated", words.len())
     }
 
-    /// The frame the display would show now, composed here from the store as it
+    /// The managed area the display would show now, composed here from the store as it
     /// stands, without waiting for a display thread: rows from the top, one word a
     /// pixel (0xAABBGGRR).
+    #[cfg(test)]
     pub fn frame(&self) -> Vec<u32> {
-        let w = self.store.width() as usize;
-        let mut frame = vec![0u32; w * self.store.height() as usize];
+        self.compose_store(&self.store.get())
+    }
+
+    fn compose_store(&self, store: &PixelStore) -> Vec<u32> {
+        let w = store.width() as usize;
+        let mut frame = vec![0u32; w * store.height() as usize];
         let map = self.map.lock().clone();
         let tables = self.tables.lock().snapshot();
-        compose(&self.store, super::textport::COLOUR_WORD, &map, &tables, &mut frame, w);
+        compose(store, super::textport::COLOUR_WORD, &map, &tables, &mut frame, w);
         frame
     }
 
     /// The frame written as a PNG.
     fn shot(&self, path: &str) -> Result<(usize, usize), String> {
-        let (w, h) = (self.store.width() as usize, self.store.height() as usize);
-        crate::disp::save_png(path, &self.frame(), w, h, None)
+        let store = self.store.get();
+        let (w, h) = (store.width() as usize, store.height() as usize);
+        crate::disp::save_png(path, &self.compose_store(&store), w, h, None)
     }
 }
 
@@ -343,7 +351,7 @@ impl Pixels {
     /// A pixel monitor command; false if `args` is not one.
     pub fn read(&self, args: &[&str], w: &mut dyn Write) -> io::Result<bool> {
         match args {
-            ["hash"] => writeln!(w, "{:016x}", self.store.checksum())?,
+            ["hash"] => writeln!(w, "{:016x}", self.store.get().checksum())?,
             ["shot", path] => match self.shot(path) {
                 Ok((w_, h_)) => writeln!(w, "{path}: {w_} x {h_}")?,
                 Err(e) => writeln!(w, "kona: {e}")?,

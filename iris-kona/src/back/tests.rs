@@ -1298,6 +1298,76 @@ fn starting_the_firmware_runs_the_built_in_combination_on_the_channels() {
     assert_eq!(words(RETURN_PAGE + 8, 3), [9, 0, 9], "and channel 0 is not");
 }
 
+/// A stored combination's managed area is the one the board holds, draws into and shows; the next start
+/// without one goes back to 1280x1024, and so does a reset.
+#[test]
+fn a_stored_combination_sets_the_managed_area() {
+    let (mut b, mut r) = (backend(), Rig::new());
+    let shown = b.pixels();
+    let request = |w: u32, h: u32| {
+        let depth = u32::MAX;
+        [VIDEO_SETUP_FRAME_BUFFER, w, h, depth, VIDEO_SETUP_FRAME_BUFFER.wrapping_add(w).wrapping_add(h).wrapping_add(depth)]
+    };
+    let texture = b.store.texture() as *const _;
+    r.send(&mut b, Job::FirmwareStart { combination: &request(1920, 1200) });
+    assert_eq!((r.core.managed, r.core.pixel_depth), ((1920, 1200), 1));
+    assert!(run(&mut b, &["status"]).1.contains("managed area      1920 x 1200"));
+    assert!(run(&mut b, &["status"]).1.contains("record bound      16 words per pixel"));
+    // A box past the old area's corner lands, and the reader the monitor kept sees the new area.
+    b.store.write(1900, 1100, textport::COLOUR_WORD, 1);
+    assert_eq!(b.store.read(1900, 1100, textport::COLOUR_WORD), 1);
+    assert_eq!(shown.frame().len(), 1920 * 1200);
+    assert_eq!(b.gl.screen().x1, 1920);
+    assert_eq!(b.store.texture() as *const _, texture, "texture memory is the same");
+    // A live request changes nothing until the next start.
+    r.send(&mut b, Job::Video { command: VIDEO_SETUP_FRAME_BUFFER, data: &[1600, 1200, u32::MAX] });
+    assert_eq!((r.core.managed, b.store.width()), ((1920, 1200), 1920));
+    r.send(&mut b, Job::FirmwareStart { combination: &[] });
+    assert_eq!((r.core.managed, b.store.width()), ((1280, 1024), 1280));
+    // Past what the model holds, the built-in combination runs instead.
+    r.send(&mut b, Job::FirmwareStart { combination: &request(8200, 128) });
+    assert_eq!(r.core.managed, (1280, 1024));
+    // Four screens in a row are within what two raster managers and iris hold.
+    r.send(&mut b, Job::FirmwareStart { combination: &request(5120, 1024) });
+    assert_eq!((r.core.managed, b.store.width()), ((5120, 1024), 5120));
+    r.send(&mut b, Job::FirmwareStart { combination: &request(1920, 1200) });
+    b.reset();
+    assert_eq!(b.store.width(), 1280);
+}
+
+/// A whole snapshot loads into a board whose managed area is larger or smaller than the saved one, and a
+/// saved area iris does not hold is refused with the board as it was.
+#[test]
+fn a_snapshot_brings_its_managed_area() {
+    let dir = crate::test_temp::TempPath::dir("kona-area-snapshot");
+    let cs = crate::chunk_store::ChunkStore::new(&*dir);
+    // A board whose flash holds a combination of this area, its firmware started, its last pixel lit.
+    let started = |w: u32, h: u32| {
+        let (_host, kona) = board();
+        let depth = 0;
+        for word in [0x1ec, 1, 1, 5, VIDEO_SETUP_FRAME_BUFFER, w, h, depth, VIDEO_SETUP_FRAME_BUFFER + w + h + depth] {
+            assert_eq!(kona.test_write(0xc10000, 4, word as u64), crate::traits::BUS_OK);
+        }
+        assert_eq!(kona.test_write(0x800328, 4, 1), crate::traits::BUS_OK);
+        kona.with_backend(|b| assert!(b.store.write(w - 1, h - 1, textport::COLOUR_WORD, w)));
+        kona
+    };
+    let (large, small) = (started(1920, 1200), started(1280, 1024));
+    let (saved_large, saved_small) = (large.save_chunks(&cs).unwrap(), small.save_chunks(&cs).unwrap());
+    for (into, saved, w, h) in [(small, saved_large, 1920, 1200), (large, saved_small, 1280, 1024)] {
+        into.load_chunks(&cs, &saved).unwrap();
+        into.with_backend(|b| assert_eq!((b.area(), b.store.read(w - 1, h - 1, textport::COLOUR_WORD)), ((w, h), w)));
+        assert_eq!(into.save_chunks(&cs).unwrap(), saved);
+        // The area is the last thing in the state.
+        let mut blob = into.state_bytes(&mut into.shared.pipe.lock()).unwrap();
+        let at = blob.len() - 8;
+        blob[at..at + 4].copy_from_slice(&9000u32.to_le_bytes());
+        let refused = into.load_state(&mut into.shared.pipe.lock(), &blob).unwrap_err();
+        assert!(refused.contains("managed area"), "{refused}");
+        assert_eq!(into.save_chunks(&cs).unwrap(), saved, "a refused load changed the board");
+    }
+}
+
 /// A Get posts its reply on the return page from byte 8 and the ready word with it (`post_return`
 /// writes the data first and the ready word last); a setter posts nothing.
 #[test]

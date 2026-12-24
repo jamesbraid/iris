@@ -265,6 +265,10 @@ impl GlPath {
         self.screen
     }
 
+    pub fn set_screen(&mut self, (width, height): (u32, u32)) {
+        self.screen = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
+    }
+
     /// A path for a managed area of `screen` pixels, width and height.
     pub fn new(screen: (u32, u32)) -> GlPath {
         GlPath { counts: GlCounts::default(), #[cfg(test)] census: false, screen: Rect { x0: 0, y0: 0, x1: screen.0 as i32, y1: screen.1 as i32 }, clip: Clip::default(), prim: Vec::with_capacity(64), seen: 0, texgen: false, texgen_normal: false }
