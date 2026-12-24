@@ -36,7 +36,7 @@ shaders. `Gr2::new` sets `IRIS_GR2_JIT`'s mode.
 
 ## Exactness
 
-- The emitters mirror `draw_shaded_span` / `draw_flat_span` and their
+- The emitters mirror `draw_shaded_span` / `draw_flat_span` / `flat_span_tested` and their
   helpers. Change the interpreter and the emitter together. Then run
   `cargo test --release --features gr2-jit --lib re3_jit`.
 - The sweep compares whole VRAM, the Z buffer and the iterators. Mutating
