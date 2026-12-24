@@ -394,6 +394,8 @@ pub const VC3_SRAM_POINTER: usize = 7;
 /// Line table, a run's first word: the line is in the picture.
 const VC3_LINE_VISIBLE: u8 = 1 << 5;
 const VC3_CURRENT_LINE: usize = 0xB;
+/// VC3 register: the cursor X the beam last latched.
+const CURSOR_X_LATCH_REG: usize = 0xE;
 /// VC3 display control, and its bit that starts the display.
 const VC3_DISPLAY_CONTROL: usize = 0x1E;
 const VC3_DISPLAY_ENABLE: u16 = 1 << 2;
@@ -487,6 +489,10 @@ impl Vc3 {
     fn store(&mut self, v: u16) {
         let index = self.index as usize;
         self.regs[index] = v;
+        // The board latches it at the next frame; a guest waits two before reading.
+        if index == CURSOR_X_REG {
+            self.regs[CURSOR_X_LATCH_REG] = v;
+        }
         if index == VC3_CURRENT_LINE {
             self.line_held = self.regs[VC3_DISPLAY_CONTROL] & VC3_DISPLAY_ENABLE == 0;
         } else if index == VC3_DISPLAY_CONTROL && v & VC3_DISPLAY_ENABLE != 0 {
@@ -787,5 +793,12 @@ mod tests {
         assert_ne!(vc3_read(&mut dcb, 0xB), vc3_read(&mut dcb, 0xB), "the line count runs again");
         vc3_write(&mut dcb, 0xB, 5);
         assert_ne!(vc3_read(&mut dcb, 0xB), vc3_read(&mut dcb, 0xB), "a running display keeps counting");
+    }
+
+    #[test]
+    fn vc3_register_0xe_reads_the_written_cursor_x() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        vc3_write(&mut dcb, CURSOR_X_REG as u64, 671);
+        assert_eq!(vc3_read(&mut dcb, 0xE), 671);
     }
 }
