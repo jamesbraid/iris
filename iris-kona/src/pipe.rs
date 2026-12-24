@@ -19,7 +19,7 @@
 use super::defs::*;
 use super::dma::Dma;
 use super::flash::{Action as FlashAction, Flash, FlashOp};
-use super::frame::{tables, Packet, Port, Step, FrameTables};
+use super::frame::{tables, Packet, Port, Step, FrameTables, MAX_ARGS};
 use super::front::Host;
 use super::ident::{self, KonaConfig};
 use super::back::display::channels::POWER_UP_DEPTH;
@@ -46,6 +46,81 @@ pub(super) enum Run {
     Calls { token: u32, need: usize, words: Vec<u32> },
 }
 
+impl Run {
+    /// The run open, as the stream module reads and writes it. A saved run that no command
+    /// could have opened is refused and left closed.
+    fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
+        let mut tag = match self {
+            Run::None => 0u32,
+            Run::Words { .. } => 1,
+            Run::Video { .. } => 2,
+            Run::Flash(_) => 3,
+            Run::Calls { .. } => 4,
+        };
+        s.u32(&mut tag);
+        if s.loading() {
+            *self = match tag {
+                0 => Run::None,
+                1 => Run::Words { grammar: Grammar::Textport, selector: 0, args: Vec::new(), words: Vec::new(), remaining: 0 },
+                2 => Run::Video { command: 0, data: Vec::new(), sum: 0 },
+                3 => Run::Flash(FlashOp::default()),
+                4 => Run::Calls { token: 0, need: 0, words: Vec::new() },
+                _ => {
+                    s.fail("a saved run is of a kind the pipe has not got");
+                    Run::None
+                }
+            };
+        }
+        let bad = match self {
+            Run::None => false,
+            Run::Words { grammar, selector, args, words, remaining } => {
+                let mut g = match grammar {
+                    Grammar::Textport => 0u32,
+                    Grammar::Kernel => 1,
+                    Grammar::Gl => 2,
+                };
+                s.u32(&mut g);
+                s.u32(selector);
+                s.vec_u32(args);
+                s.vec_u32(words);
+                s.u32(remaining);
+                if s.loading() {
+                    *grammar = match g {
+                        1 => Grammar::Kernel,
+                        2 => Grammar::Gl,
+                        _ => Grammar::Textport,
+                    };
+                }
+                g > 2 || args.len() > MAX_ARGS || *remaining == 0
+            }
+            Run::Video { command, data, sum } => {
+                s.u32(command);
+                s.vec_u32(data);
+                s.u32(sum);
+                match super::tables::VIDEO.get(*command as usize).copied().flatten() {
+                    Some(n) => data.len() > n as usize,
+                    None => data.len() >= VIDEO_SEARCH_MAX_WORDS,
+                }
+            }
+            Run::Flash(op) => {
+                op.visit(s);
+                false
+            }
+            Run::Calls { token, need, words } => {
+                s.u32(token);
+                s.usize(need);
+                s.vec_u32(words);
+                let max = 2 * LIST_CALLS_MAX.max(LIST_CALLS_POOL_MAX) as usize;
+                !matches!(*token, EXECUTE_LIST_BY_LIST_DMA_REPEATED | EXECUTE_LIST_BY_INPUT_DMA_REPEATED) || *need == 0 || *need > max || words.len() >= *need
+            }
+        };
+        if s.loading() && bad {
+            s.fail("a saved run does not fit the command that opens it");
+            *self = Run::None;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BitmapState {
     Idle,
@@ -66,6 +141,31 @@ struct Bitmap {
 impl Bitmap {
     fn idle() -> Self {
         Bitmap { state: BitmapState::Idle, header: Vec::new(), payload: Vec::new(), expected: 0 }
+    }
+
+    /// The blit in progress, as the stream module reads and writes it.
+    fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
+        let mut state = self.state as u32;
+        s.u32(&mut state);
+        s.vec_u32(&mut self.header);
+        s.vec_u32(&mut self.payload);
+        s.usize(&mut self.expected);
+        if s.loading() {
+            self.state = match state {
+                1 => BitmapState::Header,
+                2 => BitmapState::Payload,
+                _ => BitmapState::Idle,
+            };
+            let fits = match self.state {
+                BitmapState::Idle => self.header.is_empty() && self.payload.is_empty() && state == 0,
+                BitmapState::Header => self.header.len() < BITMAP_HEADER_WORDS && self.payload.is_empty(),
+                BitmapState::Payload => self.header.len() == BITMAP_HEADER_WORDS && self.expected as u64 == (self.header[0] as u64 * self.header[1] as u64).div_ceil(32) && self.expected as u64 <= BITMAP_MAX_PAYLOAD_WORDS && self.payload.len() < self.expected,
+            };
+            if !fits {
+                s.fail("a saved bitmap blit is not one the pipe could be taking");
+                *self = Bitmap::idle();
+            }
+        }
     }
 }
 
@@ -97,7 +197,7 @@ pub(super) struct Input {
 }
 
 impl Input {
-    /// The stream's position between commands, as the stream module reads and writes it.
+    /// The stream's position and the commands it has open, as the stream module reads and writes them.
     fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
         let Self { textport: _, gl: _, kernel_suspended: _, expect_sync: _, gl_sync_held: _, level1: _, level1_arg: _, gl_token_high: _, bitmap: _, run: _, spare_args: _, spare_words: _ } = self;
@@ -106,13 +206,11 @@ impl Input {
         s.u8(&mut self.level1);
         s.u32(&mut self.level1_arg);
         s.u32(&mut self.gl_token_high);
-        if s.loading() {
-            self.textport.reset();
-            self.gl.reset();
-            self.kernel_suspended.reset();
-            self.bitmap = Bitmap::idle();
-            self.run = Run::None;
-        }
+        self.textport.visit(s);
+        self.gl.visit(s);
+        self.kernel_suspended.visit(s);
+        self.bitmap.visit(s);
+        self.run.visit(s);
     }
 
     fn new(t: &'static FrameTables) -> Self {
@@ -223,6 +321,14 @@ pub struct LoadSection {
     pub words: u32,
 }
 
+/// A page the pipe answers on: a physical address or none.
+fn visit_page<S: super::stream::Stream>(s: &mut S, page: &mut Option<u64>) {
+    s.opt(page, |s, v| s.u64(v));
+    if s.loading() && page.is_some_and(|a| a >> 44 != 0) {
+        s.fail("a saved answer page is past any physical address");
+    }
+}
+
 impl Core {
     pub fn new(cfg: KonaConfig, flash: Flash) -> Self {
         let t = tables();
@@ -266,18 +372,9 @@ impl Core {
         }
     }
 
-    /// Whether the stream is between commands, which is the only place a snapshot is
-    /// taken: no framer has a command open, no run waits for its words and no swap is
-    /// part way in (the context table's saved streams too).
-    pub(super) fn at_boundary(&self) -> Result<(), String> {
-        let idle = |i: &Input| !i.textport.framing() && !i.gl.framing() && !i.kernel_suspended.framing() && matches!(i.run, Run::None) && i.bitmap.state == BitmapState::Idle;
-        let still = idle(&self.input) && self.saved.iter().flatten().all(|i| idle(i)) && !self.kernel.framing() && !self.dma_fifo.framing() && self.swapin.stage == SwapStage::Idle && !self.dma.running();
-        if still { Ok(()) } else { Err("the command stream is in the middle of a command".into()) }
-    }
-
     /// The pipe's registers, pages, contexts and memories, as the stream module reads
-    /// and writes them. Save only `at_boundary`; the configuration and the framing tables
-    /// are the build's. A loaded stream starts with every framer idle.
+    /// and writes them, commands part way included. The configuration and the framing tables
+    /// are the build's.
     pub(super) fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
         let Self { cfg: _, tables: _, input: _, saved: _, kernel: _, dma_fifo: _, kernel_input: _, kernel_privileged: _, suspended_owner: _, gl_grammar: _, swapin: _, return_page: _, reason_page: _, reason_unread: _, reason_posted: _, reason_queue: _, contexts: _, context_count: _, current: _, context_page_pending: _, failed: _, managed: _, pixel_depth: _, map_ram: _, flash: _, dma: _, dma_fault: _, port_addr: _, icu_control: _, arm_low: _, arm_high: _, load_open: _, load_count: _, load_sections: _, load_record: _, indirect_select: _ } = self;
@@ -298,28 +395,39 @@ impl Core {
         s.bool(&mut self.kernel_privileged);
         s.opt(&mut self.suspended_owner, |s, v| s.usize(v));
         s.bool(&mut self.gl_grammar);
-        s.opt(&mut self.return_page, |s, v| s.u64(v));
-        s.opt(&mut self.reason_page, |s, v| s.u64(v));
+        visit_page(s, &mut self.return_page);
+        visit_page(s, &mut self.reason_page);
         s.bool(&mut self.reason_unread);
         s.u32(&mut self.reason_posted);
         let n = s.len(self.reason_queue.len());
         if s.loading() {
+            if n > REASON_QUEUE {
+                s.fail("more reasons are saved than the queue holds");
+            }
             self.reason_queue.clear();
-            self.reason_queue.resize(n.min(1 << 16), (0, [0; REASON_WORDS], 0));
+            self.reason_queue.resize(n.min(REASON_QUEUE), (0, [0; REASON_WORDS], 0));
         }
         for (a, w, b) in self.reason_queue.iter_mut() {
             s.u32(a);
             s.u32s(w);
             s.usize(b);
+            if s.loading() && *b > REASON_WORDS {
+                s.fail("a saved reason is longer than the reason page takes");
+                *b = 0;
+            }
         }
         s.len(self.contexts.len());
         for c in self.contexts.iter_mut() {
             s.u32(&mut c.save_page);
             s.u32(&mut c.save_offset);
-            s.opt(&mut c.return_page, |s, v| s.u64(v));
+            visit_page(s, &mut c.return_page);
         }
         s.usize(&mut self.context_count);
         s.opt(&mut self.current, |s, v| s.usize(v));
+        if s.loading() && self.current.into_iter().chain(self.suspended_owner).chain([self.context_count]).any(|c| c > CONTEXT_LIMIT) {
+            s.fail("a saved context is outside the context table");
+            (self.current, self.suspended_owner, self.context_count) = (None, None, 0);
+        }
         s.bool(&mut self.context_page_pending);
         let mut failed = self.failed.clone().unwrap_or_default();
         let mut has = self.failed.is_some();
@@ -352,13 +460,30 @@ impl Core {
                 s.u32(&mut l.words);
             }
         }
+        if s.loading() && self.load_open && self.load_count == 0 {
+            s.fail("a saved firmware load has a section open and none begun");
+        }
         s.u32(&mut self.indirect_select);
+        self.kernel.visit(s);
+        self.dma_fifo.visit(s);
+        let w = &mut self.swapin;
+        let mut stage = w.stage as u32;
+        s.u32(&mut stage);
+        s.u32s(&mut w.header);
+        s.u32(&mut w.mode);
+        s.u64(&mut w.data_left);
         if s.loading() {
-            for p in [&mut self.kernel, &mut self.dma_fifo] {
-                p.reset();
+            w.stage = match stage {
+                1 => SwapStage::Mode,
+                2 => SwapStage::Data,
+                3 => SwapStage::Reason,
+                _ => SwapStage::Idle,
+            };
+            // A reset leaves the count of a swap-in it cuts short, which only the data stage reads.
+            if stage > 3 || (w.stage == SwapStage::Data && w.data_left == 0) || w.data_left > SWAP_MAX_BYTES / 4 {
+                s.fail("a saved swap-in is not one the pipe could be taking");
+                (w.stage, w.data_left) = (SwapStage::Idle, 0);
             }
-            self.swapin.stage = SwapStage::Idle;
-            self.swapin.data_left = 0;
         }
     }
 
@@ -398,6 +523,11 @@ impl Core {
         self.load_sections.clear();
         self.load_record.clear();
         self.indirect_select = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_current(&mut self, slot: Option<usize>) {
+        self.current = slot;
     }
 
     /// Words the framers hold of commands still arriving.
@@ -1646,5 +1776,46 @@ mod tests {
         core.context_activate(&h, &mut be, CONTEXT_IMAGE_LOAD, save(7), 0);
         assert_eq!(core.return_page, None);
         let _ = t;
+    }
+
+    /// Why a load refuses the state `change` makes of a new pipe's, empty when it does not.
+    fn refused(change: fn(&mut Core)) -> String {
+        let (mut a, mut b) = (rig().2, rig().2);
+        change(&mut a);
+        crate::stream::refusal(|w| a.visit(w), |r| b.visit(r))
+    }
+
+    /// The most a video command of a known length holds before its checksum loads, and so does a new pipe.
+    #[test]
+    fn a_saved_state_the_pipe_can_be_in_loads() {
+        assert_eq!(refused(|_| {}), "");
+        assert_eq!(refused(|c| c.input.run = Run::Video { command: 6, data: vec![0; 4107], sum: 0 }), "");
+        assert_eq!(refused(|c| c.input.bitmap = Bitmap { state: BitmapState::Payload, header: vec![33, 1, 0, 0, 0, 0], payload: vec![0], expected: 2 }), "");
+    }
+
+    /// State no command leaves is refused before the board takes any of it: each of these would index past
+    /// a table, wait for ever or keep every later word.
+    #[test]
+    fn a_saved_state_the_pipe_cannot_be_in_is_refused() {
+        let rows: [(&str, fn(&mut Core)); 16] = [
+            ("longer than the reason page", |c| c.reason_queue.push_back((0, [0; REASON_WORDS], REASON_WORDS + 1))),
+            ("more reasons", |c| c.reason_queue.resize(REASON_QUEUE + 1, (0, [0; REASON_WORDS], 0))),
+            ("does not fit the command", |c| c.input.run = Run::Words { grammar: Grammar::Gl, selector: 0, args: Vec::new(), words: Vec::new(), remaining: 0 }),
+            ("does not fit the command", |c| c.input.run = Run::Calls { token: EXECUTE_LIST_BY_LIST_DMA_REPEATED, need: 2, words: vec![0; 2] }),
+            ("does not fit the command", |c| c.input.run = Run::Video { command: 6, data: vec![0; 4108], sum: 0 }),
+            ("does not fit the command", |c| c.input.run = Run::Video { command: 0xffff, data: vec![0; VIDEO_SEARCH_MAX_WORDS], sum: 0 }),
+            ("not one the pipe could be taking", |c| c.swapin.stage = SwapStage::Data),
+            ("not one the pipe could be taking", |c| (c.swapin.stage, c.swapin.data_left) = (SwapStage::Data, SWAP_MAX_BYTES / 4 + 1)),
+            ("a saved bitmap blit is not one", |c| c.input.bitmap = Bitmap { state: BitmapState::Payload, header: vec![1, u32::MAX, 0, 0, 0, 0], payload: Vec::new(), expected: 1 }),
+            ("outside the context table", |c| c.context_count = CONTEXT_LIMIT + 1),
+            ("outside the context table", |c| c.suspended_owner = Some(CONTEXT_LIMIT + 1)),
+            ("past any physical address", |c| c.return_page = Some(u64::MAX)),
+            ("past any physical address", |c| c.reason_page = Some(1 << 44)),
+            ("past any physical address", |c| c.contexts[3].return_page = Some(1 << 44)),
+            ("none begun", |c| c.load_open = true),
+            ("not one the pipe registers", |c| c.dma.pool = Some((0, DMA_POOL_MAX + 1))),
+        ];
+        let missed: Vec<_> = rows.into_iter().enumerate().map(|(i, (why, spoil))| (i, why, refused(spoil))).filter(|(_, why, got)| !got.contains(why)).collect();
+        assert!(missed.is_empty(), "row, wanted, got: {missed:?}");
     }
 }

@@ -15,6 +15,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
+- An Onyx2 or Onyx 3000 with an InfiniteReality pipe saves and restores snapshots; both were refused before. Not yet
+  tried with IRIX running.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
@@ -278,10 +280,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.
 - The Fuel and the Tezro save and restore snapshots, VPro included, and so do two-node machines: the Origin 2000,
-  the Origin 3200, and the Onyx2 and Onyx 3000 without an InfiniteReality pipe (an Onyx 3000 with a V12). A snapshot
-  loads only with the processor count it was taken with. Fuel, Tezro, Origin 2000, Onyx2, Origin 3200, Onyx 3000.
-- A one-node Origin 2000, and a one-node Onyx2 without a graphics pipe, save and restore snapshots, with one or two
-  processors. Origin 2000, Onyx2.
+  the Origin 3200, the Onyx2 and the Onyx 3000. A snapshot loads only with the processor count it was taken with.
+  Fuel, Tezro, Origin 2000, Onyx2, Origin 3200, Onyx 3000.
+- A one-node Origin 2000 and a one-node Onyx2 save and restore snapshots, with one or two processors.
+  Origin 2000, Onyx2.
 - A snapshot saved while the PROM still ran from processor cache is refused at the save with the reason; before, the
   save succeeded and its load was refused. All MIPS machines.
 - Saved states, and the iPad's resume, load again for a machine whose uncompressed CHD the guest wrote to; they were

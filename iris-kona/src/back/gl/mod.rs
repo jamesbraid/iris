@@ -270,6 +270,33 @@ impl GlPath {
         self.screen = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
     }
 
+    /// The primitive open, as the stream module reads and writes it: the clip planes it began
+    /// under, its vertices and how many it has taken. The context's `Gl` says whether one is open.
+    pub fn visit<S: crate::stream::Stream>(&mut self, s: &mut S) {
+        for p in self.clip.user.iter_mut() {
+            s.f32s(p);
+        }
+        s.u32(&mut self.clip.user_on);
+        s.u32(&mut self.seen);
+        s.bool(&mut self.texgen);
+        s.bool(&mut self.texgen_normal);
+        let n = s.len(self.prim.len());
+        if s.loading() {
+            if n > MAX_POLY - 12 {
+                s.fail("a saved primitive is longer than the path takes");
+            }
+            self.prim.clear();
+            self.prim.resize(n.min(MAX_POLY - 12), KVertex::default());
+        }
+        for v in self.prim.iter_mut() {
+            for a in [&mut v.h, &mut v.e, &mut v.c, &mut v.cb, &mut v.t] {
+                s.f32s(a);
+            }
+            s.u32(&mut v.oc);
+            s.bool(&mut v.edge);
+        }
+    }
+
     /// A path for a managed area of `screen` pixels, width and height.
     pub fn new(screen: (u32, u32)) -> GlPath {
         GlPath { counts: GlCounts::default(), #[cfg(test)] census: false, screen: Rect { x0: 0, y0: 0, x1: screen.0 as i32, y1: screen.1 as i32 }, clip: Clip::default(), prim: Vec::with_capacity(64), seen: 0, texgen: false, texgen_normal: false }
@@ -515,14 +542,15 @@ impl GlPath {
         }
     }
 
-    /// Add a vertex to the open primitive and draw what it completes.
+    /// Add a vertex to the open primitive and draw what it completes. The contexts share `prim`, so a
+    /// switch between two open primitives can leave more vertices here than the mode holds.
     fn take(&mut self, gl: &mut Gl, v: KVertex, prims: &mut Prims) {
         self.seen += 1;
         let n = self.prim.len();
         match gl.prim {
             BEGIN_PRIMITIVE_POINTS => self.point(gl, v, prims),
             BEGIN_PRIMITIVE_INDEPENDENT_LINES => {
-                if n == 1 {
+                if n >= 1 {
                     let a = self.prim[0];
                     self.prim.clear();
                     self.line(gl, a, v, prims);
@@ -542,7 +570,7 @@ impl GlPath {
             }
             BEGIN_PRIMITIVE_INDEPENDENT_TRIANGLES => {
                 self.prim.push(v);
-                if self.prim.len() == 3 {
+                if self.prim.len() >= 3 {
                     let t = [self.prim[0], self.prim[1], self.prim[2]];
                     self.prim.clear();
                     self.polygon(gl, &t, 2, prims);
@@ -569,7 +597,7 @@ impl GlPath {
             }
             BEGIN_PRIMITIVE_INDEPENDENT_QUADS => {
                 self.prim.push(v);
-                if self.prim.len() == 4 {
+                if self.prim.len() >= 4 {
                     let q = [self.prim[0], self.prim[1], self.prim[2], self.prim[3]];
                     self.prim.clear();
                     self.polygon(gl, &q, 3, prims);

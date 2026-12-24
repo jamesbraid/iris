@@ -129,7 +129,7 @@ pub const MAX_WRITE_WORDS: usize = 16 << 20;
 const READ_LIMIT: usize = 0x4000 - 8;
 
 /// A write that has announced its rows and waits for them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Pending {
     x: i32,
     y: i32,
@@ -191,13 +191,8 @@ pub struct Pixel {
 }
 
 impl Pixel {
-    /// Whether a write waits for its rows or a read bracket is open, neither of which a
-    /// snapshot carries.
-    pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.read_dma.is_some()
-    }
-
-    /// The set-up, as the stream module reads and writes it (the counters are not saved).
+    /// The set-up, a write waiting for its rows and an open read bracket, as the stream module
+    /// reads and writes them (the counters are not saved).
     pub fn visit<S: crate::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
         let Self { setup: _, pending: _, read_dma: _, counts: _, row: _ } = self;
@@ -206,8 +201,32 @@ impl Pixel {
                 s.u32(w);
             }
         });
-        if s.loading() {
+        s.opt(&mut self.pending, |s, p| {
+            s.i32(&mut p.x);
+            s.i32(&mut p.y);
+            s.usize(&mut p.words);
+            s.bool(&mut p.dma);
+        });
+        s.opt(&mut self.read_dma, |s, d| {
+            s.u32s(&mut d.descriptor);
+            s.bool(&mut d.refused);
+            s.u32s(&mut d.header);
+            s.bool(&mut d.texels);
+            let mut has = d.data.is_some();
+            s.bool(&mut has);
+            if s.loading() {
+                d.data = has.then(Vec::new);
+            }
+            if let Some(v) = &mut d.data {
+                s.vec_u8(v);
+            }
+        });
+        if s.loading() && self.pending.is_some_and(|p| p.words == 0) {
+            s.fail("a saved pixel write waits for no rows");
             self.pending = None;
+        }
+        if s.loading() && self.read_dma.as_ref().is_some_and(|d| !d.refused && d.buffer().is_none()) {
+            s.fail("a saved read bracket names no buffer");
             self.read_dma = None;
         }
     }
@@ -226,7 +245,7 @@ impl Pixel {
 /// A read bracket the kernel opened with select-feed start: where the host
 /// buffer is and how its lines lie, and, once the read inside it has run, the
 /// bytes waiting for the bracket's finish.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct ReadDma {
     descriptor: [u32; 6],
     refused: bool,
@@ -1039,6 +1058,29 @@ mod tests {
     const GLYPH: [u32; 13] = [0xfff0, 0x123 | 4 << 20, 0, 0, 0xf00fff, 0, 0x180c, 0x40001, 1, 6, 0, 1, 1];
     /// An opaque one-bit image: foreground index 0x1230, background 0x10.
     const OPAQUE_GC: [u32; 13] = [0x1230, 0, 0x10, 0, 0xf00fff, 0, 0x180c, 0x40001, 1, 6, 5, 1, 1];
+
+    /// Every write announces some words, so one saved waiting for none is refused.
+    #[test]
+    fn a_saved_write_that_waits_for_nothing_is_refused() {
+        let refused = |words| {
+            let mut p = Pixel { pending: Some(Pending { words, ..Default::default() }), ..Default::default() };
+            crate::stream::refusal(|w| p.visit(w), |r| Pixel::default().visit(r))
+        };
+        assert_eq!(refused(1), "");
+        assert!(refused(0).contains("waits for no rows"));
+    }
+
+    /// A bracket whose descriptor names no buffer is marked refused when it opens, so a saved one that is not is
+    /// refused: its length would be allocated.
+    #[test]
+    fn a_saved_read_bracket_that_names_no_buffer_is_refused() {
+        let load = |length, refused| {
+            let mut p = Pixel { read_dma: Some(ReadDma { descriptor: [0x100, 0x9000, length, 64, 0, 0], refused, ..Default::default() }), ..Default::default() };
+            crate::stream::refusal(|w| p.visit(w), |r| Pixel::default().visit(r))
+        };
+        assert_eq!([load(128, false), load(u32::MAX, true)], ["", ""]);
+        assert!(load(u32::MAX, false).contains("names no buffer"));
+    }
 
     fn rig(gc: &[u32; 13]) -> (XState, PixelStore) {
         let mut x = XState::default();

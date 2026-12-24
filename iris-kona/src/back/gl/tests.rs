@@ -1304,3 +1304,33 @@ fn the_class_table_is_the_families_asked_in_order() {
     assert_eq!(class(BIND_2D_MIP_MAPPED_TEXTURE), Class::Texture);
     assert_eq!(class(SET_PIXEL_STORE_PARAMETER_INTEGER_FORM), Class::Pixel, "pixel state wins over the texture family that also lists it");
 }
+
+/// More vertices held than the open mode takes, which a switch between two contexts' primitives leaves, are
+/// dropped with the next one drawn; they do not collect until the end command.
+#[test]
+fn vertices_past_the_open_mode_do_not_collect() {
+    for mode in [BEGIN_PRIMITIVE_INDEPENDENT_LINES, BEGIN_PRIMITIVE_INDEPENDENT_TRIANGLES, BEGIN_PRIMITIVE_INDEPENDENT_QUADS] {
+        let mut r = Rig::new();
+        r.begin(BEGIN_PRIMITIVE_POLYGON);
+        for i in 0..6 {
+            r.v(0.1 * i as f32, 0.0);
+        }
+        r.gl.prim = mode;
+        for i in 0..40 {
+            r.v(0.0, 0.01 * i as f32);
+            assert!(r.path.prim.len() < 6, "{mode:#x}: {} held", r.path.prim.len());
+        }
+    }
+}
+
+/// A primitive longer than the clipper's arrays is refused.
+#[test]
+fn a_saved_primitive_past_the_longest_is_refused() {
+    let refused = |n: usize| {
+        let (mut a, mut b) = (Rig::new().path, Rig::new().path);
+        a.prim.resize(n, KVertex::default());
+        crate::stream::refusal(|w| a.visit(w), |r| b.visit(r))
+    };
+    assert_eq!(refused(MAX_POLY - 12), "");
+    assert!(refused(MAX_POLY - 11).contains("longer than the path takes"));
+}

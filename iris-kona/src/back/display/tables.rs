@@ -240,6 +240,7 @@ impl Tables {
         s.u32s(&mut self.mode);
         for b in self.bank.iter_mut() {
             s.u8(b);
+            *b &= 1;
         }
         s.u32(&mut self.cursor_mode);
         s.u32(&mut self.cursor_at);
@@ -699,6 +700,15 @@ impl Baked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window is placed on the buffer the table says is shown, of which there are two.
+    #[test]
+    fn a_saved_buffer_number_is_one_of_two() {
+        let (mut a, mut b) = (Tables::default(), Tables::default());
+        (a.bank[20], a.bank[21]) = (1, 7);
+        assert_eq!(crate::stream::refusal(|w| a.visit(w), |r| b.visit(r)), "");
+        assert_eq!([b.bank(19), b.bank(20), b.bank(21)], [0, 1, 1]);
+    }
 
     #[test]
     fn entries_load_at_their_address_and_narrow_to_eight_bits() {

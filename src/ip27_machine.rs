@@ -469,10 +469,8 @@ fn onyx2(
     let mut leaves = flash_part(flash);
     leaves.extend(attach_mediaio(timers, cfg, &pci_bridge, &mut io)?);
     add_snapshot_parts(&mut io, leaves, vec![("xbow".into(), xbow.clone())]);
-    if pipe.is_some() {
-        if let Some(s) = io.snapshot.as_mut() {
-            s.refusal.get_or_insert_with(|| "its InfiniteReality pipe has no saved state wired in".into());
-        }
+    if let (Some(s), Some(p)) = (io.snapshot.as_mut(), &pipe) {
+        s.boards.push(("kona".into(), crate::snapshot::BoardList::Kona, p.clone()));
     }
     status.set_scsi_wide(true);
     io.status = Some(status);

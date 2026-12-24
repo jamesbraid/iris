@@ -409,11 +409,6 @@ impl Raster {
 }
 
 impl Gl {
-    /// Whether a primitive is open, which a snapshot does not carry.
-    pub fn busy(&self) -> bool {
-        self.in_begin
-    }
-
     /// The context's GL state, as the stream module reads and writes it. The draw state
     /// is made again (`dirty`) on a load.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
@@ -457,6 +452,7 @@ impl Gl {
                 s.u32(&mut r.end);
             }
             s.u32(&mut l.last);
+            s.u32(&mut l.aux);
         }
         s.bool(&mut self.double);
         s.i32s(&mut self.origin);
@@ -477,8 +473,17 @@ impl Gl {
         self.feed.visit(s);
         s.u32(&mut self.attrib_depth);
         self.tally.visit(s);
+        s.bool(&mut self.in_begin);
         if s.loading() {
-            self.in_begin = false;
+            if self.layout.as_ref().is_some_and(|l| !l.is_configured(self.double, self.raster.ms.samples)) {
+                s.fail("a saved frame-buffer layout is not one a configuration gives");
+            }
+            if self.shown > 1 {
+                s.fail("a saved window shows a buffer it has not got");
+            }
+            if !matches!(self.ci, None | Some(4 | 8)) {
+                s.fail("a saved colour-index window has a shift no index has");
+            }
             self.dirty = true;
             self.ds = None;
         }

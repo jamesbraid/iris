@@ -384,14 +384,19 @@ impl KonaBackend {
         self.outputs.iter().map(|(display, _)| display.clone())
     }
 
-    /// Parse the small state of a board with this display generator over throwaway objects, to see that
-    /// it parses, changing nothing.
-    pub(crate) fn check_small<S: stream::Stream>(s: &mut S, display: &crate::ident::Display) -> (u32, u32) {
+    /// Parse a small state over throwaway objects, to see that it parses and fits this board, changing
+    /// nothing. Returns the managed area its pixels are of.
+    pub fn check_small<S: stream::Stream>(&self, s: &mut S) -> (u32, u32) {
         Tables::default().visit(s);
         Textport::default().visit(s);
-        Contexts::default().visit(s);
+        let mut contexts = Contexts::default();
+        contexts.visit(s);
+        if s.ok() && !contexts.textures_are_inside(self.store.texture()) {
+            s.fail("a saved texture level is outside this board's texture memory");
+        }
+        gl::GlPath::new((0, 0)).visit(s);
         display::channels::Channels::new(0).visit(s);
-        Bus::new(display).visit(s);
+        self.bus.clone().visit(s);
         let mut area = (0, 0);
         s.u32(&mut area.0);
         s.u32(&mut area.1);
@@ -419,19 +424,17 @@ impl KonaBackend {
     }
 
     /// The small state the back end holds, as the stream module reads and writes it: the
-    /// display tables, the textport and every context. Refused on save when a context is
-    /// part way through a primitive or a pixel transfer. The counters, the tile scheduler and
-    /// what a frame is composed from are not saved.
-    pub fn visit_small<S: stream::Stream>(&mut self, s: &mut S) -> Result<(), String> {
+    /// display tables, the textport, every context, the open primitive, the channels, the display
+    /// bus and the managed area. The counters, the tile scheduler and what a frame is composed from
+    /// are not saved.
+    pub fn visit_small<S: stream::Stream>(&mut self, s: &mut S) {
         if !s.loading() {
             self.drain();
-            if self.contexts.busy() {
-                return Err("a context is in the middle of a primitive or a pixel transfer".into());
-            }
         }
         self.tables.lock().visit(s);
         self.textport.visit(s);
         self.contexts.visit(s);
+        self.gl.visit(s);
         self.channels.visit(s);
         self.bus.visit(s);
         let mut area = self.area();
@@ -444,7 +447,6 @@ impl KonaBackend {
             self.last_layout = None;
             self.pending_config = None;
         }
-        Ok(())
     }
 
     /// A word on the display bus, from either of the host's ways to it.
@@ -457,31 +459,30 @@ impl KonaBackend {
         crate::ident::class_word(&self.cfg, address).unwrap_or_else(|| self.bus.read(address))
     }
 
-    /// The bulk state as chunks (see `snapshot`), after every queued raster job has run.
-    pub fn save_chunks(&mut self, cs: &crate::chunk_store::ChunkStore) -> std::io::Result<Vec<snapshot::KonaChunk>> {
+    /// The bulk state as parts (see `snapshot`), after every queued raster job has run.
+    pub fn save_parts(&mut self) -> crate::traits::BoardParts {
         self.drain();
-        snapshot::save(&self.store, &self.tables.lock(), cs)
+        snapshot::save(&self.store, &self.tables.lock())
     }
 
-    /// Read and check the bulk state of a board whose managed area is `area` from chunks, changing nothing.
-    pub fn prepare_chunks(&mut self, cs: &crate::chunk_store::ChunkStore, list: &[snapshot::KonaChunk], area: (u32, u32)) -> Result<snapshot::Prepared, String> {
+    /// Check the bulk state's parts, of a board whose managed area is `area`, changing nothing.
+    pub fn prepare_parts<'a>(&mut self, parts: &'a [(String, Vec<u32>)], area: (u32, u32)) -> Result<snapshot::Prepared<'a>, String> {
         self.drain();
-        snapshot::prepare(&self.store, area, &self.tables.lock(), cs, list)
+        snapshot::prepare(&self.store, area, &self.tables.lock(), parts)
     }
 
-    /// Put what `prepare_chunks` read into the store.
-    pub fn apply_chunks(&mut self, p: snapshot::Prepared) -> Result<(), String> {
+    /// Put what `prepare_parts` checked into the store.
+    pub fn apply_parts(&mut self, p: snapshot::Prepared) -> Result<(), String> {
         self.drain();
         let applied = snapshot::apply(&self.store, &mut self.tables.lock(), p);
         self.store.touch();
         applied
     }
 
-    /// Restore the bulk state from chunks.
-    #[allow(dead_code, reason = "the snapshot restore half; only the tests and replays call it so far")]
-    pub fn load_chunks(&mut self, cs: &crate::chunk_store::ChunkStore, list: &[snapshot::KonaChunk]) -> Result<(), String> {
-        let p = self.prepare_chunks(cs, list, self.area())?;
-        self.apply_chunks(p)
+    #[cfg(test)]
+    pub fn load_parts(&mut self, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+        let p = self.prepare_parts(parts, self.area())?;
+        self.apply_parts(p)
     }
 
     /// Wire the machine's status-bar inputs into the display.
@@ -735,6 +736,11 @@ impl KonaBackend {
         self.raster = Default::default();
         self.last_layout = None;
         self.pending_config = None;
+    }
+
+    /// Join the tile workers, after what is queued has run.
+    pub fn stop_tiles(&mut self) {
+        self.tiles = None;
     }
 
     pub fn stop(&mut self) {

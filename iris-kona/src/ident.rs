@@ -453,9 +453,14 @@ impl KonaConfig {
         Ok(self)
     }
 
+    /// The display generator board fitted: the one named, or the product's usual one.
+    pub fn display_board(&self) -> DisplayBoard {
+        self.display.unwrap_or(self.spec().display)
+    }
+
     /// The display generator the pipe presents.
     pub(super) fn display(&self) -> &'static Display {
-        self.display.unwrap_or(self.spec().display).spec()
+        self.display_board().spec()
     }
 
     pub fn in_slot(mut self, index: u8) -> Result<Self, String> {

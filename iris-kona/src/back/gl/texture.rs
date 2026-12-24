@@ -425,6 +425,22 @@ struct Level {
 }
 
 impl Level {
+    /// Whether a load can leave a level like this: `load` makes the sizes powers of two and keeps the
+    /// texels loaded inside them, and a bind loops over them all.
+    fn is_loadable(&self) -> bool {
+        let axis = |p: u32, min: u32, max: u32, (at, n): (u32, u32)| p.is_power_of_two() && p <= 4096 && min <= max && max < p && n >= 1 && at < p && n <= p - at;
+        axis(self.pw, self.min.0, self.max.0, self.last[0])
+            && axis(self.ph, self.min.1, self.max.1, self.last[1])
+            && self.pd.is_power_of_two()
+            && self.pd <= 2048
+            && self.size_code <= 3
+    }
+
+    /// Whether the level lies inside one of `store`'s banks, as `load` asks of a new one.
+    fn is_inside(&self, store: &TextureStore) -> bool {
+        store.contains(self.off / UNIT_WORDS, units(self.pw, self.ph * self.pd, self.size_code))
+    }
+
     /// The level's origin and size in its rectangle, per axis. A level smaller than the tile on an axis was
     /// sent as copies and the last copy gives its origin; the bind's logical size says which axes those are
     /// (`logical`). Without one (a read-back names no bind) an axis is a small level's when its first load
@@ -515,6 +531,9 @@ fn visit_levels<S: Stream>(s: &mut S, levels: &mut HashMap<(u8, u32), Level>) {
         s.bool(&mut l.whole[1]);
         s.u32(&mut l.storage);
         s.bool(&mut l.raw);
+        if s.loading() && !l.is_loadable() {
+            s.fail("a saved texture level is not one a load makes");
+        }
         out.insert((bank, addr), l);
     }
     if s.loading() {
@@ -584,6 +603,11 @@ impl TexContext {
     /// Whether the context holds any level.
     pub fn holds(&self) -> bool {
         !self.levels.is_empty() || !self.detail.is_empty()
+    }
+
+    /// Whether every level lies inside `store`'s banks, which a loaded state must.
+    pub fn is_inside(&self, store: &TextureStore) -> bool {
+        self.levels.values().chain(self.detail.values()).all(|l| l.is_inside(store))
     }
 
     /// Give the context's texture memory back and forget the levels, as when its slot is activated
@@ -2079,5 +2103,21 @@ mod tests {
         assert_eq!(u.alignment, 8, "an alignment that is not a power of two up to 8 is refused");
         u.set(0xd05, 1);
         assert_eq!(u.alignment, 8, "the pack side is not kept");
+    }
+
+    /// A bind loops over a level's texels and adds up their addresses, so a saved level no load made is refused.
+    #[test]
+    fn a_saved_level_no_load_makes_is_refused() {
+        let refused = |spoil: fn(&mut Level)| {
+            let store = TextureStore::default();
+            let (mut a, mut n) = (TexContext::new(1), TexCounts::default());
+            assert!(load_whole(&mut a, &store, &whole(3, 2, 0x100), &mut n));
+            a.levels.values_mut().for_each(spoil);
+            crate::stream::refusal(|w| a.visit(w), |r| TexContext::new(1).visit(r))
+        };
+        assert_eq!(refused(|_| {}), "");
+        let rows: [fn(&mut Level); 7] = [|l| l.pw = 0, |l| l.ph = 1 << 13, |l| l.pd = 3, |l| l.max.0 = l.pw, |l| l.min.1 = l.max.1 + 1, |l| l.last[0] = (l.pw, 1), |l| l.size_code = 32];
+        let missed: Vec<_> = rows.into_iter().map(refused).enumerate().filter(|(_, got)| !got.contains("not one a load makes")).collect();
+        assert!(missed.is_empty(), "row, got: {missed:?}");
     }
 }

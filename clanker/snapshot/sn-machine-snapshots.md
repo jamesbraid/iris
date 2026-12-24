@@ -1,6 +1,6 @@
 # SN machine snapshots: what is saved, what is refused, and the next stages
 
-Status: stages 1 to 3 built 2026-12-20: every SN machine with one or two nodes saves, except the Onyx2 and Onyx 3000 with an InfiniteReality pipe (open).
+Status: stages 1 to 3 built 2026-12-20: every SN machine with one or two nodes saves; InfiniteReality pipes added 2026-12-24 (not yet tried under IRIX).
 
 ## Layout
 
@@ -30,10 +30,9 @@ I/O hands over an `sn::IoSnapshot` in `BoardIo::snapshot` (`None` = refused).
 
 ## Refusals
 
-- `BoardIo::snapshot` is `None` or carries a refusal (Onyx 3000 with an IR3
-  G-brick)
-  (IP27 `pci_devices` refuses when `ModuleController::saveable` is `None`;
-  both controllers save now). Onyx2 with a Kona pipe: refused in `onyx2()`.
+- `BoardIo::snapshot` is `None` or carries a refusal (IP27 `pci_devices`
+  refuses when `ModuleController::saveable` is `None`; both controllers save
+  now).
 - The deskside parts are added in `ip27_machine::add_snapshot_parts`: BaseIO
   flash (AmdCore save/load) and MediaIO IOC3/RAD1 before the Bridge, Crossbows
   after it. No `sync_links` as on the Octane: the Bridge asks the Xbow live.
@@ -77,8 +76,6 @@ I/O hands over an `sn::IoSnapshot` in `BoardIo::snapshot` (`None` = refused).
 
 ## Next
 
-- InfiniteReality pipes: Onyx2 graphics (Kona) has `save_chunks` but nothing
-  wires it in; the Onyx 3000's IR3 G-brick the same.
 - `Origin2000Module::power_on` does not reset the UST control byte to 0xff,
   though its doc says the port reads all ones from power-on (found 2026-12-20).
 - The NAT forgetting the guest MAC after a save or load (see Device notes).

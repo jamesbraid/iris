@@ -168,7 +168,6 @@ pub struct RasterPos {
     pub y: f32,
     pub z: u32,
     pub colour: [f32; 4],
-    /// Not saved, to keep the state's layout: a load resets these two.
     pub index: f32,
     pub texture: [f32; 4],
 }
@@ -265,6 +264,9 @@ impl Pixels {
                 s.u32(&mut name);
                 s.f32(&mut max);
                 s.vec_u32(&mut bits);
+                if bits.is_empty() {
+                    s.fail("a saved pixel map has no values");
+                }
                 self.maps.insert(name, Map { max, values: bits.into_iter().map(f32::from_bits).collect() });
             }
         } else {
@@ -283,10 +285,8 @@ impl Pixels {
         s.f32(&mut self.pos.y);
         s.u32(&mut self.pos.z);
         s.f32s(&mut self.pos.colour);
-        if s.loading() {
-            let reset = RasterPos::default();
-            (self.pos.index, self.pos.texture) = (reset.index, reset.texture);
-        }
+        s.f32(&mut self.pos.index);
+        s.f32s(&mut self.pos.texture);
         s.f32s(&mut self.accum_clear);
         let mut has = self.pending.is_some();
         s.bool(&mut has);
@@ -1660,7 +1660,7 @@ mod tests {
         p.zoom = [2.0, -1.0];
         p.maps.insert(MAP_INDEX_TO_RED, Map { max: 65535.0, values: vec![1.0, 2.0, 3.0] });
         p.read = Some(2);
-        p.pos = RasterPos { valid: false, x: 3.5, y: 4.5, z: 9, colour: [0.1, 0.2, 0.3, 0.4], ..RasterPos::default() };
+        p.pos = RasterPos { valid: false, x: 3.5, y: 4.5, z: 9, colour: [0.1, 0.2, 0.3, 0.4], index: 7.0, texture: [0.5, 0.6, 0.7, 0.8] };
         p.pending = Some([1, 2, 3, 4, 5, 6, 7, 8]);
         let mut w = Writer::default();
         p.visit(&mut w);

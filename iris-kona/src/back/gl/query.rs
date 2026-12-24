@@ -87,7 +87,7 @@ pub struct Feed {
     /// takes the result. The client switches the mode before it finishes the one it leaves, so
     /// the first finish of a pass belongs to the mode before.
     pub bracket: bool,
-    /// The tag of the open hit's records. Not saved, to keep the state's layout.
+    /// The tag of the open hit's records.
     tag: u32,
 }
 
@@ -114,9 +114,7 @@ impl Feed {
         self.limit = (limit != u32::MAX).then_some(limit as usize);
         s.bool(&mut self.overflow);
         s.bool(&mut self.bracket);
-        if s.loading() {
-            self.tag = 1;
-        }
+        s.u32(&mut self.tag);
     }
 
     /// A start: the buffer's size in bytes, and an empty result.
