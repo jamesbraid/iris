@@ -169,6 +169,11 @@ hashes are given where a change is easiest to understand by reading the commit.
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
 - VPro screen clears store whole tile rows at once instead of a pixel at a time (about twice the clear rate on a
   small host). Octane, Fuel, Tezro and the other VPro machines.
+- VPro displays 1920x1200 formats whole; they were cut to 1280x1024. Older snapshots still load.
+- VPro: two-field video formats raise one retrace per frame, so video-sync timed playback runs at the right speed.
+- VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
+  comparators it checks.
+- VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
