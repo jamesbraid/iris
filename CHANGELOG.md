@@ -169,6 +169,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
 - VPro screen clears store whole tile rows at once instead of a pixel at a time (about twice the clear rate on a
   small host). Octane, Fuel, Tezro and the other VPro machines.
+- VPro: a guest store to the board status word no longer crashes the emulator, and a copy or DMA naming
+  field-size code 7 no longer reads and writes the wrong bits (debug builds crashed).
+- VPro GPU raster (`raster = "wgpu"`): a large copy or a surface based past 4 GiB no longer stops the board, and
+  NaN and out-of-range texture coordinates match the CPU raster.
 - Lines and boxes far off the screen, and huge pixel draws, reads and copies, no longer freeze the graphics, hang the
   program or exhaust host memory. GR2, VPro with the CPU raster unit, and InfiniteReality (Onyx2, Onyx 3000).
 - `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
