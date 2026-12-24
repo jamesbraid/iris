@@ -32,7 +32,18 @@ impl log::Log for Counter {
 
 #[test]
 fn a_failed_compile_falls_back_to_the_interpreter() {
-    std::env::set_var("GR4_JIT_INJECT_FAIL", "1");
+    // The variable fails every compile in the process, so the body runs in a child that has it.
+    if std::env::var_os("GR4_JIT_INJECT_FAIL").is_none() {
+        let name = "engine::tests::jit_fallback::a_failed_compile_falls_back_to_the_interpreter";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("GR4_JIT_INJECT_FAIL", "1")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "child {}:\n{stdout}{stderr}", out.status);
+        return;
+    }
     log::set_logger(&Counter).unwrap();
     log::set_max_level(log::LevelFilter::Debug);
     let rep = parse(REPLAYS.iter().find(|r| r.0 == "gl-swap-tmesh-sphere").unwrap().1);
