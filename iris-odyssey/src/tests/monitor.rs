@@ -18,7 +18,7 @@ const WIDGET: u8 = 11;
 const DISPMODE_RGB: u32 = 0x0096_55a6;
 
 fn board() -> Arc<Odyssey> {
-    let v = super::octane_board(WIDGET, "v12", crate::gfx_display::RasterUnit::Cpu).expect("board");
+    let v = super::octane_board(WIDGET, "v12", None).expect("board");
     v.state.test_board().test_screen();
     v
 }

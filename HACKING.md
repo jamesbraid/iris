@@ -841,9 +841,10 @@ thread too, at their lines.
 
 The resident raster in `iris-ng1/src/wgpu/resident.rs` is the experimental
 GPU-authoritative production path selected by `[graphics] raster = "wgpu"`.
-Machine construction creates one validated
-Vulkan or D3D12 `Arc<Gpu>`, shares it across both Newport heads, and activates
-each board while it is still exclusively owned. Activation seeds complete
+Machine construction opens one `Arc<Gpu>`
+(`MachineConfig::open_raster_gpu`), gives it to every board that draws on it,
+and activates each such Newport while it is still exclusively owned. A Newport
+behind another board stays on the CPU. Activation seeds complete
 linear 2048 x 1024 RGB and auxiliary planes before the board is published.
 
 The GFIFO processor then uses bounded ordered batches for the complete
@@ -1186,7 +1187,7 @@ mode requires a visible same-device wgpu presenter and fails startup rather
 than falling back to GL or CPU raster. Explicit readback compatibility is
 fixed at startup and allows a two-second fresh-frame request because its first
 16 MiB observation may exceed the frontend's historical 250 ms timeout.
-Machine construction shares one device across Newport heads, automatic
+Machine construction shares one device across the GPU boards, automatic
 processor/display startup is idempotent, and `rex status` reports the
 backend, adapter, no-fallback policy and aggregate telemetry. Embedded-PROM
 boots, direct and readback captures, loopback VNC, dual-head construction,
@@ -1209,6 +1210,13 @@ wgpu` the board's kernels; the design is `clanker/plans/wgpu-raster.md`).
 IMPACT's raster engine does the same under `iris-mgras/src/wgpu`, with its own
 records and kernels on the same common layer; the text below describes the
 VPro's.
+
+A board does not open a device: its constructor takes an `Option<Arc<Gpu>>`,
+`None` for the CPU raster, and checks that its kernels can run on it
+(`gate::check_device`). The boards of a machine that draw on the GPU, and
+their windows, are on one device and queue, so a lost device fails each of
+them at its next use of it.
+
 The front end runs every draw inside its submit and appends one *record*
 per primitive (a triangle's setup, a quad it shaded itself, a clear's
 rectangle, a row of pixels of an image put) to a *batch*, with the state

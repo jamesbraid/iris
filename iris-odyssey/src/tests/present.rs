@@ -8,8 +8,7 @@
 #![cfg(feature = "wgpu")]
 
 use super::display::rgb_fill;
-use super::fault::board_on;
-use super::pixel;
+use super::{gpu_board, pixel};
 use crate::Odyssey;
 use iris_display::display::{Composed, Want};
 
@@ -24,7 +23,7 @@ fn observed(v: &Odyssey) -> Vec<(&'static str, u64, u64)> {
 
 #[test]
 fn direct_frames_read_nothing_back() {
-    let Some(v) = iris_display::wgpu::test_gpu::or_skip(board_on(crate::gfx_display::RasterUnit::Wgpu)) else { return };
+    let Some(v) = gpu_board("v12") else { return };
     v.state.with_stopped_board(|board| board.test_screen());
     let want = Want { readback: false, gpu: v.state.shared.gpu_scanout.get().map(|s| s.lock().gpu()) };
     for (k, colour) in [(1, 2, 3), (4, 5, 6), (7, 8, 9)].into_iter().enumerate() {

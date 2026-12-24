@@ -455,7 +455,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
     type Hook = Arc<dyn Fn() + Send + Sync>;
     let board = cfg.graphics_entry().ok_or("the Onyx 3000 needs a graphics board")?;
     let (link_reset, power_on, attach_board): (Hook, Hook, Box<dyn FnOnce(&mut BoardIo)>) = if board.model.is_vpro() {
-        let vpro = attach_vpro(cfg, bedrock, widget, bedrock.interrupt_sender(widget, None), &status, |vpro| Ok(bridge.attach_widget(widget, vpro)))?;
+        let vpro = attach_vpro(cfg, bedrock, widget, bedrock.interrupt_sender(widget, None), &status, cfg.open_raster_gpu()?, |vpro| Ok(bridge.attach_widget(widget, vpro)))?;
         eprintln!("iris: {} at widget {widget} of {brick}", board.label());
         // A link reset of the V12's port resets the board behind it.
         let (weak, reset) = (Arc::downgrade(&vpro), vpro.clone());

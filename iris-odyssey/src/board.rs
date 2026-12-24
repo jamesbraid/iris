@@ -1324,30 +1324,30 @@ impl Board {
         // IRIS_VPRO_GPU=1 puts every test board on the GPU unit.
         #[cfg(all(test, feature = "wgpu"))]
         if iris_env::VPRO_GPU.on() {
-            s.enable_gpu(&iris_display::wgpu::GpuOptions::default())?;
+            s.enable_gpu(&iris_display::wgpu::Gpu::new(&Default::default())?)?;
         }
         Ok(s)
     }
 
-    /// Draw on the host GPU from here on (gpu_unit.rs): the raster unit's
+    /// Draw on `gpu` from here on (gpu_unit.rs): the raster unit's
     /// work goes into batches on a GPU buffer, and this memory becomes the
     /// front end's mirror of it, brought current by `raster_wait`. Before
     /// the threads start.
     #[cfg(feature = "wgpu")]
-    pub fn enable_gpu(&mut self, opts: &iris_display::wgpu::GpuOptions) -> Result<(), String> {
+    pub fn enable_gpu(&mut self, gpu: &std::sync::Arc<iris_display::wgpu::Gpu>) -> Result<(), String> {
         use super::wgpu::{GpuRaster, PLANE_SPAN};
 
         if self.raster.threaded() {
             return Err("the GPU unit must be chosen before the board's threads start".into());
         }
-        let gpu = iris_display::wgpu::gate::open_raster_gpu(iris_display::wgpu::gate::RasterBoard::Vpro, opts)?;
-        let mut unit = GpuRaster::new(&gpu, self.vram.size(), PLANE_SPAN, PLANE_SPAN)?;
+        iris_display::wgpu::gate::check_device(iris_display::wgpu::gate::RasterBoard::Vpro, gpu)?;
+        let mut unit = GpuRaster::new(gpu, self.vram.size(), PLANE_SPAN, PLANE_SPAN)?;
         unit.attach_fault(self.gpu_fault.clone());
         self.vram.track_dirty();
         unit.attach_mirror(self.vram.ptr());
         // The display composes on the GPU too, from the same memory.
         let (vram, words) = unit.vram_buffer();
-        let scanout = super::wgpu::scanout::VproScanout::new(&gpu, &vram, words)?;
+        let scanout = super::wgpu::scanout::VproScanout::new(gpu, &vram, words)?;
         let _ = self.display.gpu_scanout.set(parking_lot::Mutex::new(scanout));
         // Flips latch only once the unit has submitted the drawing before
         // them (HostInterface::retrace).

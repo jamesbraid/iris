@@ -109,7 +109,7 @@ pub(crate) fn attach_usb(pci: &PciBus, ioc3: &Ioc3, timers: &Arc<TimerManager>, 
 }
 
 /// A VPro at crossbar `widget` of `bedrock`'s node: its DMA enters Bedrock as that widget's inbound
-/// traffic and its interrupt packets leave by `packets`. `attach` puts it behind the board's crossbar and returns what the
+/// traffic and its interrupt packets leave by `packets`. It draws on `gpu` when given. `attach` puts it behind the board's crossbar and returns what the
 /// node's I/O space reaches it by.
 pub(crate) fn attach_vpro(
     cfg: &MachineConfig,
@@ -117,6 +117,7 @@ pub(crate) fn attach_vpro(
     widget: u8,
     packets: PacketSender,
     status: &Arc<crate::status::MachineStatus>,
+    gpu: Option<Arc<crate::gfx_display::Gpu>>,
     attach: impl FnOnce(Arc<Odyssey>) -> Result<Arc<dyn BusDevice>, String>,
 ) -> Result<Arc<Odyssey>, String> {
     let vpro = Odyssey::new_widget_relative(
@@ -126,7 +127,7 @@ pub(crate) fn attach_vpro(
         bedrock.inbound(widget),
         status.clone(),
         (cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile),
-        (cfg.graphics.raster, cfg.graphics.gpu_backend.as_str()),
+        gpu,
     )?;
     bedrock.io.connect_widget(widget, attach(vpro.clone())?);
     Ok(vpro)
