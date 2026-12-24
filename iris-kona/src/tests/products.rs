@@ -130,6 +130,7 @@ fn a_dg5_2_pipe_reports_two_channels() {
     let block = read_config(&Fixture::with(cfg, Recorder::default()));
     assert_eq!((word(&block, 0x14), word(&block, 0x44), word(&block, 0x20)), (2, 2, 0));
     assert_eq!(word(&block, 0x344), 0xf939_1002);
+    assert_eq!((word(&block, 0x18), word(&block, 0x48), word(&block, 0x4c)), (7, 1, 0), "no option board");
     assert_eq!((word(&block, 0x360), word(&block, 0x364)), (0x1563_1057, 0));
     assert_eq!(field(&block, 0x6f7, 0x70a), "030-1055-001");
 }
