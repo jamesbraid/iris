@@ -2264,6 +2264,11 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_port: Option<u16>,
 
+    /// Serve no monitor console at all: it has no password, and on some hosts
+    /// (Android) every other program can reach a loopback port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_monitor: bool,
+
     /// Physical host keyboard: `ansi` (default), `iso` or `jis`. Set `jis`
     /// with a Japanese keyboard and the PROM's `keybd` set to Japanese. See
     /// [`KeyboardLayout`].
@@ -2688,6 +2693,7 @@ impl Default for MachineConfig {
             no_audio: false,
             gdb_port: None,
             monitor_port: None,
+            no_monitor: false,
             keyboard: KeyboardLayout::default(),
             load_elf: None,
             perfetto: None,
@@ -3173,6 +3179,11 @@ impl MachineConfig {
             }
         }
         boards
+    }
+
+    /// The loopback port the monitor serves, or `None` with `no_monitor`.
+    pub fn monitor_listen_port(&self) -> Option<u16> {
+        (!self.no_monitor).then(|| self.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT))
     }
 
     /// The GPU raster contract every board with one shares

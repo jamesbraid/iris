@@ -19,7 +19,7 @@ use crate::gdb_stub::CpuDebug;
 use crate::gfx_display::GfxDisplay;
 use crate::hptimer::TimerManager;
 use crate::machine_state::GuestState;
-use crate::monitor::{Monitor, DEFAULT_PORT as DEFAULT_MONITOR_PORT};
+use crate::monitor::Monitor;
 use crate::net::{GatewayConfig, Link};
 use crate::perf_monitor::PerfMonitor;
 use crate::scsi::ScsiBus;
@@ -871,7 +871,7 @@ pub struct Machine<C: Device + Resettable + NodeSnapshot + 'static, F: Device + 
     release: fn(&C),
     timers: Arc<TimerManager>,
     monitor: Arc<Monitor>,
-    monitor_port: u16,
+    monitor_port: Option<u16>,
     ci: bool,
     nvram: String,
     nat: Option<Nat>,
@@ -954,7 +954,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             release,
             timers,
             monitor: Arc::new(monitor),
-            monitor_port: cfg.monitor_port.unwrap_or(DEFAULT_MONITOR_PORT),
+            monitor_port: cfg.monitor_listen_port(),
             ci: cfg.ci,
             nvram: cfg.nvram.clone(),
             nat,
@@ -1082,7 +1082,9 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             return;
         }
         self.lifecycle = GuestState::Starting;
-        self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
+        if let Some(port) = self.monitor_port {
+            self.monitor.clone().start_server(format!("127.0.0.1:{port}"));
+        }
         self.restart_peripherals();
         if !self.ci {
             self.cpu_start();

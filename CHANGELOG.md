@@ -13,6 +13,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ## December 2026
 
+### Settings
+
+- `no_monitor` serves no monitor console.
+
 ### Machines
 
 - Linux: guest RAM no longer depends on the size of `/dev/shm`; a small one

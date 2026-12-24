@@ -104,7 +104,7 @@ pub fn problems(cfg: &MachineConfig) -> Vec<String> {
     // TCP ports iris listens on. A port two of them share leaves the second
     // without its listener (a console or the monitor), which a run only says
     // on stderr. A serial line's Unix sockets and logs need a directory, and each socket one line.
-    let mut ports = vec![("monitor_port".to_string(), cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT))];
+    let mut ports: Vec<_> = cfg.monitor_listen_port().map(|p| ("monitor_port".to_string(), p)).into_iter().collect();
     if let Some(gdb) = cfg.gdb_port {
         ports.push(("gdb_port".into(), gdb));
     }
