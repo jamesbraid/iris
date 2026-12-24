@@ -3681,3 +3681,30 @@ fn a_read_image_past_shram_raises_fin3() {
         }
     });
 }
+
+/// A viewport two billion pixels wide puts a line's far end that far off the screen. The end is clipped by
+/// arithmetic: stepping back to the screen a pixel at a time took seconds a line.
+#[test]
+fn a_gl_line_running_far_off_the_screen_does_not_walk_back() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        gl_setup_window(g);
+        let fl = |v: f32| v.to_bits();
+        cmd(g, 0x03b, fl(1.0));
+        for v in [0.0f32, 2e9, 0.0, 299.0, 1073741823.0, 1073741823.0] { data(g, fl(v)); }
+        for (row, ends) in [(10.5f32, [0.0f32, 390.0]), (20.5, [390.0, 0.0])] {
+            for _ in 0..128 {
+                cmd(g, 0x17c, 0);
+                cmd(g, 0x456, 0);
+                for x in ends {
+                    for c in [1.0f32, 0., 0.] { cmd(g, 0x1982, fl(c)); }
+                    for v in [x, row, 0.0] { cmd(g, 0xa63, fl(v)); }
+                }
+                cmd(g, 0x057, 0);
+                cmd(g, 0x465, 0);
+            }
+        }
+        g.wait_idle();
+        assert_eq!([gl_px(g, 0, 10), gl_px(g, 399, 10)], [0xff, 0xff], "the part in the window draws");
+    });
+}
