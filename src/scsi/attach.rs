@@ -6,6 +6,7 @@
 //! attach means. Only two things are the machine's: the buses it binds to
 //! the slot list, and, on the machines that have one, how a DaynaPort is built.
 
+use std::io;
 use std::path::PathBuf;
 
 use super::ScsiBus;
@@ -45,17 +46,16 @@ pub struct Attached {
     pub daynaports: Vec<DaynaportRef>,
 }
 
-/// A target that will not attach ends a command-line run, since booting on
-/// without it only yields a confusing PROM "no such device" later. An
-/// embedder (the GUI turns `IRIS_EXIT_ON_POWEROFF` off) must never be torn
-/// down by the library, so it skips the one target and boots without it; the
-/// GUI's Start preflight already warns about an unreadable disk.
-pub fn attach_failed(msg: String, at: &str) -> Result<(), String> {
-    if !iris_env::EXIT_ON_POWEROFF.on() {
-        eprintln!("iris: warning: {msg}; continuing without {at}");
+/// A target that will not attach fails the start, since booting on without it
+/// only yields a confusing PROM "no such device" later. A program may set
+/// `skip_failed_disks` to boot without the one target instead, but any "resource
+/// busy" error still fails it: the disk is there, and another iris may be using it.
+pub fn attach_failed(cfg: &MachineConfig, e: io::Error, at: &str) -> Result<(), String> {
+    if cfg.skip_failed_disks && e.kind() != io::ErrorKind::ResourceBusy {
+        eprintln!("iris: warning: {e}; continuing without {at}");
         Ok(())
     } else {
-        Err(msg)
+        Err(e.to_string())
     }
 }
 
@@ -71,7 +71,7 @@ pub fn attach_table(
     dev: &ScsiDeviceConfig,
     ci_overlay: Option<&str>,
     log_prefix: Option<&str>,
-) -> Result<(), String> {
+) -> io::Result<()> {
     let (path, discs) = dev.media();
     match bus.attach_device(id, &path, dev.is_cdrom(), discs, dev.overlay, ci_overlay, dev.write_cache) {
         Ok(blocks) => {
@@ -85,11 +85,10 @@ pub fn attach_table(
             Ok(())
         }
         Err(e) => {
-            let msg = match ci_overlay {
+            Err(io::Error::new(e.kind(), match ci_overlay {
                 Some(ov) => format!("could not attach {path} to {at} with its --ci overlay {ov}: {e}"),
                 None => format!("could not attach {path} to {at}: {e}"),
-            };
-            attach_failed(msg, at)
+            }))
         }
     }
 }
@@ -135,7 +134,7 @@ pub fn attach_from_config(cfg: &MachineConfig, log_prefix: Option<&str>, resolve
         // directory, so an interactive iris holding one and any number of CI
         // runs can share the image.
         let ci_overlay = (cfg.ci && dev.overlay && !dev.is_cdrom()).then(|| ScsiDeviceConfig::ci_overlay_path(key));
-        attach_table(bus, id, &label, dev, ci_overlay.as_deref(), log_prefix)?;
+        attach_table(bus, id, &label, dev, ci_overlay.as_deref(), log_prefix).or_else(|e| attach_failed(cfg, e, &label))?;
     }
     out.tables.sort_by_key(|t| t.slot);
     Ok(out)
@@ -208,6 +207,31 @@ mod tests {
         let buses = buses();
         let e = attach(&indigo2(vec![at("scsi2/t1", disk(&a))]), &buses).err().unwrap();
         assert!(e.contains("has no slot scsi2/t1"), "{e}");
+    }
+
+    #[test]
+    fn a_disk_that_will_not_attach_is_an_error_unless_told_to_skip_it() {
+        let a = image("skip");
+        let missing = ScsiDeviceConfig { path: "/no/such/image".into(), ..Default::default() };
+        let mut cfg = indigo2(vec![at("scsi0/t1", missing), at("scsi0/t2", disk(&a))]);
+        // Whether the process ends with the guest says nothing about this.
+        iris_env::EXIT_ON_POWEROFF.set(false);
+        let e = attach(&cfg, &buses()).err().expect("the disk is missing");
+        assert!(e.contains("/no/such/image"), "{e}");
+        cfg.skip_failed_disks = true;
+        let buses = buses();
+        attach(&cfg, &buses).unwrap();
+        assert!(!buses[0].has_target(1) && buses[0].has_target(2));
+
+        // A disk another iris is writing to is there: no start without it.
+        let held = ScsiDeviceConfig { overlay: true, ..disk(&a) };
+        let lock = format!("{}.overlay.lock", held.path);
+        let theirs = std::fs::File::create(&lock).unwrap();
+        theirs.try_lock().unwrap();
+        cfg.devices = vec![at("scsi0/t1", held)];
+        let e = attach(&cfg, &self::buses()).err().expect("the disk is in use");
+        assert!(e.contains("in use"), "{e}");
+        let _ = std::fs::remove_file(lock);
     }
 
     #[test]

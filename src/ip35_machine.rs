@@ -223,7 +223,7 @@ fn build_baseio(
     // The on-board Fibre Channel adapter, with the disks placed on its loop.
     let disks = resolved.card_loop(&fibre_at());
     let disk_refs = crate::dev::isp2200::card::disk_refs(&fibre_at(), &disks);
-    let card = Card::open(&disks, cfg.ci, timers)?;
+    let card = Card::open(&disks, cfg, timers)?;
     card.attach(pci, FIBRE_DEVICE);
     // The slot runs 64-bit data phases, inferred from the PROM: its rings are right only if the
     // bridge reverses each adapter DMA doubleword as it does on such a slot.

@@ -2182,6 +2182,10 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<u32>,
 
+    /// Set by a program that runs iris as a library to start without a disk that cannot be attached, not fail.
+    #[serde(skip)]
+    pub skip_failed_disks: bool,
+
     /// Path to the PROM ROM image.
     #[serde(default = "default_prom")]
     pub prom: String,
@@ -2665,6 +2669,7 @@ impl Default for MachineConfig {
     fn default() -> Self {
         Self {
             schema: None,
+            skip_failed_disks: false,
             prom: default_prom(),
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),

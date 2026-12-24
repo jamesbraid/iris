@@ -669,7 +669,9 @@ fn worker_loop(
                 // itself never opens a winit window unless `main.rs`
                 // calls `Ui::run`; we don't, so there's no event-loop
                 // conflict with eframe.
-                let cfg_owned = *cfg;
+                let mut cfg_owned = *cfg;
+                // The checks before the start have warned about an unreadable disk; one in use still fails it.
+                cfg_owned.skip_failed_disks = true;
                 let sink_for_machine = frame_sink.clone();
                 let sink_for_head1 = frame_sink_head1.clone();
                 let dual = cfg_owned.has_second_head();

@@ -669,7 +669,7 @@ pub fn build_cards(&mut self, cfg: &MachineConfig, timers: &Arc<TimerManager>) -
                     return Err("[[devices]] qla2200: the machine takes one Fibre Channel adapter".into());
                 }
                 let disks = self.card_loop(&at);
-                let card = crate::dev::isp2200::card::Card::open(&disks, cfg.ci, timers)?;
+                let card = crate::dev::isp2200::card::Card::open(&disks, cfg, timers)?;
                 card.attach(&bus, slot.device);
                 card.fc.register_locks();
                 eprintln!("iris: Fibre Channel at {at}, {} loop disk(s)", disks.len());

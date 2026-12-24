@@ -15,6 +15,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
+- A disk that cannot be attached ends the start with an error also under `IRIS_EXIT_ON_POWEROFF=0`, which used to start
+  without it. The desktop apps still start without an unreadable disk, but not without one the host says is busy, such as
+  one another iris is using.
 - On an Onyx 3000, a `vpro` `v12` entry at `graphics` goes to the V-brick, as one with no `at` does; it was refused.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.

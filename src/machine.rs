@@ -353,13 +353,7 @@ impl Machine {
         // size.
         // The buses are filled before the controllers exist and handed to them.
         let scsi_buses = Hpc3::new_scsi_buses(guinness);
-        let attached = match crate::scsi::attach_from_config(&cfg, None, &resolved, &scsi_buses.iter().collect::<Vec<_>>()) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("iris: fatal: {e}");
-                std::process::exit(1);
-            }
-        };
+        let attached = crate::scsi::attach_from_config(&cfg, None, &resolved, &scsi_buses.iter().collect::<Vec<_>>())?;
         let hpc3 = Hpc3::with_net(eeprom_hpc3.clone(), ioc.clone(), guinness, heartbeat.clone(), cfg.network(), cfg.no_audio, cfg.audio(), cfg.nvram.clone(), cfg.rtc_offset, cfg.scsi_deferred_int, scsi_buses, &timer_manager);
 
         // Backdoor-inject the configured (or default) Ethernet station
@@ -384,7 +378,7 @@ impl Machine {
         }
 
         // A DaynaPort is built where the gateway is, by Hpc3; a target that
-        // will not attach ends the run (see `attach_from_config`).
+        // will not attach is the caller's error (see `attach_from_config`).
         let daynaports = || -> Result<(), String> {
             for d in &attached.daynaports {
                 let at = crate::config::scsi_label(d.controller, d.id);
@@ -393,15 +387,12 @@ impl Machine {
                         "iris: DaynaPort SCSI/Link at {at} — MAC {}, gateway {} (guest {}/{})",
                         crate::net::mac_str(&d.params.mac),
                         d.params.subnet.gateway_ip, d.params.subnet.client_ip, d.params.subnet.netmask),
-                    Err(e) => crate::scsi::attach_failed(format!("could not attach DaynaPort to {at}: {e}"), &at)?,
+                    Err(e) => crate::scsi::attach_failed(&cfg, std::io::Error::new(e.kind(), format!("could not attach DaynaPort to {at}: {e}")), &at)?,
                 }
             }
             Ok(())
         };
-        if let Err(e) = daynaports() {
-            eprintln!("iris: fatal: {e}");
-            std::process::exit(1);
-        }
+        daynaports()?;
         let scratch_path = attached.scratch;
         // The Indy and Indigo2 have always listed CD-ROMs beside the disks.
         let disk_provenance = DiskRef::from_tables(&attached.tables, true);
@@ -1965,6 +1956,17 @@ mod controller_lifetime_tests {
 
         // The machine closes its disks as it drops, before `nv` goes.
         drop(machine);
+    }
+
+    /// A SCSI target that cannot be built is an error for the caller; it ended the process.
+    #[test]
+    fn a_bad_scsi_target_is_returned() {
+        let nv = TempPath::dir("machine-nv");
+        let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+        nvram_in(&mut cfg, &nv);
+        cfg.set_disk(4, crate::config::ScsiDeviceConfig { kind_field: crate::config::ScsiKind::Daynaport, mac: Some("bad".into()), ..Default::default() });
+        let e = crate::display_stop_tests::big_stack(move || Machine::try_new(cfg).err());
+        assert!(e.expect("a bad MAC").contains("bad"));
     }
 
     /// iris-gui drops a Machine on Stop while the monitor keeps its

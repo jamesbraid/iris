@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::collections::BTreeMap;
 
 use super::Isp2200;
-use crate::config::ScsiDeviceConfig;
+use crate::config::{MachineConfig, ScsiDeviceConfig};
 use crate::hptimer::TimerManager;
 use crate::pci::{DevFn, PciBus};
 use crate::snapshot::DiskRef;
@@ -33,17 +33,17 @@ pub struct Card {
 }
 
 impl Card {
-    /// The adapter with its loop's disks attached. `ci` is a `--ci` run,
-    /// which keeps each overlay in the temporary directory.
-    pub fn open(disks: &Loop, ci: bool, tm: &Arc<TimerManager>) -> Result<Card, String> {
+    /// The adapter with its loop's disks attached. A `--ci` run
+    /// keeps each overlay in the temporary directory.
+    pub fn open(disks: &Loop, cfg: &MachineConfig, tm: &Arc<TimerManager>) -> Result<Card, String> {
         let fc = Arc::new(Isp2200::new_at(ADAPTER_INDEX, Isp2200::new_bus(), tm));
         for (&id, &disk) in disks {
             let at = format!("Fibre Channel loop ID {id}");
             if disk.scratch {
                 return Err(format!("{at}: only a plain disk goes on the loop"));
             }
-            let ci_overlay = (ci && disk.overlay).then(|| ScsiDeviceConfig::ci_overlay_path(CI_KEY_BASE + id));
-            crate::scsi::attach_table(fc.bus(), id, &at, disk, ci_overlay.as_deref(), Some("iris"))?;
+            let ci_overlay = (cfg.ci && disk.overlay).then(|| ScsiDeviceConfig::ci_overlay_path(CI_KEY_BASE + id));
+            crate::scsi::attach_table(fc.bus(), id, &at, disk, ci_overlay.as_deref(), Some("iris")).or_else(|e| crate::scsi::attach_failed(cfg, e, &at))?;
         }
         Ok(Card { fc })
     }

@@ -446,7 +446,7 @@ fn a_fibre_channel_card_in_the_pci_module_masters_ram_and_raises_its_pin() {
     let rig = Rig::new(kind, widget);
     let img = crate::dev::nvme::tests::temp_image(&format!("fc-{}-{slot}", kind.name()));
     let disk = crate::config::ScsiDeviceConfig { path: img.to_string_lossy().into_owned(), ..Default::default() };
-    let card = Card::open(&[(5, &disk)].into(), false, &Arc::new(crate::hptimer::TimerManager::new())).unwrap();
+    let card = Card::open(&[(5, &disk)].into(), &crate::config::MachineConfig::default(), &Arc::new(crate::hptimer::TimerManager::new())).unwrap();
     card.attach(rig.board.bus(), slot);
     let cfg_write = |off: u32, size: u32, v: u32| {
         let (a, w) = (u64::from(CFG0_BASE + u32::from(slot) * 0x1000 + ((off & !3) | ((off & 3) ^ (4 - size)))), size);
