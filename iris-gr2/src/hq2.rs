@@ -789,6 +789,7 @@ impl Hq2Engine {
             if self.need == OPEN {
                 self.complete(out, &mut done);
             }
+            self.end_short_raster_pos(out, &mut done);
             self.need = 0;
             self.nargs = 0;
             self.restarted = 1;
@@ -835,6 +836,7 @@ impl Hq2Engine {
             }
             self.nargs += 1;
         } else {
+            self.end_short_raster_pos(out, &mut done);
             // GL self-streaming ports (matrix, vertex, colour, normal): every
             // word goes to the same index; they close any open command.
             let mid_fixed = self.need != 0 && self.need != OPEN && self.need != STREAM && self.nargs < self.need;
@@ -907,6 +909,13 @@ impl Hq2Engine {
         }
         if self.need != OPEN && self.nargs >= self.need {
             self.complete(out, &mut done);
+        }
+    }
+
+    /// IRIX 6.2 sends no operands, so the command ends where the next one starts.
+    fn end_short_raster_pos(&mut self, out: &mut dyn Re3Sink, done: &mut Option<&mut dyn FnMut(String)>) {
+        if self.cmd == gl::T_RASTER_POS && self.need == 4 && self.nargs == 1 {
+            self.complete(out, done);
         }
     }
 
