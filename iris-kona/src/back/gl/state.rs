@@ -447,7 +447,7 @@ impl Gl {
         let mut has_layout = self.layout.is_some();
         s.bool(&mut has_layout);
         if s.loading() {
-            self.layout = has_layout.then(|| crate::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, last: 0 });
+            self.layout = has_layout.then(|| crate::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, last: 0, aux: 0 });
         }
         if let Some(l) = &mut self.layout {
             for r in [&mut l.colour, &mut l.depth, &mut l.stencil, &mut l.multisample, &mut l.accumulation] {
@@ -753,6 +753,10 @@ impl Gl {
                     gl::BACK | gl::BACK_LEFT => 2,
                     gl::FRONT_AND_BACK => 3,
                     0 => 0,
+                    // The firmware takes GL_AUXi below the visual's count. There are no planes for it
+                    // here, so it draws nothing rather than over the colour buffers.
+                    n @ gl::AUX0..=0x40c if self.layout.as_ref().is_some_and(|l| n - gl::AUX0 < l.aux) => 0,
+                    gl::AUX0..=0x40c => return Taken::Error(gl::INVALID_OPERATION),
                     _ => return Taken::Error(gl::INVALID_ENUM),
                 });
             }
@@ -1267,6 +1271,19 @@ mod tests {
         c.matrix(SELECT_CURRENT_MATRIX_STACK, &[gl::PROJECTION]);
         c.matrix(MULTIPLY_CURRENT_MATRIX_BY_ORTHOGRAPHIC_PROJECTION, &words(&[0.0, 4.0, 0.0, 2.0, -1.0, 1.0]));
         assert_eq!(c.proj.get(), &math::ortho(0.0, 4.0, 0.0, 2.0, -1.0, 1.0));
+    }
+
+    /// GL_AUX0 of a visual that has one selects nothing to draw into; the model has no such planes.
+    #[test]
+    fn an_auxiliary_draw_buffer_draws_nothing() {
+        use crate::back::store::layout::{BufferConfig, Layout};
+        let mut g = Gl::default();
+        g.configure(0, true, Layout::new(&BufferConfig::from_words(&[0, 8, 0, 1, 0, 0, 24, 0, 0, 1]), 0, 64).expect("layout"), 0);
+        g.place([0, 0], Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, 5, 0, false);
+        assert_eq!(g.state(SELECT_DRAW_BUFFER, &[gl::AUX0]), Taken::Yes);
+        g.retarget();
+        assert_eq!(g.raster.target.colours, 0);
+        assert_eq!(g.state(SELECT_DRAW_BUFFER, &[gl::AUX0 + 1]), Taken::Error(gl::INVALID_OPERATION), "the visual has one");
     }
 
     /// The words a double-buffered window draws into are the ones the display
