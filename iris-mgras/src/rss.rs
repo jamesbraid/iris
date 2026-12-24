@@ -1787,6 +1787,16 @@ impl Rss {
         true
     }
 
+    /// The window box (x0, x1, y0, y1, inclusive) that lands on the framebuffer: our bound on
+    /// a primitive's loops, however far the guest's registers say it reaches.
+    pub(super) fn window_span(&self) -> (i32, i32, i32, i32) {
+        let win = self.reg(reg::XYWIN);
+        let (ox, oy) = (signed16(win), signed16(win >> 16));
+        let (w, h) = (WIDTH as i32 - 1, HEIGHT as i32 - 1);
+        let (y0, y1) = if self.reg(reg::CONFIG) & CONFIG_YFLIP != 0 { (oy - h, oy) } else { (-oy, h - oy) };
+        (-ox, w - ox, y0, y1)
+    }
+
     /// The box every enabled keep-inside screen mask leaves of the
     /// framebuffer: no primitive stores outside it (`visible`).
     fn clip_box(&self) -> crate::display::Rect {
@@ -2273,7 +2283,8 @@ impl Rss {
         }
         let smp = (t.tex != 0).then(|| self.te.sampler(&self.regs));
         let fogp = (t.fog != 0).then(|| self.fog_params());
-        for j in t.j0..t.j1 {
+        let (sx0, sx1, sy0, sy1) = self.window_span();
+        for j in t.j0.max(sy0)..t.j1.min(sy1.saturating_add(1)) {
             if self.own_mask != 0 && !self.owns_row(self.to_fb(0, j).1) {
                 continue;
             }
@@ -2286,6 +2297,7 @@ impl Rss {
             let stip_row = (t.stipple != 0).then(|| self.device.get(POLY_STIPPLE_RAM + (j & 31) as u32));
             // Plane values stepped across the row instead of multiplied
             // per pixel: wrapping adds, so the values are fixed::at's.
+            let (i0, i1) = (i0.max(sx0), i1.min(sx1.saturating_add(1)));
             let di0 = i0.wrapping_sub(t.xs_i);
             let mut acc_c = t.cplanes.map(|p| fixed::at(p, di0, dj));
             let mut acc_t = t.tp.map(|p| fixed::at64(p, di0, dj));
@@ -3462,6 +3474,21 @@ mod tests {
         v1[0] = 1;
         back.apply_snapshot(Rss::decode_snapshot(&v1).unwrap());
         assert!(back.tex_lut.iter().all(|&e| e == 0));
+    }
+
+    #[test]
+    fn a_triangle_reaching_far_off_the_framebuffer_walks_only_the_framebuffer() {
+        let (done, walked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut r = x_server();
+            let f = |v: f64| ((v + 49151.5) as f32).to_bits();
+            for (n, v) in [(0, -1.0e9), (1, 1.0e9), (2, 1.0e9), (3, 2.0e9), (4, 0.0), (5, -2.0e9)] {
+                r.write(n, f(v), false);
+            }
+            r.write(reg::IR, OP_AREA_LTOR, true);
+            done.send(()).ok();
+        });
+        walked.recv_timeout(std::time::Duration::from_secs(10)).expect("the triangle did not finish");
     }
 
     fn block(r: &mut Rss, x0: u32, y0: u32, x1: u32, y1: u32) {
