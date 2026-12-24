@@ -2,8 +2,14 @@
 //! use and shows its picture, so the camera (and its permission prompt) can be
 //! checked without booting IRIX.
 
+use std::thread::JoinHandle;
+
 use iris::config::{MachineConfig, VinoStandard};
 use iris::video_source::VideoStandard;
+
+/// What an Android shell reports to the camera and is asked by it: the
+/// permission, whether the app is on screen, and how the device is held.
+pub use iris::dev::camera::handheld as host;
 
 use crate::model::camera_test::CameraTest;
 
@@ -11,6 +17,9 @@ use crate::model::camera_test::CameraTest;
 pub enum CameraAction {
     /// Open the camera the selected machine is set to use.
     Open,
+    /// Look through the other camera, 0 or 1 (a phone's front and back). For
+    /// this preview only: the machine keeps its setting.
+    Flip,
     /// Close the preview and release the camera.
     Close,
 }
@@ -18,11 +27,22 @@ pub enum CameraAction {
 #[derive(Default)]
 pub struct CameraTestController {
     test: Option<CameraTest>,
+    /// The camera the preview shows.
+    index: u32,
+    /// Opened while a machine ran: the app closes it with the machine.
+    pub(crate) beside_machine: bool,
+    /// The last preview letting go of its camera.
+    closing: Option<JoinHandle<()>>,
 }
 
 impl CameraTestController {
     pub fn is_open(&self) -> bool {
         self.test.is_some()
+    }
+
+    /// The camera shown: the index a machine's camera setting takes.
+    pub fn index(&self) -> u32 {
+        self.index
     }
 
     /// The status line under the preview, and whether it is an error.
@@ -39,17 +59,35 @@ impl CameraTestController {
         self.test.as_ref()?.take_new_frame(last_seq)
     }
 
+    /// A preview of no camera, for a test.
+    #[cfg(test)]
+    pub(crate) fn open_nothing(&mut self) {
+        self.test = Some(CameraTest::nothing());
+    }
+
     pub(crate) fn apply(&mut self, action: CameraAction, cfg: &MachineConfig) {
-        // Drop any previous instance first, so the camera is released before
-        // it is opened again (its Drop joins the capture thread).
-        self.test = None;
-        if action == CameraAction::Open {
-            let vino = cfg.vino();
-            let standard = match vino.standard {
-                VinoStandard::Ntsc => VideoStandard::Ntsc,
-                VinoStandard::Pal => VideoStandard::Pal,
-            };
-            self.test = Some(CameraTest::start(standard, vino.camera_index));
-        }
+        let vino = cfg.vino();
+        let previous = self.test.take();
+        self.index = match action {
+            CameraAction::Open => vino.camera_index,
+            CameraAction::Flip if previous.is_some() => u32::from(self.index == 0),
+            _ => {
+                if let Some(t) = previous {
+                    self.closing = t.close();
+                }
+                return;
+            }
+        };
+        let standard = match vino.standard {
+            VinoStandard::Ntsc => VideoStandard::Ntsc,
+            VinoStandard::Pal => VideoStandard::Pal,
+        };
+        let closing = self.closing.take();
+        self.test = Some(CameraTest::start(standard, self.index, move || {
+            drop(previous);
+            if let Some(c) = closing {
+                let _ = c.join();
+            }
+        }));
     }
 }

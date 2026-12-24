@@ -12,7 +12,7 @@ use crate::cpu::mips_exec::CpuDevice;
 use crate::cpu::smp::World;
 use crate::dev::l1::L1;
 use crate::dev::ps2::Ps2Controller;
-use crate::dev::serial_host::CiSerialBackend;
+use crate::dev::serial_host::{CiSerialBackend, ConsoleKeys};
 use crate::dev::widths::{self, access_widths};
 use crate::devlog::{LogDevice, LogModule};
 use crate::gdb_stub::CpuDebug;
@@ -759,6 +759,8 @@ pub struct BoardIo {
     pub flush_nvram: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
     /// The console, when it serves the CI socket.
     pub console: Option<Arc<CiSerialBackend>>,
+    /// What the front end types on the console, `--ci` or not.
+    pub keys: Arc<ConsoleKeys>,
     pub attach_net: Box<dyn Fn(Link) + Send + Sync>,
     /// Run the closure over the SCSI buses that hold the machine's disks.
     #[allow(clippy::type_complexity)]
@@ -1044,6 +1046,17 @@ fn cpu_state(n: usize) -> String {
 /// runs block transfers and vector requests inside the store that starts them, and
 /// every timer is a deadline on the machine clock, which the load sets back first.
 impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + NodeSnapshot + 'static> Machine<C, F> {
+    /// Words in each memory list: every node's, node 0's first. The nodes keep the same lists.
+    fn memory_lens(&self) -> Vec<usize> {
+        let mut lens = self.nodes[0].chip.memory_lens();
+        for node in &self.nodes[1..] {
+            for (sum, len) in lens.iter_mut().zip(node.chip.memory_lens()) {
+                *sum += len;
+            }
+        }
+        lens
+    }
+
     fn save_board(&self) -> Result<toml::Value, String> {
         let io = self.io.snapshot.as_ref().ok_or("the board's I/O has no saved state")?;
         let nodes = self.nodes.iter().enumerate().map(|(i, n)| {
@@ -1207,9 +1220,6 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
     }
     fn snapshot_refusal(&self) -> Option<String> {
         let unsupported = |why: &str| Some(format!("snapshots of the {} are not supported yet: {why}", self.name));
-        if self.nodes.len() > 1 {
-            return unsupported("it has more than one node");
-        }
         let Some(io) = &self.io.snapshot else { return unsupported("its I/O devices have no saved state") };
         if let Some(why) = &io.refusal {
             return unsupported(why);
@@ -1229,7 +1239,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             cpu: (cpu.model_name().into(), cpu.cache_kind().into()),
             cpus: self.cpus().count(),
             states,
-            memory: self.nodes[0].chip.memory_lens(),
+            memory: self.memory_lens(),
             boards: self.io.snapshot.iter().flat_map(|s| &s.vpro).map(|(state, _)| (state.clone(), crate::snapshot::BoardList::Vpro)).collect(),
             files: self.nodes.iter().enumerate().filter_map(|(n, node)| node.flash.contents_len().map(|len| (flash_file(n), len))).collect(),
             ..Default::default()
@@ -1242,7 +1252,9 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         let boards = self.io.snapshot.iter().flat_map(|s| &s.vpro)
             .map(|(state, v)| v.snapshot_parts().map(|p| crate::snapshot::Board::new(state.clone(), crate::snapshot::BoardList::Vpro, p)))
             .collect::<Result<_, String>>()?;
-        Ok(crate::snapshot::Image { states, files, boards, memory: self.nodes[0].chip.memory(), ..Default::default() })
+        // Node by node, so each list holds node 0's words, then node 1's.
+        let memory = self.nodes.iter().flat_map(|n| n.chip.memory()).collect();
+        Ok(crate::snapshot::Image { states, files, boards, memory, ..Default::default() })
     }
     fn apply_image(&mut self, image: &crate::snapshot::Image) -> Result<(), String> {
         self.power_on_all();
@@ -1250,8 +1262,21 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             let name = cpu_state(n);
             c.load_state(image.state(&name)?).map_err(|e| format!("{name}: {e}"))?;
         }
-        let lists: Vec<&[u32]> = image.memory.iter().map(|(_, w)| &**w).collect();
-        self.nodes[0].chip.restore_memory(&lists)?;
+        let mut lists: Vec<&[u32]> = image.memory.iter().map(|(_, w)| &**w).collect();
+        if lists.len() != self.memory_lens().len() {
+            return Err(format!("the snapshot has {} memory lists, this machine keeps {}", lists.len(), self.memory_lens().len()));
+        }
+        for (n, node) in self.nodes.iter().enumerate() {
+            let mine: Vec<&[u32]> = lists.iter_mut().zip(node.chip.memory_lens()).map(|(list, len)| {
+                let (head, rest) = list.split_at(len.min(list.len()));
+                *list = rest;
+                head
+            }).collect();
+            node.chip.restore_memory(&mine).map_err(|e| format!("node {n} memory: {e}"))?;
+        }
+        if lists.iter().any(|rest| !rest.is_empty()) {
+            return Err("the snapshot holds more memory than this machine's nodes".into());
+        }
         for (n, node) in self.nodes.iter().enumerate() {
             if node.flash.contents_len().is_some() {
                 node.flash.restore_contents(image.file(&flash_file(n))?).map_err(|e| format!("node {n} flash: {e}"))?;
@@ -1297,9 +1322,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         self.io.console.clone()
     }
     fn inject_serial_console(&self, bytes: &[u8]) {
-        if let Some(console) = &self.io.console {
-            console.push_host(bytes);
-        }
+        self.io.keys.type_in(bytes);
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self

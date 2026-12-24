@@ -1,5 +1,6 @@
 use crate::model::framebuffer::{new_capture_renderer, FrameSink};
 use crate::model::job::Notify;
+use crate::model::state_disks;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use iris::block_node::BlockNode;
 use iris::config::{MachineConfig, PortForwardConfig};
@@ -14,7 +15,8 @@ use std::thread::JoinHandle;
 
 #[derive(Debug)]
 pub enum Cmd {
-    Start(Box<MachineConfig>),
+    /// Start this machine, from this saved state if one is named.
+    Start(Box<MachineConfig>, Option<String>),
     Stop,
     /// Type `halt\n` at the IRIX serial console in-process (no loopback socket)
     /// for a clean guest shutdown.
@@ -34,9 +36,14 @@ pub enum Cmd {
     /// Save the state under this name and stop, without the guest running
     /// in between: the state then matches the disks exactly, so it can be
     /// restored however long the app is away (an iPad app sent to the
-    /// background may be ended at any time).
-    Suspend(String),
+    /// background may be ended at any time). The config names the disks.
+    Suspend(String, Box<MachineConfig>),
     RestoreState(String),
+    /// Not sent by the shell: `Start` puts it next when it is given a state.
+    /// Restore this state into a machine that was only just started, and stop
+    /// it if that fails: it would go on to boot, and write to its disks. A
+    /// suspended state is used up: the disks are no longer its disks.
+    Resume(String),
     Screenshot(PathBuf),
     /// Stop the machine and fold any pending CHD `.diff.chd` sidecars back into
     /// their bases ("Synchronizing disks"), emitting `SyncProgress`/`SyncDone`.
@@ -79,6 +86,8 @@ pub enum Evt {
     StateRestored(String),
     Screenshot(PathBuf),
     Error(String),
+    /// A [`Cmd::Resume`] failed and the machine was stopped; the state is kept.
+    ResumeFailed { name: String, error: String },
     /// A Start failed: no machine came up (the session stops "starting").
     StartFailed(String),
     /// A CD-ROM's disc changed: `path` is the new disc, `None` an empty tray.
@@ -94,6 +103,19 @@ pub enum Evt {
     /// A `CowCommit` (raw) or `CowReset` finished. `committed` = changes were
     /// applied (vs rolled back / nothing to do).
     CowDone { committed: bool },
+}
+
+/// This GPU refused a board's raster at a start, or failed under one, since
+/// the app opened. Machines that leave the choice to the app
+/// (`raster = "auto"`) then draw on the CPU without trying it again, and the
+/// settings show the switch off. Not kept between runs of the app: a driver
+/// or system update may have cured it.
+static GPU_RASTER_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `raster = "auto"` has stopped choosing the GPU for this run of
+/// the app (see [`GPU_RASTER_REFUSED`]).
+pub fn gpu_raster_refused() -> bool {
+    GPU_RASTER_REFUSED.load(Ordering::Acquire)
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -564,17 +586,37 @@ fn worker_loop(
     // The last MIPS and Hz, carried between rate windows.
     let mut rates = (0.0f32, 0.0f32);
     let mut last_status: Option<Status> = None;
+    // The running machine took the GPU raster because its file leaves the
+    // choice to the app (`raster = "auto"`), and has not failed on it yet.
+    let mut on_auto_gpu = false;
+    // What the worker itself does next, before any command waiting.
+    let mut next: Option<Cmd> = None;
     // Tick cadence for the status poll while idle on the command channel: fast
     // enough for a disk light to blink; the rates are measured over a longer
     // window (RATE_WINDOW). Reading the counters costs a few atomic loads.
     const STATUS_TICK: std::time::Duration = std::time::Duration::from_millis(100);
     loop {
-        let command = cmd_rx.recv_timeout(STATUS_TICK);
+        let command = match next.take() {
+            Some(cmd) => Ok(cmd),
+            None => cmd_rx.recv_timeout(STATUS_TICK),
+        };
         // RAII covers all early continues and returns in command handlers.
         let _in_flight = command.as_ref().ok().map(|_| CommandInFlight(&pending_commands));
         match command {
             // Periodic tick (no command pending): refresh the MIPS estimate.
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                // A GPU that fails under a running board stops the machine
+                // for good (the board's state is on the GPU and gone). What
+                // can be done is not to choose that GPU again: the next
+                // power on of an `auto` machine draws on the CPU.
+                if on_auto_gpu {
+                    if let Some(fault) = machine.as_ref().and_then(|m| m.fatal_fault()) {
+                        on_auto_gpu = false;
+                        eprintln!("iris-gui: the GPU raster failed ({fault}); auto machines draw on the CPU from now on");
+                        GPU_RASTER_REFUSED.store(true, Ordering::Release);
+                        let _ = evt_tx.send(Evt::Notice(t!("emu-raster-gpu-failed")));
+                    }
+                }
                 let Some(m) = meter.as_mut() else { continue };
                 if let Some(r) = m.sample(std::time::Instant::now()) {
                     rates = r;
@@ -607,7 +649,7 @@ fn worker_loop(
                 }
                 continue;
             }
-            Ok(Cmd::Start(cfg)) => {
+            Ok(Cmd::Start(cfg, state)) => {
                 if machine.is_some() {
                     let _ = evt_tx.send(Evt::StartFailed(t!("emu-already-running")));
                     continue;
@@ -635,40 +677,96 @@ fn worker_loop(
                 let vnc_listen = cfg_owned.vnc.listen.clone();
                 let vnc_max_fps = cfg_owned.vnc.max_fps;
                 let gpu_present = cfg_owned.graphics.wgpu_present();
+                // Whether the shell gave its window for the frames.
+                #[cfg(feature = "wgpu")]
+                let direct = frame_sink.direct().is_some();
+                #[cfg(not(feature = "wgpu"))]
+                let direct = false;
+                #[cfg(feature = "wgpu")]
+                let gpu_backend = cfg_owned.graphics.gpu_backend.clone();
+                let auto_gpu = std::cell::Cell::new(false);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    // A machine that cannot be built panics here, so the
-                    // catch_unwind below reports why.
-                    let mut m = iris::workstation::build(cfg_owned).unwrap_or_else(|e| panic!("{e}"));
+                    // A machine that cannot be built is an `Err`, reported
+                    // below as a failed start. Not a panic: release builds
+                    // abort on one, and a config the GPU cannot serve (a
+                    // raster it refuses) would take the whole app down.
+                    // `raster = "auto"`: an IMPACT or a VPro draws on the GPU
+                    // where the shell shows its frames itself. A GPU that
+                    // cannot run the raster is no reason not to start: the
+                    // CPU raster draws the same picture.
+                    let on_gpu = (cfg!(feature = "wgpu") && direct && cfg_owned.auto_raster_prefers_gpu() && !gpu_raster_refused()).then(|| {
+                        let mut gpu = cfg_owned.clone();
+                        gpu.graphics.raster = iris::config::RasterUnit::Wgpu;
+                        gpu.renderer = iris::config::UiRenderer::Wgpu;
+                        gpu
+                    });
+                    let mut m = match on_gpu.map(iris::workstation::build) {
+                        Some(Ok(m)) => {
+                            auto_gpu.set(true);
+                            m
+                        }
+                        Some(Err(e)) => {
+                            eprintln!("iris-gui: the board draws on the CPU: {e}");
+                            let m = iris::workstation::build(cfg_owned)?;
+                            // Said once: later starts go to the CPU without trying.
+                            GPU_RASTER_REFUSED.store(true, Ordering::Release);
+                            let _ = evt_tx.send(Evt::Notice(t!("emu-raster-on-cpu")));
+                            m
+                        }
+                        None => iris::workstation::build(cfg_owned)?,
+                    };
                     // The capture renderer reads every frame back. A GPU
                     // raster gets that only when `gpu_present = "readback"`
-                    // asks: iris-gui has no presenter on the board's device.
+                    // asks, or the shell's window is drawn on the board's
+                    // device; the egui and most native shells have none.
                     // The machine has not started: nothing to stop or flush.
                     let mut heads = (0..if dual { 2 } else { 1 }).filter_map(|n| m.display(n));
-                    if heads.any(|d| iris::gfx_display::needs_board_presenter(&*d, gpu_present)) {
-                        panic!(
-                            "iris-gui cannot present a GPU raster directly; set [graphics] \
-                             gpu_present = \"readback\" to read every frame back"
-                        );
+                    if !direct && heads.any(|d| iris::gfx_display::needs_board_presenter(&*d, gpu_present)) {
+                        return Err("iris-gui cannot present a GPU raster directly; set [graphics] \
+                                    gpu_present = \"readback\" to read every frame back"
+                            .to_string());
                     }
                     m.register_system_controller();
                     // Install the capture renderer before the CPU starts
                     // so the very first REX3 frame already lands in the
                     // sink the GUI can read.
-                    if let Some(display) = m.get_display() {
+                    #[cfg(feature = "wgpu")]
+                    if direct {
+                        // One device for both heads when the board has none.
+                        let mut gpu = None;
+                        for (n, sink) in [(0, &sink_for_machine), (1, &sink_for_head1)] {
+                            let Some(display) = (n == 0 || dual).then(|| m.display(n)).flatten() else { continue };
+                            let r = crate::model::direct::DirectRenderer::new(sink, display.gpu().or(gpu), &gpu_backend)?;
+                            gpu = Some(r.device());
+                            *display.renderer_slot().lock() = Some(Box::new(r));
+                        }
+                    }
+                    if direct {
+                        // Done above.
+                    } else if let Some(display) = m.get_display() {
                         *display.renderer_slot().lock() =
                             Some(new_capture_renderer(sink_for_machine));
                     }
-                    if dual {
+                    if dual && !direct {
                         if let Some(display) = m.display(1) {
                             *display.renderer_slot().lock() =
                                 Some(new_capture_renderer(sink_for_head1));
                         }
                     }
                     m.start();
-                    m
+                    // Only to have it up: it must not get as far as its disks
+                    // before the state is in.
+                    if state.is_some() {
+                        m.stop();
+                    }
+                    Ok::<_, String>(m)
                 }));
                 match result {
-                    Ok(m) => {
+                    Ok(Err(e)) => {
+                        let _ = evt_tx.send(Evt::StartFailed(t!("emu-start-failed", error = e)));
+                    }
+                    Ok(Ok(m)) => {
+                        on_auto_gpu = auto_gpu.get();
                         // Tell the NAT the host's own networks so it won't adopt a
                         // guest subnet that overlaps the host's real LAN/VPN/Docker.
                         m.set_host_nets(
@@ -708,6 +806,11 @@ fn worker_loop(
                         }
                         machine = Some(m);
                         let _ = evt_tx.send(Evt::Started);
+                        if let Some(name) = state {
+                            // Counted as sent, so nothing takes the worker for idle.
+                            pending_commands.fetch_add(1, Ordering::AcqRel);
+                            next = Some(Cmd::Resume(name));
+                        }
                     }
                     Err(panic) => {
                         let msg = panic_msg(&panic);
@@ -878,10 +981,10 @@ fn worker_loop(
                     Err(e) => { let _ = evt_tx.send(Evt::Error(t!("emu-rollback-failed", error = e.to_string()))); }
                 }
             }
-            Ok(cmd @ (Cmd::SaveState(_) | Cmd::Suspend(_))) => {
+            Ok(cmd @ (Cmd::SaveState(_) | Cmd::Suspend(..))) => {
                 let (name, suspend) = match cmd {
-                    Cmd::Suspend(n) => (n, true),
-                    Cmd::SaveState(n) => (n, false),
+                    Cmd::Suspend(n, cfg) => (n, Some(cfg)),
+                    Cmd::SaveState(n) => (n, None),
                     _ => unreachable!(),
                 };
                 let Some(m) = machine.as_mut() else {
@@ -895,16 +998,31 @@ fn worker_loop(
                 // The screen as it is now, before saving stops the machine.
                 let shot = std::env::temp_dir().join(format!("iris-state-{}.png", std::process::id()));
                 let have_shot = save_picture(&frame_sink, &shot);
+                let here = std::path::Path::new("");
+                if suspend.is_some() {
+                    // Before the guest stops: from then on it is cut off.
+                    if let Err(e) = state_disks::begin(here) {
+                        log::warn!("no note that the machine is being suspended: {e}");
+                    }
+                } else {
+                    state_disks::forget(here, &name);
+                }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let was_running = m.cpu_is_running();
+                    // A save lets a running guest run on, which would write to
+                    // the disks after the state was taken: stop it first.
+                    if suspend.is_some() {
+                        m.stop();
+                    }
                     let r = m.save_snapshot(&name);
-                    if was_running && !suspend {
+                    if was_running && suspend.is_none() {
                         if let Err(e) = m.start_guest() {
                             eprintln!("iris-gui: resume after save: {e}");
                         }
                     }
                     r
                 }));
+                let saved = matches!(result, Ok(Ok(())));
                 match result {
                     Ok(Ok(())) => {
                         if have_shot {
@@ -913,7 +1031,7 @@ fn worker_loop(
                                 log::warn!("could not keep the saved state's picture at {}", to.display());
                             }
                         }
-                        let _ = evt_tx.send(Evt::StateSaved(name));
+                        let _ = evt_tx.send(Evt::StateSaved(name.clone()));
                     }
                     Ok(Err(e)) => { let _ = evt_tx.send(Evt::Error(t!("emu-save-failed", name = &name, error = e.to_string()))); }
                     Err(p) => { let _ = evt_tx.send(Evt::Error(t!("emu-save-crashed", error = panic_msg(&p)))); }
@@ -922,19 +1040,70 @@ fn worker_loop(
                 let _ = std::fs::remove_file(&shot);
                 // Suspending: stop as a Stop does, with the guest still
                 // stopped from the save.
-                if suspend {
+                if let Some(cfg) = suspend {
                     if let Some(m) = machine.take() {
                         save_picture(&frame_sink, std::path::Path::new(LAST_SCREEN));
                         *ps2_slot.lock() = None;
                         *host_slot.lock() = None;
                         meter = None;
                         drop(vnc_server.take());
-                        if let Err(msg) = stop_machine_timed(m, &abandoned_machine) {
-                            let _ = evt_tx.send(Evt::Error(msg));
+                        match stop_machine_timed(m, &abandoned_machine) {
+                            Err(msg) => {
+                                let _ = evt_tx.send(Evt::Error(msg));
+                            }
+                            // The disk files are closed: this is how the state needs them.
+                            Ok(()) if saved => {
+                                if let Err(e) = state_disks::note(here, &name, &cfg, true) {
+                                    let _ = evt_tx.send(Evt::Error(t!("emu-save-failed", name = &name, error = e.to_string())));
+                                }
+                            }
+                            Ok(()) => {}
                         }
                         let _ = evt_tx.send(Evt::Stopped);
                     }
                 }
+            }
+            Ok(Cmd::Resume(name)) => {
+                let Some(m) = machine.as_mut() else {
+                    let _ = evt_tx.send(Evt::Error(t!("emu-not-running")));
+                    continue;
+                };
+                // The state can take seconds to read, and the PROM would boot
+                // from the disk meanwhile. A plain load, which keeps no second
+                // copy of the guest's memory as the monitor's restore does.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    m.stop();
+                    m.load_snapshot(&name)
+                }));
+                let error = match result {
+                    Ok(Ok(())) => {
+                        if name == state_disks::SUSPENDED {
+                            // What only older states used goes now. This one's
+                            // memory stays, for the next to share.
+                            if let Err(e) = iris::ci::collect_garbage() {
+                                log::warn!("clearing old saved states: {e}");
+                            }
+                            let here = std::path::Path::new("");
+                            state_disks::forget(here, &name);
+                            let _ = std::fs::remove_dir_all(here.join("saves").join(&name));
+                        }
+                        let _ = evt_tx.send(Evt::StateRestored(name));
+                        continue;
+                    }
+                    Ok(Err(e)) => e.to_string(),
+                    Err(p) => panic_msg(&p),
+                };
+                if let Some(m) = machine.take() {
+                    *ps2_slot.lock() = None;
+                    *host_slot.lock() = None;
+                    meter = None;
+                    drop(vnc_server.take());
+                    if let Err(msg) = stop_machine_timed(m, &abandoned_machine) {
+                        let _ = evt_tx.send(Evt::Error(msg));
+                    }
+                }
+                let _ = evt_tx.send(Evt::Stopped);
+                let _ = evt_tx.send(Evt::ResumeFailed { name, error });
             }
             Ok(Cmd::RestoreState(name)) => {
                 let Some(m) = machine.as_mut() else {

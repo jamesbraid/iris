@@ -18,8 +18,9 @@ use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSDate, NSTimeZone};
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSLineBreakMode, NSTextAlignment, UIButton, UIButtonConfiguration, UIButtonConfigurationSize,
-    UIColor, UIControl, UIControlEvents, UIDatePicker, UIDatePickerMode, UIDatePickerStyle, UIFont, UIImageView,
-    UIKeyboardType, UILabel, UILayoutConstraintAxis, UIMenu, UIMenuElementAttributes, UIMenuOptions, UIScrollView,
+    UIColor, UIControl, UIControlContentHorizontalAlignment, UIControlEvents, UIDatePicker, UIDatePickerMode,
+    UIDatePickerStyle, UIFont, UIImageView, UIKeyboardType, UILabel, UILayoutConstraintAxis, UIMenu,
+    UIMenuElementAttributes, UIMenuOptions, UIScrollView,
     UISegmentedControl, UISlider, UIStackView, UIStackViewAlignment, UIStackViewDistribution, UIStepper, UISwitch,
     UITextAutocapitalizationType, UITextAutocorrectionType, UITextBorderStyle, UITextField, UITextInputTraits,
     UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView, UIViewContentMode, UIWindow,
@@ -28,6 +29,7 @@ use iris_gui_core::controller::icons::Icon;
 use iris_gui_core::controller::settings::{
     control_id, disk_kind_index, disk_kind_labels, forward_menu, part, DiskRow, Field, FieldKind, ForwardRow, Value,
 };
+use iris_gui_core::controller::suspend::picked_name;
 use iris_gui_core::controller::{Enabled, Severity};
 
 use crate::ui::{self, ns, view};
@@ -311,6 +313,37 @@ pub fn text_field(id: &str, value: &str, placeholder: &str, keyboard: UIKeyboard
     f
 }
 
+/// A file's path: a text box, or for a file picked elsewhere its name alone
+/// (the folders above it are the system's and say nothing), with a button to
+/// take it out if `clears`. An empty text is reported then.
+fn path_field(id: &str, path: &str, clears: bool) -> Vec<Retained<UIView>> {
+    use objc2_ui_kit::NSObjectUIAccessibility;
+    let Some(name) = picked_name(path) else {
+        return vec![view(&text_field(id, path, "", UIKeyboardType::URL))];
+    };
+    let l = one_line(&name);
+    // It takes the room the buttons leave, and gives way before they do.
+    l.setContentHuggingPriority_forAxis(1.0, H);
+    l.setContentCompressionResistancePriority_forAxis(250.0, H);
+    ui::set_id(&l, id);
+    let mut parts = vec![view(&l)];
+    if clears {
+        let config = UIButtonConfiguration::plainButtonConfiguration(ui::mtm());
+        config.setImage(ui::symbol("xmark.circle.fill").as_deref());
+        let b = UIButton::buttonWithConfiguration_primaryAction(&config, None);
+        b.setContentHuggingPriority_forAxis(750.0, H);
+        b.setAccessibilityLabel(Some(&ns(&t!("ipad-clear-file", name = name.as_str()))), ui::mtm());
+        ui::set_id(&b, &format!("{id}{CLEAR_DISC}"));
+        let id = id.to_string();
+        ui::on(&b, UIControlEvents::PrimaryActionTriggered, move |c| {
+            end_editing(c);
+            report(&id, Value::Text(String::new()));
+        });
+        parts.push(view(&b));
+    }
+    parts
+}
+
 /// A text box for a number, reported as `Value::Number` when editing ends.
 /// No range check here: the controller clamps what is typed. Text that is
 /// no number puts the old value back.
@@ -454,7 +487,16 @@ fn date_time(id: &str, value: i64, min: i64, max: i64) -> Retained<UIView> {
         open.set(false);
         send(c);
     });
-    line(&[view(&d), view(&ui::secondary(&t!("config-rtc-utc")))])
+    // The date and the time need most of an iPhone's width: the zone may
+    // not squeeze them.
+    d.setContentCompressionResistancePriority_forAxis(760.0, H);
+    // The picker's frame fills a wide sheet whatever its hugging priority,
+    // so its buttons go at the near end and the zone before them: after
+    // them it would sit at the far end of the line.
+    d.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
+    let zone = ui::secondary(&t!("config-rtc-utc"));
+    zone.setContentHuggingPriority_forAxis(750.0, H);
+    line(&[view(&zone), view(&d)])
 }
 
 /// A note: an icon for its severity and the text beside it.
@@ -557,13 +599,13 @@ pub fn field_view(f: &Field, toml: &mut Option<Retained<UITextView>>) -> Retaine
             }
             (line(&parts), Place::Beside)
         }
-        FieldKind::DateTime { value, min, max } => (date_time(id, *value, *min, *max), Place::Beside),
+        FieldKind::DateTime { value, min, max } => (date_time(id, *value, *min, *max), Place::Above),
         FieldKind::Action => (line(&[view(&push(id, &f.label)), spacer()]), Place::Alone),
         FieldKind::Memory { mb, stops, .. } => (memory(id, *mb, stops), Place::Above),
         FieldKind::Path { value, .. } => {
-            let t = text_field(id, value, "", UIKeyboardType::URL);
-            let b = push(&control_id(id, None, Some(part::BROWSE)), &t!("common-browse"));
-            (line(&[view(&t), view(&b)]), Place::Above)
+            let mut parts = path_field(id, value, true);
+            parts.push(view(&push(&control_id(id, None, Some(part::BROWSE)), &t!("common-browse"))));
+            (line(&parts), Place::Above)
         }
         FieldKind::BankGrid { banks, sizes, summary } => {
             let labels: Vec<String> =
@@ -673,12 +715,21 @@ fn disk_table(id: &'static str, rows: &[DiskRow]) -> Retained<UIView> {
             lines.push(line(&[caption(&t!("config-scsi-mac"), 90.0), view(&mac)]));
             lines.push(line(&[caption(&t!("config-scsi-subnet"), 90.0), view(&subnet)]));
         } else {
-            let path = text_field(&at(part::PATH), &d.path, "", UIKeyboardType::URL);
-            let mut second = vec![view(&path), view(&push(&at(part::PICK), &t!("settings-choose")))];
+            // The image's name has a line to itself: beside the buttons an
+            // iPhone leaves it room for a few letters.
+            lines.push(line(&path_field(&at(part::PATH), &d.path, true)));
+            let mut buttons = vec![view(&push(&at(part::PICK), &t!("settings-choose")))];
             if d.is_disk() {
-                second.push(view(&push(&at(part::NEW_DISK), &t!("scsi-create-blank"))));
+                let blank = push(&at(part::NEW_DISK), &t!("scsi-create-blank"));
+                // Left to itself the title wraps, though the line has room.
+                if let Some(config) = blank.configuration() {
+                    config.setTitleLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                    blank.setConfiguration(Some(&config));
+                }
+                buttons.push(view(&blank));
             }
-            lines.push(line(&second));
+            buttons.push(spacer());
+            lines.push(line(&buttons));
         }
         // Copy-on-write only for what IRIX writes to an image: not a CD-ROM,
         // not a DaynaPort.
@@ -702,16 +753,14 @@ fn disk_table(id: &'static str, rows: &[DiskRow]) -> Retained<UIView> {
             // that reports `disc:<n>` (a path, or Choose for a picker).
             for (n, disc) in d.discs.iter().enumerate() {
                 let slot = format!("{}{n}", part::DISC);
-                let field = text_field(&at(&slot), disc, "", UIKeyboardType::URL);
                 let pick = push(&at(&slot), &t!("settings-choose"));
                 let drop = push(&format!("{}{CLEAR_DISC}", at(&slot)), &t!("config-remove"));
                 hint(&drop, &t!("config-scsi-disc-remove-tip"));
-                lines.push(line(&[
-                    caption(&t!("config-scsi-changer-slot", n = n + 1), 70.0),
-                    view(&field),
-                    view(&pick),
-                    view(&drop),
-                ]));
+                let mut parts = vec![caption(&t!("config-scsi-changer-slot", n = n + 1), 70.0)];
+                parts.extend(path_field(&at(&slot), disc, false));
+                lines.push(line(&parts));
+                // Under the slot's name, not its number: they are this slot's.
+                lines.push(line(&[caption("", 70.0), view(&pick), view(&drop), spacer()]));
             }
             let add = push(&at(part::ADD_DISC), &t!("config-scsi-add-disc"));
             hint(&add, &t!("config-scsi-changer"));

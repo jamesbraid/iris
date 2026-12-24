@@ -14,6 +14,7 @@ use iris_gui_core::controller::icons::Icon;
 use iris_gui_core::controller::ids::{item, toolbar as tb};
 use iris_gui_core::controller::overview::Overview;
 use iris_gui_core::controller::session::{LightTarget, Picture};
+use iris_gui_core::controller::suspend::{state_title, SUSPENDED};
 use iris_gui_core::controller::Severity;
 
 use crate::ui::{self, heading, label, mtm, ns, secondary, stack, view};
@@ -66,11 +67,25 @@ fn preview(o: &Overview) -> Retained<UIView> {
     let play = ui::command_button("", ui::symbol_at("play.circle.fill", 72.0), tb::POWER_ON);
     // SAFETY: a plain setter.
     unsafe { play.setTintColor(Some(&UIColor::colorWithWhite_alpha(1.0, 0.9))) };
-    play.setAccessibilityLabel(Some(&ns(&t!("tb-power-on"))), mtm());
+    let start = if o.resumes { t!("tb-resume") } else { t!("tb-power-on") };
+    play.setAccessibilityLabel(Some(&ns(&start)), mtm());
     play.setTranslatesAutoresizingMaskIntoConstraints(false);
     holder.addSubview(&play);
     play.centerXAnchor().constraintEqualToAnchor(&holder.centerXAnchor()).setActive(true);
     play.centerYAnchor().constraintEqualToAnchor(&holder.centerYAnchor()).setActive(true);
+    // A suspended machine carries on rather than starts: in words, under the
+    // button, on a ground of its own over whatever the last screen was.
+    if o.resumes {
+        let word = ui::command_button(&start, None, tb::POWER_ON);
+        // SAFETY: plain setters with system colours.
+        unsafe { word.setTintColor(Some(&UIColor::whiteColor())) };
+        word.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.6)));
+        word.layer().setCornerRadius(12.0);
+        word.setTranslatesAutoresizingMaskIntoConstraints(false);
+        holder.addSubview(&word);
+        word.centerXAnchor().constraintEqualToAnchor(&holder.centerXAnchor()).setActive(true);
+        word.topAnchor().constraintEqualToAnchor(&play.bottomAnchor()).setActive(true);
+    }
     holder
 }
 
@@ -100,7 +115,7 @@ fn icon_view(icon: Icon, tint: Retained<UIColor>) -> Option<Retained<UIView>> {
     Some(view(&iv))
 }
 
-fn details(o: &Overview) -> Vec<Retained<UIView>> {
+fn details(o: &Overview, slim: bool) -> Vec<Retained<UIView>> {
     let mut rows: Vec<Retained<UIView>> = Vec::new();
     for (sev, text) in &o.warnings {
         let (icon, tint) = match sev {
@@ -129,7 +144,19 @@ fn details(o: &Overview) -> Vec<Retained<UIView>> {
         }
         if let Some(LightTarget::Disk { key } | LightTarget::CdRom { key }) = &r.target {
             if r.browsable {
-                parts.push(view(&ui::command_button(&t!("ov-browse"), ui::icon(Icon::BrowseFiles), &item::id(item::BROWSE_DISK, key))));
+                // Keeps its width: the path beside it gives way (it truncates
+                // in the middle), not the button's title, which would wrap
+                // inside a word.
+                // On a slim page the picture alone: with its title there is
+                // room for three letters of the path.
+                let title = t!("ov-browse");
+                let browse = ui::command_button(if slim { "" } else { &title }, ui::icon(Icon::BrowseFiles), &item::id(item::BROWSE_DISK, key));
+                {
+                    use objc2_ui_kit::NSObjectUIAccessibility;
+                    browse.setAccessibilityLabel(Some(&ui::ns(&title)), ui::mtm());
+                }
+                browse.setContentCompressionResistancePriority_forAxis(1000.0, objc2_ui_kit::UILayoutConstraintAxis::Horizontal);
+                parts.push(view(&browse));
             }
         }
         if r.convertible {
@@ -171,7 +198,7 @@ fn saved_states(o: &Overview) -> Vec<Retained<UIView>> {
         "circle.circle",
         picture(o.preview.as_ref(), tw, th, ui::machine_image(o.icon, th * 0.8)),
         &t!("ov-current-state"),
-        &[t!("ov-not-running"), t!("ov-save-while-running")],
+        &if o.holds_states { vec![t!("ov-not-running"), t!("ov-save-while-running")] } else { vec![t!("ov-not-running")] },
         Vec::new(),
     ));
     if o.states.is_empty() {
@@ -181,15 +208,18 @@ fn saved_states(o: &Overview) -> Vec<Retained<UIView>> {
     for s in &o.states {
         rows.push(rule());
         let when = s.saved.map(format_time).unwrap_or_default();
-        let buttons = vec![
-            view(&ui::command_button("", ui::icon(Icon::Restore), &item::id(item::RESTORE_STATE, &s.name))),
-            view(&ui::command_button("", ui::icon(Icon::Rename), &item::id(item::RENAME_STATE, &s.name))),
-            view(&ui::command_button("", ui::icon(Icon::Delete), &item::id(item::DELETE_STATE, &s.name))),
-        ];
+        let mut buttons = Vec::new();
+        // The play button resumes a suspended machine; its state can only
+        // be discarded here.
+        if s.name != SUSPENDED {
+            buttons.push(view(&ui::command_button("", ui::icon(Icon::Restore), &item::id(item::RESTORE_STATE, &s.name))));
+            buttons.push(view(&ui::command_button("", ui::icon(Icon::Rename), &item::id(item::RENAME_STATE, &s.name))));
+        }
+        buttons.push(view(&ui::command_button("", ui::icon(Icon::Delete), &item::id(item::DELETE_STATE, &s.name))));
         rows.push(timeline_row(
             "circle",
             picture(s.picture.as_ref(), tw, th, ui::symbol_at("square.stack.3d.up", th / 3.0)),
-            &s.name,
+            &state_title(&s.name),
             &[t!("ov-saved-at", when = when.as_str()), human(s.bytes)],
             buttons,
         ));
@@ -198,14 +228,40 @@ fn saved_states(o: &Overview) -> Vec<Retained<UIView>> {
 }
 
 /// The page for `o`, or the empty state; `tab` 0 is Details, 1 Saved States.
-/// `wide`: the last screen on the left and the tab beside it, rather than
-/// one column.
-pub fn build(o: Option<&Overview>, tab: usize, wide: bool) -> Retained<UIStackView> {
+/// How wide the page is, which decides its shape. The page's own width, not
+/// the screen's: it changes as the window is resized, the library is shown
+/// beside it, or a foldable phone opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Width {
+    /// A phone held upright: a button beside a path is its picture alone.
+    Slim,
+    #[default]
+    Medium,
+    /// The last screen on the left and the tab beside it, rather than one
+    /// column.
+    Wide,
+}
+
+impl Width {
+    /// The shape for a page `points` wide.
+    pub fn of(points: f64) -> Self {
+        if points >= 980.0 {
+            Width::Wide
+        } else if points < 500.0 {
+            Width::Slim
+        } else {
+            Width::Medium
+        }
+    }
+}
+
+pub fn build(o: Option<&Overview>, tab: usize, width: Width) -> Retained<UIStackView> {
+    let wide = width == Width::Wide;
     let Some(o) = o else {
         let empty = stack(
             &[
-                view(&secondary(&t!("ov-no-machine"))),
-                view(&ui::command_button(&t!("tb-new-machine"), ui::icon(Icon::NewMachine), m::NEW_MACHINE)),
+                view(&secondary(&t!("ipad-no-machine"))),
+                view(&ui::filled_button(&t!("tb-new-machine"), || crate::app::command(m::NEW_MACHINE))),
             ],
             true,
             12.0,
@@ -235,7 +291,7 @@ pub fn build(o: Option<&Overview>, tab: usize, wide: bool) -> Retained<UIStackVi
         }
     });
     let mut side: Vec<Retained<UIView>> = vec![view(&seg)];
-    side.extend(if tab == 1 { saved_states(o) } else { details(o) });
+    side.extend(if tab == 1 { saved_states(o) } else { details(o, width == Width::Slim) });
     if wide {
         // The picture takes what the tab column leaves.
         let column = stack(&side, true, 16.0);

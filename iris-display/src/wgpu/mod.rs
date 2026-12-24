@@ -87,7 +87,7 @@ pub use device::{set_bind_group, Gpu, GpuOptions};
 pub use memory::GpuMemory;
 pub use import::ImportedMemory;
 #[cfg(feature = "present")]
-pub use present::{Frame, Placement, Presenter};
+pub use present::{Frame, Placement, Placer, Presenter, Window};
 // Used by the boards' scan-out kernels in iris, not by this crate.
 #[allow(unused_imports)]
 pub(crate) use scanout::defines;

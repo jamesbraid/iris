@@ -339,7 +339,7 @@ impl Machine {
         let tag = if guinness { "Indy" } else { "Indigo2" };
         let serial_log = crate::dev::serial_host::open_log(&cfg, tag);
         let ci_serial = ci_enabled.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
-        let serial = |board, n| crate::dev::serial_dev::connect(&cfg, tag, board, n, ci_serial.as_ref(), serial_log.as_ref());
+        let serial = |board, n| crate::dev::serial_dev::connect(&cfg, tag, board, n, ci_serial.as_ref(), serial_log.as_ref(), None);
         ioc.scc().set_backend_b(serial("SCC channel B", 1)?);
         ioc.scc().set_backend_a(serial("SCC channel A", 2)?);
         ioc.set_heartbeat(heartbeat.clone());
@@ -2059,7 +2059,7 @@ mod production_newport_wgpu_tests {
     }
 
     #[test]
-    #[ignore = "requires a validated Vulkan or D3D12 adapter"]
+    #[ignore = "requires a validated Vulkan, D3D12 or Metal adapter"]
     fn production_dual_head_wgpu_shares_device_and_restarts_idempotently() {
         let nv = TempPath::dir("newport-production-nv");
         let nv_dir = nv.to_path_buf();
@@ -2082,7 +2082,9 @@ mod production_newport_wgpu_tests {
                 machine.restart_peripherals();
                 for rex in [&primary, &secondary] {
                     assert!(rex.processor_thread.lock().is_some());
-                    assert!(rex.refresh_thread.lock().is_some());
+                    // Retraces come from the display heads' shared refresh
+                    // thread, which a started head is on.
+                    assert!(rex.head.is_active());
                 }
                 machine.stop();
             })
@@ -2092,7 +2094,7 @@ mod production_newport_wgpu_tests {
     }
 
     #[test]
-    #[ignore = "requires a validated Vulkan or D3D12 adapter"]
+    #[ignore = "requires a validated Vulkan, D3D12 or Metal adapter"]
     fn production_readback_mode_raises_frontend_capture_timeout() {
         let nv = TempPath::dir("newport-readback-nv");
         let nv_dir = nv.to_path_buf();

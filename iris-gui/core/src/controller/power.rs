@@ -11,6 +11,7 @@ use super::app::AppController;
 use super::session::{self, GrantChoice, Pending, SessionAction, SessionController, SessionEvent};
 use super::{Answer, ChoiceSpec, Effect, Enabled, PickSpec, TextSpec};
 use crate::model::handle::Cmd;
+use crate::model::state_disks::SUSPENDED;
 use crate::model::{hardware, machines, macos_sandbox, settings};
 
 /// The prompt's rule: anything `iris::config::parse_mac` takes.
@@ -32,6 +33,13 @@ impl AppController {
         // discard on it meanwhile.
         if self.conversion.is_some() && matches!(action, SessionAction::ApplyChanges { .. } | SessionAction::RollBack { .. }) {
             return Enabled::No(t!("convert-busy"));
+        }
+        // The guest's memory holds what it knows of its disks.
+        if matches!(action, SessionAction::ApplyChanges { .. } | SessionAction::RollBack { .. }) && self.suspended() {
+            return Enabled::No(t!("session-suspended-disks"));
+        }
+        if matches!(action, SessionAction::RenameState(n) if n == SUSPENDED) {
+            return Enabled::No(t!("session-suspended-name"));
         }
         self.session().enabled(action, self.config())
     }
@@ -56,6 +64,7 @@ impl AppController {
             }
         }
         match action {
+            SessionAction::PowerOn if self.suspended() => self.restore_checked(SUSPENDED.into(), fx),
             SessionAction::PowerOn => {
                 self.restore_at_start = None;
                 self.power_on(false, fx);
@@ -71,6 +80,10 @@ impl AppController {
             SessionAction::PowerOff => {
                 let cfg = self.config().clone();
                 self.session_mut().stop(&cfg, fx);
+            }
+            SessionAction::AskPowerOff => {
+                let cfg = self.config().clone();
+                self.session_mut().ask_stop(&cfg, fx);
             }
             // Reset: the normal stop (it asks first when IRIX is busy, and
             // synchronizes the disks), then Power On once it has stopped
@@ -98,34 +111,19 @@ impl AppController {
                 }));
                 self.session_mut().pending = Pending::StateName;
             }
-            SessionAction::SaveState(name) => match plain_state_name(&name) {
+            SessionAction::SaveState(name) => match own_state_name(&name) {
                 Some(name) => self.session_mut().send(Cmd::SaveState(name)),
                 None => fx.push(Effect::Toast(t!("session-state-name-invalid"))),
             },
             SessionAction::Suspend(name) => match plain_state_name(&name) {
                 Some(name) => {
-                    self.session_mut().send(Cmd::Suspend(name));
+                    let cfg = self.session().started_config().unwrap_or(self.config()).clone();
+                    self.session_mut().send(Cmd::Suspend(name, Box::new(cfg)));
                     self.session_mut().mark_stopping();
                 }
                 None => fx.push(Effect::Toast(t!("session-state-name-invalid"))),
             },
-            SessionAction::RestoreState(name) => {
-                if self.session().is_running() {
-                    self.session_mut().send(Cmd::RestoreState(name));
-                } else {
-                    // `power_on` arms it once the start is really sent: here,
-                    // or after the answer to a question the start stopped for.
-                    // A start that fails its checks drops it, so it cannot
-                    // wait for some later Power On.
-                    let machine = self.selected().map(str::to_string);
-                    self.restore_at_start = machine.map(|m| (m, name));
-                    self.power_on(false, fx);
-                    let asking = self.pending_convert.is_some() || !matches!(self.session().pending, Pending::None);
-                    if !self.session().is_starting() && !asking {
-                        self.restore_at_start = None;
-                    }
-                }
-            }
+            SessionAction::RestoreState(name) => self.restore_checked(name, fx),
             SessionAction::RenameState(name) => {
                 let taken: Vec<String> = self.saved_states().into_iter().map(|s| s.name).collect();
                 fx.push(Effect::AskText(TextSpec {
@@ -139,6 +137,10 @@ impl AppController {
                     validator: session::state_name_rule,
                 }));
                 self.session_mut().pending = Pending::RenameState(name);
+            }
+            SessionAction::DeleteState(name) if name == SUSPENDED => {
+                fx.push(super::suspend::delete_question());
+                self.session_mut().pending = Pending::DeleteState(name);
             }
             SessionAction::DeleteState(name) => {
                 fx.push(Effect::Confirm(super::ConfirmSpec {
@@ -231,6 +233,24 @@ impl AppController {
                 }));
             }
             SessionAction::Answer(a) => self.session_answer(a, fx),
+        }
+    }
+
+    /// Restore the state `name`, starting the machine if it is stopped.
+    pub(crate) fn restore(&mut self, name: String, fx: &mut Vec<Effect>) {
+        if self.session().is_running() {
+            self.session_mut().send(Cmd::RestoreState(name));
+            return;
+        }
+        // `power_on` arms it once the start is really sent: here, or after
+        // the answer to a question the start stopped for. A start that fails
+        // its checks drops it, so it cannot wait for some later Power On.
+        let machine = self.selected().map(str::to_string);
+        self.restore_at_start = machine.map(|m| (m, name));
+        self.power_on(false, fx);
+        let asking = self.pending_convert.is_some() || !matches!(self.session().pending, Pending::None);
+        if !self.session().is_starting() && !asking {
+            self.restore_at_start = None;
         }
     }
 
@@ -486,13 +506,9 @@ impl AppController {
                 }
             }
         }
-        self.session_mut().start(cfg);
         // A restore that waited for this start (see `restore_at_start`).
-        if let Some((machine, state)) = self.restore_at_start.take() {
-            if machine == name {
-                self.session_mut().restore_when_started(state);
-            }
-        }
+        let state = self.restore_at_start.take().filter(|(machine, _)| *machine == name).map(|(_, state)| state);
+        self.session_mut().start(cfg, state);
         if !notes.is_empty() {
             fx.push(Effect::Toast(notes.join("\n")));
         }
@@ -506,6 +522,11 @@ impl AppController {
                     self.session_mut().send(Cmd::HaltIrix);
                     fx.push(Effect::Toast(t!("toast-halt-sent")));
                 }
+                // Nothing at risk (it was only the button held): the ordinary
+                // stop, which synchronizes the disks.
+                2 if crate::model::safe_stop::evaluate(self.session().status(), self.config()).is_empty() => {
+                    self.session_mut().stop_now(fx);
+                }
                 2 => {
                     self.session_mut().mark_stopping();
                     fx.push(Effect::Toast(t!("toast-stopping")));
@@ -514,6 +535,7 @@ impl AppController {
                 // Cancelled: no stop, so no reset either.
                 _ => self.restart_after_stop = false,
             },
+            (Answer::Chose { purpose: session::STOP_HALTED, index: 1 }, _) => self.session_mut().stop_now(fx),
             (Answer::Chose { purpose: session::MISSING, index }, Pending::Missing(keys)) => match index {
                 1 => fx.push(Effect::OpenSettings(super::ids::settings::DISKS)),
                 2 => {
@@ -559,12 +581,12 @@ impl AppController {
                     self.recheck_grants(then_start, fx);
                 }
             }
-            (Answer::Text { purpose: session::STATE_NAME, text: Some(name) }, _) => match plain_state_name(&name) {
+            (Answer::Text { purpose: session::STATE_NAME, text: Some(name) }, _) => match own_state_name(&name) {
                 Some(name) => self.session_mut().send(Cmd::SaveState(name)),
                 None => fx.push(Effect::Toast(t!("session-state-name-invalid"))),
             },
             (Answer::Text { purpose: session::RENAME_STATE, text: Some(new) }, Pending::RenameState(old)) => {
-                let (Some(old), Some(new)) = (plain_state_name(&old), plain_state_name(&new)) else {
+                let (Some(old), Some(new)) = (plain_state_name(&old), own_state_name(&new)) else {
                     fx.push(Effect::Toast(t!("session-state-name-invalid")));
                     return;
                 };
@@ -584,6 +606,10 @@ impl AppController {
                         fx.push(Effect::Toast(t!("session-state-delete-failed", error = e.to_string())));
                     }
                 }
+            }
+            (Answer::Chose { purpose: super::suspend::DISCARD, index: 1 }, Pending::Discard) => self.discard_and_start(fx),
+            (Answer::Chose { purpose: super::suspend::RESTORE_CHANGED, index: 1 }, Pending::RestoreChanged(name)) => {
+                self.restore(name, fx)
             }
             (Answer::Confirmed { purpose: session::ROLL_BACK, yes: true }, Pending::RollBack(key)) => {
                 if let Some((base, chd)) = self.overlay(key) {
@@ -619,6 +645,9 @@ impl AppController {
     /// Route the session's events: a finished sync may end a quit.
     pub(crate) fn route_session_events(&mut self, fx: &mut Vec<Effect>) -> Vec<SessionEvent> {
         let events = self.session_mut().take_events();
+        if let Some((name, error)) = self.session_mut().resume_failed.take() {
+            self.resume_failed(&name, &error, fx);
+        }
         if events.contains(&SessionEvent::SyncDone) {
             fx.extend(self.sync_finished());
         }
@@ -685,6 +714,12 @@ fn plain_state_name(name: &str) -> Option<String> {
     (!t.is_empty() && !t.contains(['/', '\\', ':']) && !t.starts_with('.')).then(|| t.to_string())
 }
 
+/// As [`plain_state_name`], and not the suspended machine's: a state under
+/// that name would be taken for one.
+fn own_state_name(name: &str) -> Option<String> {
+    plain_state_name(name).filter(|n| !session::is_reserved_state(n))
+}
+
 fn save_name_rule(spec: &TextSpec, text: &str) -> Result<(), String> {
     // Saving over an existing state is allowed; only the shape is checked.
     let t = text.trim();
@@ -699,7 +734,7 @@ fn save_name_rule(spec: &TextSpec, text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::plain_state_name;
+    use super::{own_state_name, plain_state_name};
 
     #[test]
     fn a_state_name_is_a_plain_folder_name() {
@@ -708,5 +743,7 @@ mod tests {
         for bad in ["", "   ", "..", "../x", "a/b", "a\\b", "a:b", ".hidden"] {
             assert_eq!(plain_state_name(bad), None, "{bad:?}");
         }
+        assert_eq!(own_state_name("snap1"), Some("snap1".to_string()));
+        assert_eq!(own_state_name(" Suspended"), None, "the suspended machine's");
     }
 }

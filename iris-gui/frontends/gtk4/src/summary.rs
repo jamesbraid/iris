@@ -11,6 +11,7 @@ use gtk4 as gtk;
 use iris_gui_core::controller::icons::Icon;
 use iris_gui_core::controller::ids::{item, toolbar as tb};
 use iris_gui_core::controller::overview::{HardwareRow, Overview};
+use iris_gui_core::controller::suspend::{state_title, SUSPENDED};
 use iris_gui_core::controller::session::{LightTarget, SavedState};
 use iris_gui_core::controller::Severity;
 use libadwaita as adw;
@@ -27,6 +28,14 @@ pub fn build(app: Option<&adw::Application>, o: Option<&Overview>, tab: &str, em
         let page = adw::StatusPage::builder().title(t!("toast-no-machine")).icon_name("computer-symbolic").build();
         if empty {
             page.set_description(Some(&t!("ov-no-machine")));
+            if let Some(app) = app {
+                let new = gtk::Button::with_label(&t!("tb-new-machine"));
+                new.set_action_name(Some(&format!("app.{}", crate::menu::action_for(app, iris_gui_core::controller::commands::menu::NEW_MACHINE))));
+                new.set_halign(gtk::Align::Center);
+                new.add_css_class("suggested-action");
+                new.add_css_class("pill");
+                page.set_child(Some(&new));
+            }
         }
         return page.upcast();
     };
@@ -99,7 +108,7 @@ fn screen(app: Option<&adw::Application>, o: &Overview) -> gtk::Widget {
     let button = (app, &o.state).0.filter(|_| o.state.is_none()).map(|app| {
         // Start belongs to a stopped machine; a running one shows its display.
         let button = gtk::Button::builder()
-            .label(t!("tb-power-on"))
+            .label(if o.resumes { t!("tb-resume") } else { t!("tb-power-on") })
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .action_name(format!("app.{}", crate::menu::action_for(app, tb::POWER_ON)))
@@ -229,7 +238,7 @@ fn states(app: Option<&adw::Application>, o: &Overview) -> gtk::Widget {
 fn state_row(app: Option<&adw::Application>, s: &SavedState) -> adw::ActionRow {
     let when = s.saved.map(format_time).unwrap_or_default();
     let row = adw::ActionRow::builder()
-        .title(glib_escape(&s.name))
+        .title(glib_escape(&state_title(&s.name)))
         .subtitle(format!("{} · {}", t!("ov-saved-at", when = when.as_str()), human(s.bytes)))
         .build();
     row.add_prefix(&thumbnail(s.picture.as_ref(), None));
@@ -239,6 +248,10 @@ fn state_row(app: Option<&adw::Application>, s: &SavedState) -> adw::ActionRow {
         (item::RENAME_STATE, Icon::Rename, t!("ov-rename")),
         (item::DELETE_STATE, Icon::Delete, t!("ov-delete")),
     ] {
+        // The start button resumes a suspended machine; here it is discarded.
+        if s.name == SUSPENDED && prefix != item::DELETE_STATE {
+            continue;
+        }
         row.add_suffix(&icon_button(app, &item::id(prefix, &s.name), icon, &tip));
     }
     row

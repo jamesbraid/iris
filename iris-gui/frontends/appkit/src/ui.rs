@@ -9,6 +9,7 @@ use objc2_app_kit::{
     NSAccessibility, NSButton, NSColor, NSFont, NSMenuItem, NSTextField, NSToolbarItem, NSUserInterfaceItemIdentification, NSView,
 };
 use objc2_foundation::NSString;
+use iris_gui_core::controller::ids::toolbar as tb;
 
 pub fn ns(s: &str) -> Retained<NSString> {
     NSString::from_str(&s.replace('\0', ""))
@@ -62,12 +63,25 @@ define_class!(
 
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            item.identifier().map_or(true, |id| crate::app::enabled(&id.to_string()))
+            item.identifier().map_or(true, |id| {
+                let id = id.to_string();
+                if id == tb::POWER_ON {
+                    item.setTitle(&ns(&crate::app::start_label()));
+                }
+                crate::app::enabled(&id)
+            })
         }
 
         #[unsafe(method(validateToolbarItem:))]
         fn validate_toolbar_item(&self, item: &NSToolbarItem) -> bool {
-            crate::app::enabled(&item.itemIdentifier().to_string())
+            let id = item.itemIdentifier().to_string();
+            if id == tb::POWER_ON {
+                item.setLabel(&ns(&crate::app::start_label()));
+                if let Some(tip) = crate::app::tip(&id) {
+                    item.setToolTip(Some(&ns(&tip)));
+                }
+            }
+            crate::app::enabled(&id)
         }
     }
 );

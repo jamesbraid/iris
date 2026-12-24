@@ -26,6 +26,8 @@ const PREFIX: &str = "app";
 thread_local! {
     /// command id -> action name, and the action itself.
     static ACTIONS: RefCell<HashMap<String, (String, gio::SimpleAction)>> = RefCell::default();
+    /// The primary menu's power section, and what its first item says.
+    static POWER: RefCell<Option<(gio::Menu, String)>> = const { RefCell::new(None) };
     /// The primary menu, for `dump`.
     static MENU: RefCell<Option<gio::Menu>> = const { RefCell::new(None) };
 }
@@ -51,6 +53,16 @@ pub fn action_for(app: &adw::Application, id: &str) -> String {
         }
     }
     name
+}
+
+/// Take `popover` out of its parent once it has closed. Not in the signal
+/// itself: GTK closes a menu before it runs the item that was clicked, and an
+/// item with no window above it has no action to run.
+pub fn drop_when_closed(popover: &gtk::PopoverMenu) {
+    popover.connect_closed(|p| {
+        let p = p.clone();
+        glib::idle_add_local_once(move || p.unparent());
+    });
 }
 
 /// Grey out every registered command the controller will not take now.
@@ -112,25 +124,39 @@ fn section(app: &adw::Application, items: &[(String, &str)]) -> gio::Menu {
     menu
 }
 
+/// Name the menu's first power item for what it does to the selected machine:
+/// starting a suspended one resumes it.
+pub fn set_start(app: &adw::Application, label: String) {
+    POWER.with(|p| {
+        if let Some((menu, shown)) = p.borrow_mut().as_mut() {
+            if *shown != label {
+                menu.remove(0);
+                menu.insert_item(0, &item(app, &label, tb::POWER_ON));
+                *shown = label;
+            }
+        }
+    });
+}
+
 /// The primary menu: every command the shell has, in the order the Mac's menu
 /// bar has them, as sections and submenus.
 pub fn primary(app: &adw::Application) -> gio::Menu {
     let menu = gio::Menu::new();
 
     let machine = gio::Menu::new();
-    machine.append_section(
-        None,
-        &section(
-            app,
-            &[
-                (t!("tb-power-on"), tb::POWER_ON),
-                (t!("tb-shut-down"), tb::SHUT_DOWN_GUEST),
-                (t!("tb-power-off"), tb::POWER_OFF),
-                (t!("tb-restart"), tb::RESTART),
-                (t!("tb-reset"), tb::RESET),
-            ],
-        ),
+    let start = t!("tb-power-on");
+    let power = section(
+        app,
+        &[
+            (start.clone(), tb::POWER_ON),
+            (t!("tb-shut-down"), tb::SHUT_DOWN_GUEST),
+            (t!("tb-power-off"), tb::POWER_OFF),
+            (t!("tb-restart"), tb::RESTART),
+            (t!("tb-reset"), tb::RESET),
+        ],
     );
+    machine.append_section(None, &power);
+    POWER.with(|p| *p.borrow_mut() = Some((power, start)));
     machine.append_section(
         None,
         &section(

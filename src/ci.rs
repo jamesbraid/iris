@@ -929,7 +929,8 @@ fn cmd_validate(server: &CiServer, args: &Value) -> Response {
 
 /// Walk every snapshot directory under `saves/`, parse each `chunks.bin`, and
 /// collect the set of referenced chunk hashes. Used by `gc` to figure out
-/// which chunks are still live.
+/// which chunks are still live. A manifest or folder that can not be read is
+/// an error, not skipped: its chunks would be taken for unused and removed.
 fn collect_live_chunks() -> std::io::Result<std::collections::HashSet<crate::chunk_store::ChunkHash>> {
     use std::collections::HashSet;
     let mut live: HashSet<crate::chunk_store::ChunkHash> = HashSet::new();
@@ -939,8 +940,8 @@ fn collect_live_chunks() -> std::io::Result<std::collections::HashSet<crate::chu
     }
     let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir)?.flatten() {
-            let p = e.path();
+        for e in std::fs::read_dir(&dir)? {
+            let p = e?.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 if name == ".cas" { continue; }
             }
@@ -949,17 +950,22 @@ fn collect_live_chunks() -> std::io::Result<std::collections::HashSet<crate::chu
                 continue;
             }
             if p.file_name().and_then(|n| n.to_str()) == Some("chunks.bin") {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    if let Ok(m) = crate::snapshot::ChunksManifest::from_bytes(&bytes) {
-                        for h in m.referenced_hashes() {
-                            live.insert(*h);
-                        }
-                    }
-                }
+                let at = |e: String| std::io::Error::other(format!("{}: {e}", p.display()));
+                let bytes = std::fs::read(&p).map_err(|e| at(e.to_string()))?;
+                let m = crate::snapshot::ChunksManifest::from_bytes(&bytes).map_err(|e| at(e.to_string()))?;
+                live.extend(m.referenced_hashes().copied());
             }
         }
     }
     Ok(live)
+}
+
+/// Remove the chunks no snapshot under `saves/` refers to; how many went, and
+/// their bytes.
+pub fn collect_garbage() -> std::io::Result<(usize, u64)> {
+    let live = collect_live_chunks()?;
+    let (n, bytes) = crate::chunk_store::ChunkStore::new("saves").gc(&live)?;
+    Ok((n as usize, bytes as u64))
 }
 
 fn cmd_gc() -> Response {

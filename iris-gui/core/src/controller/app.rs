@@ -185,6 +185,18 @@ pub struct AppController {
 }
 
 impl AppController {
+    /// Where a shell that knows better keeps the library (Android's app
+    /// storage). Call before [`launch`](Self::launch).
+    pub fn set_data_dir(dir: PathBuf) {
+        crate::model::settings::set_data_dir(dir);
+    }
+
+    /// The host's DNS server, on a host that tells only the shell (Android).
+    /// The guest's lookups go there; `None` when there is no network.
+    pub fn set_host_dns(server: Option<std::net::Ipv4Addr>) {
+        iris::net::set_dns_server(server);
+    }
+
     /// Start-up for a shell: claim the single-instance lock (ending a stale
     /// copy that holds the ports), load the preferences, pick the language,
     /// set the environment the embedded core reads, and select the machine.
@@ -336,10 +348,14 @@ impl AppController {
     }
 
     /// The selected machine's settings, as sections of fields.
+    ///
+    /// The GPU raster switch is offered once the shell has given its view
+    /// for the frames ([`FrameSink::present_directly`]): a shell that reads
+    /// frames back cannot show a board that draws on the GPU.
     pub fn settings_sections(&self) -> Vec<super::settings::Section> {
         let dir = self.machine_dir();
         let readable = |p: &str| self.disk_readable(dir.as_deref(), p);
-        self.settings.sections_with(&self.cfg, self.session.is_running(), &readable)
+        self.settings.sections_for(&self.cfg, self.session.is_running(), &readable, self.session.presents_directly())
     }
 
     /// Whether a disk image path (relative to the machine folder) was readable
@@ -455,7 +471,9 @@ impl AppController {
         } else {
             None
         };
-        self.browser = Some(super::disk_browser::DiskBrowserController::open(target, live, self.notify.clone()));
+        // A suspended guest remembers what is on its disks.
+        let keep = self.suspended().then(|| t!("session-suspended-disks"));
+        self.browser = Some(super::disk_browser::DiskBrowserController::open_as(target, live, self.notify.clone(), keep));
     }
 
     /// Close the browser; `false` (with a toast) while it is writing.
@@ -1072,7 +1090,12 @@ impl Controller for AppController {
                 }
                 self.session_apply(a, &mut fx)
             }
-            AppAction::Camera(a) => self.camera.apply(a, &self.cfg),
+            AppAction::Camera(a) => {
+                if a == super::camera::CameraAction::Open {
+                    self.camera.beside_machine = self.session.is_running();
+                }
+                self.camera.apply(a, &self.cfg)
+            }
             AppAction::Network(a) => self.network_apply(a, &mut fx),
             AppAction::Serial(a) => self.serial.apply(a, &self.cfg, self.notify.clone()),
             AppAction::Settings(a) => {
@@ -1194,6 +1217,11 @@ impl Controller for AppController {
         // A browser reading through the machine has nothing to read once it
         // stops: close it as soon as a stop or a disk sync begins.
         let machine_going = !self.session.is_running() || self.session.stopping() || self.session.syncing().is_some();
+        // A camera test opened beside a running machine goes with it; one
+        // opened with no machine running stays.
+        if machine_going && self.camera.beside_machine && self.camera.is_open() {
+            self.camera.apply(super::camera::CameraAction::Close, &self.cfg);
+        }
         if machine_going && self.browser.as_ref().is_some_and(|b| b.live()) {
             // A job still reading through the machine: again next tick.
             if self.browser.as_mut().is_some_and(|b| b.close()) {
@@ -1710,6 +1738,22 @@ mod tests {
         app.shutdown();
     }
 
+    /// The camera can be tested with no machine running; a test opened beside
+    /// a machine is closed with it.
+    #[test]
+    fn a_camera_test_closes_only_with_the_machine_it_was_opened_beside() {
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempRoot::new("camera");
+        let mut app = app_in(&root, &["alpha"]);
+        app.camera.open_nothing();
+        app.tick();
+        assert!(app.camera.is_open());
+        app.camera.beside_machine = true;
+        app.tick();
+        assert!(!app.camera.is_open());
+        app.shutdown();
+    }
+
     /// Power a disk-less Indy on through the session, see it run, and power
     /// it off: at the PROM with no disks the stop needs no question.
     #[test]
@@ -1742,9 +1786,110 @@ mod tests {
         assert!(std::path::Path::new("nvram.bin").exists(), "the NVRAM was seeded");
         let bar = app.status_bar();
         assert_eq!(bar.executor, super::super::session::SessionController::executor());
+        // The power button held down asks all the same, and Cancel leaves it on.
+        let held = super::super::commands::held(super::super::ids::toolbar::SHUT_DOWN_GUEST).unwrap();
+        let fx = app.command(held).effects;
+        let [Effect::Choose(q)] = &fx[..] else { panic!("{fx:?}") };
+        app.apply(AppAction::Answer(Answer::Chose { purpose: q.purpose, index: q.dismiss }));
+        assert!(app.session().is_running() && !app.session().stopping());
         let fx = app.apply(AppAction::Session(super::super::session::SessionAction::PowerOff));
         assert!(!fx.iter().any(|e| matches!(e, Effect::Choose(_))), "no disks, no question: {fx:?}");
         wait(&mut app, "stopped", &|a| !a.session().is_running() && a.session().is_idle());
+        app.shutdown();
+    }
+
+    /// A machine suspended while it ran resumes at the next Power On, from a
+    /// state that is then used up; one whose disk was written to meanwhile
+    /// is asked about, and so is one whose state can not be loaded.
+    #[test]
+    fn a_suspended_machine_resumes_at_power_on() {
+        use super::super::session::SessionAction as S;
+        use super::super::suspend::DISCARD;
+        use crate::model::state_disks::SUSPENDED;
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        iris::env_vars::EXIT_ON_POWEROFF.set(false);
+        let root = TempRoot::new("suspend");
+        let mut prefs = GuiSettings::load_in(root.0.clone(), &root.0);
+        let mut cfg = MachineConfig::default();
+        cfg.banks = iris::config::banks_from4([8, 8, 0, 0]);
+        crate::model::hardware::clear_disks(&mut cfg);
+        cfg.set_disk(1, iris::config::ScsiDeviceConfig { path: "a.raw".into(), ..Default::default() });
+        cfg.set_graphics(None);
+        cfg.monitor_port = Some(0);
+        prefs.save_machine("indy", &mut cfg).unwrap();
+        let dir = prefs.machine_dir("indy").unwrap();
+        let disk = dir.join("a.raw");
+        std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+        prefs.active_machine = Some("indy".into());
+        prefs.save().unwrap();
+        let mut app = AppController::new(GuiSettings::load_in(root.0.clone(), &root.0), Arc::new(NoWake));
+        let wait = |app: &mut AppController, what: &str, done: &dyn Fn(&AppController) -> bool| -> Vec<Effect> {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut fx = Vec::new();
+            while !done(app) && Instant::now() < deadline {
+                fx.extend(app.tick());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(done(app), "{what}: {fx:?}");
+            fx.extend(app.tick());
+            fx
+        };
+        let up = |a: &AppController| a.session().is_running();
+        let down = |a: &AppController| !a.session().is_running() && a.session().is_idle() && !a.session().stopping();
+        let state = dir.join("saves").join(SUSPENDED);
+        let resumed = |_: &AppController| !state.exists();
+        let asked = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::Choose(c) if c.purpose == DISCARD));
+        let suspend = |app: &mut AppController| {
+            // The PROM runs from the processor's cache at first, and can not be saved then.
+            std::thread::sleep(Duration::from_secs(2));
+            app.apply(AppAction::Session(S::Suspend(SUSPENDED.into())));
+            let fx = wait(app, "suspended", &down);
+            assert!(app.suspended(), "{fx:?}");
+            assert_eq!(app.power_on_label(), t!("tb-resume"));
+        };
+
+        assert_eq!(app.power_on_label(), t!("tb-power-on"));
+        app.apply(AppAction::Session(S::PowerOn));
+        wait(&mut app, "started", &up);
+        suspend(&mut app);
+        // Nothing changes the disks of a suspended machine.
+        assert!(!app.session_enabled(&S::RollBack { key: 1 }).is_yes());
+        assert!(!app.convert_enabled().is_yes());
+
+        // Power On resumes, and the state is gone.
+        let fx = app.apply(AppAction::Session(S::PowerOn));
+        assert!(!asked(&fx), "{fx:?}");
+        wait(&mut app, "resumed", &resumed);
+        assert!(up(&app) && !app.suspended());
+
+        // The disk was written to since: asked, and Cancel leaves it all.
+        suspend(&mut app);
+        std::fs::write(&disk, vec![1u8; 1 << 20]).unwrap();
+        assert!(asked(&app.apply(AppAction::Session(S::PowerOn))));
+        app.apply(AppAction::Answer(Answer::Chose { purpose: DISCARD, index: 0 }));
+        assert!(!app.session().is_starting() && app.suspended());
+        // Discarded, it starts as any machine does.
+        app.apply(AppAction::Session(S::PowerOn));
+        app.apply(AppAction::Answer(Answer::Chose { purpose: DISCARD, index: 1 }));
+        wait(&mut app, "started again", &up);
+        assert!(!state.exists());
+
+        // A state that does not load stops the machine, not boots it.
+        suspend(&mut app);
+        std::fs::remove_file(state.join("snapshot.toml")).unwrap();
+        assert!(!asked(&app.apply(AppAction::Session(S::PowerOn))));
+        let fx = wait(&mut app, "stopped again", &down);
+        assert!(asked(&fx), "{fx:?}");
+        assert!(app.suspended(), "the state is kept");
+        app.apply(AppAction::Answer(Answer::Chose { purpose: DISCARD, index: 0 }));
+
+        // The app was ended before the machine was suspended: no state, but
+        // no silent cold start either.
+        crate::model::state_disks::begin(&dir).unwrap();
+        let fx = app.apply(AppAction::Session(S::PowerOn));
+        assert!(asked(&fx) && !app.session().is_starting(), "{fx:?}");
+        app.apply(AppAction::Answer(Answer::Chose { purpose: DISCARD, index: 0 }));
+        assert!(app.suspended());
         app.shutdown();
     }
 

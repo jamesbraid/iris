@@ -1,19 +1,19 @@
 # App Store build and submission pipeline for IRIS: the native AppKit app
 # (iris-gui/frontends/appkit), sandboxed, and the iPad app
-# (iris-gui/frontends/uikit). The `platform` input picks macos (the default),
-# ipad or both. The egui app is not built here. The iPad's notes follow the
+# (iris-gui/frontends/uikit). The `platform` input picks both (the default),
+# macos or ipad. The egui app is not built here. The iPad's notes follow the
 # Mac's below.
 #
 # Manual trigger only — run this when you're ready to submit a new build,
 # not on every commit.
 #
 # Version: CFBundleShortVersionString is the release, from
-# scripts/dist/appstore-version (20261129), the same for every upload until
+# scripts/dist/appstore-version (20261222), the same for every upload until
 # the next release, so only the first TestFlight build of a version waits for
-# Beta App Review. It must be above 20260824.1231, the date-style version
-# Apple approved before, so it stays date-shaped (YYYYMMDD of the day the
+# Beta App Review. It must be above 20261129, the date-style version
+# Apple approved last, so it stays date-shaped (YYYYMMDD of the day the
 # release started). The `version` input overrides it. The release's name
-# (2.0, scripts/dist/appstore-name) is what About shows, with the build
+# (2.1, scripts/dist/appstore-name) is what About shows, with the build
 # number, and what App Store Connect's version field says.
 #
 # Build: CFBundleVersion is 20261129.<run number>. A Mac build number must be
@@ -48,11 +48,17 @@
 # is bought once for both ("universal purchase"), with iOS added as a second
 # platform. Each platform has its own versions, builds, TestFlight and review.
 #
-# Version: scripts/dist/appstore-ipad-version (1.0), or the `ipad_version`
+# Version: scripts/dist/appstore-ipad-version (1.1), or the `ipad_version`
 # input; it only has to grow from one iPad release to the next, and App Store
 # Connect's iOS version must match it when a build is submitted for review.
 # Build: the same 20261129.<run number> as the Mac's, which App Store Connect
 # allows across platforms.
+#
+# iPhones: the upload is one build for iPads and iPhones (bundle.sh's
+# default; both device families). App Store Connect refuses a build that
+# drops a family an approved build had, so once a version with iPhones is
+# approved there is no going back to iPads alone, and it asks for iPhone
+# screenshots before a version goes to review. TestFlight needs neither.
 #
 # TestFlight: an upload appears under the iPad version once App Store Connect
 # has processed it (usually 10–30 minutes). Export compliance is answered by
@@ -94,11 +100,11 @@ on:
         required: false
         default: ''
       platform:
-        description: What to build and upload — the Mac app, the iPad app, or both
+        description: What to build and upload — the Mac app, the iPad and iPhone app (ipad), or both
         required: false
         type: choice
-        options: [macos, ipad, both]
-        default: macos
+        options: [both, macos, ipad]
+        default: both
       version:
         description: Mac version X.Y or X.Y.Z (leave empty for scripts/dist/appstore-version)
         required: false
@@ -161,7 +167,7 @@ jobs:
         env:
           VERSION_INPUT: ${{ github.event.inputs.version }}
           IPAD_VERSION_INPUT: ${{ github.event.inputs.ipad_version }}
-          PLATFORM: ${{ github.event.inputs.platform || 'macos' }}
+          PLATFORM: ${{ github.event.inputs.platform || 'both' }}
         run: |
           # The release's version, and a build number from this run's number
           # (scripts/dist/version.sh says why it starts with 20261129).
@@ -194,7 +200,7 @@ jobs:
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
-          PLATFORM: ${{ github.event.inputs.platform || 'macos' }}
+          PLATFORM: ${{ github.event.inputs.platform || 'both' }}
         run: |
           fail=0
           # The Mac certificates and profile, unless only the iPad is built
@@ -343,7 +349,7 @@ jobs:
       # .p12 must hold an Apple Distribution identity (certificate + key), and
       # the profile must be an App Store one for this App ID that contains it.
       - name: Verify the iPad certificate and provisioning profile
-        if: ${{ (github.event.inputs.platform || 'macos') != 'macos' }}
+        if: ${{ (github.event.inputs.platform || 'both') != 'macos' }}
         env:
           APP_STORE_IOS_CERT: ${{ secrets.APP_STORE_IOS_CERT }}
           APP_STORE_IOS_CERT_PWD: ${{ secrets.APP_STORE_IOS_CERT_PWD }}
@@ -428,7 +434,7 @@ jobs:
   build:
     name: Build (arm64 + x86_64 cross)
     needs: preflight
-    if: ${{ github.event.inputs.preflight_only != 'true' && (github.event.inputs.platform || 'macos') != 'ipad' }}
+    if: ${{ github.event.inputs.preflight_only != 'true' && (github.event.inputs.platform || 'both') != 'ipad' }}
     runs-on: ${{ github.event.inputs.runner_image || 'macos-26' }}
     timeout-minutes: 45   # a hung actions/cache step can't sit for the 6h default
     steps:
@@ -502,7 +508,7 @@ jobs:
       - name: Build the Mac app for both arches (lightning, App Store)
         env:
           # Shown in About: the release's name and the build, e.g.
-          # "2.0 (20261129.5)". The Info.plist carries the version and build.
+          # "2.1 (20261129.5)". The Info.plist carries the version and build.
           RELEASE_VERSION: ${{ needs.preflight.outputs.name }} (${{ needs.preflight.outputs.bundle_version }})
           # macOS 11 is the app's floor (LSMinimumSystemVersion).
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -573,7 +579,7 @@ jobs:
   package-and-submit:
     name: Package and Submit
     needs: [preflight, build]
-    if: ${{ github.event.inputs.preflight_only != 'true' && (github.event.inputs.platform || 'macos') != 'ipad' }}
+    if: ${{ github.event.inputs.preflight_only != 'true' && (github.event.inputs.platform || 'both') != 'ipad' }}
     runs-on: ${{ github.event.inputs.runner_image || 'macos-26' }}
     env:
       HAS_CERTS: ${{ secrets.APP_STORE_APP_CERT != '' }}
@@ -785,7 +791,7 @@ jobs:
   ipad:
     name: iPad (build, sign, upload)
     needs: preflight
-    if: ${{ github.event.inputs.preflight_only != 'true' && (github.event.inputs.platform || 'macos') != 'macos' }}
+    if: ${{ github.event.inputs.preflight_only != 'true' && (github.event.inputs.platform || 'both') != 'macos' }}
     # GitHub's macOS 27 image (Xcode 27, iOS 27 SDK). Not the runner_image input,
     # which is for the Mac jobs.
     runs-on: xcode-27

@@ -202,9 +202,10 @@ fn activate_app(mtm: MainThreadMarker) {
 fn start(mtm: MainThreadMarker) {
     let wake = Arc::new(MacWake::default());
     let app = AppController::launch(wake.clone());
-    let win = MainWindow::new(mtm);
     // Frames wake the shell like any event: the sink calls the same wake.
+    // They are drawn straight into the display's views, not handed over.
     let (head0, head1) = app.session().frame_sinks();
+    let win = MainWindow::new(mtm, [head0.present_directly(), head1.present_directly()]);
     head0.set_wake(wake.clone());
     head1.set_wake(wake.clone());
     win.window.makeKeyAndOrderFront(None);
@@ -393,13 +394,8 @@ pub fn tick() {
             let heads = if dual { 2 } else { 1 };
             s.win.display.set_heads(heads);
             s.win.display.set_head1_waiting(mtm(), dual && !s.app.session().head1_live());
-            let (sink, sink1) = s.app.session().frame_sinks();
-            let mut took = s.win.display.take(sink);
-            if heads > 1 {
-                took |= s.win.display.take_head(1, sink1);
-            }
-            if took {
-                s.win.display.draw();
+            if let Err(e) = s.win.display.poll() {
+                s.win.toast(&e);
             }
             if s.win.display.take_resized() {
                 later(Box::new(|| snap_window(true)));
@@ -974,6 +970,17 @@ pub fn shortcut(key: iris_gui_core::controller::keys::Key, mods: iris_gui_core::
     }
 }
 
+/// What the item that starts the selected machine says.
+pub fn start_label() -> String {
+    with(|s| s.app.power_on_label()).unwrap_or_else(|| t!("tb-power-on"))
+}
+
+/// A toolbar item's tooltip for the selected machine, with its shortcut.
+pub fn tip(id: &str) -> Option<String> {
+    let keys = iris_gui_core::controller::keys::KeyMap::default();
+    with(|s| s.app.tip(id, &keys)).flatten().map(|t| t.hover_text())
+}
+
 /// Whether a menu or toolbar item with this id is enabled.
 pub fn enabled(id: &str) -> bool {
     with(|s| s.app.command_enabled(id)).map_or(true, |e| e == Enabled::Yes)
@@ -1006,7 +1013,7 @@ pub fn display_fit() {
 /// The display's window came back on screen: draw the picture it holds
 /// (a still guest sends no new frame).
 pub fn display_redraw() {
-    let _ = with(|s| s.win.display.draw());
+    let _ = with(|s| s.win.display.reshow());
 }
 
 pub fn select_machine(name: String) {

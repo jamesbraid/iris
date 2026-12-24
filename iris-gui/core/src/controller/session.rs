@@ -72,6 +72,9 @@ pub enum SessionEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionAction {
     PowerOn,
+    /// Power Off that asks even when nothing would be lost: the power button
+    /// held down, which is easily done by accident.
+    AskPowerOff,
     /// Type `halt` at the IRIX console for a clean shutdown.
     ShutDownGuest,
     /// Ask IRIX to restart (graceful, over the serial console).
@@ -218,7 +221,10 @@ pub struct SessionController {
     prev_stopped: bool,
     events: Vec<SessionEvent>,
     /// Restore this state once the machine is up.
+    #[cfg(test)]
     restore_after_start: Option<String>,
+    /// A start from this state failed, and why; the app controller asks.
+    pub(crate) resume_failed: Option<(String, String)>,
     /// A machine stopped by a power-on preflight answer waits here.
     pub(crate) pending: Pending,
     /// The disc in each CD-ROM (by SCSI id) since this run changed it: the
@@ -246,6 +252,10 @@ pub(crate) enum Pending {
     StateName,
     RenameState(String),
     DeleteState(String),
+    /// The suspended state can not be used: discard it and start, or not.
+    Discard,
+    /// This state's disks changed: restore it all the same, or not.
+    RestoreChanged(String),
     RollBack(u8),
     InsertDisc(u8),
     Screenshot,
@@ -261,6 +271,8 @@ pub(crate) enum GrantChoice {
 }
 
 pub(crate) const STOP: &str = "session.stop";
+/// As [`STOP`], of a machine that is halted: Cancel or Power Off.
+pub(crate) const STOP_HALTED: &str = "session.stop-halted";
 pub(crate) const MISSING: &str = "session.missing";
 pub(crate) const GRANT: &str = "session.grant";
 pub(crate) const GRANT_FOLDER: &str = "session.grant-folder";
@@ -288,7 +300,9 @@ impl SessionController {
             prev_halted: true,
             prev_stopped: false,
             events: Vec::new(),
+            #[cfg(test)]
             restore_after_start: None,
+            resume_failed: None,
             pending: Pending::None,
         }
     }
@@ -365,13 +379,28 @@ impl SessionController {
         (&self.emu.frame_sink, &self.emu.frame_sink_head1)
     }
 
+    /// Whether the shell has the frames drawn straight into a view of its
+    /// own (`FrameSink::present_directly`), on the board's GPU device when
+    /// it has one. Only then can a board that draws on the GPU be shown.
+    pub fn presents_directly(&self) -> bool {
+        #[cfg(feature = "wgpu")]
+        {
+            self.emu.frame_sink.direct().is_some()
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            false
+        }
+    }
+
     /// Whether the machine draws a second display head, so a shell shows both
     /// side by side. The second Newport is a `[[devices]]` entry
     /// (clanker/gui/gui-disks-and-cards-are-devices-by-slot.md), and the
     /// machine it is running with decides, not the config being edited.
     pub fn dual_head(&self) -> bool {
         match &self.started {
-            Some(cfg) => cfg.has_device("newport"),
+            // Not any board entry: the first is the machine's own.
+            Some(cfg) => cfg.has_second_head(),
             // Not running: the second sink only ever holds the last run's
             // picture, so one head is all a shell can show.
             None => false,
@@ -398,6 +427,7 @@ impl SessionController {
             SessionAction::ShutDownGuest
             | SessionAction::RebootGuest
             | SessionAction::PowerOff
+            | SessionAction::AskPowerOff
             | SessionAction::Restart
             | SessionAction::AskSaveState
             | SessionAction::SaveState(_)
@@ -634,28 +664,33 @@ impl SessionController {
                     self.prev_stopped = true;
                     self.events.push(SessionEvent::Started);
                     fx.push(Effect::Toast(t!("toast-emulator-started")));
-                    if let Some(name) = self.restore_after_start.take() {
-                        self.emu.send(Cmd::RestoreState(name));
-                    }
                 }
                 Evt::Stopped => {
                     self.emu.status.clear_worker_fields();
                     self.starting = false;
                     self.stopping = false;
                     self.live_discs.clear();
-                    self.restore_after_start = None;
                     self.events.push(SessionEvent::Stopped);
                     fx.push(Effect::Toast(t!("toast-emulator-stopped")));
                 }
                 Evt::PowerOff => fx.push(Effect::Toast(t!("toast-guest-powered-off"))),
-                Evt::StateSaved(n) => fx.push(Effect::Toast(t!("toast-state-saved", name = n))),
+                Evt::StateSaved(n) => {
+                    // A suspended one gets its note once the machine has stopped.
+                    if n != crate::model::state_disks::SUSPENDED {
+                        let noted = self.started.as_ref().map(|cfg| crate::model::state_disks::note(Path::new(""), &n, cfg, false));
+                        if let Some(Err(e)) = noted {
+                            log::warn!("no note of the disks of state {n}: {e}");
+                        }
+                    }
+                    fx.push(Effect::Toast(t!("toast-state-saved", name = n)));
+                }
+                Evt::ResumeFailed { name, error } => self.resume_failed = Some((name, error)),
                 Evt::StateRestored(n) => fx.push(Effect::Toast(t!("toast-state-restored", name = n))),
                 Evt::Screenshot(p) => fx.push(Effect::Toast(t!("toast-screenshot-saved", path = p.display()))),
                 // Only a failed start ends "starting": other errors on the way
                 // up (a VNC port in use) leave the start going.
                 Evt::StartFailed(e) => {
                     self.starting = false;
-                    self.restore_after_start = None;
                     fx.push(Effect::Toast(t!("toast-error", error = e)));
                 }
                 Evt::Error(e) => fx.push(Effect::Toast(t!("toast-error", error = e))),
@@ -717,35 +752,59 @@ impl SessionController {
     // ---- actions that need only the session -----------------------------------
 
     /// Start a machine on `cfg` (already read, checked and normalised).
-    pub(crate) fn start(&mut self, cfg: MachineConfig) {
+    /// Start `cfg`, from the saved state `state` if there is one.
+    pub(crate) fn start(&mut self, cfg: MachineConfig, state: Option<String>) {
+        #[cfg(test)]
+        {
+            self.restore_after_start = state.clone();
+        }
         self.starting = true;
         self.prev_halted = true;
         self.prev_stopped = true;
         self.started_net = Some(crate::model::hardware::ethernet(&cfg));
         self.started = Some(cfg.clone());
-        self.emu.send(Cmd::Start(Box::new(cfg)));
+        self.emu.send(Cmd::Start(Box::new(cfg), state));
     }
 
     pub(crate) fn stop(&mut self, cfg: &MachineConfig, fx: &mut Vec<Effect>) {
+        if crate::model::safe_stop::evaluate(&self.emu.status, cfg).is_empty() {
+            self.stop_now(fx);
+        } else {
+            self.ask_stop(cfg, fx);
+        }
+    }
+
+    /// Ask whether to shut IRIX down, stop at once or carry on, with what a
+    /// stop now could damage.
+    pub(crate) fn ask_stop(&self, cfg: &MachineConfig, fx: &mut Vec<Effect>) {
         let reasons = crate::model::safe_stop::evaluate(&self.emu.status, cfg);
-        if !reasons.is_empty() {
-            let mut message = t!("modal-stop-body");
-            for line in crate::model::safe_stop::reason_lines(&reasons) {
-                message.push('\n');
-                message.push_str(&t!("modal-list-item", item = line));
-            }
+        if self.emu.status.cpu_halted {
+            // Nothing left to shut down or to lose.
             fx.push(Effect::Choose(ChoiceSpec {
-                purpose: STOP,
+                purpose: STOP_HALTED,
                 title: t!("modal-stop-title"),
-                message,
-                choices: vec![t!("common-cancel"), t!("modal-stop-halt"), t!("modal-stop-force")],
+                message: t!("status-halted"),
+                choices: vec![t!("common-cancel"), t!("tb-power-off")],
                 dismiss: 0,
                 default: Some(1),
-                destructive: vec![2],
+                destructive: Vec::new(),
             }));
             return;
         }
-        self.stop_now(fx);
+        let mut message = if reasons.is_empty() { t!("tb-power-off-tip") } else { t!("modal-stop-body") };
+        for line in crate::model::safe_stop::reason_lines(&reasons) {
+            message.push('\n');
+            message.push_str(&t!("modal-list-item", item = line));
+        }
+        fx.push(Effect::Choose(ChoiceSpec {
+            purpose: STOP,
+            title: t!("modal-stop-title"),
+            message,
+            choices: vec![t!("common-cancel"), t!("modal-stop-halt"), t!("modal-stop-force")],
+            dismiss: 0,
+            default: Some(1),
+            destructive: vec![2],
+        }));
     }
 
     /// Stop without asking; folds pending CHD diffs first, and says which.
@@ -794,10 +853,6 @@ impl SessionController {
         self.starting
     }
 
-    pub(crate) fn restore_when_started(&mut self, name: String) {
-        self.restore_after_start = Some(name);
-    }
-
     #[cfg(test)]
     pub(crate) fn restore_waiting(&self) -> Option<&str> {
         self.restore_after_start.as_deref()
@@ -832,6 +887,12 @@ fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Whether `name` is the suspended machine's state. In any case: on a Mac and
+/// on Windows `Suspended` is the same folder.
+pub(crate) fn is_reserved_state(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(crate::model::state_disks::SUSPENDED)
+}
+
 /// A saved-state name: a plain folder name.
 pub(crate) fn state_name_rule(spec: &TextSpec, text: &str) -> Result<(), String> {
     let t = text.trim();
@@ -841,7 +902,7 @@ pub(crate) fn state_name_rule(spec: &TextSpec, text: &str) -> Result<(), String>
     if t.contains(['/', '\\', ':']) || t.starts_with('.') {
         return Err(t!("session-state-name-invalid"));
     }
-    if spec.taken.iter().any(|n| n == t) {
+    if is_reserved_state(t) || spec.taken.iter().any(|n| n == t) {
         return Err(t!("session-state-name-taken"));
     }
     Ok(())
@@ -884,6 +945,22 @@ pub(crate) fn disc_pick(dir: Option<PathBuf>) -> Effect {
 mod tests {
     use super::*;
 
+    /// The board a machine was made or set up with is a device entry too.
+    #[test]
+    fn a_chosen_board_is_not_a_second_head() {
+        use iris::config::{GraphicsBoard, MachineProfile};
+        let mut s = SessionController::spawn(std::sync::Arc::new(crate::controller::NoWake));
+        assert!(!s.dual_head(), "not running");
+        let mut cfg = MachineConfig::default();
+        cfg.machine.profile = MachineProfile::IndyIp24;
+        cfg.set_graphics(Some(iris::devices::BoardConfig::new(GraphicsBoard::Newport)));
+        s.started = Some(cfg.clone());
+        assert!(!s.dual_head());
+        cfg.set_dual_head(true);
+        s.started = Some(cfg);
+        assert!(s.dual_head());
+    }
+
     #[test]
     fn saved_states_are_listed_newest_first() {
         let root = crate::model::machines::testing::TempRoot::new("states");
@@ -913,6 +990,7 @@ mod tests {
         };
         assert!(spec.validate("snap2").is_ok());
         assert!(spec.validate("snap1").is_err());
+        assert!(spec.validate("suspended").is_err() && spec.validate("Suspended ").is_err(), "IRIS's own");
         assert!(spec.validate("../x").is_err());
         assert_eq!(spec.validate(" "), Err(String::new()));
     }

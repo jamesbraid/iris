@@ -18,10 +18,11 @@ use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSArray, NSRange};
 use objc2_ui_kit::{
     NSObjectUIAccessibility, NSTextAlignment, UIBarButtonItem, UIBarButtonSystemItem, UIButton, UIButtonConfiguration,
-    UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIFont, UIFontWeightRegular, UILabel,
+    UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIFont, UIFontWeightRegular, UIImage, UIImageView, UILabel,
     UIProgressView, UIProgressViewStyle, UIStackView, UIStackViewAlignment, UISwitch, UITextAutocapitalizationType,
     UITextAutocorrectionType, UITextBorderStyle, UITextField, UITextFieldDelegate, UITextInputTraits,
-    UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView, UIViewController,
+    UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView, UIViewContentMode,
+    UIViewController,
 };
 use iris_gui_core::controller::app::AppController;
 use iris_gui_core::controller::bench::{BenchAction, BenchController, ResultRow, Results};
@@ -62,6 +63,7 @@ pub enum Which {
     Serial,
     Bench,
     CreateDisk,
+    Camera,
     Help,
     Settings,
     NewMachine,
@@ -243,6 +245,77 @@ impl NetSheet {
     }
 }
 
+// ---- Camera test -------------------------------------------------------------
+
+/// The camera the selected machine would use, live, with the capture's
+/// status under it. Opening it is also what makes the system ask for the
+/// camera the first time.
+pub struct CameraSheet {
+    pub vc: Retained<UIViewController>,
+    image: Retained<UIImageView>,
+    status: Retained<UILabel>,
+    shown: String,
+    seq: u64,
+}
+
+impl CameraSheet {
+    pub fn new(mtm: MainThreadMarker) -> Self {
+        let sheet = Sheet::new(mtm, &t!("window-camera-title"), Which::Camera);
+        let image = UIImageView::new(mtm);
+        image.setContentMode(UIViewContentMode::ScaleAspectFit);
+        image.setBackgroundColor(Some(&UIColor::blackColor()));
+        // VINO's picture is 4:3.
+        image.heightAnchor().constraintEqualToAnchor_multiplier(&image.widthAnchor(), 0.75).setActive(true);
+        ui::set_id(&image, "camera.preview");
+        let status = ui::secondary(&t!("window-camera-starting"));
+        ui::set_id(&status, "camera.status");
+        // The other camera, for this preview: the machine keeps its setting.
+        let flip = ui::plain_button(&t!("window-camera-flip"), ui::symbol("arrow.triangle.2.circlepath.camera"), || {
+            crate::app::dispatch(iris_gui_core::controller::app::AppAction::Camera(iris_gui_core::controller::camera::CameraAction::Flip))
+        });
+        ui::set_id(&flip, "camera.flip");
+        let body = ui::stack(&[view(&image), view(&flip), view(&status)], true, 12.0);
+        sheet.scrolling(&body);
+        Self { vc: sheet.vc, image, status, shown: String::new(), seq: 0 }
+    }
+
+    pub fn refresh(&mut self, app: &AppController) {
+        if let Some((text, error)) = app.camera().status() {
+            if self.shown != text {
+                self.status.setText(Some(&ns(&text)));
+                let colour = if error { UIColor::systemRedColor() } else { UIColor::secondaryLabelColor() };
+                set_color(&self.status, &colour);
+                self.shown = text;
+            }
+        }
+        if let Some((w, h, rgba)) = app.camera().take_new_frame(&mut self.seq) {
+            if let Some(img) = rgba_image(w, h, &rgba) {
+                self.image.setImage(Some(&img));
+            }
+        }
+    }
+}
+
+/// A UIImage holding a copy of `rgba` (`w` x `h`, 8 bits a channel, the
+/// fourth unused).
+fn rgba_image(w: u32, h: u32, rgba: &[u8]) -> Option<Retained<UIImage>> {
+    use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo};
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let data = objc2_core_foundation::CFData::from_bytes(&rgba[..w * h * 4]);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let space = CGColorSpace::new_device_rgb()?;
+    // SAFETY: the provider holds w*h*4 bytes, which is what the size, the
+    // 32 bits a pixel and the row length describe.
+    let image = unsafe {
+        CGImage::new(w, h, 8, 32, w * 4, Some(&space), CGBitmapInfo(CGImageAlphaInfo::NoneSkipLast.0), Some(&provider),
+                     std::ptr::null(), true, CGColorRenderingIntent::RenderingIntentDefault)
+    }?;
+    Some(UIImage::imageWithCGImage(&image))
+}
+
 // ---- Serial console ----------------------------------------------------------
 
 define_class!(
@@ -305,6 +378,10 @@ impl SerialSheet {
         input.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         let ctrl_c = panel_button("Ctrl-C", id::SERIAL_CTRL_C);
         let clear = panel_button(&t!("window-serial-clear"), id::SERIAL_CLEAR);
+        // The input line gives way, not the buttons' titles.
+        for b in [&ctrl_c, &clear] {
+            b.setContentCompressionResistancePriority_forAxis(1000.0, objc2_ui_kit::UILayoutConstraintAxis::Horizontal);
+        }
         let bar = ui::stack(&[view(&input), view(&ctrl_c), view(&clear)], false, 8.0);
         let page = ui::stack(&[view(&text), view(&bar), view(&status)], true, 8.0);
         // The console takes the height the bar and status leave.

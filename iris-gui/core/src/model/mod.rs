@@ -9,6 +9,8 @@ pub mod i18n;
 pub mod camera_test;
 pub mod chd_convert;
 pub mod capture_access;
+#[cfg(feature = "wgpu")]
+pub mod direct;
 pub mod disk_browser;
 pub mod disk_image;
 pub mod disk_probe;
@@ -26,4 +28,5 @@ pub mod safe_stop;
 pub mod serial_console;
 pub mod settings;
 pub mod single_instance;
+pub mod state_disks;
 pub mod summary;

@@ -13,8 +13,16 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ## December 2026
 
+### Machines
+
+- On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
+  key to continue"): it had moved to the serial console, and the screen looked frozen.
+
 ### Video capture
 
+- Android: the IndyCam can show the device's camera (Video In source **camera**: 0 is the front camera, 1 the back),
+  and Camera Test is under More > Tools, with **Flip Camera**. IRIS asks for the camera when one is first needed.
+- Android: Camera Test shows its whole picture on a phone held sideways; the lower half was cut off.
 - On the Indy, camera detection follows the digital input connection. IRIX capture clients can share one IndyCam field and record at multiple frame sizes.
 
 ### Builds
@@ -27,8 +35,63 @@ hashes are given where a change is easiest to understand by reading the commit.
   touch, trackpad, mouse and keyboard input with a keys bar, and mouse capture with the iPad pointer locked; disk images picked from the Files app; a running machine
   is suspended when the app goes to the background and offered for resume. Interpreter only. Built and run in the
   iOS simulator; not yet run on an iPad.
+- The iPad app also runs on iPhones: the library and the machine are two pages, the navigation bar keeps two buttons
+  and leaves the rest to More, and the keys bar scrolls sideways. Run in the iOS simulator only so far.
+- On iPad and iPhone, pinching the guest's screen zooms in (two fingers then move the picture), and the screen and
+  bars move up above the on-screen keyboard (the keyboard part not yet run).
+- In a machine's settings on an iPhone, a disk image's name has a line of its own above its buttons, and so has the
+  guest clock's date and time: both were cut to a few letters.
+- On an open iPhone Duo, the button that leaves full screen works: it was under the clock and could not be tapped.
+  Unfolding in full screen no longer brings the title and toolbar back over the picture.
+- New Machine makes the machine with the graphics board that was chosen: since 27 November every app
+  ignored the choice. New machines start with 256 MB where the machine takes it.
+- iPad and iPhone: Camera Test shows the whole 4:3 picture (it was squashed to half height, in the other native apps too) and
+  has a **Flip Camera** button. The keys bar names its keys and keeps the keyboard button in view, Settings opens on
+  its list of pages, and a suspended machine's button says Resume.
+- Press and hold Shut Down to switch the machine off at once, in every native app; it asks first. On Android a tap on
+  it now shuts IRIX down, and Restart's menu has Restart as well as Reset.
+- Shut Down and Restart reach IRIX on the Octane, Origin 200, Origin 2000/Onyx2, Fuel, Tezro and Origin 3200/Onyx
+  3000; the apps' typing on the serial console was dropped there (part of #987). A root shell must still be logged
+  in on that console.
+- In the Linux app, the items of a machine's right-click menu work; clicking one only loaded a machine (#988).
+- With no machine yet, the Linux, iPad and iPhone apps open New Machine when they start, as the Mac and Windows apps
+  do; they and the Mac app have a New Machine button in the middle of the empty page.
+- Android: with no machine yet, New Machine opens when the app starts, as in the other apps.
+- Android: the keyboard and Capture buttons stay in view while the keys bar scrolls.
+- Android: the keys bar no longer has a Win key, as on iPad and iPhone.
+- App Store uploads of the iPad build are for iPhones too: one build, both device families.
+- The App Store workflow uploads the Mac app and the iPad/iPhone app in one run by default (`platform`: both). The
+  next Mac release is named 2.1.
+- On an iPad or iPhone the guest's screen is fitted to the space by default (it was Actual Size, a small picture in
+  the middle of an open iPhone Duo or an iPad). An installed app keeps the size it has; More > View changes it.
+- `[graphics] raster = "wgpu"` works on macOS: Newport, IMPACT and VPro accept Metal (checked on Apple silicon: each
+  board's GPU tests and its PROM's screen, identical to the CPU raster's; on Newport also an IRIX 6.5 desktop). In the Mac app such a machine's frames stay
+  on the GPU up to the window. A GPU that cannot run the rasters, such as the iOS simulator's, is refused at start.
+- The Mac, iPad/iPhone and Android apps have a **Draw on the GPU** switch in a machine's Display settings, for
+  Newport, IMPACT and VPro. It sets `[graphics] raster`; off (the CPU raster) stays the default. A machine
+  that has it on shows the switch in every app, so it can be turned off there.
+- New IMPACT and VPro machines made in the Mac, iPad/iPhone and Android apps draw on the GPU (`[graphics] raster =
+  "auto"`), and on the CPU, with a notice, where the GPU cannot run them. New Newport machines and existing
+  machines are unchanged. A machine written with `auto` cannot be opened by an older build.
+- The iPad and iPhone app can use the device's camera as the IndyCam (Video In source **camera**: 0 is the front
+  camera, 1 the back), and has the Camera Test under More > Tools. Not yet tried on a real device.
+- Camera Test says why there is no picture when the camera cannot be opened on an iPad or iPhone (no permission,
+  no such camera), where before it could only show black.
+- Newport's GPU raster draws floods of small primitives (scrolling text) about four times faster: a recorded xterm
+  scroll replays in 1.5 s on an Apple M1 where it took 6.0 s (the CPU raster takes 1.3 s). The binning step all three
+  GPU rasters share costs a third to a quarter of what it did.
+- VPro's GPU raster on Metal no longer draws a pixel one colour step off in rare blended or stippled triangles.
+- A machine with only its second Newport listed (what the dual-head switch writes) has its main board again; since
+  late November it started with none and showed nothing.
+- A window hidden behind others no longer comes back black or a frame behind when the guest's screen is still.
+- In the native apps a machine that cannot be built (a refused graphics setting, a missing file) reports "start failed"
+  where it used to end the app.
 - The App Store workflow builds the iPad app too (`platform`: macos, ipad or both) and uploads it to TestFlight, as
   the same App Store app as the Mac one.
+- An Android app (`iris-gui/frontends/android`) for tablets, foldables and Chromebooks, with the iPad app's features,
+  the JITs, and pinch to zoom; wgpu draws the guest straight into the window. A disk image shared from another app goes
+  to a new machine or one you have. Run in an emulator and on one phone; not yet on a tablet or a Chromebook.
+- A Google Play workflow (`play.yml`, manual) builds the signed Android bundle and puts it on a testing track.
 - Environment variables are renamed to `IRIS_<AREA>_<WHAT>`, with no old names kept; switches that were `IRIS_NO_…`
   are now on by default and turned off with `0` (`IRIS_IDLE=0`, `IRIS_GFX_JIT=0`). `iris --env` prints the ones set,
   `iris --env all` every one; FEATURES.md has the common ones.
@@ -37,9 +100,21 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - HAL2 digital loopback no longer grows host memory indefinitely when transmission runs with reception
   stopped. Indy and Indigo2.
+- Sound on Android, through AAudio.
 
 ### Front ends
 
+- A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
+  Resume); it used to start cold, with its disks as after a power cut. The guest is kept still from the save to the stop:
+  it could run on for a moment and write to a disk the saved state then no longer matched. A resumed state is deleted,
+  and memory left from older ones is cleared. If suspending did not finish, Power On says so rather than start cold.
+- The Windows, Mac and Linux apps say Resume too for such a machine, as when its folder comes from an iPad, and list its
+  state as Suspended, only to be discarded. They do not suspend a machine themselves.
+- Restoring a saved state asks first if a disk it does not hold (a CHD, or an image without copy-on-write) has been
+  written to since, which could ruin the disk's filesystem. All machines, every app. If the machine ran on after the
+  save, or the state is from an earlier version, it always asks for such a disk.
+- Android and iPad apps show a disk image picked elsewhere by its name, not its path; Android also
+  while copying.
 - Mac app: a Display Size button in the toolbar offers Windowed Actual Size, Scale to Fit, Stretch and Full Screen. The
   window now snaps to the display and keeps its shape while resized instead of leaving black bars, shows scroll bars when a display at actual size
   doesn't fit, and full screen always scales the display to the screen.
@@ -144,15 +219,19 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The monitor's `cop0` dump, and restoring a snapshot, can no longer make the
   guest's next clock tick wait a whole Count wrap (about 48 s on the O2,
   issue 302). All MIPS machines.
+- A TLB exception on LWL, LWR, LDL, LDR, SWL, SWR, SDL or SDR reports the effective address in BadVAddr, as the
+  architecture specifies, not the aligned one. All MIPS machines.
+- A PS/2 keyboard keeps scanning after a Reset (0xFF), as a keyboard does; it stopped until an Enable (0xF4).
+  Machines with PS/2 input.
 
 ### Storage
 
 - A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.
-- The Fuel, the Tezro, and an Origin 3200 or Onyx 3000 with one C-brick and no InfiniteReality pipe save and restore
-  snapshots, VPro included; a snapshot loads only with the processor count it was taken with. Fuel, Tezro, Origin
-  3200, Onyx 3000.
+- The Fuel and the Tezro save and restore snapshots, VPro included, and so do two-node machines: the Origin 2000,
+  the Origin 3200, and the Onyx2 and Onyx 3000 without an InfiniteReality pipe (an Onyx 3000 with a V12). A snapshot
+  loads only with the processor count it was taken with. Fuel, Tezro, Origin 2000, Onyx2, Origin 3200, Onyx 3000.
 - A one-node Origin 2000, and a one-node Onyx2 without a graphics pipe, save and restore snapshots, with one or two
   processors. Origin 2000, Onyx2.
 - A snapshot saved while the PROM still ran from processor cache is refused at the save with the reason; before, the

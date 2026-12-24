@@ -726,7 +726,8 @@ impl App {
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
                 .ui(ui, |ui| {
                 let running = self.app.session().handle().is_running();
-                if ui.add_enabled(!running, egui::Button::new(t!("menu-machine-start"))).clicked() {
+                let start = if self.app.suspended() { t!("tb-resume") } else { t!("menu-machine-start") };
+                if ui.add_enabled(!running, egui::Button::new(start)).clicked() {
                     self.start_emulator();
                     ui.close();
                 }
@@ -1094,7 +1095,8 @@ impl App {
         let running = self.app.session().handle().is_running();
         let full = egui::vec2(ui.available_width(), 0.0);
         if !running {
-            if ui.add_sized(full, crate::extra_ui::filled_button(RichText::new(t!("main-start")).size(16.0), Color32::from_rgb(40, 110, 40))).clicked()
+            let start = if self.app.suspended() { format!("▶ {}", t!("tb-resume")) } else { t!("main-start") };
+            if ui.add_sized(full, crate::extra_ui::filled_button(RichText::new(start).size(16.0), Color32::from_rgb(40, 110, 40))).clicked()
             {
                 self.start_emulator();
             }
@@ -1894,8 +1896,7 @@ impl App {
                         t!("window-camera-error", error = e));
                     ui.label(RichText::new(t!("window-camera-error-detail")).weak());
                 } else if let Some(tex) = &self.camera_test_tex {
-                    // The capture field is half-height (interlaced), so present
-                    // it at ~4:3 by drawing into a fixed-size rect.
+                    // The two fields woven, at a fixed 4:3 size.
                     ui.add(egui::Image::new(&*tex)
                         .fit_to_exact_size(egui::vec2(480.0, 360.0))
                         .corner_radius(4.0));
@@ -2941,6 +2942,83 @@ mod machine_storage_integration {
         let restored = GuiSettings::load_in(root.clone(), launch_dir());
         assert_eq!(restored.active_machine.as_deref(), Some("beta"));
         assert_eq!(restored.machines.len(), 1);
+    }
+
+    /// Runs the whole window on synthetic input, for clicking through it.
+    struct Window { app: App, ctx: egui::Context, frame: eframe::Frame, time: f64, shapes: Vec<egui::epaint::ClippedShape>, size: egui::Vec2 }
+
+    impl Window {
+        fn pass(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                time: Some(self.time), events, focused: true, ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            let mut out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+            out.textures_delta.clear(); // nothing paints them
+            self.shapes = out.shapes;
+        }
+
+        /// The middle of the last text drawn that is `text`.
+        fn find(&self, text: &str) -> Option<egui::Pos2> {
+            fn walk(s: &egui::Shape, text: &str, at: &mut Option<egui::Pos2>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, at)),
+                    egui::Shape::Text(t) if t.galley.text().contains(text) => *at = Some(t.visual_bounding_rect().center()),
+                    _ => {}
+                }
+            }
+            let mut at = None;
+            for s in &self.shapes { walk(&s.shape, text, &mut at); }
+            at
+        }
+
+        fn point_at(&mut self, text: &str) -> egui::Pos2 {
+            let at = self.find(text).unwrap_or_else(|| panic!("no {text:?} on screen"));
+            for _ in 0..5 { self.pass(vec![egui::Event::PointerMoved(at)]); }
+            at
+        }
+
+        fn click(&mut self, text: &str) {
+            let pos = self.point_at(text);
+            for pressed in [true, false] {
+                self.pass(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            for _ in 0..5 { self.pass(Vec::new()); }
+        }
+    }
+
+    #[test]
+    fn delete_child() {
+        let Some(root) = std::env::var_os("IRIS_GUI_DELETE_TEST") else { return; };
+        let root = PathBuf::from(root);
+        let mut prefs = GuiSettings::load_in(root.clone(), launch_dir());
+        let mut cfg = iris::config::MachineConfig::default();
+        for name in ["alpha", "beta", "gamma"] { prefs.save_machine(name, &mut cfg).unwrap(); }
+        prefs.active_machine = Some("beta".into());
+        prefs.save().unwrap();
+        let app = App::new(prefs, std::sync::Arc::new(iris_gui_core::controller::NoWake));
+        let mut w = Window { app, ctx: egui::Context::default(), frame: eframe::Frame::_new_kittest(), time: 0.0, shapes: Vec::new(), size: egui::vec2(1280.0, 900.0) };
+        for _ in 0..5 { w.pass(Vec::new()); }
+        w.click(&t!("menu-file"));
+        // On the way down the menu, as a hand goes: over the submenu's button.
+        w.point_at(&t!("menu-file-switch-machine"));
+        w.click(&t!("menu-file-delete-machine"));
+        w.click(&t!("library-delete-ok"));
+        assert!(!w.app.app.prefs().machines.contains_key("beta"));
+        assert!(!root.join("machines/beta/beta.toml").exists());
+        w.app.app.shutdown();
+    }
+
+    /// File > Delete current machine, clicked through as a user does.
+    #[test]
+    fn delete_current_machine_from_the_menu() {
+        let root = machines::testing::TempRoot::new("app-delete");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "machine_storage_integration::delete_child", "--nocapture"])
+            .env("IRIS_GUI_DELETE_TEST", &root.0).current_dir(&root.0).output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

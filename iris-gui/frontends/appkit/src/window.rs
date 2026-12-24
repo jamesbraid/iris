@@ -137,7 +137,8 @@ const SIDEBAR_W: f64 = 220.0;
 const PANEL_INSET: f64 = 8.0;
 
 impl MainWindow {
-    pub fn new(mtm: MainThreadMarker) -> Self {
+    /// `heads`: where each head's frames are drawn (`FrameSink::present_directly`).
+    pub fn new(mtm: MainThreadMarker, heads: [std::sync::Arc<iris_gui_core::controller::display::DirectHead>; 2]) -> Self {
         let frame = NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(1180.0, 760.0));
         // The content runs under the title bar, as Finder's: the sidebar then
         // takes the full height in AppKit's glass, and the machine's pane
@@ -167,7 +168,7 @@ impl MainWindow {
         let content = NSScrollView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 700.0)));
         content.setHasVerticalScroller(true);
         content.setDrawsBackground(false);
-        let display = crate::display::DisplayView::new(mtm);
+        let display = crate::display::DisplayView::new(mtm, heads);
         let display_scroll = NSScrollView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 700.0)));
         display_scroll.setHasVerticalScroller(true);
         display_scroll.setHasHorizontalScroller(true);
@@ -1088,11 +1089,18 @@ impl MainWindow {
             doc.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
             doc.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
             doc.widthAnchor().constraintEqualToAnchor(&clip.widthAnchor()).setActive(true);
-            page.topAnchor().constraintEqualToAnchor(&doc.topAnchor()).setActive(true);
-            page.leadingAnchor().constraintEqualToAnchor(&doc.leadingAnchor()).setActive(true);
-            // The page is as wide as the window's content; it lays itself out.
-            page.trailingAnchor().constraintEqualToAnchor(&doc.trailingAnchor()).setActive(true);
-            doc.heightAnchor().constraintEqualToAnchor(&page.heightAnchor()).setActive(true);
+            if o.is_some() {
+                page.topAnchor().constraintEqualToAnchor(&doc.topAnchor()).setActive(true);
+                page.leadingAnchor().constraintEqualToAnchor(&doc.leadingAnchor()).setActive(true);
+                // The page is as wide as the window's content; it lays itself out.
+                page.trailingAnchor().constraintEqualToAnchor(&doc.trailingAnchor()).setActive(true);
+                doc.heightAnchor().constraintEqualToAnchor(&page.heightAnchor()).setActive(true);
+            } else {
+                // No machine: its message and button, in the middle.
+                page.centerXAnchor().constraintEqualToAnchor(&doc.centerXAnchor()).setActive(true);
+                page.centerYAnchor().constraintEqualToAnchor(&doc.centerYAnchor()).setActive(true);
+                doc.heightAnchor().constraintEqualToAnchor(&clip.heightAnchor()).setActive(true);
+            }
             // The whole page fits the window: the preview shrinks (down to
             // its minimum) until nothing needs scrolling.
             if preview.is_some() {
