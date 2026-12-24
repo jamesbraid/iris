@@ -163,7 +163,7 @@ The code comments grade each choice. In short:
 - Fragment-operation order, blend and dither arithmetic, line and point rules, stipple, texture filtering and format rounding are unknown or the model's own. So are the fog table's steps and rounding (the model evaluates the function per fragment instead), the smoothing coverage rules and the edges a strip or fan draws in the line mode; the sampling-class values for smoothing and the state the pipe keeps are established.
 - Texture-coordinate generation and user clip planes use OpenGL's arithmetic and eye-space plane convention in single precision. The engines' own arithmetic and the pipe's handling of a plane under a singular matrix are unknown.
 - Completion is by draining the tiles. The retrace register changes when the token behind the work is reached (whether a pipe holds the host's view of it until the retrace is unknown), and the frame rate is a fixed 60 Hz.
-- One pixel store and one texture store stand in for the Raster Managers' memory. The products differ only in what they report (board set, board records, the class word the driver reads, texture size) and in the texture store's size; the three draw alike, because no source shows a difference in how the 2E or 3 renders. The 2E's raster slot word is the 2's (type 6, 64 MB), its geometry identity word is inferred, and its RM9 and TM7 revisions and chip words are unknown (the chip words are the 2's). Every product presents the DG5-8 display generator: the DG5-2 with a GVO option has its identity word checked in a test and is not presented, and presenting it would need the display channel arrays sized by the board. The GL renderer string's letter for the 2E comes from the guest's own reading of board set 4, not from the model.
+- One pixel store and one texture store stand in for the Raster Managers' memory. The products differ only in what they report (board set, board records, the class word the driver reads, texture size) and in the texture store's size; the three draw alike, because no source shows a difference in how the 2E or 3 renders. The 2E's raster slot word is the 2's (type 6, 64 MB), its geometry identity word is inferred, and its RM9 and TM7 revisions and chip words are unknown (the chip words are the 2's). The display generator is a DG5-8 with eight channels, or the two-channel DG5-2 when `display = "dg5-2"` asks for one. The board decides the identity word, the channel counts and which channels answer. The GL renderer string's letter for the 2E comes from the guest's own reading of board set 4, not from the model.
 
 The pipe can save its own state, pixel store and cursor memory as snapshot
 chunks. Neither host machine supports whole-machine snapshots: Onyx2 lacks
@@ -181,6 +181,7 @@ profile = "onyx2_ip27"
 type  = "kona"
 model = "ir2"             # or "ir2e" for the 2E, "ir3" for the InfiniteReality3
 # raster_managers = 2     # one Raster Manager by default
+# display = "dg5-2"       # two video channels; "dg5-8" (eight) by default
 flash = "kona-flash.bin"  # optional; keeps the pipe's flash between runs
 
 # [onyx2]

@@ -1065,7 +1065,8 @@ path  = "cdrom4.iso"
 #            (elan and extreme: Indigo2 only; an Indy's xz has the Elan's 4 GE7s)
 #   impact   model = "solid", "high" or "max"    ("solidimpact" and so on also work)
 #   vpro     model = "v6", "v8", "v10" or "v12"  (need IRIX 6.5.10 or later with the VPro driver, and PROM 4.0, or 4.5 for the V10 and V12)
-#   kona     model = "ir2", "ir2e" or "ir3"; raster_managers = 1 or 2; flash = "pipe.flash" keeps the pipe's flash EEPROM
+#   kona     model = "ir2", "ir2e" or "ir3"; raster_managers = 1 or 2; flash = "pipe.flash" keeps the pipe's flash EEPROM;
+#            display = "dg5-2" fits the two-channel display generator in place of the eight-channel DG5-8
 # With no `at`, or `at = "graphics"`, the entry replaces the machine's own board (Indy, Indigo2: newport;
 # Octane: impact solid; Onyx 3000: kona ir3; none on the others). An entry at another slot adds to it.
 # `type = "none"` at the graphics slot leaves it empty: the Octane, Fuel, Tezro and Onyx2 then run on the serial console.

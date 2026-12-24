@@ -426,6 +426,7 @@ fn onyx2(
         Some((product, board)) => {
             let pipe_hosts = Arc::new(PipeHosts { widget: OnceLock::new(), up: upstream() });
             let kona_cfg = KonaConfig::new(product, board.raster_managers.into())?
+                .with_display(board.display)
                 .with_host_widget(owner_widget)?
                 .with_widget(GRAPHICS_WIDGET)?
                 .with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);

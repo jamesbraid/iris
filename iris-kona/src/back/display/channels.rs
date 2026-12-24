@@ -69,8 +69,8 @@ use crate::defs::*;
 use crate::stream::Stream;
 use crate::devlog::LogModule;
 
-/// The channels a display generator drives (the board reports eight).
-pub const CHANNELS: usize = crate::ident::CHANNELS as usize;
+/// The most channels a display generator drives: the DG5-8's. A DG5-2 drives two.
+pub const CHANNELS: usize = 8;
 
 /// The words a channel's format is named by: sixteen of the file's name and its datestamp.
 pub const NAME_WORDS: usize = 17;
@@ -158,6 +158,8 @@ pub struct Channels {
     /// A setter raised the error flag, which stops a stored combination.
     pub error: bool,
     rm_count: u32,
+    /// The board's channels: those past it do not exist.
+    count: usize,
 }
 
 impl Channels {
@@ -174,16 +176,26 @@ impl Channels {
         c.loaded = true;
         c.format = FB;
         c.input = [0, FB.1 - 1, FB.0, FB.1];
-        Channels { channel, blanked: false, frame: FB, error: false, rm_count }
+        Channels { channel, blanked: false, frame: FB, error: false, rm_count, count: CHANNELS }
+    }
+
+    /// The channels of a board that drives `count`.
+    pub fn with_count(mut self, count: usize) -> Channels {
+        self.count = count.min(CHANNELS);
+        self
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
     }
 
     pub fn reset(&mut self) {
-        *self = Channels::new(self.rm_count);
+        *self = Channels::new(self.rm_count).with_count(self.count);
     }
 
     /// The state, as the stream module reads and writes it.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
-        let Self { channel: _, blanked: _, frame: _, error: _, rm_count: _ } = self;
+        let Self { channel: _, blanked: _, frame: _, error: _, rm_count: _, count: _ } = self;
         self.channel.iter_mut().for_each(|c| c.visit(s));
         s.bool(&mut self.blanked);
         s.u32(&mut self.frame.0);
@@ -224,7 +236,7 @@ impl Channels {
     pub fn reply(&self, command: u32, data: &[u32]) -> Option<Vec<u8>> {
         let (id, bytes) = crate::tables::VIDEO_REPLY.get(command as usize).copied().flatten()?;
         let channel = if names_channel(command) { data.first().copied().unwrap_or(0) as usize } else { 0 };
-        if channel >= CHANNELS {
+        if channel >= self.count {
             crate::dlog!(LogModule::Kona, "kona: unsupported video channel {channel} for {command:#x}");
             return None;
         }
@@ -249,7 +261,7 @@ impl Channels {
             }
         };
         match command {
-            VIDEO_GET_BOARD_CONFIG => put(0, &[1, (1u32 << CHANNELS) - 1]),
+            VIDEO_GET_BOARD_CONFIG => put(0, &[1, (1u32 << self.count) - 1]),
             VIDEO_GET_CHANNEL_CONFIG => {
                 put(0, &[1 | if channel == 0 { 2 } else { 0 } | if ch.enabled { 0xc } else { 0 }]);
                 put(1, &ch.name);
@@ -330,7 +342,7 @@ impl Channels {
             VIDEO_SETUP_FRAME_BUFFER => self.setup_frame_buffer(d(0), d(1), d(2)),
             VIDEO_DISABLE_CHANNEL | VIDEO_LOAD_FORMAT | VIDEO_ENABLE_CHANNEL | VIDEO_RESIZE | VIDEO_CHANNEL_BLANKING | VIDEO_CHANNEL_GAMMA_MAP | VIDEO_CURSOR_PRIORITY | VIDEO_VAMPIRE | VIDEO_BIND_TO_X_WINDOW | VIDEO_PLACEMENT_RES => {
                 let channel = d(0) as usize;
-                if channel >= CHANNELS {
+                if channel >= self.count {
                     crate::dlog!(LogModule::Kona, "kona: unsupported video channel {channel} for {command:#x}");
                     return;
                 }
@@ -628,6 +640,18 @@ mod tests {
         // Reply id 6, five data words (version, board mask, three zeros), id plus data.
         assert_eq!(words(&r), [6, 1, 0xff, 0, 0, 0, 0x106]);
         assert_eq!(r.len(), 28);
+    }
+
+    #[test]
+    fn a_two_channel_board_has_no_third_channel() {
+        let mut c = Channels::new(2).with_count(2);
+        assert_eq!(words(&c.reply(VIDEO_GET_BOARD_CONFIG, &[0]).unwrap())[2], 3, "the board mask");
+        assert!(c.reply(VIDEO_GET_CHANNEL_CONFIG, &[1]).is_some());
+        assert_eq!(c.reply(VIDEO_GET_CHANNEL_CONFIG, &[2]), None);
+        c.set(VIDEO_LOAD_FORMAT, &format(2, "a.vfo", 0, 640, 486));
+        assert!(!c.channel[2].enabled);
+        c.reset();
+        assert_eq!(c.count(), 2, "a reset does not change the board");
     }
 
     #[test]
