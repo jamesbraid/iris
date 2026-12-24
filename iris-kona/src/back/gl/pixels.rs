@@ -36,10 +36,9 @@
 //!   `READ_REPLY_LIMIT` bytes, led by the destination's byte offset in its first word. Its rows
 //!   are the width's own bytes: the client lays them out under the pack alignment, row length and
 //!   skips (inferred from the client). A bigger read comes inside a select-feed bracket and goes
-//!   to the bracket's buffer by DMA in the finished layout, the whole pack record applied
-//!   (`read_dma`, inferred). A bigger read with no bracket, a video-source copy and the
-//!   convolution queries'
-//!   wider replies are not modelled (counted).
+//!   to the bracket's buffer by DMA, packed the same way: the bracket's descriptor carries the
+//!   gap between rows, and its address the skips (`read_dma`). A bigger read with no bracket, a
+//!   video-source copy and the convolution queries' wider replies are not modelled (counted).
 //! - A colour-index read in a colour-index window takes the indices from the same colour words
 //!   the draw wrote (`Gl::ci`), through the index shift, offset and index map. In a window of
 //!   colours it has nothing to read and is refused.
@@ -87,6 +86,12 @@ impl Default for Record {
 }
 
 impl Record {
+    /// The record a read's reply is packed with: the width's own bytes. The client applies the alignment, row length
+    /// and skips itself, in its copy from the return page or in a DMA's address and gap.
+    pub fn reply(&self) -> Record {
+        Record { alignment: 1, row_length: 0, skip_rows: 0, skip_pixels: 0, ..*self }
+    }
+
     /// The record display-list images are read with: unpadded.
     fn list() -> Record {
         Record { alignment: 1, ..Record::default() }
@@ -1130,17 +1135,8 @@ fn read_image(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, [x, y, w, h]: [u32; 
     Some(img)
 }
 
-/// A read that goes by DMA: the select-feed bracket the kernel opened holds its destination, so the
-/// bytes are packed in the layout the caller's buffer takes, the whole pack record applied, and
-/// delivered by the bracket's finish. The row stride, the row count and the bytes, or None for a
-/// read the model cannot build (counted).
-///
-/// Which side lays the rows out on this route is inferred. The reply of a read that is within the return
-/// page is laid out by the client (see `plane_command`); the bracket's descriptor, by contrast,
-/// names the buffer's whole byte count, one line of it, as the texel read-back's descriptor does,
-/// and nothing sits between the board and the caller's memory, so the board writes the finished
-/// layout. The destination's byte offset is not led by pad bytes: the descriptor carries the
-/// byte address.
+/// A DMA read into the kernel's select-feed bracket: row bytes, row count and the rows end to end, written
+/// at the descriptor's gap. None for a read the model cannot build (counted).
 pub fn read_dma(gl: &Gl, c: &mut Counts, env: &Env<'_>, a: &[u32]) -> Option<(usize, u32, Vec<u8>)> {
     let &[x, y, w, h, format, ty, _low] = a else {
         c.refused += 1;
@@ -1150,12 +1146,13 @@ pub fn read_dma(gl: &Gl, c: &mut Counts, env: &Env<'_>, a: &[u32]) -> Option<(us
     c.read_by_dma += 1;
     let canvas = Canvas::new(env.store, env.ds);
     let img = read_image(gl, c, &canvas, [x, y, w, h], format)?;
-    let (_, stride) = row_bytes(img.w, format, ty, &gl.pix.pack)?;
-    let Some(bytes) = pack(&img, format, ty, 0, &gl.pix.pack) else {
+    let rec = gl.pix.pack.reply();
+    let (row, _) = row_bytes(img.w, format, ty, &rec)?;
+    let Some(bytes) = pack(&img, format, ty, 0, &rec) else {
         c.refused += 1;
         return None;
     };
-    Some((stride, img.h as u32, bytes))
+    Some((row, img.h as u32, bytes))
 }
 
 /// What a plane-touching token needs of the board around it.
@@ -1231,7 +1228,7 @@ pub fn plane_command(gl: &mut Gl, c: &mut Counts, env: &Env<'_>, selector: u32, 
             // right under alignment 1 and arrives padded twice under 4; row length and skips
             // misplace the rows the same way). So the reply is packed without them. Byte swapping
             // and bit order stay the board's, which the client's swapped reads show.
-            let rec = Record { alignment: 1, row_length: 0, skip_rows: 0, skip_pixels: 0, ..gl.pix.pack };
+            let rec = gl.pix.pack.reply();
             let Some(bytes) = pack(&img, format, ty, low & 3, &rec) else {
                 c.refused += 1;
                 return Out::Nothing;
