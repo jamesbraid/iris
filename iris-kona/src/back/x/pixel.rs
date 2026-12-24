@@ -778,32 +778,36 @@ impl XState {
         self.pixel.read_dma.is_some()
     }
 
-    /// A read-back's bytes (a texel read-back, token 0x052, or a GL pixel read) for the open
-    /// bracket: the packed image, `rows` rows of `row` bytes. The client's descriptor names the
-    /// image's padded length as one line with no stride, and the bracket's finish
-    /// writes the bytes there from its first byte. A descriptor of `rows` lines of `row` is taken
-    /// too. Any other length refuses the bracket, counted, as an X read's would be. False when no
-    /// bracket is open.
+    /// A read-back's bytes for the open bracket, `rows` rows of `row`; the descriptor must name that length,
+    /// with a gap or as one line, else it completes with zeros. False when no bracket is open.
     pub fn feed_image(&mut self, row: u32, rows: u32, mut data: Vec<u8>) -> bool {
         let Some(mut dma) = self.pixel.read_dma.take() else { return false };
-        let header = [0, 0, row, rows, 1, 0, 0];
-        let d = dma.descriptor;
+        let (d, total) = (dma.descriptor, row as u64 * rows as u64);
+        let lines = d[3] == row || (d[3] == d[2] && d[4] == 0);
+        if dma.refused || dma.data.is_some() || total == 0 || d[2] as u64 != total || !lines {
+            self.pixel.read_dma = Some(dma);
+            self.feed_zeros();
+            return true;
+        }
+        // The packer pads to whole words.
+        data.truncate(total as usize);
+        dma.texels = true;
+        dma.data = Some(data);
+        self.pixel.read_dma = Some(dma);
+        true
+    }
+
+    /// A read-back the model cannot answer: the open bracket completes with zeros for the length its
+    /// descriptor fixes. The kernel kills the pipe if a bracket's finish never comes.
+    pub fn feed_zeros(&mut self) {
+        let Some(dma) = &mut self.pixel.read_dma else { return };
         if dma.refused || dma.data.is_some() {
             dma.refused = true;
             dma.data = None;
-        } else if d[2] as usize == data.len() && d[3] == d[2] && d[4] == 0 && dma.buffer().is_some() {
-            dma.texels = true;
-            dma.data = Some(data);
-        } else if !dma.matches(&header) {
-            dma.refused = true;
-            dma.data = None;
         } else {
-            data.resize(row as usize * rows as usize, 0);
-            dma.header = header;
-            dma.data = Some(data);
+            dma.texels = true;
+            dma.data = Some(vec![0; dma.descriptor[2] as usize]);
         }
-        self.pixel.read_dma = Some(dma);
-        true
     }
 
     /// Select-feed start (0x1f5): a bracket whose read will be written to a
