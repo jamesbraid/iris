@@ -35,8 +35,10 @@
 //!   returning (eight rows of 0x2000, 0x2000, 0, 0). The hardware's is not known.
 //! - Select and feedback follow GL's own layouts for the words the table does not decode:
 //!   feedback is the record code, then (polygons) the vertex count, then each vertex as the
-//!   feedback type says; a select record is a marker word of 1, the name count, the nearest and
-//!   farthest depth and the names. The table establishes the record codes and sizes. Inferred:
+//!   feedback type says; a select record is a tag, the name count, the nearest and farthest depth
+//!   and the names. The client merges adjacent records with equal tags. The tag counts the hits
+//!   that have ended (the engine counts hits; that the word is that count is inferred). The table
+//!   establishes the record codes and sizes. Inferred:
 //!   the order of the values in a vertex, the vertex scaling (x and y by 0.0625, z by 2^-20, which
 //!   take the engine's sixteenths of a pixel and its 20-bit depth back to a pixel and a fraction;
 //!   see `defs::reply`) and the select depths, unsigned 32-bit integers clamped at 4294967040.0.
@@ -85,18 +87,20 @@ pub struct Feed {
     /// takes the result. The client switches the mode before it finishes the one it leaves, so
     /// the first finish of a pass belongs to the mode before.
     pub bracket: bool,
+    /// The tag of the open hit's records. Not saved, to keep the state's layout.
+    tag: u32,
 }
 
 impl Default for Feed {
     fn default() -> Self {
-        Feed { mode: RENDER, kind: FEEDBACK_2D, names: Vec::new(), open: None, words: Vec::new(), limit: None, overflow: false, bracket: false }
+        Feed { mode: RENDER, kind: FEEDBACK_2D, names: Vec::new(), open: None, words: Vec::new(), limit: None, overflow: false, bracket: false, tag: 1 }
     }
 }
 
 impl Feed {
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { mode: _, kind: _, names: _, open: _, words: _, limit: _, overflow: _, bracket: _ } = self;
+        let Self { mode: _, kind: _, names: _, open: _, words: _, limit: _, overflow: _, bracket: _, tag: _ } = self;
         s.u32(&mut self.mode);
         s.u32(&mut self.kind);
         s.vec_u32(&mut self.names);
@@ -110,6 +114,9 @@ impl Feed {
         self.limit = (limit != u32::MAX).then_some(limit as usize);
         s.bool(&mut self.overflow);
         s.bool(&mut self.bracket);
+        if s.loading() {
+            self.tag = 1;
+        }
     }
 
     /// A start: the buffer's size in bytes, and an empty result.
@@ -131,13 +138,19 @@ impl Feed {
         }
     }
 
-    /// A select hit written out: the marker, the name count, the depths, the names.
+    /// A select hit written out: the tag, the name count, the depths, the names.
     fn close(&mut self) {
         if let Some((near, far)) = self.open.take() {
-            let mut r = vec![1, self.names.len() as u32, near, far];
+            let mut r = vec![self.tag, self.names.len() as u32, near, far];
             r.extend_from_slice(&self.names);
             self.push(&r);
         }
+    }
+
+    /// The hit is over, as opposed to cut in two by the end of a bracket: the next one's tag differs.
+    fn end_hit(&mut self) {
+        self.close();
+        self.tag = self.tag.wrapping_add(1);
     }
 
     /// A primitive that survived clipping and culling, with its window vertices, in the active mode.
@@ -172,7 +185,7 @@ impl Feed {
         if self.mode != SELECT {
             return None;
         }
-        self.close();
+        self.end_hit();
         match selector {
             CLEAR_SELECTION_NAME_STACK => self.names.clear(),
             REPLACE_TOP_SELECTION_NAME => match self.names.last_mut() {
@@ -337,7 +350,7 @@ pub fn mode_command(gl: &mut Gl, c: &mut Counts, selector: u32, a: &[u32]) -> bo
     match (selector, a) {
         (SWITCH_BETWEEN_RENDER_SELECT_AND_FEEDBACK_MODES, &[mode]) => {
             if matches!(mode, RENDER | FEEDBACK | SELECT) {
-                gl.feed.close();
+                gl.feed.end_hit();
                 gl.feed.mode = mode;
                 c.passes += (mode != RENDER) as u64;
             } else if gl.error == 0 {
@@ -727,7 +740,32 @@ mod tests {
         let (words, overflow) = gl.feed.take();
         assert!(!overflow);
         let z = |x: f32| (x * 4_294_967_040.0) as u32;
-        assert_eq!(words, vec![1, 1, z(0.25), z(0.75), 7, 1, 1, z(1.0), z(1.0), 9]);
+        assert_ne!(words[0], words[5], "records with equal tags are merged by the client");
+        assert_eq!((&words[1..5], &words[6..]), (&[1, z(0.25), z(0.75), 7][..], &[1, z(1.0), z(1.0), 9][..]));
+    }
+
+    /// A query mid pass ends the bracket and opens another in the same buffer.
+    #[test]
+    fn select_tags_hold_across_the_brackets_of_a_pass() {
+        let mut gl = Gl::default();
+        let mut c = Counts::default();
+        let point = [Fv::default()];
+        mode_command(&mut gl, &mut c, SWITCH_BETWEEN_RENDER_SELECT_AND_FEEDBACK_MODES, &[SELECT]);
+        mode_command(&mut gl, &mut c, PUSH_SELECTION_NAME, &[1]);
+        gl.feed.start(1024);
+        assert!(gl.feed.primitive(POINT, &point));
+        mode_command(&mut gl, &mut c, REPLACE_TOP_SELECTION_NAME, &[2]);
+        let (first, _) = gl.feed.take();
+        gl.feed.start(1024);
+        assert!(gl.feed.primitive(POINT, &point));
+        // The query comes in the middle of name 2's hit: both halves must merge.
+        let (second, _) = gl.feed.take();
+        gl.feed.start(1024);
+        assert!(gl.feed.primitive(POINT, &point));
+        mode_command(&mut gl, &mut c, REPLACE_TOP_SELECTION_NAME, &[3]);
+        let (third, _) = gl.feed.take();
+        assert_ne!(first[0], second[0], "two names, two hits");
+        assert_eq!(second[0], third[0], "one name's hit cut in two");
     }
 
     #[test]
