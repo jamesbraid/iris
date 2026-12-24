@@ -172,6 +172,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
   they killed the graphics pipe. InfiniteReality (Onyx2, Onyx 3000).
 - GR2 (XZ/Elan/Extreme): an enabled OpenGL logic op now replaces blending instead of running after it.
+- GR2: the stencil buffer is 4 bits wide, as on the board, not 8.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
