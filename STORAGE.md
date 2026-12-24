@@ -198,6 +198,15 @@ process, however it ends. A `--ci` run keeps its own overlay in the temporary
 directory (`$TMPDIR`, else `/tmp`), so any number can run beside an interactive
 iris.
 
+A CHD's diff is locked the same way, on `PATH.diff.chd.lock`, `--ci` or not:
+a second iris on the same CHD disk is refused, because it would write the same
+diff. `chd_diff_path = "FILE"` on a disk with `overlay = true` puts its writes
+in FILE instead, so two runs can share a base, or the base can sit on a
+read-only share. The base is never committed to, and FILE stops opening if the
+base changes (another config folding or converting it): the writes stay in it
+but cannot be read. An existing `PATH.diff.chd` is not read while the setting
+is there.
+
 Monitor commands:
 - `cow status` - show dirty sector count
 - `cow commit [id]` - merge overlay into base image (permanent)
