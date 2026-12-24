@@ -302,9 +302,9 @@ impl Xmap {
                 if n == 4 { v } else { v & ((1 << (8 * n)) - 1) }
             }
             xmap::CONFIG if self.index == XMAP_REV_INDEX => 1,
-            // Polled nonzero before every display-mode write: room for a
-            // mode update.
-            xmap::CONFIG if self.index == XMAP_MODE_ROOM_INDEX => 0x10,
+            // Polled nonzero before every display-mode write (room for a mode
+            // update); IRIX's diagnostic requires 1 in the low nibble.
+            xmap::CONFIG if self.index == XMAP_MODE_ROOM_INDEX => 1,
             crs => self.regs.get(key(crs, self.index)),
         };
         if t.crs >= xmap::CONFIG { self.autoinc(t); }
@@ -741,5 +741,13 @@ mod tests {
             let t = Txn::decode(DAC_DATA);
             assert_eq!(dcb.read(t) & 0xFF, want, "register {number:#x}");
         }
+    }
+
+    #[test]
+    fn the_xmap_fifo_capacity_has_1_in_its_low_nibble() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        store(&mut dcb, 0x61C88, 8, XMAP_MODE_ROOM_INDEX as u64);
+        let t = Txn::decode(0x61D00);
+        assert_eq!(dcb.read(t) & 0xF, 1);
     }
 }
