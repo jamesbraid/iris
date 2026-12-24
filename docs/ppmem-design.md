@@ -351,11 +351,13 @@ not own would silently unmap someone else's mapping (the JIT arena in
 `iris-cpu/src/jitv2/paged_memory.rs` reserves its own region; thread stacks and `dlopen`
 also allocate) and produce corruption with no error at the call site.
 
-**The only macOS difference is how the fd is created.** `memfd_create` is
-Linux-only; macOS uses POSIX `shm_open`. `shm_open` also works on Linux, and
-**that is the key to testing**: the macOS code path can be exercised on Linux
-(verified — §10), so macOS is not an untested backend, it is the same backend
-with a different constructor.
+**The only difference between the Unix hosts is how the fd is created.** macOS
+uses POSIX `shm_open`. Linux and Android use `memfd_create`: a shm object lives
+in `/dev/shm`, and `ftruncate` does not check that mount's size limit, so guest
+RAM larger than the mount (64 MiB in a default container) was accepted and
+ended in `SIGBUS` on the first touch past it. Linux falls back to `shm_open`
+where `memfd_create` fails, and a test maps that path on Linux so that the
+macOS constructor stays exercised there (§10).
 
 **Mandatory Darwin recipe.** macOS supports `ftruncate` on a shm object exactly
 **once** — a second call returns `EINVAL` because `PSHM_ALLOCATED` is set — and
@@ -369,9 +371,7 @@ shm_unlink(name);                                   /* fd keeps it alive; nothin
 ftruncate(fd, size);                                /* exactly once, before any mapping */
 ```
 
-Use this sequence on **both** Unix platforms so the tested path and the shipped
-macOS path are identical. (`memfd_create` may be used on Linux as an
-optimisation later, but it is not needed and diverges the code paths.)
+Both `shm_open` users, macOS and the Linux fallback, run this one sequence.
 
 The macOS App Sandbox (the Mac App Store build) refuses this `shm_open`: a
 sandboxed app may only open POSIX shared memory under an application-group
@@ -457,7 +457,7 @@ mapping API:
 
 ```rust
 /// Anonymous shared memory that can be mapped at several addresses at once.
-/// Unix: shm_open fd. Windows: section HANDLE.
+/// Unix: memfd or shm_open fd. Windows: section HANDLE.
 pub struct SharedMem { /* fd | HANDLE */ }
 
 impl SharedMem {
@@ -499,7 +499,7 @@ Three files:
 
 | File | Contents |
 |---|---|
-| `iris-mem/src/ppmem/map_unix.rs` | Linux **and** macOS — `shm_open` + `mmap`. One impl. |
+| `iris-mem/src/ppmem/map_unix.rs` | Linux, Android **and** macOS — memfd or `shm_open`, then `mmap`. One impl. |
 | `iris-mem/src/ppmem/map_windows.rs` | placeholder API per §7.3 |
 | `iris-mem/src/ppmem/map.rs` | the types above, `#[cfg]` re-export, shared tests |
 
