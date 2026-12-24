@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use super::engine::NatEngine;
@@ -19,6 +20,8 @@ use super::wake::Watched;
 use crate::devlog::LogModule;
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
+/// The most queries a configured resolver works on at once.
+const DNS_QUERIES: usize = 32;
 
 /// Let `sock` send any datagram the guest can send (up to 64 KB, reassembled
 /// from fragments). macOS refuses a datagram larger than the socket's send
@@ -41,7 +44,73 @@ pub(super) struct NatUdpEntry {
     pub(super) last_use: Instant,
 }
 
+/// A resolver's answer on its way to the guest.
+pub(super) struct DnsReply {
+    guest_mac: MacAddr,
+    guest: SocketAddrV4,
+    asked: Ipv4Addr,
+    packet: Vec<u8>,
+}
+
+/// Where the resolver's threads leave their answers.
+pub(super) struct DnsReplies {
+    tx: mpsc::Sender<DnsReply>,
+    rx: mpsc::Receiver<DnsReply>,
+    /// Held by each thread, so its count is the queries under way.
+    busy: Arc<()>,
+}
+
+impl Default for DnsReplies {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { tx, rx, busy: Arc::new(()) }
+    }
+}
+
+impl DnsReplies {
+    /// Leave the answers still on their way with nowhere to go.
+    pub(super) fn drop_pending(&mut self) {
+        (self.tx, self.rx) = mpsc::channel();
+    }
+}
+
+/// `query` as its own answer: the server failed.
+fn server_failure(mut query: Vec<u8>) -> Vec<u8> {
+    if let Some([flags, code]) = query.get_mut(2..4).and_then(|b| b.first_chunk_mut()) {
+        *flags = *flags & 0x79 | 0x80;
+        *code = 0x82;
+    }
+    query
+}
+
 impl NatEngine {
+    /// Have the configured resolver answer, on a thread of its own. A query past [`DNS_QUERIES`] is dropped; the guest asks again.
+    fn resolve_dns(&self, guest_mac: MacAddr, guest_ip: Ipv4Addr, port: u16, asked: Ipv4Addr, query: &[u8]) {
+        let Some(resolver) = self.config.dns_resolver.clone() else { return };
+        if Arc::strong_count(&self.dns.busy) > DNS_QUERIES {
+            return;
+        }
+        let (busy, tx, wake, query) = (self.dns.busy.clone(), self.dns.tx.clone(), self.tx_wake.clone(), query.to_vec());
+        let _ = std::thread::Builder::new().name("iris-dns".into()).spawn(move || {
+            let _busy = busy;
+            let packet = resolver.query(&query).unwrap_or_else(|e| {
+                dlog_dev!(LogModule::Net, "NAT DNS: the resolver failed: {e}");
+                server_failure(query)
+            });
+            let _ = tx.send(DnsReply { guest_mac, guest: SocketAddrV4::new(guest_ip, port), asked, packet });
+            wake.notify();
+        });
+    }
+
+    pub(super) fn poll_dns(&mut self) {
+        while let Ok(r) = self.dns.rx.try_recv() {
+            let id = self.next_ip_id();
+            for f in self.route(r.guest_mac, r.asked, *r.guest.ip()).udp_fragments(id, DNS_PORT, r.guest.port(), &r.packet) {
+                self.send(f);
+            }
+        }
+    }
+
     pub(super) fn handle_udp(&mut self, src_mac: MacAddr, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp: &Udp) {
         let (sport, dport, payload) = (udp.sport(), udp.dport(), udp.payload());
         dlog_dev!(LogModule::Net, "NAT UDP {}:{} → {}:{}", src_ip, sport, dst_ip, dport);
@@ -58,6 +127,7 @@ impl NatEngine {
             BOOTP_SERVER_PORT => self.handle_bootp(src_mac, payload),
             // Any resolver the guest asks is answered by ours, from the
             // address it asked (see `forward_dns`'s note in services.rs).
+            DNS_PORT if self.config.dns_resolver.is_some() => self.resolve_dns(src_mac, src_ip, sport, dst_ip, payload),
             DNS_PORT => {
                 let upstream = match self.dns_upstream() {
                     SocketAddr::V4(a) => a,

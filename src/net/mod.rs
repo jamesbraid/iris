@@ -78,6 +78,15 @@ pub fn eth_summary(frame: &[u8]) -> String {
     packet::summary(frame)
 }
 
+/// The guest's DNS over UDP, answered by the program that runs iris as a library.
+/// DNS over TCP is refused while there is one.
+pub trait DnsResolver: Send + Sync + std::fmt::Debug {
+    /// The answer to one DNS message. May block, each query having a thread of its own, but
+    /// has to give up in the end: 32 that never return leave none for the guest's next query.
+    /// An error is answered as a server failure.
+    fn query(&self, packet: &[u8]) -> std::io::Result<Vec<u8>>;
+}
+
 // ── Gateway configuration ─────────────────────────────────────────────────────
 #[derive(Clone)]
 pub struct GatewayConfig {
@@ -88,6 +97,8 @@ pub struct GatewayConfig {
     /// Fixed upstream for guest DNS queries. None follows the host's configured
     /// DNS server (see `crate::net::host_dns`), falling back to 8.8.8.8.
     pub dns_upstream: Option<SocketAddr>,
+    /// Answers every guest DNS query instead of a server; DNS over TCP is refused then.
+    pub dns_resolver: Option<Arc<dyn DnsResolver>>,
     /// NFS configuration; if Some, portmap and NAT redirection for NFS/mountd are enabled.
     pub nfs: Option<NfsConfig>,
     /// Port forwarding rules: host listens and forwards to the guest.
@@ -123,6 +134,7 @@ impl Default for GatewayConfig {
             client_ip:    subnet.client_ip,
             netmask:      subnet.netmask,
             dns_upstream: None,
+            dns_resolver: None,
             nfs:          None,
             port_forwards: vec![],
             mode:         NetMode::Nat,
@@ -145,6 +157,7 @@ impl GatewayConfig {
             gateway_ip: subnet.gateway_ip,
             client_ip: subnet.client_ip,
             netmask: subnet.netmask,
+            dns_resolver: net.dns_resolver.clone(),
             nfs: net.nfs.clone(),
             port_forwards: net.port_forward.clone(),
             mode: net.mode,

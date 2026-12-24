@@ -397,6 +397,7 @@ impl Default for NetMode {
 /// Resolved networking parameters shared by the host backends and adapters.
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
+    pub dns_resolver: Option<std::sync::Arc<dyn crate::net::DnsResolver>>,
     pub nfs:          Option<NfsConfig>,
     pub port_forward: Vec<PortForwardConfig>,
     /// Parsed subnet; None means use the built-in default (192.168.0.0/24).
@@ -428,6 +429,7 @@ pub struct NetworkConfig {
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
+            dns_resolver: None,
             nfs: None,
             port_forward: Vec::new(),
             nat_subnet: None,
@@ -2197,6 +2199,10 @@ pub struct MachineConfig {
     #[serde(skip)]
     pub skip_failed_disks: bool,
 
+    /// Set by a program that runs iris as a library to answer the guest's DNS itself.
+    #[serde(skip)]
+    pub dns_resolver: Option<std::sync::Arc<dyn crate::net::DnsResolver>>,
+
     /// Path to the PROM ROM image.
     #[serde(default = "default_prom")]
     pub prom: String,
@@ -2681,6 +2687,7 @@ impl Default for MachineConfig {
         Self {
             schema: None,
             skip_failed_disks: false,
+            dns_resolver: None,
             prom: default_prom(),
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),
@@ -3650,6 +3657,7 @@ impl MachineConfig {
             .map(|s| parse_mac(s).expect("net mac: validate() should have caught this"))
             .unwrap_or_else(|| self.default_station_mac());
         NetworkConfig {
+            dns_resolver: self.dns_resolver.clone(),
             nfs:          self.nfs.clone(),
             port_forward: self.port_forward.clone(),
             nat_subnet,

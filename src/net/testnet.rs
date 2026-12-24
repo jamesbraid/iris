@@ -1032,6 +1032,87 @@ fn dns_responder() -> (std::net::SocketAddr, thread::JoinHandle<Vec<u8>>) {
 
 const DNS_QUERY: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
 
+/// Answers with the query's own bytes, the answer bit set, once `open`.
+#[derive(Debug, Default)]
+struct GatedDns {
+    asked: std::sync::atomic::AtomicUsize,
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl super::DnsResolver for GatedDns {
+    fn query(&self, packet: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.opened.wait_while(self.open.lock().unwrap(), |open| !*open));
+        let mut answer = packet.to_vec();
+        answer[2] |= 0x80;
+        if packet[0] == 0xff {
+            return Err(std::io::Error::other("no such server"));
+        }
+        Ok(answer)
+    }
+}
+
+impl GatedDns {
+    fn set_open(&self, open: bool) {
+        *self.open.lock().unwrap() = open;
+        self.opened.notify_all();
+    }
+
+    fn wait_asked(&self, n: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.asked.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "the resolver was not asked {n} times");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn a_configured_resolver_answers_the_guests_dns() {
+    let resolver = Arc::new(GatedDns::default());
+    let cfg = crate::config::MachineConfig { dns_resolver: Some(resolver.clone()), ..Default::default() };
+    let mut net = TestNet::new(GatewayConfig::from_network(&cfg.network()));
+    let asked = Ipv4Addr::new(192, 0, 2, 1);
+    let ask = |net: &mut TestNet, port| {
+        let id = net.next_id();
+        let f = net.route_to(asked).udp(id, port, 53, DNS_QUERY);
+        net.send(f);
+    };
+    // An answer that comes after a machine reset is dropped.
+    ask(&mut net, 4320);
+    resolver.wait_asked(1);
+    net.e.ctl.reset_nat.store(true, std::sync::atomic::Ordering::SeqCst);
+    net.pump();
+    resolver.set_open(true);
+    ask(&mut net, 4321);
+    let (src, port, got) = net.wait_udp(4321);
+    assert_eq!((src, port, &got[..2], got[2] & 0x80), (asked, 53, &DNS_QUERY[..2], 0x80));
+    assert!(net.inbox.is_empty());
+    // One that fails is said to have failed, so that the guest need not wait.
+    let id = net.next_id();
+    let f = net.route_to(asked).udp(id, 4322, 53, &[b"\xff", &DNS_QUERY[1..]].concat());
+    net.send(f);
+    let (_, _, got) = net.wait_udp(4322);
+    assert_eq!((&got[..4], &got[4..]), (&b"\xff\x34\x81\x82"[..], &DNS_QUERY[4..]));
+    // A resolver that hangs holds a bounded number of threads.
+    resolver.set_open(false);
+    let before = resolver.asked.load(std::sync::atomic::Ordering::SeqCst);
+    for port in 5000..5040 {
+        ask(&mut net, port);
+    }
+    resolver.wait_asked(before + 30);
+    thread::sleep(Duration::from_millis(50));
+    assert!(resolver.asked.load(std::sync::atomic::Ordering::SeqCst) <= before + 32);
+    let id = net.next_id();
+    let f = net.route_to(net.gw_ip).icmp(id, packet::ICMP_ECHO_REQUEST, 0, [0, 9, 0, 2], b"y");
+    net.send(f);
+    net.wait_for("echo reply", |f| Ether::parse(f).and_then(|e| e.ipv4()).and_then(|i| i.icmp()).is_some());
+    resolver.set_open(true);
+    let (_, flags) = GuestTcp::connect(&mut net, asked, 53, 40000);
+    assert!(flags.rst(), "DNS over TCP does not go around the resolver");
+}
+
 #[test]
 fn dns_goes_to_the_configured_upstream() {
     let (upstream, h) = dns_responder();

@@ -10,7 +10,7 @@ use super::engine::{FlowKey, NatEngine};
 use super::packet::{MacAddr, Tcp, TcpFlags, TcpHeader};
 use super::portmap::PORTMAP_PORT;
 use super::rsh::{RshSession, RSH_PORT};
-use super::services::TIME_PORT;
+use super::services::{DNS_PORT, TIME_PORT};
 use super::tcp::{Backend, Endpoints, HostConn, PortmapService, ServiceConn, SideConnect, State, TcpConn, TimeService};
 use crate::devlog::LogModule;
 
@@ -122,6 +122,9 @@ impl NatEngine {
     /// failed), so a slow or black-holed host never blocks the engine.
     fn tcp_open(&mut self, client_mac: MacAddr, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, syn: &Tcp, key: FlowKey) {
         let dport = syn.dport();
+        if dport == DNS_PORT && self.config.dns_resolver.is_some() {
+            return self.tcp_reset(client_mac, src_ip, dst_ip, syn);
+        }
         let ends = Endpoints { guest_mac: client_mac, guest_ip: src_ip, guest_port: syn.sport(),
                                remote_ip: dst_ip, remote_port: dport };
         let to_gw = dst_ip == self.config.gateway_ip;
