@@ -664,8 +664,8 @@ fn pools(cfg: &KonaConfig) -> [Pool; 4] {
 /// The configuration block the pipe answers a configuration request with:
 /// every field at the offset the driver's board report reads it from.
 /// `width` and `height` are the managed area's, 1280x1024 until a video
-/// format combination sets up another.
-pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8> {
+/// format combination sets up another, and `depth` its pixel depth's code.
+pub(super) fn config_block(cfg: &KonaConfig, (width, height): (u32, u32), depth: u32) -> Vec<u8> {
     let mut b = vec![0u8; CONFIG_SIZE];
     let base = cfg.base();
     let spec = cfg.spec();
@@ -687,8 +687,7 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8>
     put(&mut b, CFG_OCCUPANCY, OCCUPANCY);
     put(&mut b, CFG_WIDTH, width);
     put(&mut b, CFG_HEIGHT, height);
-    // Small pixel depth.
-    put(&mut b, CFG_PIXEL_DEPTH, 0);
+    put(&mut b, CFG_PIXEL_DEPTH, depth);
 
     for (i, p) in pools(cfg).iter().enumerate() {
         let at = CFG_POOLS + 0x1c * i;
@@ -773,7 +772,7 @@ pub(in crate) mod tests {
     fn the_configuration_block_matches_the_deskside_layout() {
         for (rms, want) in [(2, include_str!("tests/data/config-ir2-2rm.hex")), (1, include_str!("tests/data/config-ir2-1rm.hex"))] {
             let cfg = KonaConfig::ir2(rms).unwrap();
-            let block = config_block(&cfg, 1280, 1024);
+            let block = config_block(&cfg, (1280, 1024), 1);
             let want = parse_hex(want);
             assert_eq!(block.len(), want.len());
             if let Some(i) = (0..block.len()).step_by(4).find(|&i| block[i..i + 4] != want[i..i + 4]) {
@@ -805,9 +804,10 @@ pub(in crate) mod tests {
     }
 
     #[test]
-    fn the_managed_size_is_reported() {
-        let block = config_block(&KonaConfig::default(), 640, 480);
+    fn the_managed_size_and_depth_are_reported() {
+        let block = config_block(&KonaConfig::default(), (640, 480), 2);
         assert_eq!(u32::from_be_bytes(block[0x84..0x88].try_into().unwrap()), 640);
         assert_eq!(u32::from_be_bytes(block[0x88..0x8c].try_into().unwrap()), 480);
+        assert_eq!(u32::from_be_bytes(block[0x8c..0x90].try_into().unwrap()), 2, "the depth");
     }
 }

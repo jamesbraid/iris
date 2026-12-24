@@ -134,6 +134,11 @@ impl BackPort<'_> {
         self.core.managed = (width, height);
     }
 
+    /// The managed area's pixel depth, which the configuration request reports.
+    pub fn set_pixel_depth(&mut self, depth: u32) {
+        self.core.pixel_depth = depth;
+    }
+
     /// Whether a return page is registered.
     pub fn return_page_valid(&self) -> bool {
         self.core.return_page.is_some()

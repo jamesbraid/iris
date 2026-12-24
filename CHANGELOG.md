@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- The X server on an InfiniteReality pipe is told the frame buffer's real pixel depth, Medium on a 1280x1024 screen, not always Small.
 - `hinv -v` on an Onyx 3000 with an InfiniteReality pipe lists the KTOWN2 link board.
 - `model = "ir4"` puts an InfiniteReality4 pipe (1 GB of texture per Raster Manager) in the Onyx2 or Onyx 3000. IRIX 6.5.17 or later drives it.
 - `raster_managers = 4` on a `kona` entry gives an Onyx 3000 pipe four Raster Managers.

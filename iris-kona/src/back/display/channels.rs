@@ -79,6 +79,9 @@ pub const NAME_WORDS: usize = 17;
 /// The managed area the display generator starts with.
 pub const FB: (u32, u32) = (1280, 1024);
 
+/// The depth the firmware picks for that area when none is named: Medium with any number of raster managers.
+pub const POWER_UP_DEPTH: u32 = 1;
+
 /// The largest width or height a command may name.
 const MAX_DIM: u32 = 16384;
 
@@ -150,6 +153,8 @@ pub struct Channels {
     pub blanked: bool,
     /// The managed area SetupFrameBuffer last named.
     pub frame: (u32, u32),
+    /// The pixel depth it picked: 0 Small, 1 Medium, 2 Large, 3 Extra-Large.
+    pub depth: u32,
     /// A setter raised the error flag, which stops a stored combination.
     pub error: bool,
     rm_count: u32,
@@ -173,7 +178,7 @@ impl Channels {
         c.loaded = true;
         c.format = FB;
         c.input = [0, FB.1 - 1, FB.0, FB.1];
-        Channels { channel, blanked: false, frame: FB, error: false, rm_count, memory: FrameMemory::Mb80, count: CHANNELS }
+        Channels { channel, blanked: false, frame: FB, depth: POWER_UP_DEPTH, error: false, rm_count, memory: FrameMemory::Mb80, count: CHANNELS }
     }
 
     /// The channels of a board that drives `count`.
@@ -197,27 +202,29 @@ impl Channels {
 
     /// The state, as the stream module reads and writes it.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
-        let Self { channel: _, blanked: _, frame: _, error: _, rm_count: _, memory: _, count: _ } = self;
+        let Self { channel: _, blanked: _, frame: _, depth: _, error: _, rm_count: _, memory: _, count: _ } = self;
         self.channel.iter_mut().for_each(|c| c.visit(s));
         s.bool(&mut self.blanked);
         s.u32(&mut self.frame.0);
         s.u32(&mut self.frame.1);
+        s.u32(&mut self.depth);
         s.bool(&mut self.error);
     }
 
-    /// SetupFrameBuffer [width, height, pixel depth], as the firmware runs it: a budget below
-    /// Small's, or a named depth (0 to 3) the budget does not cover, raises the error flag; -1,
-    /// -2 and other values pick a depth within budget. It never replies.
+    /// SetupFrameBuffer [width, height, pixel depth], as the firmware runs it: depth 0 to 3, -1 for Medium or
+    /// else Small, -2 for the deepest that fits. Past the budget it raises the error flag and still keeps them.
     fn setup_frame_buffer(&mut self, width: u32, height: u32, depth: u32) {
         const NEED: [u64; 4] = [8, 16, 32, 64];
         let budget = self.memory.words_each(self.rm_count.max(1), managed_pixels(width, height));
-        if budget < NEED[0] {
-            crate::dlog!(LogModule::Kona, "kona: not enough raster managers for Small pixels at {width}x{height}");
+        let deepest = NEED.iter().rposition(|&need| budget >= need).unwrap_or(0) as u32;
+        self.depth = match depth {
+            0..=3 => depth,
+            u32::MAX => deepest.min(1),
+            _ => deepest,
+        };
+        if budget < NEED[self.depth as usize] {
+            crate::dlog!(LogModule::Kona, "kona: not enough raster managers for {width}x{height} at depth {}", self.depth);
             self.error = true;
-        } else if let Some(&need) = NEED.get(depth as usize) {
-            if budget < need {
-                self.error = true;
-            }
         }
         self.frame = (width, height);
     }
@@ -616,6 +623,23 @@ mod tests {
         let mut ir4 = Channels::new(1).with_memory(FrameMemory::Gb2_5);
         ir4.set(VIDEO_SETUP_FRAME_BUFFER, &[1920, 1200, 3]);
         assert!(!ir4.error);
+    }
+
+    #[test]
+    fn the_request_picks_the_pixel_depth() {
+        let depth = |rms, w, h, asked| {
+            let mut c = Channels::new(rms);
+            c.set(VIDEO_SETUP_FRAME_BUFFER, &[w, h, asked]);
+            (c.depth, c.error)
+        };
+        const DEFAULT: u32 = -1i32 as u32;
+        const DEEPEST: u32 = -2i32 as u32;
+        // 16, 32 and 64 words a pixel at 1280x1024: the default stops at Medium, the deepest does not.
+        assert_eq!([1, 2, 4].map(|rms| depth(rms, 1280, 1024, DEFAULT)), [(POWER_UP_DEPTH, false); 3]);
+        assert_eq!([1, 2, 4].map(|rms| depth(rms, 1280, 1024, DEEPEST)), [(1, false), (2, false), (3, false)]);
+        // 9 words a pixel at 1920x1200.
+        assert_eq!(depth(1, 1920, 1200, DEFAULT), (0, false));
+        assert_eq!(depth(1, 1920, 1200, 1), (1, true), "a named depth is kept though it does not fit");
     }
 
     #[test]
