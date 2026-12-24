@@ -2122,29 +2122,33 @@ impl Hq2Engine {
                 [u(0), u(8), u(16), u(24)]
             }
         };
-        let z = |v: f32| if v >= 1.0 { v.round() as i32 } else { 1 };
+        let z = |v: f32| if v >= 1.0 { v.round() as i32 as i64 } else { 1 };
         let (zx, zy) = match zoom {
             PixZoom::None => (1, 1),
             PixZoom::X => (z(g.pzoom[0]), 1),
             PixZoom::Both => (z(g.pzoom[0]), z(g.pzoom[1])),
         };
-        let from_bottom = if zoom == PixZoom::Both { row as i32 } else { h.saturating_sub(1 + row) as i32 };
-        let (wx, wy) = (g.win[0] + x, g.win[1] + y + from_bottom * zy);
+        let from_bottom = if zoom == PixZoom::Both { row } else { h.saturating_sub(1 + row) } as i64;
+        let (wx, wy) = (g.win[0] as i64 + x as i64, g.win[1] as i64 + y as i64 + from_bottom * zy);
         let cmax = g.cmax();
         self.gl_setup(out);
-        let mut n = 0usize;
-        while n < w as usize {
+        // The zoom and the width are a guest's: walk only the pixels and rows that reach the screen.
+        let edge = re3::FB_W as i64;
+        let w = (w as i64).min(((edge - wx).max(0) + zx - 1) / zx) as usize;
+        let mut n = ((-wx).max(0) / zx) as usize;
+        let on_screen = |y: i64| y.clamp(0, SCREEN_H as i64) as i32;
+        while n < w {
             let v = px(n);
             let mut e = n + 1;
-            while e < w as usize && px(e) == v {
+            while e < w && px(e) == v {
                 e += 1;
             }
             self.gl_color_regs(self.gl.to_fixed(colour(v)), out);
-            let (x0, x1) = (wx + n as i32 * zx, wx + e as i32 * zx);
-            for dy in 0..zy {
-                let (pieces, np) = self.gl.span_pieces(wy + dy, x0, x1);
+            let (x0, x1) = ((wx + n as i64 * zx).max(0) as i32, (wx + e as i64 * zx).min(edge) as i32);
+            for sy in on_screen(wy)..on_screen(wy + zy) {
+                let (pieces, np) = self.gl.span_pieces(sy, x0, x1);
                 for &(a, b) in &pieces[..np] {
-                    self.span(a, wy + dy, (b - a) as u32, None, out);
+                    self.span(a, sy, (b - a) as u32, None, out);
                 }
             }
             n = e;
