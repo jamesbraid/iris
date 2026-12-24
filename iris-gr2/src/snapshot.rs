@@ -1,6 +1,7 @@
 use super::hq2::Hq2Engine;
 use super::re3::{Re3Context, FB_H, FB_W, REGMASK, STREAM_WRITE};
 use super::{Gr2, Gr2Regs, Gr2Variant, GEDMA_OUT_WORDS};
+use crate::chunk_store::{pack_bytes, unpack_bytes};
 use crate::traits::{BoardParts, SaveableBoard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,38 +30,6 @@ struct Gr2State {
     fin2_wait: u32,
     fin3_pending: u32,
     gedma: Vec<u32>,
-}
-
-fn pack_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| format!("GR2 snapshot part is too large: {} bytes", bytes.len()))?;
-    let mut words = Vec::with_capacity(1 + bytes.len().div_ceil(4));
-    words.push(len);
-    for chunk in bytes.chunks(4) {
-        let mut word = [0; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        words.push(u32::from_be_bytes(word));
-    }
-    Ok(words)
-}
-
-fn unpack_bytes(name: &str, words: &[u32]) -> Result<Vec<u8>, String> {
-    let Some((&len, body)) = words.split_first() else {
-        return Err(format!("GR2 snapshot part {name} is empty"));
-    };
-    let len = len as usize;
-    if body.len() != len.div_ceil(4) {
-        return Err(format!(
-            "GR2 snapshot part {name} has {} payload words for {len} bytes",
-            body.len()
-        ));
-    }
-    let mut bytes = Vec::with_capacity(body.len() * 4);
-    for word in body {
-        bytes.extend_from_slice(&word.to_be_bytes());
-    }
-    bytes.truncate(len);
-    Ok(bytes)
 }
 
 fn decode_state(bytes: &[u8]) -> Result<Gr2State, String> {

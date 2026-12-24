@@ -204,6 +204,36 @@ pub fn put_words_as_chunks(
     Ok(hashes)
 }
 
+/// Bytes as the words of a named snapshot part: the length, then the bytes four to a word, big-endian.
+pub fn pack_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
+    let len = u32::try_from(bytes.len()).map_err(|_| format!("snapshot part is too large: {} bytes", bytes.len()))?;
+    let mut words = Vec::with_capacity(1 + bytes.len().div_ceil(4));
+    words.push(len);
+    for chunk in bytes.chunks(4) {
+        let mut word = [0; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        words.push(u32::from_be_bytes(word));
+    }
+    Ok(words)
+}
+
+/// The bytes [`pack_bytes`] made part `name` of.
+pub fn unpack_bytes(name: &str, words: &[u32]) -> Result<Vec<u8>, String> {
+    let Some((&len, body)) = words.split_first() else {
+        return Err(format!("snapshot part {name} is empty"));
+    };
+    let len = len as usize;
+    if body.len() != len.div_ceil(4) {
+        return Err(format!("snapshot part {name} has {} payload words for {len} bytes", body.len()));
+    }
+    let mut bytes = Vec::with_capacity(body.len() * 4);
+    for word in body {
+        bytes.extend_from_slice(&word.to_be_bytes());
+    }
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
 /// Inverse of `put_words_as_chunks`. Given a hash list, fetch each chunk
 /// and decode BE bytes back into a `Vec<u32>`. Caller is responsible for
 /// cross-checking the resulting length against the bank's expected size.
