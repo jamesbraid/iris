@@ -157,7 +157,8 @@ impl Dac {
                 self.gamma_comp += 1;
                 if self.gamma_comp == 3 {
                     self.gamma_comp = 0;
-                    self.addr = self.addr.wrapping_add(1);
+                    // The address returns to 0 after 0xff (ADV7162 data sheet, p. 24).
+                    self.addr = if self.addr == 0xFF { 0 } else { self.addr.wrapping_add(1) };
                 }
             }
             2 => self.regs.insert(self.addr, d & 0xFF),
@@ -676,5 +677,31 @@ mod tests {
         assert_eq!((t.h_total, t.v_total, t.pixel_clock_hz, t.vblank_lines, t.fields), (1680, 1064, 107_250_000, 40, 2));
         assert_eq!(t.refresh_mhz(), 59_999);
         assert_eq!(t.field_period_ns(), 8_333_426);
+    }
+
+    /// A CPU store of `bits` at slot offset `off`, and a halfword load there.
+    fn store(dcb: &mut Dcb, off: u32, bits: u32, val: u64) {
+        let t = Txn::decode(off);
+        dcb.write(t, t.store_data(bits, val));
+    }
+
+    fn load16(dcb: &mut Dcb, off: u32) -> u64 {
+        let t = Txn::decode(off);
+        let d = dcb.read(t);
+        t.load_value(16, d)
+    }
+
+    const DAC_ADDR: u32 = 0x61810;
+    const DAC_PAL: u32 = 0x61890;
+    const DAC_DATA: u32 = 0x61910;
+
+    #[test]
+    fn a_full_gamma_load_leaves_the_dac_address_at_0() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        store(&mut dcb, DAC_ADDR, 16, 0);
+        for _ in 0..256 * 3 {
+            store(&mut dcb, DAC_PAL, 16, 0x8002);
+        }
+        assert_eq!(load16(&mut dcb, DAC_ADDR), 0);
     }
 }
