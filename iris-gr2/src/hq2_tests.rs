@@ -1993,6 +1993,33 @@ fn gl_lighting_two_sided_from_trace() {
     assert_rgb_near(win_px(g, origin, 290, 150), 0x0a0a0a, 3, "back face");
 }
 
+/// Drops every RE3 write: for tests that read the interpreter's word accounting.
+struct NullSink;
+impl hq2::Re3Sink for NullSink {
+    fn reg(&mut self, _: usize, _: u32) {}
+    fn copy(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+    fn finish(&mut self, _: usize) {}
+    fn read_image(&mut self, _: &hq2::ReadImage, _: hq2::ReadDest) {}
+    fn op(&mut self, _: u32, _: u64) {}
+    fn shram(&mut self, _: usize, _: u32) {}
+    fn gedma_out(&mut self, _: &[u32]) {}
+}
+
+#[test]
+fn a_raster_position_with_no_operands_ends_at_the_next_command() {
+    // SAFETY: the interpreter's state is plain data, valid when zeroed.
+    let mut e = unsafe { Box::<hq2::Hq2Engine>::new_zeroed().assume_init() };
+    let fl = |v: f32| v.to_bits();
+    let mut log = Vec::new();
+    let words = [(0x1982, fl(0.25)), (0x1982, fl(0.5)), (0x1982, fl(0.75)), (0x105, 0),
+                 (0x10d, 0), (0x10d, 0), (0x10d, 0), (hq2::PUC_DATA, 0)];
+    for (index, val) in words {
+        e.push(index, val, &mut NullSink, Some(&mut |s: String| log.push(s)));
+    }
+    assert!(log.iter().any(|s| s.starts_with("GL_RASTER_POS (colour only)") && s.contains("(0.250, 0.500, 0.750)")), "{log:?}");
+    assert_eq!(log.iter().filter(|s| s.starts_with("stray DATA")).count(), 1, "the normal took 3 words: {log:?}");
+}
+
 /// glprim --scene fog: linear fog start 0, end 1, green; white quad from
 /// eye distance 0 (left) to 1 (right).
 #[test]
