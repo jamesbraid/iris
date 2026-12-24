@@ -1605,3 +1605,47 @@ fn a_shape_0_pattern_quad_paints_the_glyph_anchored_at_the_plane() {
     }
     assert_eq!(pixel(&s, 0, 88, 117 + 2), 0xff00_00ff);
 }
+
+/// A guest header can place a 4-byte field at byte 6 of a word.
+#[test]
+fn a_field_that_straddles_two_words_reads_zero_and_drops_its_stores() {
+    let (mut s, ram) = read_window();
+    // Colour at unit 6, 4-byte fields at unit 3 (byte 6), for the A and B fields.
+    let word4 = with_fields(read_word4(2, 2), 3, 3);
+    let got = dma_read(&mut s, &ram, (30, 40, 1), word4, 4);
+    assert_eq!(got[..5], [0, 0, 0, 0, 0xa5], "a field across two words reads 0");
+
+    // The board memory itself: a field across two words reads 0 and a store to it changes nothing.
+    let mem = s.vram_ptr();
+    mem.store(0x1000, 8, 0x1122_3344_5566_7788);
+    mem.store(0x1006, 4, 0xdead_beef);
+    assert_eq!((mem.load(0x1006, 4), mem.load(0x1000, 8)), (0, 0x1122_3344_5566_7788));
+}
+
+/// The GPU unit's kernels read 0 and drop the store for a field across two words, as the CPU does.
+#[test]
+fn a_copy_of_a_field_across_two_words_leaves_the_same_memory_on_both_units() {
+    #[cfg(feature = "wgpu")]
+    {
+        if iris_display::wgpu::test_gpu::gpu().is_none() {
+            return;
+        }
+        // Destination, then source, at byte 6 of the pixel with 4-byte fields.
+        for (strides, word4) in [(0x0050_3050, 0x1263_3042), (0x0050_2050, 0x1363_3042)] {
+            let run = |unit: bool| {
+                let (mut s, _) = window();
+                if unit {
+                    s.enable_gpu(&iris_display::wgpu::test_gpu::options()).expect("the GPU unit");
+                }
+                pixel_write(&mut s, 60, 40, 0x1122_3344);
+                pixel_write(&mut s, 61, 40, 0x5566_7788);
+                copy_block(&mut s, [0x3000_0019, 40 << 16 | 60, strides, 1 << 16 | 2, word4, 0x3000_0010, 70 << 16 | 60, 0x3863_204b]);
+                s.gpu_sync();
+                (0..0x40_0000u64).step_by(8).map(|a| s.vram_ptr().load(a, 8)).collect::<Vec<_>>()
+            };
+            let (cpu, unit) = (run(false), run(true));
+            let first = cpu.iter().zip(&unit).position(|(a, b)| a != b);
+            assert_eq!(first.map(|i| i * 8), None, "strides {strides:#x} word 4 {word4:#x}");
+        }
+    }
+}
