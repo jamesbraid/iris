@@ -492,7 +492,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
             Arc::new(move || reset.power_on()),
             Box::new(move |io| {
                 if let Some(s) = io.snapshot.as_mut() {
-                    s.refusal.get_or_insert_with(|| "its InfiniteReality pipe has no saved state wired in".into());
+                    s.boards.push(("kona".into(), BoardList::Kona, pipe.clone()));
                 }
                 io.displays.extend_from_slice(pipe.displays());
                 io.monitor.push(pipe.clone());

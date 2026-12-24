@@ -94,6 +94,9 @@ pub const FB: (u32, u32) = (1280, 1024);
 /// The depth the firmware picks for that area when none is named: Medium with any number of raster managers.
 pub const POWER_UP_DEPTH: u32 = 1;
 
+/// The most fields a format's frame has here; other counts get the starting format's timing.
+const MAX_FIELDS: u32 = 8;
+
 /// The timing of the format it starts with, 1280x1024_60.vfo's.
 const FB_TIMING: [u32; 4] = [60 << 16, 1, 1065, 1680];
 
@@ -171,6 +174,10 @@ impl Channel {
         s.u32s(&mut self.name);
         s.u32s(&mut self.pan);
         s.u32s(&mut self.placement);
+        // A window is made this big, and the retrace rate is a product of the timing.
+        if s.loading() && ([self.format.0, self.format.1].iter().chain(&self.input).any(|&v| v > MAX_DIM) || self.timing[1] > MAX_FIELDS) {
+            s.fail("a saved video channel is outside the sizes presented");
+        }
     }
 }
 
@@ -482,7 +489,7 @@ impl Channels {
                 // retrace; stereo, field-sequential and repeated ones do not, and the frame is one (inferred).
                 let starts = |i: &u32| (0..*i).all(|j| d(319 + j as usize) != d(319 + *i as usize));
                 ch.timing = match d(20) {
-                    fields @ 1..=8 => [d(19), (0..fields).filter(starts).count() as u32, d(21), d(22)],
+                    fields @ 1..=MAX_FIELDS => [d(19), (0..fields).filter(starts).count() as u32, d(21), d(22)],
                     _ => FB_TIMING,
                 };
                 for (i, w) in ch.name.iter_mut().enumerate() {
@@ -1076,5 +1083,21 @@ mod tests {
         assert_eq!(back, c);
         back.reset();
         assert_eq!(back, Channels::new(2));
+    }
+
+    /// A command naming these sizes is ignored, and a window would be made this big: a load refuses them.
+    #[test]
+    fn a_saved_channel_no_command_makes_is_refused() {
+        let refused = |spoil: fn(&mut Channel)| {
+            let mut c = Channels::new(2);
+            spoil(&mut c.channel[1]);
+            crate::stream::refusal(|w| c.visit(w), |r| Channels::new(2).visit(r))
+        };
+        assert_eq!(refused(|c| (c.format, c.input) = ((MAX_DIM, MAX_DIM), [MAX_DIM; 4])), "");
+        assert_eq!(refused(|c| c.timing[1] = MAX_FIELDS), "", "a format whose fields all start on lines of their own");
+        let rows: [fn(&mut Channel); 4] = [|c| c.format.0 = MAX_DIM + 1, |c| c.format.1 = u32::MAX, |c| c.input[2] = MAX_DIM + 1, |c| c.timing[1] = MAX_FIELDS + 1];
+        for (i, row) in rows.into_iter().enumerate() {
+            assert!(refused(row).contains("outside the sizes"), "row {i}");
+        }
     }
 }

@@ -729,3 +729,17 @@ fn a_restored_two_node_origin_2000_continues_from_the_saved_state() {
 fn a_restored_two_node_onyx2_continues_from_the_saved_state() {
     test_support::a_restored_machine_continues(ONYX2_PROFILE, 2, 1);
 }
+
+/// An Onyx2's InfiniteReality pipe saves and restores with the machine: its registers come back.
+#[test]
+fn a_restored_onyx2_with_a_pipe_continues_from_the_saved_state() {
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-snapshot-pipe");
+        let mut cfg = onyx2_with(&dir, 1, crate::devices::BoardConfig::new(crate::config::GraphicsBoard::Ir2));
+        crate::dev::serial_host::tests::free_ports(&mut cfg);
+        crate::sn::tests::a_restored_machine_continues(cfg, &dir, test_support::machine, |m| {
+            pipe_store(&m.nodes[0].chip, 0x3c, 0x180_0090);
+            pipe_store(&m.nodes[0].chip, 0x5c, 0x3e_2210);
+        });
+    });
+}

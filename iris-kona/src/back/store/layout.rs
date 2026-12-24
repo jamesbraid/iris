@@ -169,7 +169,7 @@ pub struct Layout {
     pub accumulation: Range<u32>,
     /// The last word the window uses.
     pub last: u32,
-    /// Auxiliary buffers the visual has; the model keeps no planes for them. Not saved.
+    /// Auxiliary buffers the visual has; the model keeps no planes for them.
     pub aux: u32,
 }
 
@@ -177,6 +177,22 @@ impl Layout {
     /// Words a pixel's record needs, counting word 0.
     pub fn words(&self) -> u32 {
         self.last + 1
+    }
+
+    /// Whether a main-plane configuration with this buffering and sample count gives this layout.
+    pub fn is_configured(&self, double_buffer: bool, samples: u32) -> bool {
+        [8, 12, 16].into_iter().any(|colour_bits| {
+            [false, true].into_iter().any(|stereo| {
+                [0, 16, 24].into_iter().any(|depth_bits| {
+                    [0, 1, 8].into_iter().any(|stencil_bits| {
+                        [0, 1].into_iter().any(|accum_bits| {
+                            let cfg = BufferConfig { level: 0, colour_bits, index_bits: 0, double_buffer, stereo, samples, depth_bits, stencil_bits, accum_bits, aux: self.aux };
+                            Layout::new(&cfg, 0, CLASSES[0]).as_ref() == Ok(self)
+                        })
+                    })
+                })
+            })
+        })
     }
 
     /// The layout of `cfg` for a window at `window_offset` words, or why not.

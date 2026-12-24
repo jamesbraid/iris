@@ -170,9 +170,9 @@ The code comments grade each choice. In short:
 - The managed area, the frame buffer all video channels show parts of, is 1280x1024 until a start of the pipe's firmware runs a video combination stored in the flash that names another. `setmon` and `ircombine` store one, and `flash` keeps it between runs of iris. Iris holds an area up to 8192 pixels on a side and 16.8 million in all, its own limit, and says so on its console when it runs the built-in combination instead of a larger one. At the largest area an InfiniteReality4 with two or more Raster Managers holds 64 words a pixel, so its pixel memory can take 4.25 GiB of the host's, which iris fills only as the guest draws. The window shows the top left 2048x2048 of a larger area; the rest is drawn and shown only by the `heads` whose channels cover it. A combination loaded while X runs does not move the area until the next start.
 - One pixel store and one texture store stand in for the Raster Managers' memory. The products differ only in what they report (board set, board records, the class word the driver reads, texture size) and in the texture store's size; the four draw alike, because no source shows a difference in how the 2E, 3 or 4 renders. The 4 also has 32 times the pixel memory, which raises the size and depth of screen it accepts, and needs IRIX 6.5.17 or later. The 2E's raster slot word is the 2's (type 6, 64 MB), its geometry identity word is inferred, and its RM9 and TM7 revisions and chip words are unknown (the chip words are the 2's). The display generator is a DG5-8 with eight channels, or the two-channel DG5-2 when `display = "dg5-2"` asks for one. The board decides the identity word, the channel counts and which channels answer. The GL renderer string's letter for the 2E comes from the guest's own reading of board set 4, not from the model.
 
-The pipe can save its own state, pixel store and cursor memory as snapshot
-chunks. Neither host machine supports whole-machine snapshots: Onyx2 lacks
-saved Hub/node state and Onyx 3000 lacks saved Bedrock/node state.
+An Onyx2 or Onyx 3000 snapshot holds the pipe: its registers, contexts, pixel
+store, texture memory and cursor. It loads only into the same product with the
+same display board and number of Raster Managers.
 
 ## Fitting the board
 

@@ -1410,12 +1410,11 @@ device state, and RAM stored as content-addressed chunks under `saves/.cas/`.
 A snapshot refuses to load onto a different CPU model or host architecture. See
 [snapshot coverage](STORAGE.md#snapshots-and-rollback) and `clanker/snapshot/`.
 
-The Indy, Indigo2, O2, Octane, Origin 200, Fuel, Tezro, Origin 2000 and Origin
-3200 have snapshots, with one node or two, and so do the Onyx2 and Onyx 3000
-without an InfiniteReality pipe. A snapshot loads only with the processor count it was taken with.
+The Indy, Indigo2, O2, Octane, Origin 200, Fuel, Tezro, Origin 2000, Onyx2,
+Origin 3200 and Onyx 3000 have snapshots, with one node or two. A snapshot loads only with the processor count it was taken with.
 Loading an Origin 200, Origin 2000, Onyx2, Fuel, Tezro, Origin 3200 or Onyx
 3000 snapshot rewrites its node flash, controller store (where there is one)
-and NVRAM files. A save
+and NVRAM files, and the `flash` file of an InfiniteReality pipe. A save
 is refused while the PROM still runs from processor cache, early in power-on. An Octane with virtio-serial is refused:
 virtio-serial does not save its queues. IMPACT and VPro V6/V8/V10/V12 board state and graphics memory
 are included. XZ and Extreme snapshots include the complete GR2 command,

@@ -100,7 +100,6 @@ mod tables;
 mod tests;
 
 // What a machine needs: the board, its configuration and the flash's size.
-pub use back::snapshot::KonaChunk;
 pub use flash::{flash_file, FLASH_SIZE};
 pub use ident::{DisplayBoard as KonaDisplay, Host as KonaHost, KonaConfig, Product as KonaProduct};
 use back::KonaBackend;
@@ -113,12 +112,14 @@ use handle::DisplayHandle;
 use pipe::LoadSection;
 
 use crate::gfifo::GFifo;
+use crate::chunk_store::{pack_bytes, unpack_bytes};
 use crate::irq::InterruptController;
-use crate::traits::{BusDevice, BusRead32, BusRead64, Device, Resettable, BUS_BUSY, BUS_ERR, BUS_OK};
+use crate::traits::{BoardParts, BusDevice, BusRead32, BusRead64, Device, Resettable, SaveableBoard, BUS_BUSY, BUS_ERR, BUS_OK};
 use front::{Front, Host};
 use parking_lot::Mutex;
 use pipe::Core;
 use regs::{classify, Access};
+use stream::Stream;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::{Relaxed, SeqCst}};
 #[cfg(test)]
@@ -300,6 +301,9 @@ impl Drop for DeadOnPanic<'_> {
         }
     }
 }
+
+/// The version of the saved state. A snapshot loads only into a build of the same version.
+const STATE_VERSION: u32 = 1;
 
 /// The InfiniteReality pipe's host interface.
 pub struct Kona {
@@ -677,66 +681,32 @@ impl Kona {
         s.pipe.lock().backend.quiesce();
     }
 
-    /// The board's state as chunks, for a snapshot: the pixel store, the cursor memory and the
-    /// texture arena, and the small state (the register file, the pipe's registers, pages,
-    /// contexts and memories, the display tables, the textport and every rendering context
-    /// with its level map) as one more list named `state`. The board is quiesced, and the
-    /// stream is between commands: a snapshot taken in the middle of one is refused, so is
-    /// one with a primitive or a pixel transfer open. Counters are not saved.
-    pub fn save_chunks(&self, store: &crate::chunk_store::ChunkStore) -> std::io::Result<Vec<KonaChunk>> {
-        let io = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
-        let mut pipe = self.shared.pipe.lock();
-        let p = &mut *pipe;
-        let state = self.state_bytes(p).map_err(io)?;
-        let mut chunks = p.backend.save_chunks(store)?;
-        let n = state.len();
-        chunks.push(KonaChunk { name: format!("state-{n}"), hashes: back::snapshot::put_bytes(store, &state)? });
-        Ok(chunks)
-    }
-
-    /// Restore what `save_chunks` wrote, into a board of the same configuration, all or nothing.
-    /// Every chunk is read, and the small state is parsed once over throwaway objects, before
-    /// the board is touched; only then does the real pass run (which cannot fail on the bytes,
-    /// since a visit is a function of them and the board's configuration), the bulk state go in, and
-    /// the flash image, the one effect outside the board, be written through to its file last.
-    pub fn load_chunks(&self, store: &crate::chunk_store::ChunkStore, list: &[KonaChunk]) -> Result<(), String> {
-        let (state, rest): (Vec<_>, Vec<_>) = list.iter().cloned().partition(|c| c.name.starts_with("state-"));
-        let [c] = &state[..] else { return Err("a snapshot holds one state list".into()) };
-        let n: usize = c.name["state-".len()..].parse().map_err(|_| "the state list's size is not a number")?;
-        let blob = back::snapshot::get_bytes(store, &c.hashes, n)?;
-        let mut pipe = self.shared.pipe.lock();
-        let p = &mut *pipe;
-        let area = Self::check_state(p, &blob)?;
-        let prepared = p.backend.prepare_chunks(store, &rest, area)?;
-        self.read_state(p, &blob)?;
-        p.backend.apply_chunks(prepared)?;
-        p.core.flash.write_through();
-        self.shared.host.activity.store(false, Relaxed);
-        self.shared.publish(&p.core);
-        Ok(())
+    /// What a snapshot is of: only a board of the same product, display board and raster managers loads it.
+    fn snapshot_metadata(&self) -> String {
+        let cfg = &self.shared.pipe.lock().core.cfg;
+        format!("version = {STATE_VERSION}\nproduct = {:?}\ndisplay = \"{:?}\"\nraster_managers = {}\n", cfg.product.spec().name, cfg.display_board(), cfg.rm_count)
     }
 
     /// The small state as the bytes `load_state` reads: the register file, the pipe's registers,
-    /// pages, queues, contexts and memories, and the back end's small state. Refused between the
-    /// words of a command and with a primitive or a pixel transfer open.
-    fn state_bytes(&self, p: &mut Pipe) -> Result<Vec<u8>, String> {
-        p.core.at_boundary()?;
+    /// pages, queues, contexts and memories, and the back end's small state.
+    fn state_bytes(&self, p: &mut Pipe) -> Vec<u8> {
         let mut w = stream::Writer::default();
         self.shared.host.front.lock().visit(&mut w);
         p.core.visit(&mut w);
-        p.backend.visit_small(&mut w)?;
-        Ok(w.out)
+        p.backend.visit_small(&mut w);
+        w.bool(&mut self.shared.host.activity.load(Relaxed));
+        w.out
     }
 
-    /// Parse the small state over throwaway objects, which changes nothing and refuses a blob that is
-    /// cut short or has bytes left. Returns the managed area its pixels are of.
+    /// Parse the small state over throwaway objects, which changes nothing and refuses a blob that
+    /// is cut short or has bytes left. Returns the managed area its pixels are of.
     fn check_state(p: &Pipe, blob: &[u8]) -> Result<(u32, u32), String> {
         let cfg = p.core.cfg.clone();
-        let display = cfg.display();
         let mut r = stream::Reader::new(blob);
         Front::new(&cfg).visit(&mut r);
         Core::new(cfg, flash::Flash::fresh()).visit(&mut r);
-        let area = KonaBackend::check_small(&mut r, display);
+        let area = p.backend.check_small(&mut r);
+        r.bool(&mut false);
         r.finish()?;
         Ok(area)
     }
@@ -753,7 +723,10 @@ impl Kona {
         let mut r = stream::Reader::new(blob);
         self.shared.host.front.lock().visit(&mut r);
         p.core.visit(&mut r);
-        p.backend.visit_small(&mut r)?;
+        p.backend.visit_small(&mut r);
+        let mut activity = false;
+        r.bool(&mut activity);
+        self.shared.host.activity.store(activity, Relaxed);
         r.finish()
     }
 
@@ -786,6 +759,54 @@ impl Kona {
         if was_running {
             Device::start(self);
         }
+    }
+}
+
+impl SaveableBoard for Kona {
+    /// The bulk state (`back::snapshot`), then the small state as a last part named `state`.
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
+        let metadata = self.snapshot_metadata();
+        if self.is_running() {
+            return Err("InfiniteReality snapshot requires stopped workers".into());
+        }
+        if self.shared.dead.load(SeqCst) {
+            return Err("the InfiniteReality pipe has stopped working and cannot be saved".into());
+        }
+        if !self.shared.ring.is_empty() {
+            return Err("the InfiniteReality pipe holds commands it has not run and cannot be saved".into());
+        }
+        let mut pipe = self.shared.pipe.lock();
+        let p = &mut *pipe;
+        let state = pack_bytes(&self.state_bytes(p))?;
+        let mut parts = p.backend.save_parts();
+        parts.push(("state".into(), state));
+        Ok((metadata, parts))
+    }
+
+    /// Every part is checked before the board changes; the flash image's file is written last.
+    fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+        if self.is_running() {
+            return Err("InfiniteReality snapshot requires stopped workers".into());
+        }
+        let own = self.snapshot_metadata();
+        if metadata != own {
+            return Err(format!("InfiniteReality snapshot is of {metadata:?}, running board is {own:?}"));
+        }
+        let Some(((name, state), rest)) = parts.split_last().filter(|((n, _), _)| n == "state") else {
+            return Err("InfiniteReality snapshot part state is missing".into());
+        };
+        let blob = unpack_bytes(name, state)?;
+        let mut pipe = self.shared.pipe.lock();
+        let p = &mut *pipe;
+        let area = Self::check_state(p, &blob)?;
+        let prepared = p.backend.prepare_parts(rest, area)?;
+        self.read_state(p, &blob)?;
+        p.backend.apply_parts(prepared)?;
+        p.core.flash.write_through();
+        self.shared.publish(&p.core);
+        // A cause access just before the save may have asked for the waiting reasons: look at once.
+        self.shared.reason_poke.store(p.core.reasons_waiting(), SeqCst);
+        Ok(())
     }
 }
 
@@ -838,8 +859,15 @@ impl Device for Kona {
     }
 
     fn stop(&self) {
-        let Some(t) = self.thread.lock().take() else { return };
         let s = &*self.shared;
+        let Some(t) = self.thread.lock().take() else {
+            // Stores that came while the board was stopped run now, before a snapshot looks.
+            if !s.dead.load(SeqCst) {
+                s.drain_inline();
+                s.pipe.lock().backend.stop_tiles();
+            }
+            return;
+        };
         s.exit.store(true, SeqCst);
         s.wake();
         if let Some(th) = s.sleeper.lock().as_ref() {

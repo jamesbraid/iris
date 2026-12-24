@@ -176,6 +176,33 @@ impl FlashOp {
         self.op != 0
     }
 
+    /// The open operation, as the stream module reads and writes it. A saved one that no
+    /// operation of the table could be in is refused and left closed.
+    pub fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
+        // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
+        let Self { op: _, need: _, have: _, args: _, data: _, store: _, addr: _, outside: _ } = self;
+        let (mut need, mut have) = (self.need as u32, self.have as u32);
+        s.u32(&mut self.op);
+        s.u32(&mut need);
+        s.u32(&mut have);
+        s.u32s(&mut self.args);
+        s.u32(&mut self.data);
+        s.bool(&mut self.store);
+        s.u64(&mut self.addr);
+        s.bool(&mut self.outside);
+        if s.loading() {
+            let taking = have < need || (self.op == OP_WRITE && self.data > 0);
+            // The furthest a write goes: its offset and every word it may carry.
+            let reach = u32::MAX as u64 + 4 * MAX_WORDS as u64;
+            if self.op == 0 || self.op == OP_ERASE_COMBO || self.op as usize >= OP_WORDS.len() || need > self.args.len() as u32 || have > need || !taking || self.data > MAX_WORDS || self.addr > reach {
+                s.fail("a saved flash operation is not one the table has");
+                *self = FlashOp::default();
+                return;
+            }
+            (self.need, self.have) = (need as usize, have as usize);
+        }
+    }
+
     /// The operation number arrived. Op 6 acts at once; an unknown number
     /// takes no more words.
     pub fn begin(&mut self, flash: &mut Flash, op: u32) -> Option<Action> {
@@ -460,5 +487,21 @@ mod tests {
         assert_eq!(run(&mut op, &mut f, &req), vec![Action::Reply(vec![1])]);
         assert_eq!(run(&mut op, &mut f, &[OP_READ, HEADER, 48]), vec![Action::Reply(header)]);
         assert_eq!(f.load(HEADER_STATE), 3);
+    }
+
+    /// A saved operation with more words than it takes, or a write longer or further than one goes, is refused.
+    #[test]
+    fn a_saved_operation_the_table_has_not_got_is_refused() {
+        let refused = |spoil: fn(&mut FlashOp)| {
+            let (mut f, mut a, mut b) = (Flash::fresh(), FlashOp::default(), FlashOp::default());
+            run(&mut a, &mut f, &[OP_WRITE, TYPE_HEADER, 2, 0xaaaa_5555]);
+            assert!(a.open());
+            spoil(&mut a);
+            crate::stream::refusal(|w| a.visit(w), |r| b.visit(r))
+        };
+        assert_eq!(refused(|_| {}), "");
+        let rows: [fn(&mut FlashOp); 5] = [|o| o.have = o.need + 1, |o| (o.need, o.have) = (4, 0), |o| o.data = 0, |o| o.data = MAX_WORDS + 1, |o| o.addr = u64::MAX];
+        let missed: Vec<_> = rows.into_iter().map(refused).enumerate().filter(|(_, got)| !got.contains("not one the table has")).collect();
+        assert!(missed.is_empty(), "row, got: {missed:?}");
     }
 }

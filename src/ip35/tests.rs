@@ -725,11 +725,16 @@ fn a_reset_ends_the_fuels_clock_write() {
 /// One `cfg` machine run on, saved, restored into a fresh one: both agree (see
 /// `sn::tests::a_restored_machine_continues`).
 fn a_restored_machine_continues(name: &str, cfg: impl FnOnce(&Path) -> MachineConfig + Send + 'static) {
+    a_machine_restored_after(name, cfg, |_| {});
+}
+
+/// The same for a machine that `prepare` has used before the save.
+fn a_machine_restored_after(name: &str, cfg: impl FnOnce(&Path) -> MachineConfig + Send + 'static, prepare: fn(&Machine<Bedrock, Flash>)) {
     let name = name.to_string();
     crate::display_stop_tests::big_stack(move || {
         let dir = TempPath::dir(&format!("ip35-snapshot-{name}"));
         // Memory on, as the PROM turns it on before it touches it.
-        let memory_on = |m: &Machine<Bedrock, Flash>| {
+        let memory_on = move |m: &Machine<Bedrock, Flash>| {
             for node in &m.nodes {
                 let md = test_support::Unit(node.chip.registers(), crate::dev::bedrock::regs::md::BASE);
                 assert_eq!(md.write64(8, 0x33), BUS_OK);
@@ -739,6 +744,7 @@ fn a_restored_machine_continues(name: &str, cfg: impl FnOnce(&Path) -> MachineCo
                 use crate::dev::bedrock::regs::lb;
                 assert_eq!(node.chip.registers().write64(lb::BASE + lb::REV_ID::OFFSET, 1 << 32), BUS_OK);
             }
+            prepare(m);
         };
         crate::sn::tests::a_restored_machine_continues(cfg(&dir), &dir, test_support::machine, memory_on);
     });
@@ -762,6 +768,24 @@ fn a_restored_two_processor_tezro_continues() {
 #[test]
 fn a_restored_origin3200_continues() {
     a_restored_machine_continues("origin3200", |d| config(d, 1));
+}
+
+#[test]
+fn a_restored_onyx3000_with_a_pipe_continues() {
+    // The pipe's interrupt vectors, then textport commands: the colour 9 and a box.
+    let use_pipe = |m: &Machine<Bedrock, Flash>| {
+        let pio = m.nodes[0].chip.pio();
+        let pipe = u64::from(crate::ip35_machine::PIPE_WIDGET);
+        for (off, v) in [(0x5c, 0x3e_2210), (0xc1_0000, 1), (0xc1_0000, 2), (0xc1_0000, 9), (0xc1_0000, 1), (0xc1_0000, 5), (0xc1_0000, 2), (0xc1_0000, 3), (0xc1_0000, 20), (0xc1_0000, 21)] {
+            assert_eq!(pio.write32(test_support::widget(pipe, off), v), BUS_OK, "store of {v:#x} at {off:#x}");
+        }
+    };
+    a_machine_restored_after("onyx3000", |d| {
+        let mut cfg = crate::sn::tests::headless(d, crate::config::MachineProfile::Onyx3000Ip35);
+        cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::Ir3)));
+        cfg.onyx3000.l1_port = Some(0);
+        cfg
+    }, use_pipe);
 }
 
 /// Two C-bricks joined by NUMAlink save and restore: both Bedrocks, flashes and L1s, and each

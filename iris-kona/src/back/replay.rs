@@ -30,7 +30,7 @@ use super::super::defs::{ACTIVITY, CAUSE_VIDEO, CREDIT, INT_CAUSE, PROBE};
 use super::super::ident::{KonaConfig, Product};
 use super::super::Kona;
 use super::census::Census;
-use crate::traits::{Resettable, BUS_BUSY, BUS_OK};
+use crate::traits::{Resettable, SaveableBoard, BUS_BUSY, BUS_OK};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -682,9 +682,8 @@ pub(super) fn play<'a>(kona: &Kona, records: impl Iterator<Item = &'a Rec>) {
 }
 
 /// The GL demo recording played into a second board loaded from a snapshot of the first at each of `splits`
-/// (record numbers; the snapshot is taken at the first record from there on where the stream is between
-/// commands) and driven from then on with it. At each of `checks` (record numbers; the first record from
-/// there on, once every snapshot is taken, where the stream is between commands) every second board is compared with the first: the chunks
+/// (record numbers) and driven from then on with it. At each of `checks` (record numbers; the first record
+/// from there on once every snapshot is taken) every second board is compared with the first: the parts
 /// it saves (the store, the texture arena and the small state) and its hash. Returns the record each snapshot
 /// was taken at, and for each check the record it was made at and the boards that differed.
 pub(super) fn gl_resume(path: &std::path::Path, splits: &[usize], checks: &[usize]) -> Result<(Vec<usize>, Vec<(usize, Vec<usize>)>), String> {
@@ -708,8 +707,6 @@ pub(super) fn gl_resume(path: &std::path::Path, splits: &[usize], checks: &[usiz
         Ok((Kona::new(KonaConfig { probe: probe.unwrap_or(0), ..cfg.clone() }, host.clone(), host.clone(), crate::tests::test_status(), None)?, host))
     };
     let (a, a_host) = make()?;
-    let saves = TempPath::dir("kona-gl-resume");
-    let cs = crate::chunk_store::ChunkStore::new(&*saves);
     let mut seconds: Vec<Arc<Kona>> = Vec::new();
     let (mut taken, mut done) = (Vec::new(), Vec::new());
     let mut stream = open()?;
@@ -722,29 +719,26 @@ pub(super) fn gl_resume(path: &std::path::Path, splits: &[usize], checks: &[usiz
             play(b, std::iter::once(&r));
         }
         for (k, &split) in splits.iter().enumerate() {
-            // A snapshot is refused between the words of a command; the next record that is not.
             if index >= split && taken.len() == k {
-                if let Ok(saved) = a.save_chunks(&cs) {
-                    let (b, b_host) = make()?;
-                    b.load_chunks(&cs, &saved)?;
-                    // The second board's memory reads continue where the first's have got to.
-                    b_host.recorded().continue_from(a_host.recorded());
-                    taken.push(index);
-                    seconds.push(b);
-                }
+                let (metadata, saved) = a.snapshot_parts()?;
+                let (b, b_host) = make()?;
+                b.restore_snapshot_parts(&metadata, &saved)?;
+                // The second board's memory reads continue where the first's have got to.
+                b_host.recorded().continue_from(a_host.recorded());
+                taken.push(index);
+                seconds.push(b);
             }
         }
         if let Some(&at) = checks.get(done.len()).filter(|&&at| index >= at && taken.len() == splits.len()) {
-            if let Ok(ours) = a.save_chunks(&cs) {
-                let hash = monitor(&a, &["hash"])?;
-                let mut differ = Vec::new();
-                for (k, b) in seconds.iter().enumerate() {
-                    if b.save_chunks(&cs).map_err(|e| e.to_string())? != ours || monitor(b, &["hash"])? != hash {
-                        differ.push(k);
-                    }
+            let ours = a.snapshot_parts()?;
+            let hash = monitor(&a, &["hash"])?;
+            let mut differ = Vec::new();
+            for (k, b) in seconds.iter().enumerate() {
+                if b.snapshot_parts()? != ours || monitor(b, &["hash"])? != hash {
+                    differ.push(k);
                 }
-                done.push((index.max(at), differ));
             }
+            done.push((index.max(at), differ));
         }
     }
     Ok((taken, done))
@@ -1262,26 +1256,17 @@ mod tests {
         let whole = replay_board(&rec, None).unwrap();
         let want = monitor(&whole, &["hash"]).unwrap();
         for &split in splits {
-            let mut split = split.min(rec.records.len());
-            let saves = TempPath::dir(&format!("kona-replay-snap-{split}"));
-            let cs = crate::chunk_store::ChunkStore::new(&*saves);
-            // A snapshot is refused in the middle of a command; take the next record that is not.
-            let (first, saved) = loop {
-                let first = replay_board(&rec, Some(split)).unwrap();
-                match first.save_chunks(&cs) {
-                    Ok(saved) => break (first, saved),
-                    Err(e) if e.to_string().contains("middle of a command") && split < rec.records.len() => split += 1,
-                    Err(e) => panic!("{name} at {split}: {e}"),
-                }
-            };
+            let split = split.min(rec.records.len());
+            let first = replay_board(&rec, Some(split)).unwrap();
+            let saved = first.snapshot_parts().unwrap();
             let second = new_board(&rec).unwrap();
-            second.load_chunks(&cs, &saved).unwrap();
-            let again = second.save_chunks(&cs).unwrap();
-            assert_eq!(saved, again, "{name} at {split}: save, load, save changed the chunks");
+            second.restore_snapshot_parts(&saved.0, &saved.1).unwrap();
+            let again = second.snapshot_parts().unwrap();
+            assert_eq!(saved, again, "{name} at {split}: save, load, save changed the parts");
             assert_eq!(monitor(&first, &["hash"]).unwrap(), monitor(&second, &["hash"]).unwrap(), "{name} at {split}: the store differs after the load");
             play(&second, rec.records.iter().skip(split));
             assert_eq!(monitor(&second, &["hash"]).unwrap(), want, "{name}: resumed at {split} ends with another store");
-            eprintln!("{name}: resumed at {split} of {} records, {} chunk lists", rec.records.len(), saved.len());
+            eprintln!("{name}: resumed at {split} of {} records, {} parts", rec.records.len(), saved.1.len());
         }
     }
 

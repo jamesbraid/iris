@@ -16,6 +16,7 @@
 
 use super::gl::state::Gl;
 use super::gl::texture::TexContext;
+use super::store::texture::TextureStore;
 use super::x::state::XState;
 use crate::defs::CONTEXT_SLOTS;
 use crate::job::ContextEvent;
@@ -33,11 +34,6 @@ impl Context {
     /// The power-on state of the context in slot `slot` (`CONTEXT_SLOTS` for the no-context state).
     pub fn new(slot: usize) -> Self {
         Context { tex: TexContext::new(slot), ..Default::default() }
-    }
-
-    /// Whether the context is part way through something a snapshot does not carry.
-    pub fn busy(&self) -> bool {
-        self.x.busy() || self.gl.busy()
     }
 
     /// The context's state, as the stream module reads and writes it.
@@ -110,11 +106,6 @@ impl Contexts {
         self.slots.iter().flatten().filter(|c| c.x.loads != 0).count()
     }
 
-    /// Whether any context is part way through something a snapshot does not carry.
-    pub fn busy(&self) -> bool {
-        self.none.busy() || self.slots.iter().flatten().any(|c| c.busy())
-    }
-
     /// Every context, as the stream module reads and writes them: the no-context state,
     /// then each table entry that holds one. The entry the last job named is not saved
     /// (the next job names it again).
@@ -140,6 +131,11 @@ impl Contexts {
         if s.loading() {
             self.current = None;
         }
+    }
+
+    /// Whether every context's texture levels lie inside `store`'s banks.
+    pub fn textures_are_inside(&self, store: &TextureStore) -> bool {
+        self.slots.iter().flatten().map(|c| &**c).chain([&self.none]).all(|c| c.tex.is_inside(store))
     }
 
     /// Power-on state for every entry.

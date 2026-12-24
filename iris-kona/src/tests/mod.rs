@@ -218,5 +218,6 @@ mod handle;
 mod config;
 mod products;
 mod eeprom;
+mod snapshot;
 mod dma;
 mod fifo;
