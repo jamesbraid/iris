@@ -57,7 +57,7 @@ typedef struct IrisKonaConfig {
      * created it or changed it: the shell's bus callbacks name it. */
     void (*dma_widget)(void *user, uint32_t widget);
     /* Bit 0: the shell models the display option board and will give sgi_kona_set_display_bus its
-     * device, which lets display name "dg5-2-gvo". Zero for a caller that predates the field. */
+     * device, which lets display name "dg5-2-gvo" or "dg5-2-tvo". Zero for a caller that predates the field. */
     uint32_t flags;
 } IrisKonaConfig;
 
@@ -168,7 +168,7 @@ int sgi_kona_set_swap_ready_held(IrisEngine *h, int held);
 uint32_t sgi_kona_display_channels(IrisEngine *h);
 
 /*
- * The shell's device for the display option board (a GVO), for a pipe configured with "dg5-2-gvo":
+ * The shell's device for the display option board (a GVO or a TVO), for a pipe configured with "dg5-2-gvo" or "dg5-2-tvo":
  * the engine calls read for a read of display-bus word addr and write for a store, as the display
  * generator's firmware does for the board when the X server probes it (a write of id + 0x3e8 to the
  * video output chips' register 0x31, at 0xc831 and 0xc931, read back), loads its logic (0x8900 clear, bytes

@@ -1278,6 +1278,9 @@ pub unsafe extern "C" fn iris_engine_last_error(h: *mut IrisEngine) -> *const c_
     guard(h, Point::LastError, std::ptr::null(), |s| s.error.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()))
 }
 
+/// The boards that log through `dlog!`.
+const ENGINE_LOG_MODULES: &[iris_base::devlog::LogModule] = &[iris_base::devlog::LogModule::Kona, iris_base::devlog::LogModule::Odyssey, iris_base::devlog::LogModule::Gr2];
+
 static LOG_CB: Mutex<Option<(unsafe extern "C" fn(*mut c_void, c_int, *const c_char), usize)>> = Mutex::new(None);
 static LOG_SET: AtomicBool = AtomicBool::new(false);
 
@@ -1317,6 +1320,20 @@ impl log::Log for CLogger {
 #[no_mangle]
 pub unsafe extern "C" fn iris_engine_log_set(cb: Option<unsafe extern "C" fn(user: *mut c_void, level: c_int, text: *const c_char)>, user: *mut c_void, max_level: c_int) -> c_int {
     *LOG_CB.lock() = cb.map(|c| (c, user as usize));
+    // The boards' own `dlog!` lines, which `log` does not carry, go to the same callback.
+    iris_base::devlog::DEVLOG.set_host(
+        cb.map(|c| {
+            let user = user as usize;
+            Arc::new(move |level: c_int, text: &str| {
+                if let Ok(line) = CString::new(text.replace('\0', " ")) {
+                    // SAFETY: the callback's contract: any thread.
+                    unsafe { c(user as *mut c_void, level, line.as_ptr()) };
+                }
+            }) as iris_base::devlog::HostSink
+        }),
+        max_level,
+        ENGINE_LOG_MODULES,
+    );
     if !LOG_SET.swap(true, Ordering::AcqRel) && log::set_logger(&CLogger).is_err() {
         LOG_SET.store(false, Ordering::Release);
         return IRIS_ENGINE_ERROR;

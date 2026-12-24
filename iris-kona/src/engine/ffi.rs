@@ -75,7 +75,7 @@ pub struct IrisKonaConfig {
     /// the call that created it or changed it, so the shell's bus callbacks can name it.
     pub dma_widget: Option<unsafe extern "C" fn(user: *mut c_void, widget: u32)>,
     /// Bit 0: the shell models the display option board and will give `sgi_kona_set_display_bus` its
-    /// device, which lets `display` name `dg5-2-gvo`. Zero for a caller that predates the field.
+    /// device, which lets `display` name `dg5-2-gvo` or `dg5-2-tvo`. Zero for a caller that predates the field.
     pub flags: u32,
 }
 
@@ -530,8 +530,8 @@ pub unsafe extern "C" fn sgi_kona_display_channels(h: *mut IrisEngine) -> u32 {
     unsafe { call::<KonaEngine<CMem>, _>(h, Point::Flags, 0, |e| e.display_channels()) }
 }
 
-/// The shell's device for the display option board (a GVO), for a pipe configured with `dg5-2-gvo`: the
-/// engine calls `read` for a read of display-bus word `addr` and `write` for a store, as the display
+/// The shell's device for the display option board (a GVO or a TVO), for a pipe configured with `dg5-2-gvo` or
+/// `dg5-2-tvo`: the engine calls `read` for a read of display-bus word `addr` and `write` for a store, as the display
 /// generator's firmware does for the board when the X server probes it, loads its logic and sets its data
 /// format, and for the diagnostic requests that read and write a display-bus word. `read` returns 1 with
 /// `*data` set when the board has the register, 0 when it does not; `write` returns 1 when the board took

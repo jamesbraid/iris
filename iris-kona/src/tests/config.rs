@@ -83,6 +83,22 @@ fn the_gvo_option_boards_record_is_the_13th_and_a_plain_dg5_2_has_none() {
     assert_eq!(String::from_utf8_lossy(&block[0x6e0 + 0x17..0x6e0 + 0x2a]).trim(), "030-1242-001", "the display generator's record is as before");
 }
 
+/// A TVO pipe reports option type 3, mask 0x40 and its records; an Onyx2 pipe or one with no display bus device is refused.
+#[test]
+fn the_tvo_pipe_reports_option_3_mask_0x40_and_its_record() {
+    use crate::ident::Product;
+    let cfg = KonaConfig::new(Product::Ir4, 1).unwrap().with_option_slave().with_display("dg5-2-tvo", 2).unwrap();
+    assert_eq!(cfg.option_mask(), 0x40);
+    assert_eq!(cfg.display_board().word(), 0xf919_1002);
+    let block = read_config(&Fixture::with(cfg, Recorder::default()));
+    let text = |at: usize, n: usize| String::from_utf8_lossy(&block[at..at + n]).trim().to_string();
+    assert_eq!((text(0x72c + 0x17, 0x13), text(0x72c + 0x32, 4), text(0x72c + 0x3c, 0x0e)), ("030-1511-004".into(), "C".into(), "TVO".into()));
+    assert_eq!((text(0x6e0 + 0x17, 0x13), text(0x6e0 + 0x32, 4)), ("030-1242-001".into(), "K".into()));
+    let ir2 = KonaConfig::ir2(1).unwrap().with_option_slave().with_display("dg5-2-tvo", 2);
+    assert!(ir2.unwrap_err().contains("ir3 or ir4"));
+    assert!(KonaConfig::new(Product::Ir4, 1).unwrap().with_display("dg5-2-tvo", 2).unwrap_err().contains("option slave"));
+}
+
 /// The two words the driver's attach classes the pipe by,
 /// read through the indirect port: after selecting 0x8800 the low two bits are
 /// the product's (0 for an InfiniteReality2), after 0xb00 bit 10 would make it

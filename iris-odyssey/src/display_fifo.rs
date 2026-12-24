@@ -44,6 +44,11 @@ pub(super) struct DisplayFifo {
     pub(super) clock: ClockParts,
     /// The byte each port last received: the status word's bits 7:0.
     pub(super) received: [u8; 2],
+    /// The shell's breakout box device, whether a transfer to it is open, and whether the box refused the last byte.
+    option_slave: Option<Box<dyn OptionPortSlave>>,
+    forwarding: bool,
+    option_nack: bool,
+    option_reported: bool,
     /// The DAC test input has been written, so the comparators speak (not saved).
     dac_test: bool,
     /// The scan-out mode the channel-size entries set, and the display's
@@ -72,6 +77,22 @@ pub(super) struct TwoWire {
     /// The seven-bit address of the device a read transfer is open to.
     pub(super) reading: Option<u8>,
 }
+
+/// The shell's device behind the option port's breakout box address (0x77: bus bytes 0xee write, 0xef read), called
+/// from the processor's store with the display lock held; it must not call the engine.
+pub trait OptionPortSlave: Send {
+    /// A transfer starts with the address byte `byte` as the driver writes it, direction bit included.
+    fn start(&mut self, byte: u8) -> bool;
+    /// A byte of the transfer.
+    fn send(&mut self, byte: u8) -> bool;
+    /// A byte clocked in: the status word's low byte.
+    fn receive(&mut self) -> Option<u8>;
+    /// The transfer ends.
+    fn stop(&mut self);
+}
+
+/// The breakout box's seven-bit address on the option port.
+const BOX_ADDRESS: u8 = 0x77;
 
 /// What a two-wire control word completes.
 enum Transfer {
@@ -294,6 +315,10 @@ impl DisplayFifo {
             two_wire: Default::default(),
             clock: ClockParts::default(),
             received: [0; 2],
+            option_slave: None,
+            forwarding: false,
+            option_nack: false,
+            option_reported: false,
             dac_test: false,
             scanout: Scanout::new(shared),
             overlay_mode_reported: false,
@@ -317,6 +342,9 @@ impl DisplayFifo {
         self.two_wire = Default::default();
         self.clock = ClockParts::default();
         self.received = [0; 2];
+        self.end_forwarded_transfer();
+        self.option_nack = false;
+        self.option_reported = false;
         self.dac_test = false;
         self.overlay_mode_reported = false;
         self.cursor_reported = 0;
@@ -340,7 +368,7 @@ impl DisplayFifo {
             Some(i2c::MAIN_CMD_READ) => self.i2c_main_cmd as u64,
             Some(i2c::MAIN_STATUS_READ) => i2c_status(self.i2c_main_cmd, self.received[0]) as u64,
             Some(i2c::OPT_CMD_READ) => self.i2c_opt_cmd as u64,
-            Some(i2c::OPT_STATUS_READ) => i2c_status(self.i2c_opt_cmd, self.received[1]) as u64,
+            Some(i2c::OPT_STATUS_READ) => (i2c_status(self.i2c_opt_cmd, self.received[1]) | if self.option_nack { i2c::STATUS_NACK } else { 0 }) as u64,
             _ => 0,
         }
     }
@@ -586,10 +614,76 @@ impl DisplayFifo {
     /// A control word pushed to two-wire port `port`: follow the transfer,
     /// and keep a clock part's register when one is written.
     fn two_wire_control(&mut self, port: usize, word: u32) {
+        if port == 1 && self.forward_to_option_slave(word) {
+            return;
+        }
         match self.two_wire[port].control(word) {
             Some(Transfer::Write(device, register, value)) => self.clock.write(device, register, value),
             Some(Transfer::Read(device, register)) => self.received[port] = self.clock.read(device, register),
             None => {}
+        }
+    }
+
+    /// The shell's device for the breakout box, or none; it stays through a reset and a load.
+    pub(super) fn set_option_slave(&mut self, slave: Option<Box<dyn OptionPortSlave>>) {
+        self.end_forwarded_transfer();
+        self.option_slave = slave;
+    }
+
+    fn end_forwarded_transfer(&mut self) {
+        if std::mem::take(&mut self.forwarding) {
+            if let Some(slave) = self.option_slave.as_mut() {
+                slave.stop();
+            }
+        }
+    }
+
+    /// The option port's word for the shell's breakout box: true when it was one, so the clock parts' decode skips it.
+    /// The words are decoded as `TwoWire::control` does, the model's reading of the kernel's use, not the board's.
+    fn forward_to_option_slave(&mut self, word: u32) -> bool {
+        if self.option_slave.is_none() {
+            return false;
+        }
+        let sends = word & TwoWire::TRANSFER != 0 && word & TwoWire::SEND != 0;
+        let receives = word & TwoWire::TRANSFER != 0 && word & TwoWire::RECEIVE != 0;
+        let (byte, start) = (word as u8, word & TwoWire::START != 0);
+        if sends && start {
+            self.end_forwarded_transfer();
+            self.option_nack = false;
+            if byte >> 1 != BOX_ADDRESS {
+                return false;
+            }
+            self.forwarding = true;
+            self.option_nack = !self.option_slave.as_mut().is_some_and(|s| s.start(byte));
+            return true;
+        }
+        if !self.forwarding {
+            return false;
+        }
+        let stop = word & TwoWire::STOP != 0;
+        if word & TwoWire::FORCE != 0 || (!sends && !receives && stop) {
+            self.end_forwarded_transfer();
+        } else if sends {
+            self.option_nack |= !self.option_slave.as_mut().is_some_and(|s| s.send(byte));
+        } else if receives {
+            let got = self.option_slave.as_mut().and_then(|s| s.receive());
+            self.received[1] = got.unwrap_or(0);
+            if got.is_none() {
+                self.report_option("the breakout box gave no byte to a read");
+            }
+        }
+        if (sends || receives) && stop {
+            self.end_forwarded_transfer();
+        }
+        if self.option_nack {
+            self.report_option("the breakout box did not take a byte");
+        }
+        true
+    }
+
+    fn report_option(&mut self, what: &str) {
+        if !std::mem::replace(&mut self.option_reported, true) {
+            crate::dlog!(LogModule::Odyssey, "sgi-odyssey: {what}; further ones stay silent");
         }
     }
 
@@ -719,6 +813,128 @@ mod timing_tests {
         for word in [1 << 14, 0, send | TwoWire::START | (device as u32) << 1, send | register as u32, send | value as u32, TwoWire::STOP] {
             f.data(i2c::MAIN_CMD_INDEX, word);
         }
+    }
+
+    /// A device that logs the calls it gets, answers receives from a list and can refuse bytes.
+    #[derive(Clone, Default)]
+    struct BoxDevice {
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        reply: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl OptionPortSlave for BoxDevice {
+        fn start(&mut self, byte: u8) -> bool {
+            self.log.lock().unwrap().push(format!("start {byte:#x}"));
+            !self.refuse.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn send(&mut self, byte: u8) -> bool {
+            self.log.lock().unwrap().push(format!("send {byte:#x}"));
+            !self.refuse.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn receive(&mut self) -> Option<u8> {
+            self.log.lock().unwrap().push("receive".into());
+            self.reply.lock().unwrap().pop()
+        }
+        fn stop(&mut self) {
+            self.log.lock().unwrap().push("stop".into());
+        }
+    }
+
+    /// The breakout box's address on the option port (the write byte 0xee, the read byte 0xef) reaches the
+    /// shell's device as start, bytes and stop; another address does not, and the main port never does.
+    #[test]
+    fn the_option_ports_breakout_box_address_reaches_the_shell_and_no_other_does() {
+        let (mut f, dev) = (fifo(), BoxDevice::default());
+        f.set_option_slave(Some(Box::new(dev.clone())));
+        let send = TwoWire::TRANSFER | TwoWire::SEND;
+        for word in [send | TwoWire::START | 0xee, send | 0x04, send | 0xa4, TwoWire::TRANSFER | TwoWire::STOP] {
+            f.data(i2c::OPT_CMD_INDEX, word);
+        }
+        assert_eq!(*dev.log.lock().unwrap(), ["start 0xee", "send 0x4", "send 0xa4", "stop"]);
+        dev.log.lock().unwrap().clear();
+        // The clock part's address, and the main port's box address, are not the device's.
+        for word in [send | TwoWire::START | 0x4c, send | 0x01, TwoWire::STOP] {
+            f.data(i2c::OPT_CMD_INDEX, word);
+        }
+        for word in [send | TwoWire::START | 0xee, send | 0x04] {
+            f.data(i2c::MAIN_CMD_INDEX, word);
+        }
+        assert!(dev.log.lock().unwrap().is_empty());
+    }
+
+    /// A read from 0xef: the receive word clocks a byte in, which is the status word's low byte, and the stop
+    /// the kernel's last read carries ends the transfer. A start of another transfer ends one left open.
+    #[test]
+    fn a_receive_from_the_breakout_box_is_the_status_low_byte_and_a_new_start_ends_an_open_transfer() {
+        let (mut f, dev) = (fifo(), BoxDevice::default());
+        *dev.reply.lock().unwrap() = vec![0x2a];
+        f.set_option_slave(Some(Box::new(dev.clone())));
+        let send = TwoWire::TRANSFER | TwoWire::SEND;
+        for word in [send | TwoWire::START | 0xef, TwoWire::TRANSFER | TwoWire::RECEIVE | TwoWire::STOP] {
+            f.data(i2c::OPT_CMD_INDEX, word);
+        }
+        assert_eq!(f.received[1], 0x2a);
+        assert_eq!(*dev.log.lock().unwrap(), ["start 0xef", "receive", "stop"]);
+        dev.log.lock().unwrap().clear();
+        for word in [send | TwoWire::START | 0xee, send | TwoWire::START | 0xee] {
+            f.data(i2c::OPT_CMD_INDEX, word);
+        }
+        assert_eq!(*dev.log.lock().unwrap(), ["start 0xee", "stop", "start 0xee"]);
+        // A reset ends it and keeps the device.
+        dev.log.lock().unwrap().clear();
+        f.reset();
+        assert_eq!(*dev.log.lock().unwrap(), ["stop"]);
+        f.data(i2c::OPT_CMD_INDEX, send | TwoWire::START | 0xee);
+        assert_eq!(dev.log.lock().unwrap().len(), 2);
+    }
+
+    /// A start to 0xef with no stop after a write to 0xee must not run the clock parts' read of address 0x77, which
+    /// would replace the byte the box clocked in with the part's 0.
+    #[test]
+    fn a_start_to_the_box_after_an_open_write_keeps_the_box_s_byte() {
+        let (mut f, dev) = (fifo(), BoxDevice::default());
+        *dev.reply.lock().unwrap() = vec![0x2a];
+        f.set_option_slave(Some(Box::new(dev.clone())));
+        let send = TwoWire::TRANSFER | TwoWire::SEND;
+        for word in [send | TwoWire::START | 0xee, send | 0x04, send | TwoWire::START | 0xef, TwoWire::TRANSFER | TwoWire::RECEIVE] {
+            f.data(i2c::OPT_CMD_INDEX, word);
+        }
+        assert_eq!(f.received[1], 0x2a);
+    }
+
+    /// The kernel's byte-plus-stop send word ends the transfer with its byte.
+    #[test]
+    fn a_send_word_that_carries_stop_ends_the_transfer() {
+        let (mut f, dev) = (fifo(), BoxDevice::default());
+        f.set_option_slave(Some(Box::new(dev.clone())));
+        let send = TwoWire::TRANSFER | TwoWire::SEND;
+        for word in [send | TwoWire::START | 0xee, send | TwoWire::STOP | 0x04, send | 0x05] {
+            f.data(i2c::OPT_CMD_INDEX, word);
+        }
+        assert_eq!(*dev.log.lock().unwrap(), ["start 0xee", "send 0x4", "stop"]);
+    }
+
+    /// A byte the box refuses reads as not acknowledged until the next transfer, and a read it cannot answer gives 0.
+    #[test]
+    fn a_refused_byte_reads_as_not_acknowledged_and_an_unanswered_read_gives_zero() {
+        let (mut f, dev) = (fifo(), BoxDevice::default());
+        f.set_option_slave(Some(Box::new(dev.clone())));
+        let send = TwoWire::TRANSFER | TwoWire::SEND;
+        let nack = |f: &DisplayFifo| f.read(i2c::OPT_STATUS_READ, 4) & i2c::STATUS_NACK as u64 != 0;
+        f.data(i2c::OPT_CMD_INDEX, send | TwoWire::START | 0xee);
+        assert!(!nack(&f));
+        dev.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+        f.data(i2c::OPT_CMD_INDEX, send | 0x04);
+        assert!(nack(&f));
+        f.data(i2c::OPT_CMD_INDEX, send | TwoWire::START | 0xef);
+        assert!(nack(&f), "a refused start");
+        dev.refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        f.received[1] = 0x55;
+        f.data(i2c::OPT_CMD_INDEX, send | TwoWire::START | 0xef);
+        assert!(!nack(&f));
+        f.data(i2c::OPT_CMD_INDEX, TwoWire::TRANSFER | TwoWire::RECEIVE | TwoWire::STOP);
+        assert_eq!(f.received[1], 0);
     }
 
     #[test]

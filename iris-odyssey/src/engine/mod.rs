@@ -443,6 +443,11 @@ impl VproEngine {
         self.locks.shared.regs.cursor_state()
     }
 
+    /// The shell's device for the breakout box on the option port, or none (`OptionPortSlave`).
+    pub(crate) fn set_option_slave(&self, slave: Option<Box<dyn crate::display_fifo::OptionPortSlave>>) {
+        self.locks.display_fifo.lock().set_option_slave(slave);
+    }
+
     /// The GPU unit's records, batches, copies, readbacks, rejections and faults; None without a
     /// GPU unit or once the engine has stopped.
     pub fn gpu_counters(&self) -> Option<[u64; 6]> {

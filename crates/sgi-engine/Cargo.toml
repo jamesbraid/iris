@@ -17,6 +17,7 @@ header-check = ["dep:cbindgen"]
 
 [dependencies]
 log = "0.4"
+iris-base = { path = "../../iris-base" }
 parking_lot = "0.12"
 crossbeam-utils = "0.8"
 crossbeam-queue = "0.3"

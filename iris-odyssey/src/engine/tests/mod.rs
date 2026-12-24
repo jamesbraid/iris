@@ -4,3 +4,4 @@ mod engine;
 mod ffi;
 mod fuzz;
 mod retrace;
+mod shell_log;

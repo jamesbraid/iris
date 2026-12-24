@@ -461,3 +461,464 @@ fn a_scan_source_gives_the_gvo_heads_ten_bits_as_scanout10_does_and_no_monitor_h
     assert!(out == ten, "the source's words are scanout10's");
     assert_eq!(src.wide(0, control, &mut out).unwrap(), None);
 }
+
+/// Request 88 for a TVO chip sets the option mode word's bits 12:11 to 1 and sends `03 01 99 <byte>` to the box
+/// at 0xee through the serial controller (qemu `vbob-hd-options.rst`, the controller protocol and the data-format row).
+#[test]
+fn a_tvo_data_format_writes_the_mode_word_and_sends_the_packet_through_the_serial_controller() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x58, &[0x5e, 3, 0]);
+    let log = c.log.lock().unwrap().clone();
+    assert_eq!(log[0], (0x8400, 0x800), "the mode word first");
+    assert_eq!(log[1..4], [(0xa001, 0xc1), (0xa000, 0xee), (0xa001, 0xc5)]);
+    assert_eq!(log.last(), Some(&(0xa001, 0xc3)), "stop");
+    assert_eq!(messages(&log), [[3, 1, 0x99, 7]]);
+    // Codes 3 to 9 map to 7, 3, 4, 1, 2, 5, 6.
+    for (code, byte) in (3..=9).zip([7, 3, 4, 1, 2, 5, 6]) {
+        c.log.lock().unwrap().clear();
+        video(&mut e, 0x58, &[0x60, code, 0]);
+        assert_eq!(messages(&c.log.lock().unwrap()), [[3, 1, 0x99, byte]], "code {code}");
+    }
+}
+
+/// A code outside 3 to 9 sends `03 01 99` with no data byte; another chip id sends nothing.
+#[test]
+fn a_tvo_data_format_outside_codes_3_to_9_sends_the_packet_without_its_byte() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x58, &[0x5e, 2, 0]);
+    assert_eq!(c.log.lock().unwrap()[0], (0x8400, 0x800), "the mode word first");
+    assert_eq!(messages(&c.log.lock().unwrap()), [[3, 1, 0x99]]);
+    c.log.lock().unwrap().clear();
+    video(&mut e, 0x58, &[0x61, 3, 0]);
+    video(&mut e, 0x58, &[0xc6, 3, 0]);
+    assert!(c.log.lock().unwrap().is_empty(), "not a TVO chip id");
+}
+
+#[test]
+fn a_gvo_pipe_sends_a_tvo_chip_nothing() {
+    let (mut e, board) = the_probed_pipe();
+    board.log.lock().unwrap().clear();
+    video(&mut e, 0x58, &[0x5e, 3, 0]);
+    assert!(board.log.lock().unwrap().is_empty());
+}
+
+/// A controller that stays busy, or that has no status word, costs one byte's polls: the message is dropped, the
+/// stop is still sent and the next request is played afresh.
+#[test]
+fn a_stuck_or_silent_box_controller_drops_the_message_after_one_bytes_polls() {
+    #[derive(Clone, Default)]
+    struct Stuck {
+        reads: Arc<Mutex<usize>>,
+        log: Arc<Mutex<Vec<(u32, u32)>>>,
+        silent: bool,
+    }
+    impl DisplayBusSlave for Stuck {
+        fn read(&mut self, addr: u32) -> Option<u32> {
+            *self.reads.lock().unwrap() += 1;
+            (addr == 0xa001 && !self.silent).then_some(0x80)
+        }
+        fn write(&mut self, addr: u32, data: u32) -> bool {
+            self.log.lock().unwrap().push((addr, data));
+            true
+        }
+    }
+    for silent in [false, true] {
+        let cfg = KonaConfig::new(crate::ident::Product::Ir4, 1).unwrap().with_option_slave().with_display("dg5-2-tvo", 2).unwrap().with_pool(0, 32);
+        let mut e = Engine::new(cfg, Ram::default(), Options::default(), None).expect("engine");
+        let slave = Stuck { silent, ..Default::default() };
+        e.set_display_bus(Some(Box::new(slave.clone())));
+        video(&mut e, 0x58, &[0x5e, 3, 0]);
+        let data: Vec<u32> = slave.log.lock().unwrap().iter().filter(|w| w.0 == 0xa000).map(|w| w.1).collect();
+        assert_eq!(data, [0xee, 3], "the address and the first byte, then the message is dropped (silent: {silent})");
+        assert_eq!(*slave.reads.lock().unwrap(), if silent { 1 } else { 30000 });
+        assert_eq!(slave.log.lock().unwrap().last(), Some(&(0xa001, 0xc3)), "stop");
+    }
+}
+
+/// A controller that refuses its first store gets no more of the message but the stop.
+#[test]
+fn a_box_controller_that_refuses_a_store_gets_only_the_stop() {
+    #[derive(Clone, Default)]
+    struct Refuses(Arc<Mutex<Vec<(u32, u32)>>>);
+    impl DisplayBusSlave for Refuses {
+        fn read(&mut self, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn write(&mut self, addr: u32, data: u32) -> bool {
+            self.0.lock().unwrap().push((addr, data));
+            addr != 0xa001 || data == 0xc3
+        }
+    }
+    let cfg = KonaConfig::new(crate::ident::Product::Ir4, 1).unwrap().with_option_slave().with_display("dg5-2-tvo", 2).unwrap().with_pool(0, 32);
+    let mut e = Engine::new(cfg, Ram::default(), Options::default(), None).expect("engine");
+    let slave = Refuses::default();
+    e.set_display_bus(Some(Box::new(slave.clone())));
+    video(&mut e, 0x58, &[0x5e, 3, 0]);
+    assert_eq!(*slave.0.lock().unwrap(), [(0x8400, 0x800), (0xa001, 0xc1), (0xa001, 0xc3)]);
+}
+
+/// The box's controller as the reset sees it: the control value written first picks the register the data word reaches.
+#[derive(Clone, Default)]
+struct Controller {
+    log: Arc<Mutex<Vec<(u32, u32)>>>,
+    regs: Arc<Mutex<BTreeMap<u32, u32>>>,
+    selected: Arc<Mutex<u32>>,
+    forgetful: bool,
+}
+
+impl DisplayBusSlave for Controller {
+    fn read(&mut self, addr: u32) -> Option<u32> {
+        match addr {
+            0xa000 if self.forgetful => Some(0),
+            0xa000 => self.regs.lock().unwrap().get(&*self.selected.lock().unwrap()).copied(),
+            _ => Some(0),
+        }
+    }
+
+    fn write(&mut self, addr: u32, data: u32) -> bool {
+        self.log.lock().unwrap().push((addr, data));
+        match addr {
+            0xa001 => *self.selected.lock().unwrap() = data,
+            0xa000 => {
+                self.regs.lock().unwrap().insert(*self.selected.lock().unwrap(), data);
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+fn tvo_controller(forgetful: bool) -> (Engine, Controller) {
+    let cfg = KonaConfig::new(crate::ident::Product::Ir4, 1).unwrap().with_option_slave().with_display("dg5-2-tvo", 2).unwrap().with_pool(0, 32);
+    let mut e = Engine::new(cfg, Ram::default(), Options::default(), None).expect("engine");
+    let controller = Controller { forgetful, ..Default::default() };
+    e.set_display_bus(Some(Box::new(controller.clone())));
+    (e, controller)
+}
+
+/// Request 17 for a TVO writes the option mode word and then resets the box's controller as the page's reset step
+/// lays it out, reading the address back once.
+#[test]
+fn a_tvo_start_up_writes_the_mode_word_and_resets_the_controller() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x11, &[0]);
+    assert_eq!(
+        *c.log.lock().unwrap(),
+        [(0x8400, 0x800), (0xa001, 0x80), (0xa000, 0x50), (0xa001, 0xa0), (0xa000, 0x1c), (0xa001, 0x80), (0xa001, 0x80), (0xa000, 0x50), (0xa001, 0xc0)]
+    );
+}
+
+/// A controller that does not give the address back ends the reset there; the request does not act on it.
+#[test]
+fn a_tvo_start_up_stops_the_reset_at_a_failed_read_back() {
+    let (mut e, c) = tvo_controller(true);
+    video(&mut e, 0x11, &[0]);
+    assert_eq!(c.log.lock().unwrap().last(), Some(&(0xa001, 0x80)));
+    assert_eq!(c.log.lock().unwrap().len(), 6);
+}
+
+/// Request 31 (channel 0x5e only) sends `03 00 9b` with 1 when the flag is nonzero or its stored bit is set, once a
+/// format load has opened the gate; before it, nothing. 31(1), 31(1), 31(0) ends unblanked.
+#[test]
+fn a_tvo_channel_blank_sends_the_packet_once_the_gate_is_open_and_does_not_nest() {
+    let packet = |c: &Controller| c.log.lock().unwrap().iter().filter(|w| w.0 == 0xa000).skip(1).map(|w| w.1).collect::<Vec<_>>();
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x1f, &[0x5e, 1]);
+    assert!(c.log.lock().unwrap().is_empty(), "no gated format load yet");
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+    let mut sent = Vec::new();
+    for flag in [1, 1, 0, 2] {
+        c.log.lock().unwrap().clear();
+        video(&mut e, 0x1f, &[0x5e, flag]);
+        assert_eq!(packet(&c)[..3], [3, 0, 0x9b]);
+        sent.push(packet(&c)[3]);
+    }
+    assert_eq!(sent, [1, 1, 0, 1], "the last is a nonzero flag with bit 0 clear");
+    for channel in [0x5f, 0x60, 0xc6] {
+        c.log.lock().unwrap().clear();
+        video(&mut e, 0x1f, &[channel, 1]);
+        assert!(c.log.lock().unwrap().is_empty(), "request 31 is for channel 0x5e only ({channel:#x})");
+    }
+    let (mut gvo, board) = the_probed_pipe();
+    board.log.lock().unwrap().clear();
+    video(&mut gvo, 0x3c, &[1]);
+    assert!(board.log.lock().unwrap().is_empty());
+}
+
+/// Request 60 counts: the first 60(1) blanks, later ones send nothing, and a 60(0) that leaves none redraws from the
+/// stored bit, even with no blank in force. 60(1), 60(1), 60(0) stays blanked.
+#[test]
+fn a_tvo_all_channel_blank_nests_and_redraws_when_the_count_reaches_none() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+    let mut sent = Vec::new();
+    for flag in [1, 1, 0, 0, 0, 1] {
+        c.log.lock().unwrap().clear();
+        video(&mut e, 0x3c, &[flag]);
+        sent.push(messages(&c.log.lock().unwrap()).last().map(|m| m[3]));
+    }
+    assert_eq!(sent, [Some(1), None, None, Some(0), Some(0), Some(1)]);
+}
+
+/// While a request 60 blank is in force request 31 only stores its bit: 60(1), 31(0), 60(0) sends 1, nothing, then 0;
+/// and with the bit set, 60(1), 31(1), 60(0) redraws blanked.
+#[test]
+fn a_tvo_channel_blank_during_an_all_channel_blank_only_stores_its_bit() {
+    for (bit, redraw) in [(0, 0), (1, 1)] {
+        let (mut e, c) = tvo_controller(false);
+        video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+        video(&mut e, 0x3c, &[1]);
+        c.log.lock().unwrap().clear();
+        video(&mut e, 0x1f, &[0x5e, bit]);
+        assert!(c.log.lock().unwrap().is_empty(), "the all-channel blank is in force");
+        video(&mut e, 0x3c, &[0]);
+        assert_eq!(last_message(&c), [3, 0, 0x9b, redraw]);
+    }
+}
+
+/// Requests 26 and 65 each hold the all-channel blank while they run: with none in force they send the blank and then the
+/// redraw from the stored bit, and with one in force they send nothing and leave the count as it was.
+#[test]
+fn tvo_requests_26_and_65_blank_for_their_duration_and_leave_the_count_alone() {
+    for request in [0x1a, 0x41] {
+        for bit in [0, 1] {
+            let (mut e, c) = tvo_controller(false);
+            video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+            video(&mut e, 0x1f, &[0x5e, bit]);
+            c.log.lock().unwrap().clear();
+            video(&mut e, request, &[0]);
+            let sent: Vec<u32> = messages(&c.log.lock().unwrap()).iter().map(|m| m[3]).collect();
+            assert_eq!(sent, [1, bit], "request {request:#x}, bit {bit}");
+
+            video(&mut e, 0x3c, &[1]);
+            c.log.lock().unwrap().clear();
+            video(&mut e, request, &[0]);
+            assert!(c.log.lock().unwrap().is_empty(), "a blank is already in force");
+            video(&mut e, 0x3c, &[0]);
+            assert_eq!(last_message(&c), [3, 0, 0x9b, bit], "the count was left at one");
+        }
+    }
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x1a, &[0]);
+    assert!(c.log.lock().unwrap().is_empty(), "the gate is closed");
+}
+
+/// Counts and bits set before the gate opens still count, and send nothing.
+#[test]
+fn a_tvo_blank_before_the_gate_still_counts() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x3c, &[1]);
+    video(&mut e, 0x3c, &[1]);
+    video(&mut e, 0x1f, &[0x5e, 1]);
+    assert!(c.log.lock().unwrap().is_empty());
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+    c.log.lock().unwrap().clear();
+    video(&mut e, 0x3c, &[0]);
+    assert!(c.log.lock().unwrap().is_empty(), "one is still in force");
+    video(&mut e, 0x3c, &[0]);
+    assert_eq!(last_message(&c), [3, 0, 0x9b, 1], "redrawn from the stored bit");
+}
+
+/// The messages a slave log carries: the data bytes between a start and its stop, less the address byte.
+fn messages(log: &[(u32, u32)]) -> Vec<Vec<u32>> {
+    let mut out = Vec::new();
+    let mut current: Option<Vec<u32>> = None;
+    for &(addr, data) in log {
+        match (addr, data) {
+            (0xa001, 0xc1) => current = Some(Vec::new()),
+            (0xa001, 0xc3) => out.extend(current.take()),
+            (0xa000, byte) => current.iter_mut().for_each(|c| c.push(byte)),
+            _ => {}
+        }
+    }
+    out.into_iter().filter(|m| !m.is_empty()).map(|m| m[1..].to_vec()).collect()
+}
+
+/// A format record for channel 0x5e (word 0): the words the packets read, and the condition word 275.
+#[allow(clippy::too_many_arguments)]
+fn tvo_record(total_lines: u32, pixels: u32, active: u32, rate: f64, fields: u32, field0: u32, next: u32, sends: u32) -> Vec<u32> {
+    let mut r = vec![0u32; 383];
+    (r[0], r[19], r[20], r[21], r[22], r[24]) = (0x5e, (rate * 65536.0) as u32, fields, total_lines, pixels, active);
+    (r[275], r[303], r[304]) = (sends, field0, next);
+    r
+}
+
+/// Request 22 for channel 0x5e with the condition word set sends the page's nine packets: here a 525-line standard
+/// definition format, whose info block ends in the tail for 525 and whose field 0 count is one more.
+#[test]
+fn a_tvo_format_load_sends_the_nine_packets_for_a_standard_definition_format() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0x0102, 1));
+    let info = [0x03, 0x5a, 0x02, 0xd0, 0x02, 0x0d, 0x00, 0xf4, 0x01, 0x0a, 0x01, 0x02, 0x10, 0x11];
+    let with_info = |head: &[u32], tail: &[u32]| [head, &info, tail].concat();
+    assert_eq!(
+        messages(&c.log.lock().unwrap()),
+        [
+            with_info(&[0x10, 1, 0x98], &[]),
+            with_info(&[0x12, 1, 0xa2, 0x06], &[0x01]),
+            vec![3, 1, 0x9a, 2],
+            vec![4, 1, 0xa0, 2, 2],
+            vec![4, 1, 0xa0, 3, 2],
+            vec![4, 1, 0xa4, 3, 7],
+            vec![4, 1, 0xa4, 4, 8],
+            vec![4, 1, 0xa4, 1, 9],
+            vec![4, 1, 0xa4, 2, 9],
+        ]
+    );
+}
+
+/// A 1125-line format with two fields: the HD choices, the frame-rate test (59.94 Hz gives 4 where 50 gives 5) and
+/// the two-field tail.
+#[test]
+fn a_tvo_format_load_for_a_high_definition_format_takes_the_hd_branches_and_the_rate_test() {
+    let tail = |c: &Controller| messages(&c.log.lock().unwrap());
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(1125, 2200, 1920, 59.94, 2, 562, 0x0233, 1));
+    let m = tail(&c);
+    assert_eq!(m[0][..3], [0x10, 1, 0x98]);
+    assert_eq!(m[0][3..], [0x08, 0x98, 0x07, 0x80, 0x04, 0x65, 0x02, 0x32, 0x02, 0x34, 0x02, 0x33, 0x14, 0x14]);
+    assert_eq!(m[1][3], 0x05, "HD");
+    assert_eq!(m[1].last(), Some(&0x04), "59.94 Hz");
+    assert_eq!([&m[2][3], &m[3][4], &m[4][4]], [&1, &1, &1]);
+    assert_eq!(m[5..].iter().map(|p| p[3..].to_vec()).collect::<Vec<_>>(), [[1, 7], [2, 8], [3, 0x0a], [4, 0x0a]]);
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(1125, 2640, 1920, 50.0, 1, 562, 0, 1));
+    let m = tail(&c);
+    assert_eq!(m[1].last(), Some(&0x05), "50 Hz");
+    assert_eq!(m[0][3 + 8..], [0x04, 0x65, 0x00, 0x00, 0x29, 0x00], "one field to the frame: the other 1125 tail");
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(750, 1650, 1280, 59.94, 1, 0, 0, 1));
+    assert_eq!(tail(&c)[0][3 + 8..], [0x02, 0xee, 0x00, 0x00, 0x19, 0x00]);
+}
+
+/// Nothing is sent without the condition word or for another channel.
+#[test]
+fn a_tvo_format_load_without_its_condition_or_for_another_channel_sends_nothing() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 0));
+    let mut other = tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1);
+    other[0] = 0x5f;
+    video(&mut e, 0x16, &other);
+    assert!(c.log.lock().unwrap().is_empty());
+}
+
+fn last_message(c: &Controller) -> Vec<u32> {
+    let mut m = messages(&c.log.lock().unwrap());
+    m.pop().unwrap_or_default()
+}
+
+/// Requests 11 and 13 send `07 00 a3 m Vh Vl Hh Hl` once the gate is open. H is hundredths of a pixel divided by 100
+/// toward zero; V is sign and magnitude in lines, sent as 16-bit two's complement; each carries the other's stored value.
+#[test]
+fn a_tvo_phase_packet_carries_the_signed_values_and_the_other_ones_last_value() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+    c.log.lock().unwrap().clear();
+    video(&mut e, 0x0b, &[0x5e, (-99i32) as u32]);
+    assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0, 0, 0, 0]);
+    video(&mut e, 0x0b, &[0x5e, (-150i32) as u32]);
+    assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0, 0, 0xff, 0xff]);
+    video(&mut e, 0x0b, &[0x5e, 1234]);
+    assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0, 0, 0, 12]);
+    // Channel 0x5e is field 0x5f; bit 20 is the sign.
+    video(&mut e, 0x0d, &[0x5f << 22 | 1 << 20 | 5]);
+    assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0xff, 0xfb, 0, 12]);
+    video(&mut e, 0x0d, &[0x5f << 22 | 0x123]);
+    assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0x01, 0x23, 0, 12]);
+}
+
+/// A phase set before any gated load is stored and sends nothing; the load sends no phase packet either, and the next
+/// set on the other axis carries the stored value.
+#[test]
+fn a_tvo_phase_set_before_the_gate_is_kept_and_sent_with_the_next_set() {
+    for horizontal_first in [true, false] {
+        let (mut e, c) = tvo_controller(false);
+        if horizontal_first {
+            video(&mut e, 0x0b, &[0x5e, 500]);
+        } else {
+            video(&mut e, 0x0d, &[0x5f << 22 | 1 << 20 | 5]);
+        }
+        assert!(c.log.lock().unwrap().is_empty(), "the gate is closed");
+        video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+        assert!(messages(&c.log.lock().unwrap()).iter().all(|m| m[1] != 0xa3), "the load sends no phase packet");
+        c.log.lock().unwrap().clear();
+        if horizontal_first {
+            video(&mut e, 0x0d, &[0x5f << 22 | 3]);
+            assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0, 3, 0, 5]);
+        } else {
+            video(&mut e, 0x0b, &[0x5e, 200]);
+            assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0xff, 0xfb, 0, 2]);
+        }
+    }
+}
+
+/// The gate, total lines, stored phases and blank count and bit survive a save and a load, and a reset forgets them.
+#[test]
+fn the_tvo_phase_gate_blank_count_and_phases_survive_a_save_and_a_load() {
+    let (mut e, _) = tvo_controller(false);
+    video(&mut e, 0x0b, &[0x5e, 500]);
+    video(&mut e, 0x3c, &[1]);
+    video(&mut e, 0x3c, &[1]);
+    video(&mut e, 0x1f, &[0x5e, 1]);
+    video(&mut e, 0x16, &tvo_record(1125, 2200, 1920, 59.94, 2, 562, 0, 1));
+    e.quiesce(u64::MAX).unwrap();
+    let mut chunks: Vec<Chunk> = Vec::new();
+    e.save(&mut chunks).unwrap();
+    e.resume();
+
+    let (mut f, c) = tvo_controller(false);
+    f.quiesce(u64::MAX).unwrap();
+    f.load(&mut VecSource::new(chunks)).unwrap();
+    f.resume();
+    video(&mut f, 0x0d, &[0x5f << 22 | 3]);
+    assert_eq!(last_message(&c), [7, 0, 0xa3, 1, 0, 3, 0, 5], "the gate, the horizontal phase and 1125 lines came back");
+    c.log.lock().unwrap().clear();
+    video(&mut f, 0x3c, &[0]);
+    assert!(c.log.lock().unwrap().is_empty(), "one of the two blanks is still in force");
+    video(&mut f, 0x3c, &[0]);
+    assert_eq!(last_message(&c), [3, 0, 0x9b, 1], "redrawn from the stored bit");
+
+    f.reset().unwrap();
+    c.log.lock().unwrap().clear();
+    video(&mut f, 0x0d, &[0x5f << 22 | 3]);
+    assert!(c.log.lock().unwrap().is_empty(), "power-on: the gate is closed");
+}
+
+/// A load whose condition word is zero still stores its total lines, and does not close the gate.
+#[test]
+fn every_tvo_format_load_stores_its_total_lines() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+    video(&mut e, 0x16, &tvo_record(1125, 2200, 1920, 59.94, 2, 562, 0, 0));
+    c.log.lock().unwrap().clear();
+    video(&mut e, 0x0b, &[0x5e, 0]);
+    assert_eq!(last_message(&c)[3], 1, "1125 lines, not the 525 of the load that opened the gate");
+}
+
+/// A vertical set the firmware stores elsewhere (channel 1) sends nothing and leaves the TVO's stored value, so a
+/// following horizontal one sends the older vertical.
+#[test]
+fn a_vertical_phase_for_another_channel_leaves_the_tvo_value_stale() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(525, 858, 720, 29.97, 2, 243, 0, 1));
+    video(&mut e, 0x0d, &[0x5f << 22 | 1 << 20 | 5]);
+    c.log.lock().unwrap().clear();
+    video(&mut e, 0x0d, &[2 << 22 | 7]);
+    assert!(c.log.lock().unwrap().is_empty());
+    video(&mut e, 0x0b, &[0x5e, 300]);
+    assert_eq!(last_message(&c), [7, 0, 0xa3, 2, 0xff, 0xfb, 0, 3]);
+}
+
+/// The mode byte is 2 up to 625 lines for a horizontal set and up to 600 for a vertical one, else 1.
+#[test]
+fn a_tvo_phase_mode_byte_follows_the_total_lines_and_the_axis() {
+    let (mut e, c) = tvo_controller(false);
+    video(&mut e, 0x16, &tvo_record(625, 864, 720, 25.0, 2, 288, 0, 1));
+    video(&mut e, 0x0b, &[0x5e, 0]);
+    assert_eq!(last_message(&c)[3], 2);
+    video(&mut e, 0x0d, &[0x5f << 22]);
+    assert_eq!(last_message(&c)[3], 1, "625 lines is past the vertical limit of 600");
+    video(&mut e, 0x16, &tvo_record(1125, 2200, 1920, 59.94, 2, 562, 0, 1));
+    video(&mut e, 0x0b, &[0x5e, 0]);
+    assert_eq!(last_message(&c)[3], 1);
+}

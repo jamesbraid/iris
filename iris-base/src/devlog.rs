@@ -228,15 +228,23 @@ pub fn parse_in(pattern: &str, slots: Option<&dyn Fn(&str) -> Result<String, Str
 /// or a host stream like stderr (for diagnostic mode).
 pub type DevLogWriter = Arc<Mutex<dyn Write + Send>>;
 
+/// Where an embedding shell wants the lines: `sink(level, line)`, level 2 for a guest error, 4 for the rest.
+pub type HostSink = Arc<dyn Fn(i32, &str) + Send + Sync>;
+
 pub struct DevLog {
     /// All currently connected monitor clients (and any host sinks like stderr).
     /// Entries are pruned on write error.
     writers: Mutex<Vec<DevLogWriter>>,
     /// The file the modules `log POINTS file PATH` named write to.
     file:    Mutex<Option<TraceWriter>>,
+    /// The shell's sink, the most verbose level it takes, and the modules `set_host` turned on.
+    host:    Mutex<Option<(HostSink, i32, Vec<LogModule>)>>,
 }
 
-pub static DEVLOG: DevLog = DevLog { writers: Mutex::new(Vec::new()), file: Mutex::new(None) };
+pub static DEVLOG: DevLog = DevLog { writers: Mutex::new(Vec::new()), file: Mutex::new(None), host: Mutex::new(None) };
+
+/// Set while a shell's sink takes guest errors (level 2): `dlog_guest!` then reaches it with its module off.
+static HOST_WARNS: AtomicBool = AtomicBool::new(false);
 
 pub fn devlog() -> &'static DevLog { &DEVLOG }
 
@@ -249,6 +257,26 @@ impl DevLog {
     /// Unregister a sink `add_sink` took, such as a monitor client that hung up.
     pub fn remove_sink(&self, sink: &DevLogWriter) {
         self.writers.lock().retain(|w| !Arc::ptr_eq(w, sink));
+    }
+
+    /// Send `modules`' lines to `sink` up to `max_level` (2 guest errors, 4 every line); only 4 turns the modules on.
+    /// `None`, or a level below 2, takes the sink away and turns them off again.
+    pub fn set_host(&self, sink: Option<HostSink>, max_level: i32, modules: &[LogModule]) {
+        let mut host = self.host.lock();
+        if let Some((_, _, on)) = host.take() {
+            for m in on { m.point().on.store(0, Ordering::Relaxed); }
+        }
+        HOST_WARNS.store(false, Ordering::Relaxed);
+        let Some(sink) = sink.filter(|_| max_level >= 2) else { return };
+        let on = if max_level >= 4 { modules.to_vec() } else { Vec::new() };
+        for m in &on { m.point().on.store(1, Ordering::Relaxed); }
+        HOST_WARNS.store(true, Ordering::Relaxed);
+        *host = Some((sink, max_level, on));
+    }
+
+    /// The shell's sink, if it takes `level`.
+    fn host_for(&self, level: i32) -> Option<HostSink> {
+        self.host.lock().as_ref().filter(|(_, max, _)| level <= *max).map(|(sink, ..)| sink.clone())
     }
 
     /// Turn the points a pattern names on or off; returns the modules it reached. A module
@@ -350,6 +378,25 @@ impl DevLog {
     #[cold]
     #[inline(never)]
     pub fn write(&self, m: LogModule, args: fmt::Arguments) {
+        self.to_host(4, args);
+        self.to_monitor_and_file(m, args);
+    }
+
+    /// `write` for a guest error: the shell's sink gets it as level 2 whether or not the module is on.
+    #[cold]
+    #[inline(never)]
+    pub fn write_guest(&self, m: LogModule, args: fmt::Arguments) {
+        self.to_host(2, args);
+        if devlog_is_active(m) { self.to_monitor_and_file(m, args); }
+    }
+
+    fn to_host(&self, level: i32, args: fmt::Arguments) {
+        if let Some(sink) = self.host_for(level) {
+            sink(level, &fmt::format(args));
+        }
+    }
+
+    fn to_monitor_and_file(&self, m: LogModule, args: fmt::Arguments) {
         // The file takes priority over the monitor.
         if m.point().to_file.load(Ordering::Relaxed) {
             if let Some(f) = &mut *self.file.lock() {
@@ -371,6 +418,12 @@ impl DevLog {
 #[inline(always)]
 pub fn devlog_is_active(m: LogModule) -> bool {
     m.point().on.load(Ordering::Relaxed) != 0
+}
+
+/// True while a shell's sink takes guest errors.
+#[inline(always)]
+pub fn host_warns() -> bool {
+    HOST_WARNS.load(Ordering::Relaxed)
 }
 
 /// The module's events that are on, as bits of its `EVENTS` table.
@@ -481,7 +534,9 @@ macro_rules! notice {
 #[macro_export]
 macro_rules! dlog_guest {
     ($mod:expr, $($arg:tt)*) => {
-        $crate::dlog!($mod, $($arg)*)
+        if $crate::devlog::devlog_is_active($mod) || $crate::devlog::host_warns() {
+            $crate::devlog::DEVLOG.write_guest($mod, format_args!($($arg)*));
+        }
     };
 }
 
@@ -506,6 +561,35 @@ mod tests {
 
     fn picked_in(pattern: &str, slots: Option<&dyn Fn(&str) -> Result<String, String>>) -> Vec<(&'static str, u32)> {
         parse_in(pattern, slots).unwrap().into_iter().map(|(m, b)| (m.name(), b)).collect()
+    }
+
+    /// A shell's sink takes a module's lines at level 4 only while its level says so, and guest errors at level 2
+    /// whether or not the module is on; taking the sink away puts the module back off.
+    #[test]
+    fn a_host_sink_takes_the_lines_its_level_asks_for() {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock();
+        let seen = Arc::new(Mutex::new(Vec::<(i32, String)>::new()));
+        let sink: HostSink = {
+            let seen = seen.clone();
+            Arc::new(move |level, line| seen.lock().push((level, line.to_string())))
+        };
+        let emit = || {
+            crate::dlog!(LogModule::Kona, "debug {}", 1);
+            crate::dlog_guest!(LogModule::Kona, "guest {}", 2);
+        };
+
+        DEVLOG.set_host(Some(sink.clone()), 2, &[LogModule::Kona]);
+        assert!(!devlog_is_active(LogModule::Kona), "level 2 leaves the sites off");
+        emit();
+        DEVLOG.set_host(Some(sink), 4, &[LogModule::Kona]);
+        assert!(devlog_is_active(LogModule::Kona));
+        emit();
+        DEVLOG.set_host(None, 0, &[]);
+        assert!(!devlog_is_active(LogModule::Kona));
+        emit();
+
+        assert_eq!(*seen.lock(), [(2, "guest 2".to_string()), (4, "debug 1".to_string()), (2, "guest 2".to_string())]);
     }
 
     /// Every module's name selects that module alone, and no two share one.
@@ -578,7 +662,7 @@ mod tests {
     /// `log ... on` with no monitor client (a `[debug] startup` command) reaches stderr, as `--log` does.
     #[test]
     fn log_on_with_no_sink_adds_stderr() {
-        let dl = DevLog { writers: Mutex::new(Vec::new()), file: Mutex::new(None) };
+        let dl = DevLog { writers: Mutex::new(Vec::new()), file: Mutex::new(None), host: Mutex::new(None) };
         dl.enable("heart").unwrap();
         dl.add_stderr();
         assert_eq!(dl.writers.lock().len(), 1);
@@ -598,7 +682,7 @@ mod tests {
     fn modules_share_one_file() {
         let path = std::env::temp_dir().join(format!("devlog_{}.txt", std::process::id()));
         let path = path.to_str().unwrap();
-        let dl = DevLog { writers: Mutex::new(Vec::new()), file: Mutex::new(None) };
+        let dl = DevLog { writers: Mutex::new(Vec::new()), file: Mutex::new(None), host: Mutex::new(None) };
         dl.set_file(&[LogModule::Net, LogModule::Seeq], path).unwrap();
         dl.write(LogModule::Net, format_args!("a"));
         dl.write(LogModule::Seeq, format_args!("b"));

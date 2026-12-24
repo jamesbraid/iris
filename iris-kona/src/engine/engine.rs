@@ -61,9 +61,9 @@ use crate::SharedGpu;
 /// 2 adds the commands a guest has part way and the credits they owe; 3 the swaps latched for
 /// the next frame; 4 keeps the credits held and parked by source; 5 whether the display option board's
 /// channel exists; 6 the registers the adaptor reset writes; 7 the display-bus words written; 8 the pixel depth,
-/// the frame-buffer set-up's depth and the histogram state, which sit mid-stream. A load takes 8 only: earlier
-/// states misparse, and a state loads only into the build that saved it.
-pub const STATE_VERSION: u32 = 8;
+/// the frame-buffer set-up's depth and the histogram state, which sit mid-stream; 9 the TVO's phase, blank and monitor
+/// state. A load takes 8 and 9 only: earlier states misparse, and a state loads only into the build that saved it.
+pub const STATE_VERSION: u32 = 9;
 
 /// Stores `quiesce` and `wait_idle` run between looks at the clock.
 const SLICE: usize = 1 << 12;
@@ -1646,6 +1646,7 @@ impl<M: HostMem> BoardEngine for KonaEngine<M> {
         i.back.visit_option(&mut w);
         self.sh.host.front.lock().visit_xg(&mut w);
         i.back.visit_sync(&mut w);
+        i.back.visit_tvo(&mut w);
         let meta = Meta { version: STATE_VERSION, state_len: w.out.len() as u32, bulk: i.back.bulk_layout() };
         let put = |sink: &mut dyn StateSink, name: &str, index: u64, bytes: Vec<u8>| sink.put(Chunk { name: name.into(), index, bytes }).map_err(|e| e.0);
         let sent = (|| {
@@ -1680,6 +1681,7 @@ impl<M: HostMem> BoardEngine for KonaEngine<M> {
         let with_option = meta.version >= 5;
         let with_xg = meta.version >= 6;
         let with_sync = meta.version >= 7;
+        let with_tvo = meta.version >= 9;
         if meta.state_len as usize > 1 << 28 {
             return Err(bad(format!("a state blob of {} bytes", meta.state_len)));
         }
@@ -1725,6 +1727,9 @@ impl<M: HostMem> BoardEngine for KonaEngine<M> {
                 if with_sync {
                     KonaBackend::check_sync(&mut r);
                 }
+                if with_tvo {
+                    KonaBackend::check_tvo(&mut r);
+                }
             } else {
                 KonaBackend::check_small(&mut r);
             }
@@ -1761,6 +1766,11 @@ impl<M: HostMem> BoardEngine for KonaEngine<M> {
                 i.back.visit_sync(&mut r);
             } else {
                 i.back.clear_sync();
+            }
+            if with_tvo {
+                i.back.visit_tvo(&mut r);
+            } else {
+                i.back.clear_tvo();
             }
         } else {
             i.back.visit_small(&mut r).map_err(bad)?;
