@@ -210,18 +210,7 @@ pub fn composite(rss: &mut Rss, dcb: &Dcb, paint: Paint, x: i32, y: i32, bgra: &
 
 /// Write a scanned-out frame (`0xFF_BB_GG_RR`, stride `OUT_STRIDE`) as a PNG.
 pub fn save_png(path: &str, frame: &[u32], width: usize, height: usize) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut out = enc.write_header().map_err(|e| e.to_string())?;
-    let mut rows = Vec::with_capacity(width * height * 3);
-    for y in 0..height {
-        for px in &frame[y * frame::OUT_STRIDE..y * frame::OUT_STRIDE + width] {
-            rows.extend_from_slice(&[*px as u8, (px >> 8) as u8, (px >> 16) as u8]);
-        }
-    }
-    out.write_image_data(&rows).map_err(|e| e.to_string())
+    iris_display::disp::write_png_words(path, frame, frame::OUT_STRIDE, width, height).map_err(|e| e.to_string())
 }
 
 /// A buffer as a draw mark's store: its page pointer and its kind.
@@ -659,5 +648,28 @@ mod tests {
         marks.take(&mut taken);
         assert_eq!(taken[0].rect, Rect::new(0, 0, rss::WIDTH as i32 - 1, rss::HEIGHT as i32 - 1));
         assert!(marks_show(&taken, &r, &dcb));
+    }
+
+    // A frame's rows are `OUT_STRIDE` words apart; a failed write keeps the old file.
+    #[test]
+    fn save_png_is_atomic_and_reads_the_frame_by_stride() {
+        let path = std::env::temp_dir().join(format!("iris-mgras-png-{}.png", std::process::id()));
+        let name = path.to_str().unwrap();
+        let mut frame = vec![0u32; frame::OUT_STRIDE * 2];
+        frame[..2].copy_from_slice(&[0xFF30_2010, 0xFF60_5040]);
+        frame[frame::OUT_STRIDE..frame::OUT_STRIDE + 2].copy_from_slice(&[0xFF00_FF00, 0xFF00_00FF]);
+        save_png(name, &frame, 2, 2).unwrap();
+        let decode = || {
+            let mut r = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
+            let mut buf = vec![0; r.output_buffer_size().unwrap()];
+            let info = r.next_frame(&mut buf).unwrap();
+            buf.truncate(info.buffer_size());
+            buf
+        };
+        let good = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00];
+        assert_eq!(decode(), good);
+        assert!(save_png(name, &frame, 0, 0).is_err(), "no pixels is not a picture");
+        assert_eq!(decode(), good, "the failed write left the earlier file alone");
+        std::fs::remove_file(&path).unwrap();
     }
 }
