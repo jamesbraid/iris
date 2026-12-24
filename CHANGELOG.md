@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- `glGet` of the raster position's colour index and texture coordinates returns them instead of 0. InfiniteReality.
 - `glGet` of the current colour index returns it instead of 0. InfiniteReality (Onyx2, Onyx 3000).
 - IMPACT block fills and VPro drawing are faster on small hosts: fills store whole tile rows at once instead of a
   pixel at a time, and the VPro raster setup does less work per quad. Octane, Indigo2 and the other IMPACT/VPro machines.
