@@ -323,7 +323,7 @@ impl Presenter {
     /// longer used and its owner may destroy it.
     pub fn set_window(&mut self, window: Option<(Window, u32, u32)>) -> Result<(), String> {
         // The old surface goes first: a window takes one at a time.
-        self.surface = None;
+        self.close_surface();
         self.stale = false;
         let Some((window, width, height)) = window else { return Ok(()) };
         let (surface, config) = open_surface(&self.gpu, window.into(), width, height)?;
@@ -333,6 +333,15 @@ impl Presenter {
         self.surface = Some(surface);
         self.config = config;
         self.redraw()
+    }
+
+    /// Dropping a surface waits for the GPU with no limit, so one on a dead GPU leaks.
+    fn close_surface(&mut self) {
+        if let Some(surface) = self.surface.take() {
+            if !self.gpu.drain() {
+                std::mem::forget(surface);
+            }
+        }
     }
 
     /// Place the frame with `placer`, or letterboxed with none. A placed
@@ -558,6 +567,12 @@ impl Presenter {
         self.gpu.queue.present(target);
         self.frames += 1;
         self.gpu.check()
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        self.close_surface();
     }
 }
 

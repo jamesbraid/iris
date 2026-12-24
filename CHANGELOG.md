@@ -186,6 +186,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 - VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
   comparators it checks.
 - VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
+- Losing the host GPU during an upload no longer crashes iris (Metal, Direct3D 12 and software Vulkan).
+- A host GPU that makes no progress for 30 seconds counts as hung (a software renderer: 5 minutes). It then stops the
+  machine instead of freezing a board in a large upload, or every board when the window is resized.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
