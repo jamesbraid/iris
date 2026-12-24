@@ -82,8 +82,8 @@ pub fn problems(cfg: &MachineConfig) -> Vec<Problem> {
                     missing_file(&format!("{what} disc"), &format!("devices[{i}].discs"), disc, &mut problems);
                 }
             }
-            ScsiKind::Disk if dev.scratch => missing_parent(&format!("{what} scratch volume"), &path_key, &dev.path, &mut problems),
             ScsiKind::Disk if dev.path.is_empty() => problems.push(Problem::new(C::MissingFile, path_key, format!("{what}: a disk needs a path"))),
+            ScsiKind::Disk if dev.scratch => missing_parent(&format!("{what} scratch volume"), &path_key, &dev.path, &mut problems),
             ScsiKind::Disk => missing_file(&what, &path_key, &dev.path, &mut problems),
         }
     }
@@ -396,6 +396,7 @@ mod tests {
             ("[machine]\nprofile = \"onyx3000_ip35\"\n[[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\nat = \"xio11\"\n".into(), C::NoSlot, "devices[0]"),
             (format!("{}[[devices]]\ntype = \"qla2200\"\nname = \"scsi1\"\n", octane.replace("devices = []\n", "")), C::InvalidValue, "devices[0].name"),
             ("[machine]\nprofile = \"o2_ip32\"\n[[devices]]\ntype = \"hdd\"\npath = \"/no/disk\"\n".into(), C::MissingFile, "devices[0].path"),
+            ("[machine]\nprofile = \"o2_ip32\"\n[[devices]]\ntype = \"hdd\"\nscratch = true\n".into(), C::MissingFile, "devices[0].path"),
             ("[machine]\nprofile = \"tezro_ip53\"\n[[devices]]\ntype = \"nvme\"\npath = \"x\"\nat = \"xio15/pci1/1\"\n".into(), C::NotOnMachine, "devices[0]"),
         ] {
             assert_eq!(of(&text), [(code, key.to_string())], "{text}");

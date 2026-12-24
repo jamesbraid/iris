@@ -242,6 +242,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - `[[modules]]` and `[[cables]]` describe a machine brick by brick, each node board with processors, memory and flash
   of its own; `nodes` works as before. Origin 2000, Onyx2, Origin 3200 and Onyx 3000.
 - `iris --validate --json` prints each problem with a code, the key at fault and the message. All machines.
+- `iris --validate` refuses a scratch disk with no `path`, which iris could neither create nor attach.
 - A wrong `banks` names the bank and the sizes the machine takes, in the same words on every machine.
 - A Fuel with no `banks` has its 512 MB; it was refused until the file said `banks = [256, 256]`.
 
