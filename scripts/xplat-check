@@ -4,7 +4,8 @@
 # cargo check of the standalone graphics engine crates for each target triple, from
 # any host that has the targets' standard libraries (`rustup target add TARGET`).
 # A check links nothing and needs no SDK. blake3's C code does (it wants a cross
-# compiler and a sysroot), so `blake3/pure` swaps it for the Rust path.
+# compiler and a sysroot), so `blake3/pure` swaps it for the Rust path. Cargo takes that
+# feature only with a package that names blake3 itself, hence iris-gr2.
 set -eu
 
 flags=
@@ -16,7 +17,7 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { sed -n '2p' "$0" >&2; exit 2; }
 
-crates="-p sgi-crime-re -p sgi-engine -p sgi-gl-math -p sgi-gpu-core -p sgi-gr2 -p sgi-mgras -p sgi-odyssey -p sgi-kona"
+crates="-p iris-gr2 -p sgi-crime-re -p sgi-engine -p sgi-gl-math -p sgi-gpu-core -p sgi-gr2 -p sgi-mgras -p sgi-odyssey -p sgi-kona"
 # The optional Cranelift JITs (src/dev/gr2/re3_jit, the IMPACT span JIT) are built per host.
 jits=sgi-gr2/gr2-jit,sgi-mgras/gr4-jit
 
@@ -28,5 +29,5 @@ for target; do
     cargo check $flags --target "$target" $crates --features "blake3/pure,$jits"
     # Only these three build their tests on their own; kona's and odyssey's stay with iris.
     # shellcheck disable=SC2086
-    cargo check $flags --target "$target" --tests -p sgi-engine -p sgi-gr2 -p sgi-mgras --features "blake3/pure,$jits"
+    cargo check $flags --target "$target" --tests -p iris-gr2 -p sgi-engine -p sgi-gr2 -p sgi-mgras --features "blake3/pure,$jits"
 done
