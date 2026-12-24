@@ -20,6 +20,8 @@ env:
   # A dated nightly, not the floating channel, so a run does not change with the day.
   RUSTUP_TOOLCHAIN: nightly-2026-10-27
   LIBCHDMAN_PREBUILT_FALLBACK: "1"
+  # Debug info is over half of each test program, and the runner's disk cannot hold it.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   test:
@@ -61,8 +63,11 @@ jobs:
         ex= ; pk=
         for c in sgi-gfx-bench sgi-gpu-core sgi-gr2 sgi-kona sgi-mgras sgi-odyssey; do ex="$ex --exclude $c"; pk="$pk -p $c"; done
         engines=iris-gr2/engine,iris-gr2/gr2-jit,iris-kona/engine,iris-mgras/engine,iris-mgras/gr4-jit,iris-odyssey/engine
-        su ci -c "cd '$PWD' && . ~/.cargo/env && export RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_INCREMENTAL=0 LIBCHDMAN_PREBUILT_FALLBACK=1 &&
+        su ci -c "cd '$PWD' && . ~/.cargo/env && export RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN CARGO_INCREMENTAL=0 LIBCHDMAN_PREBUILT_FALLBACK=1 CARGO_PROFILE_DEV_DEBUG=0 &&
           cargo ci-test --test-threads 6 $ex --features $engines && cargo test $pk"
+    - name: Show the disk space left
+      if: always()
+      run: df -h . && du -sh target
 
   # The engine crates must build wherever Iris ships. A check links nothing and needs no
   # SDK, so this Linux container can check Windows and macOS from the targets' std alone.
