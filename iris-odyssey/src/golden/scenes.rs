@@ -693,6 +693,8 @@ fn projection_ortho_rotated(c: &mut Ctx) {
     // glOrtho(-2, 2, -2, 2, -1, 1) under a modelview that rotates about z
     // and moves: depth row (a z + b + 1) / 2 for z' = a z + b.
     c.st.projection = [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    // The golden image was drawn with this rounded value, not FRAC_1_SQRT_2.
+    #[allow(clippy::approx_constant)]
     let (s, k) = (0.7071f32, 0.7071f32);
     c.st.modelview = [k, s, 0.0, 0.0, -s, k, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.3, -0.2, 0.0, 1.0];
     c.depth_row([0.0, 0.0, -0.5, 0.5]);
