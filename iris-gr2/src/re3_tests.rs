@@ -145,6 +145,48 @@ fn logic_op_replaces_blending() {
     assert_eq!(pixel(ROP_COPY), 0);
 }
 
+/// 8 FLAT pixels (colour 0xf0, Z 0x80) over 0x10; returns colours and Z/stencil words.
+fn flat_row(zword: impl Fn(usize) -> u32, set: impl FnOnce(&mut Re3)) -> (Vec<u32>, Vec<u32>) {
+    let mut r = bare_re3();
+    setup(&mut r);
+    for x in 0..8 {
+        r.vram[x] = 0x10;
+        r.zbuf[x] = zword(x);
+    }
+    set(&mut r);
+    for (reg, v) in [(REG_R, 0xf0 << 11), (REG_Z, 0x80), (REG_NUMPIX, 8), (REG_IR, IR_FLAT)] {
+        r.write_reg(reg, v);
+    }
+    (r.vram[..8].to_vec(), r.zbuf[..8].to_vec())
+}
+
+const Z_ON: u32 = 1 | 0x00ff_ffff << 8;
+
+#[test]
+fn flat_span_is_depth_tested() {
+    let (vram, zbuf) = flat_row(|x| if x < 4 { 0x100 } else { 0x10 }, |r| r.set_zctl(Z_ON | 1 << 1));
+    assert_eq!(vram, [0xf0, 0xf0, 0xf0, 0xf0, 0x10, 0x10, 0x10, 0x10]);
+    assert_eq!(zbuf, [0x80, 0x80, 0x80, 0x80, 0x10, 0x10, 0x10, 0x10]);
+}
+
+#[test]
+fn flat_span_is_stencil_tested() {
+    let st = 1 | 2 << 1 | 1 << 4 | 0xf << 12 | 0xf << 20 | 4 << 36;
+    let (vram, zbuf) = flat_row(|x| (x as u32 & 1) << 24, |r| r.set_stencil(st));
+    assert_eq!(vram, [0x10, 0xf0, 0x10, 0xf0, 0x10, 0xf0, 0x10, 0xf0]);
+    assert_eq!(zbuf.iter().map(|z| z >> 24).collect::<Vec<_>>(), [0, 2, 0, 2, 0, 2, 0, 2]);
+}
+
+/// SRC_ALPHA / ONE_MINUS_SRC_ALPHA at alpha 0x80: (0xf0 * 128 + 0x10 * 127 + 127) / 255 = 0x80.
+#[test]
+fn flat_span_blends_with_the_frame_buffer() {
+    let (vram, _) = flat_row(|_| 0, |r| {
+        r.set_blend(1 | 4 << 1 | 5 << 4);
+        r.ctx.a = 0x80 << 11;
+    });
+    assert!(vram.iter().all(|&p| p == 0x80), "{vram:x?}");
+}
+
 #[test]
 fn copy_rect_handles_overlap_both_ways() {
     let mut r = bare_re3();

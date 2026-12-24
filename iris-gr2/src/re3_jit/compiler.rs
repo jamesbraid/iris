@@ -996,7 +996,7 @@ impl<'a> E<'a> {
     }
 
     /// `draw_flat_span`: `numpix` consecutive pixels from the start, the
-    /// colour stepping once every `run` pixels (and per pixel when 12-bit
+    /// colour, Z and alpha stepping once every `run` pixels (and per pixel when 12-bit
     /// RGB dithers). Only the pixels inside the scissor are visited; the
     /// colour starts where the interpreter's would be at the first of them.
     fn flat(&mut self, run: u32) {
@@ -1009,8 +1009,8 @@ impl<'a> E<'a> {
         let per_pixel = self.k.fmt == Fmt::Rgb12 && self.k.dither;
         let (lo, hi) = self.row_range(&s, x0, y, count, done);
         let live = self.live(false);
-        let live: Vec<usize> = live.into_iter().filter(|i| matches!(*i, IR | IG | IB)).collect();
-        // Colour steps before pixel lo, and pixels until the next one.
+        let blend = self.k.blend.is_some();
+        // Colour, Z and alpha steps before pixel lo, and pixels until the next one.
         let k0 = self.b.ins().udiv_imm_s(lo, run as i64);
         let done_px = self.b.ins().imul_imm_s(k0, run as i64);
         let rem = self.b.ins().isub(lo, done_px);
@@ -1035,7 +1035,15 @@ impl<'a> E<'a> {
                 let a = e.get(addr);
                 let dst = e.b.ins().load(I32, e.m, a, off!(vram));
                 e.wid_ok(&s, dst, skip);
-                let c = if per_pixel { e.color(&it, x, y) } else { e.get(cv) };
+                let z = e.get(it[IZ]);
+                e.zs_test(&s, a, z, skip);
+                let c = if blend {
+                    e.color_blended(&it, &s, dst, x, y)
+                } else if per_pixel {
+                    e.color(&it, x, y)
+                } else {
+                    e.get(cv)
+                };
                 e.store(&s, a, dst, c);
             },
             |e, n| {
@@ -1054,7 +1062,7 @@ impl<'a> E<'a> {
                 let r = e.i32c(run as i64);
                 e.set(left, r);
                 e.step(&it, &live, &s);
-                if !per_pixel {
+                if !per_pixel && !blend {
                     let x = e.b.ins().iadd(x0, n);
                     let x1 = e.b.ins().iadd_imm_s(x, 1);
                     let c = e.color(&it, x1, y);
