@@ -7,8 +7,8 @@
 //! of the Onyx2 deskside by default: a GE14-4 geometry board, one or two RM7
 //! raster managers each with a TM7 texture board of 64 MB, and a DG5 display
 //! generator of eight channels. The InfiniteReality2E and InfiniteReality3
-//! change the boards, the board set and the texture size; the display
-//! generator is the deskside's DG5-8 for all (a limit: see [`Display`]). The deskside has no second
+//! change the boards, the board set and the texture size. A configuration may
+//! fit the two-channel DG5-2 instead of the DG5-8. The deskside has no second
 //! host-interface record, so the one-wire chain holds the geometry board's
 //! alone. Part numbers, names and revisions are those of the ported model of
 //! that pipe, or the capture a product's row names; ROM serials and barcodes
@@ -21,6 +21,7 @@
 use super::defs::*;
 use crate::w1::sgi::BoardRecord;
 use crate::w1::{slot, Bus, Ds2502};
+use serde::{Deserialize, Serialize};
 
 /// One board of the configuration: the name, part number and revision its
 /// one-wire record carries. A field the ported model leaves blank is empty.
@@ -34,20 +35,12 @@ pub(super) struct BoardSpec {
 /// Geometry engines, four on every product the model presents.
 const ENGINES: u32 = 4;
 const OCCUPANCY: u32 = 0xf;
-/// Display generator channels: the DG5-8's.
-pub(super) const CHANNELS: u32 = 8;
 
 /// What a display generator board reports about itself. The identity word the
 /// configuration block ends its raster group with is built from these: the high
 /// byte and the 0x1002 low half-word are constant for a DG5 board (inferred
 /// from the captures), bits 18 to 16 are the channel count less one, 21 to 19
 /// the display option, bit 22 the colour-map size and bit 23 external gamma.
-///
-/// Limit: the display model has a compile-time channel count (`CHANNELS`), so
-/// every product presents the DG5-8. The word of a DG5-2 with a GVO option, as
-/// the Onyx2 rack capture reads it, is checked in a test and the board is not
-/// presented: that would need the channel arrays in `back::display` sized by
-/// the board.
 pub(super) struct Display {
     pub channels: u32,
     /// 3 TVO, 4 DPLEX, 5 DVP, 6 GVO, 7 none.
@@ -80,6 +73,35 @@ pub(super) const DG5_8: Display = Display {
     high: 0x51,
     board: BoardSpec { name: "", part: "030-1087-001", revision: "" },
 };
+/// The plain DG5-2 of the InfiniteReality2 captures: two channels, no external
+/// gamma and no display option.
+pub(super) const DG5_2: Display = Display {
+    channels: 2,
+    option: 7,
+    colour_map: false,
+    external_gamma: false,
+    high: 0xf9,
+    board: BoardSpec { name: "DG5-2", part: "030-1055-001", revision: "" },
+};
+
+/// The display generators a pipe can carry, by the name a `kona` entry's `display` uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayBoard {
+    #[serde(rename = "dg5-8")]
+    Dg5_8,
+    #[serde(rename = "dg5-2")]
+    Dg5_2,
+}
+
+impl DisplayBoard {
+    pub(super) fn spec(self) -> &'static Display {
+        match self {
+            DisplayBoard::Dg5_8 => &DG5_8,
+            DisplayBoard::Dg5_2 => &DG5_2,
+        }
+    }
+}
+
 /// "4MB external" FIFO RAM, as the ported model reports.
 const FIFO_RAM_4MB_EXTERNAL: u32 = 1;
 
@@ -123,8 +145,8 @@ pub struct ProductSpec {
     pub label: &'static str,
     /// The board-set word at the start of the configuration block.
     board_set: u32,
-    /// The display generator the product presents.
-    display: &'static Display,
+    /// The display generator the product presents unless the configuration names another.
+    display: DisplayBoard,
     /// What the pipe answers when the driver's attach reads the product
     /// selector (`SELECT_PRODUCT`): the low bits class the pipe.
     class_word: u32,
@@ -177,7 +199,7 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         name: "ir2",
         label: "InfiniteReality2",
         board_set: 1,
-        display: &DG5_8,
+        display: DisplayBoard::Dg5_8,
         class_word: 0,
         geometry: BoardSpec { name: "GE14-4", part: "030-1129-002", revision: "F" },
         raster: BoardSpec { name: "RM7", part: "030-1054-001", revision: "G" },
@@ -202,7 +224,7 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         name: "ir2e",
         label: "InfiniteReality2E",
         board_set: 4,
-        display: &DG5_8,
+        display: DisplayBoard::Dg5_8,
         class_word: 0,
         geometry: GE16_4,
         raster: BoardSpec { revision: "", ..RM9 },
@@ -223,7 +245,7 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         name: "ir3",
         label: "InfiniteReality3",
         board_set: 5,
-        display: &DG5_8,
+        display: DisplayBoard::Dg5_8,
         class_word: 1,
         geometry: GE16_4,
         raster: RM9,
@@ -281,6 +303,8 @@ pub struct KonaConfig {
     pub host: Host,
     /// Raster managers: the deskside holds one or two.
     pub rm_count: u32,
+    /// The display generator, when not the product's usual one.
+    pub display: Option<DisplayBoard>,
     /// Which pipe slot the machine puts this on, 0 to 3: each slot's
     /// records take sixteen synthetic serial instances.
     pub identity_index: u8,
@@ -324,6 +348,17 @@ impl KonaConfig {
     /// The product's row.
     pub fn spec(&self) -> &'static ProductSpec {
         self.product.spec()
+    }
+
+    /// The display generator board; none leaves the product's usual one.
+    pub fn with_display(mut self, display: Option<DisplayBoard>) -> Self {
+        self.display = display;
+        self
+    }
+
+    /// The display generator the pipe presents.
+    pub(super) fn display(&self) -> &'static Display {
+        self.display.unwrap_or(self.spec().display).spec()
     }
 
     pub fn in_slot(mut self, index: u8) -> Result<Self, String> {
@@ -388,7 +423,7 @@ impl KonaConfig {
 
 impl Default for KonaConfig {
     fn default() -> Self {
-        KonaConfig { product: Product::Ir2, host: Host::Onyx2Deskside, rm_count: 2, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
+        KonaConfig { product: Product::Ir2, host: Host::Onyx2Deskside, rm_count: 2, display: None, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
     }
 }
 
@@ -564,17 +599,18 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8>
     let mut b = vec![0u8; CONFIG_SIZE];
     let base = cfg.base();
     let spec = cfg.spec();
+    let display = cfg.display();
 
     put(&mut b, CFG_BOARD_SET, spec.board_set);
     put(&mut b, CFG_ENGINES, ENGINES);
     put(&mut b, CFG_RMS, cfg.rm_count);
     put(&mut b, CFG_FIFO_RAM, FIFO_RAM_4MB_EXTERNAL);
-    put(&mut b, CFG_CHANNELS, CHANNELS);
+    put(&mut b, CFG_CHANNELS, display.channels);
     put(&mut b, CFG_VIDEO_OPTION, 0);
-    put(&mut b, CFG_GAMMA, spec.display.external_gamma as u32);
+    put(&mut b, CFG_GAMMA, display.external_gamma as u32);
     // The display generator's own channel count, which the combination
     // checker compares a combination's enabled channels against.
-    put(&mut b, CFG_DG_CHANNEL_COUNT, CHANNELS);
+    put(&mut b, CFG_DG_CHANNEL_COUNT, display.channels);
     put(&mut b, CFG_ACTIVE_ENGINES, ENGINES);
     put(&mut b, CFG_ACTIVE_RMS, cfg.rm_count);
     put(&mut b, CFG_OCCUPANCY, OCCUPANCY);
@@ -610,11 +646,11 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8>
         put_record(&mut b[CFG_NIC_RM + 0x4c * i..][..0x4c], &spec.raster, base + 2 + i as u32);
         put_record(&mut b[CFG_NIC_TM + 0x4c * i..][..0x4c], &spec.texture, base + 6 + i as u32);
     }
-    put(&mut b, CFG_TRAILING_WORD, spec.display.word());
+    put(&mut b, CFG_TRAILING_WORD, display.word());
     put(&mut b, CFG_DG_WORDS, 0x0553_2057);
     put_words(&mut b, CFG_DG_WORDS + 4, 4, 0x1583_8057);
-    put_words(&mut b, CFG_DG_CHANNELS, CHANNELS as usize, 0x1563_1057);
-    put_record(&mut b[CFG_NIC_DG..][..0x4c], &spec.display.board, base + 10);
+    put_words(&mut b, CFG_DG_CHANNELS, display.channels as usize, 0x1563_1057);
+    put_record(&mut b[CFG_NIC_DG..][..0x4c], &display.board, base + 10);
     b
 }
 
@@ -688,14 +724,13 @@ pub(in crate) mod tests {
         assert!(e.contains("ir2"), "{e}");
     }
 
-    /// The display word is built from the board: the DG5-8's and the DG5-2 with
-    /// a GVO option's match the words the captures read.
+    /// The display word is built from the board: the DG5-8's, the DG5-2's and that of
+    /// a DG5-2 with a GVO option match the words the captures read.
     #[test]
     fn the_display_word_follows_the_display_board() {
         assert_eq!(DG5_8.word(), 0x51bf_1002);
-        let dg5_2_gvo = Display { channels: 2, option: 6, colour_map: false, external_gamma: false, high: 0xf9, board: BoardSpec { name: "", part: "030-1242-001", revision: "D" } };
-        assert_eq!(dg5_2_gvo.word(), 0xf931_1002);
-        assert_eq!(Display { option: 7, ..dg5_2_gvo }.word(), 0xf939_1002);
+        assert_eq!(DG5_2.word(), 0xf939_1002);
+        assert_eq!(Display { option: 6, ..DG5_2 }.word(), 0xf931_1002);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use super::config::read_config;
 use super::regs::{geometry_rom, Wire};
 use super::*;
-use crate::ident::{Host, Product, PRODUCTS};
+use crate::ident::{DisplayBoard, Host, Product, PRODUCTS};
 
 const INDIRECT_SELECT: u64 = 0x8003c0;
 const INDIRECT_DATA: u64 = 0x8003d0;
@@ -71,7 +71,7 @@ fn the_records_name_each_products_boards() {
         let block = read_config(&pipe(product, 1));
         assert_eq!(rm_part_and_name(&block), ("030-1402-001".into(), "RM9".into()), "{product:?}");
         assert_eq!(word(&block, 0x100), 0x80f6_1806, "{product:?} geometry board word");
-        // Every product presents the DG5-8 (see `ident::Display`).
+        // Every product presents the DG5-8 by default.
         assert_eq!(word(&block, 0x344), 0x51bf_1002, "{product:?} display word");
     }
     // The 2E's raster slot is type 6 with texture code 2, as the 2's: type 0xb
@@ -94,6 +94,18 @@ fn the_records_name_each_products_boards() {
     for row in &PRODUCTS {
         assert_ne!(word(&read_config(&pipe(row.product, 1)), 0), 3, "{}", row.name);
     }
+}
+
+/// The DG5-2 reports two channels everywhere a guest counts them: the block's two counts and its
+/// channel chips. 0x6f7 starts the display board's part number.
+#[test]
+fn a_dg5_2_pipe_reports_two_channels() {
+    let cfg = KonaConfig::new(Product::Ir2, 1).unwrap().with_display(Some(DisplayBoard::Dg5_2));
+    let block = read_config(&Fixture::with(cfg, Recorder::default()));
+    assert_eq!((word(&block, 0x14), word(&block, 0x44), word(&block, 0x20)), (2, 2, 0));
+    assert_eq!(word(&block, 0x344), 0xf939_1002);
+    assert_eq!((word(&block, 0x360), word(&block, 0x364)), (0x1563_1057, 0));
+    assert_eq!(field(&block, 0x6f7, 0x70a), "030-1055-001");
 }
 
 /// The attach names a pipe InfiniteReality2E when the geometry board's record
