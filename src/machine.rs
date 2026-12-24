@@ -498,10 +498,7 @@ impl Machine {
         // The GPU for the IMPACT boards when they draw on one, and the GR2's scan-out.
         let on_gpu = |b: Option<GraphicsBoard>| b.is_some_and(|b| b.is_impact() || matches!(b, GraphicsBoard::Xz | GraphicsBoard::Elan | GraphicsBoard::Extreme));
         let gpu = if on_gpu(board) || on_gpu(head) {
-            crate::workstation::open_gpu(&cfg, &fatal_tx).unwrap_or_else(|e| {
-                eprintln!("graphics: {e}");
-                std::process::exit(1)
-            })
+            crate::workstation::open_gpu(&cfg, &fatal_tx)?
         } else {
             None
         };
@@ -1790,6 +1787,52 @@ mod drop_tests {
             assert_eq!(bus.strong_count(), 0, "{profile:?} with {board:?}: the bus outlives its machine");
             assert_eq!(cpu.strong_count(), 0, "{profile:?} with {board:?}: the CPU outlives its machine");
         }
+    }
+}
+
+/// A GPU raster asked for on an adapter that cannot run it fails the build.
+#[cfg(all(test, feature = "wgpu"))]
+mod short_adapter_tests {
+    use super::*;
+    use crate::config::{GraphicsBoard, MachineProfile, RasterUnit};
+    use crate::display_stop_tests::{big_stack, config, scratch};
+    use crate::wgpu::test_gpu;
+
+    fn refused(name: &str, profile: MachineProfile, board: Option<GraphicsBoard>) {
+        if test_gpu::gpu().is_none() {
+            return;
+        }
+        let dir = scratch(name);
+        let mut cfg = config(&dir, profile, board);
+        cfg.graphics.raster = RasterUnit::Wgpu;
+        let why = big_stack(move || test_gpu::with_short_adapter(|| crate::workstation::build(cfg).err()));
+        let why = why.expect("refused");
+        assert!(why.contains("cannot run on") && why.contains("test adapter"), "{why}");
+    }
+
+    #[test]
+    fn a_newport_machine() {
+        refused("short-newport", MachineProfile::IndyIp24, Some(GraphicsBoard::Newport));
+    }
+
+    #[test]
+    fn an_indigo2_impact() {
+        refused("short-impact", MachineProfile::Indigo2Ip22, Some(GraphicsBoard::SolidImpact));
+    }
+
+    #[test]
+    fn an_indigo2_gr2() {
+        refused("short-gr2", MachineProfile::Indigo2Ip22, Some(GraphicsBoard::Xz));
+    }
+
+    #[test]
+    fn an_o2() {
+        refused("short-o2", MachineProfile::O2Ip32, None);
+    }
+
+    #[test]
+    fn an_octane() {
+        refused("short-octane", MachineProfile::OctaneIp30, Some(GraphicsBoard::V8));
     }
 }
 

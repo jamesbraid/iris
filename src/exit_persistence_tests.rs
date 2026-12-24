@@ -832,9 +832,9 @@ fn no_process_exit_bypasses_the_flush() {
     // File (under src/) -> exits allowed in it, and why.
     let allowed: &[(&str, usize, &str)] = &[
         ("workstation.rs", 1, "exit_process itself"),
-        // Machine::new's two startup failures, before a guest has run. An IMPACT
-        // raster backend that will not start is returned as an error instead.
-        ("machine.rs", 4, "bad SCSI or DaynaPort configuration, or a graphics GPU or GR2 whose engine will not start, before any guest runs"),
+        // Machine::new's startup failures, before a guest has run. A graphics
+        // GPU that will not open is returned as an error instead.
+        ("machine.rs", 3, "bad SCSI or DaynaPort configuration, or a GR2 whose engine will not start, before any guest runs"),
         // The bare-metal test device ends the run with the guest's exit code.
         ("dev/testdev.rs", 1, "bare-metal test device, a harness only"),
         // Command-line and configuration front ends: nothing is running yet.
