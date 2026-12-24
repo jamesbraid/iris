@@ -710,6 +710,16 @@ impl<T: SaveableMut> Saveable for parking_lot::Mutex<T> {
     }
 }
 
+/// A graphics board's large named parts: registers, planes, texture memory.
+pub type BoardParts = Vec<(String, Vec<u32>)>;
+
+/// A graphics board's complete state: metadata, kept as a device state, and its parts. The board
+/// must be stopped, and a restore checks every part before it changes the board.
+pub trait SaveableBoard: Send + Sync {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String>;
+    fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String>;
+}
+
 pub trait Device: Send + Sync {
     fn step(&self, cycles: u64);
     fn stop(&self);
