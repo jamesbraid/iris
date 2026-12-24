@@ -678,13 +678,28 @@ struct Geometry {
     bit_skip: usize,
 }
 
+/// The most pixels an image may have, a limit of ours and not the board's. An image takes up to 16 bytes a pixel
+/// while it is worked on.
+pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
+
+/// The width and height to decode from `len` bytes. None for more than the bytes or an image can hold.
+fn image_size(h: &Header, len: usize) -> Option<(usize, usize)> {
+    let (w, ht) = (h.w as usize, h.h as usize);
+    if w == 0 || ht == 0 {
+        return Some((0, 0));
+    }
+    // Every row starts at a byte of its own.
+    (ht <= len && w as u64 * ht as u64 <= MAX_IMAGE_PIXELS).then_some((w, ht))
+}
+
 /// Decode a draw's image from its stream words.
 pub fn unpack(h: &Header, rec: &Record, bytes: &[u8]) -> Option<Image> {
     if matches!(h.format, FORMAT_CMYK | FORMAT_CMYKA) {
         return None;
     }
     let g = h.geometry(rec)?;
-    let (w, ht) = (h.w as usize, h.h as usize);
+    // The header is the guest's: check it against the data before a row table of its height is built.
+    let (w, ht) = image_size(h, bytes.len())?;
     let packed = element_bytes(h.ty).is_some_and(|e| e.1);
     let esize = element_bytes(h.ty).map_or(0, |e| e.0);
     let n = components(h.format)?;
@@ -1399,6 +1414,29 @@ mod tests {
 
     fn header(w: u32, h: u32, format: u32, ty: u32, row_mode: u32) -> Header {
         Header { w, h, format, ty, offset: 0, dma: false, row_mode, column: 0 }
+    }
+
+    /// A header's size is the guest's. One with more rows than the data has bytes, or more pixels than an image may
+    /// have, is refused before its rows are laid out, and an empty rectangle has no rows.
+    #[test]
+    fn a_header_naming_more_than_the_data_holds_lays_out_no_rows() {
+        let size = |w, h, len| image_size(&header(w, h, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0), len);
+        assert_eq!([size(0, u32::MAX, 8), size(u32::MAX, 0, 8), size(0, 0, 0)], [Some((0, 0)); 3]);
+        assert_eq!([size(2, 8, 8), size(2, 9, 8), size(2, u32::MAX, 8)], [Some((2, 8)), None, None]);
+        assert_eq!([size(8192, 8192, 1 << 26), size(8193, 8192, 1 << 26)], [Some((8192, 8192)), None]);
+        let rec = Record::default();
+        let decode = |w, h, bytes: &[u8]| unpack(&header(w, h, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0), &rec, bytes);
+        assert!(decode(2, u32::MAX, &[0; 8]).is_none());
+        assert_eq!(decode(0, u32::MAX, &[]).map(|i| (i.w, i.h)), Some((0, 0)));
+    }
+
+    /// By DMA the client sends a row's own bytes and the gap between rows, so one row under a longer row length
+    /// has fewer bytes than the stream form counts. It still draws.
+    #[test]
+    fn a_one_row_draw_by_dma_needs_only_its_own_bytes() {
+        let rec = Record { row_length: 2048, ..Record::default() };
+        let h = Header { dma: true, ..header(1024, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0) };
+        assert_eq!(unpack(&h, &rec, &[0xff; 4096]).map(|i| (i.w, i.h)), Some((1024, 1)));
     }
 
     /// The size rule of the table: a 3 x 2 RGB image of bytes is rows of nine bytes padded to
