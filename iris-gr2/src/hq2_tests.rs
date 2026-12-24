@@ -3473,3 +3473,34 @@ fn a_stippled_span_of_any_width_walks_only_the_screen() {
         assert_eq!(px(0, 120), 0);
     });
 }
+
+/// The largest copies the RE3 takes, 32767 pixels a side, move what is on the screen and visit no more. The GL one
+/// repeats each pixel 255 times each way.
+#[test]
+fn a_copy_of_the_largest_rectangle_visits_only_the_screen() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        tp_init(g);
+        cmd(g, hq2::PUC_COLOR, 7);
+        cmd(g, hq2::PUC_RECTI2D, 100);
+        for v in [50, 100, 50] { data(g, v); }
+        for _ in 0..64 {
+            cmd(g, hq2::PUC_RECTCOPY, 0);
+            for v in [0, 0, 0, 0x7fff, 0x7fff, 1, 0] { data(g, v); }
+        }
+        g.wait_idle();
+        assert_eq!([163, 164, 165].map(|x| pixel(g, x, 50)), [0, 7, 0], "each copy moved it a pixel right");
+        gl_setup_window(g);
+        // Right of the screen, where nothing is left to walk, then on it.
+        for dx in std::iter::repeat_n(2000, 256).chain([0]) {
+            if dx == 0 {
+                gl_draw_row(g, 0, 1.0, 0, 0, 1, &[0xff00_00ff]);
+            }
+            for v in [0.0f32, 255.0, 255.0] { cmd(g, 0x0bb, v.to_bits()); }
+            cmd(g, 0x0ba, 0);
+            for v in [0, 0, 0x7fff, 0, dx, 0x7fff] { data(g, v); }
+        }
+        g.wait_idle();
+        assert_eq!([(0, 0), (254, 254), (255, 0), (0, 255)].map(|(x, y)| gl_px(g, x, y)), [0xff, 0xff, 0, 0]);
+    });
+}
