@@ -29,6 +29,8 @@ pub struct BrowseTarget {
     pub cdrom: bool,
     /// The disk's copy-on-write setting: edits go to its overlay.
     pub overlay: bool,
+    /// Its `chd_diff_path`.
+    pub diff: Option<String>,
 }
 
 /// A row of the file list.
@@ -399,7 +401,7 @@ impl DiskBrowserController {
     fn image(&self) -> std::io::Result<BlockIo> {
         match &self.live {
             Some(l) => Ok(BlockIo::with_sector(Box::new(l.clone()), if self.target.cdrom { 2048 } else { 512 })),
-            None => model::open_image(&self.target.path, self.target.cdrom, self.target.overlay),
+            None => model::open_image(&self.target.path, self.target.cdrom, self.target.overlay, self.target.diff.as_deref()),
         }
     }
 
@@ -1582,7 +1584,7 @@ mod tests {
         let root = crate::model::machines::testing::TempRoot::new("browser");
         let p = root.0.join("blank.img");
         std::fs::write(&p, vec![0u8; 1 << 16]).unwrap();
-        let t = BrowseTarget { machine: "m".into(), label: "CD".into(), path: p.to_string_lossy().into(), cdrom: true, overlay: false };
+        let t = BrowseTarget { machine: "m".into(), label: "CD".into(), path: p.to_string_lossy().into(), cdrom: true, overlay: false, diff: None };
         let b = DiskBrowserController::open(t, None, Arc::new(NoWake));
         assert!(b.error().is_some());
         assert_eq!(b.enabled(&BrowserAction::Move), Enabled::No(t!("browser-no-partition")));
@@ -1596,7 +1598,7 @@ mod tests {
     fn real_irix_disk() {
         let Ok(image) = std::env::var("IRIS_BROWSER_TEST_IMAGE") else { return };
         let host = crate::model::machines::testing::TempRoot::new("browser-host");
-        let t = BrowseTarget { machine: "indy".into(), label: "Disk 1".into(), path: image, cdrom: false, overlay: false };
+        let t = BrowseTarget { machine: "indy".into(), label: "Disk 1".into(), path: image, cdrom: false, overlay: false, diff: None };
         let mut b = DiskBrowserController::open(t, None, Arc::new(NoWake));
         assert!(b.error().is_none(), "{:?}", b.error());
         eprintln!("partitions: {:#?}", b.partitions());

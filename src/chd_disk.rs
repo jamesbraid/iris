@@ -57,8 +57,13 @@ unsafe impl Send for ChdCd {}
 
 impl ChdHd {
     pub fn open(path: &str, cow: bool) -> io::Result<Self> {
+        Self::open_with_diff(path, cow, None)
+    }
+
+    /// [`Self::open`] with the diff at `diff` instead of [`diff_path_for`]'s place.
+    pub fn open_with_diff(path: &str, cow: bool, diff: Option<&Path>) -> io::Result<Self> {
         let p = Path::new(path);
-        let diff = diff_path_for(p);
+        let diff = diff.map_or_else(|| diff_path_for(p), Path::to_path_buf);
         finish_interrupted_fold(p, &diff);
 
         // Cases:
@@ -776,6 +781,9 @@ impl ChdCd {
         self.reader.read_exact(buf)
     }
 }
+
+/// Why a disk with its diff elsewhere is not committed: another disk's diff may stand on the same base.
+pub const NOT_COMMITTED: &str = "a CHD with a chd_diff_path is not committed into its base";
 
 /// The `.diff.chd` sidecar path for a base CHD (honors `IRIS_CHD_DIFF_DIR`).
 /// Public so the GUI can check for / locate a disk's overlay for commit/rollback.

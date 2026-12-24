@@ -1105,6 +1105,8 @@ pub struct ChdNode {
     /// first, so a transient failure is an I/O error for that command, not a
     /// dead node.
     closed: Option<ClosedChd>,
+    /// The configured place of the diff, `None` for the one beside the base.
+    diff: Option<PathBuf>,
     /// Follows the CHD's file across a commit or rollback.
     bg: Arc<Background>,
 }
@@ -1122,17 +1124,22 @@ impl ChdNode {
     /// Open a hard-disk CHD. `cow` is the per-disk copy-on-write toggle, threaded
     /// straight through to [`ChdHd::open`].
     pub fn open(path: &str, cow: bool) -> io::Result<Self> {
-        let hd = ChdHd::open(path, cow)?;
+        Self::open_with_diff(path, cow, None)
+    }
+
+    /// [`Self::open`] with the diff at `diff` instead of beside the base.
+    pub fn open_with_diff(path: &str, cow: bool, diff: Option<PathBuf>) -> io::Result<Self> {
+        let hd = ChdHd::open_with_diff(path, cow, diff.as_deref())?;
         let sector_size = u64::from(hd.sector_size());
         let bytes = hd.size();
         let bg = Background::for_durable(hd.file());
-        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, bg })
+        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, diff, bg })
     }
 
     /// Open the CHD again if a commit or rollback closed it and could not.
     fn ensure_open(&mut self) -> io::Result<()> {
         if let Some(c) = &self.closed {
-            let hd = ChdHd::open(&c.base, c.cow)?;
+            let hd = ChdHd::open_with_diff(&c.base, c.cow, self.diff.as_deref())?;
             self.bg.set_durable(Some(hd.file()));
             self.hd = Some(hd);
             self.closed = None;
@@ -1305,6 +1312,10 @@ impl BlockNode for ChdNode {
     /// a flatten error the base and diff are left intact and the diff is
     /// reattached.
     fn commit(&mut self) -> io::Result<usize> {
+        // Another disk's diff may stand on the same base, and a rebuilt base would orphan it.
+        if self.diff.is_some() {
+            return Err(invalid(crate::chd_disk::NOT_COMMITTED));
+        }
         self.ensure_open()?;
         if !self.hd().diff_dirty() {
             return Ok(0);
@@ -1425,7 +1436,8 @@ pub enum ImageKind {
 
 /// Open the image at `path` as a node: a CHD (hard disk or CD), a
 /// copy-on-write overlay over it when `overlay` (hard disks), or the file
-/// itself. `overlay_path` names the overlay file, `PATH.overlay` when `None`.
+/// itself. `overlay_path` names the overlay file, `PATH.overlay` when `None`, or
+/// a CHD's diff.
 ///
 /// Everything that mounts an image goes through here, so a disk attached at
 /// start-up and a disc swapped in later are read the same way.
@@ -1452,7 +1464,7 @@ pub fn open_image(
             // never auto-fold on exit (commit/roll back manually); COW off →
             // write in place (uncompressed) or a diff that auto-folds on a
             // clean exit (compressed).
-            Box::new(ChdNode::open(path, overlay)?)
+            Box::new(ChdNode::open_with_diff(path, overlay, overlay_path.map(PathBuf::from))?)
         }
     } else if overlay && !cdrom {
         let overlay_path = overlay_path.map(str::to_string).unwrap_or_else(|| format!("{path}.overlay"));
@@ -1741,6 +1753,29 @@ mod tests {
         )
         .unwrap();
         base
+    }
+
+    #[test]
+    fn a_chd_keeps_its_writes_in_the_diff_it_is_given() {
+        let dir = TempPath::dir("chd-diff-path");
+        let base = compressed_chd(&dir, 0xAB);
+        let original = std::fs::read(&base).unwrap();
+        let diff = dir.join("elsewhere.chd");
+        let open = || open_image(base.to_str().unwrap(), ImageKind::Disk, true, diff.to_str()).unwrap();
+        let mut node = open();
+        node.write(512, &[0x5A; 512]).unwrap();
+        node.flush().unwrap();
+        assert!(node.commit().is_err());
+        drop(node);
+        let mut got = [0; 512];
+        let mut node = open();
+        node.read(512, &mut got).unwrap();
+        assert_eq!(got, [0x5A; 512]);
+        node.rollback().unwrap();
+        node.read(512, &mut got).unwrap();
+        assert_eq!(got, [0xAB; 512]);
+        assert!(std::fs::read(&base).unwrap() == original && diff.exists());
+        assert!(!crate::chd_disk::diff_path_for(&base).exists());
     }
 
     /// A node left behind by `process::exit` is never closed. `mem::forget`

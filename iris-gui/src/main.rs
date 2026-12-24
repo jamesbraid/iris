@@ -1793,6 +1793,9 @@ impl App {
             },
             &mut self.bench,
         );
+        if let Some(notice) = out.notice {
+            self.toast(notice);
+        }
         match out.action {
             ConfigAction::RequestEmbeddedProm => self.confirm_embedded_prom = true,
             ConfigAction::TestCamera => self.open_camera_test(),

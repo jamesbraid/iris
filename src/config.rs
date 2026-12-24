@@ -100,6 +100,11 @@ pub struct ScsiDeviceConfig {
     /// `{path}.overlay`. Delete the overlay file to reset to clean state.
     #[serde(default)]
     pub overlay: bool,
+    /// Where an `overlay` CHD hard disk keeps its writes, instead of the
+    /// `.diff.chd` beside the image: for an image in a folder iris cannot write
+    /// to, or one several machines share. `cow commit` refuses such a disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chd_diff_path: Option<String>,
     /// Scratch volume: a host-controlled raw block device used for file
     /// injection/extraction without networking. iris auto-creates a zero-filled
     /// file at `path` if it doesn't exist (size = `size_mb`, default 64). The
@@ -143,6 +148,7 @@ impl Default for ScsiDeviceConfig {
             subnet: None,
             write_cache: true,
             overlay: false,
+            chd_diff_path: None,
             scratch: false,
             size_mb: None,
         }
@@ -161,6 +167,11 @@ impl ScsiDeviceConfig {
 
     pub fn is_cdrom(&self) -> bool { self.kind() == ScsiKind::Cdrom }
     pub fn is_daynaport(&self) -> bool { self.kind() == ScsiKind::Daynaport }
+
+    /// The diff that holds the writes to this CHD hard disk.
+    pub fn chd_diff(&self) -> std::path::PathBuf {
+        self.chd_diff_path.as_ref().map_or_else(|| crate::chd_disk::diff_path_for(self.path.as_ref()), Into::into)
+    }
 
     /// The media this target starts with: the active image and, for a
     /// CD-ROM, the changer list built from `path` and `discs` with empty
@@ -3514,6 +3525,24 @@ impl MachineConfig {
         if self.has_device("qla2200") && self.machine.profile.refuses_device("qla2200") {
             return Err(Problem::new(C::NotOnMachine, first("qla2200"), format!("[[devices]] qla2200: the {} cannot take a Fibre Channel adapter", placement.machine())));
         }
+        let mut diffs = std::collections::HashMap::new();
+        for (i, d) in self.devices.iter().enumerate().filter_map(|(i, d)| Some((i, d.device.scsi()?))) {
+            let chd = d.kind() == ScsiKind::Disk && crate::chd_disk::is_chd(&d.path);
+            let own = d.chd_diff_path.is_some();
+            if own && !(chd && d.overlay && !d.scratch) {
+                return Err(Problem::new(C::Conflict, format!("devices[{i}].chd_diff_path"), "chd_diff_path is for a CHD hard disk with overlay = true and without scratch = true"));
+            }
+            if !chd {
+                continue;
+            }
+            if let Some(other) = diffs.insert(d.chd_diff(), own) {
+                let what = match own || other {
+                    true => format!("two disks keep their writes in {}", d.chd_diff().display()),
+                    false => format!("two disks use the image {}", d.path),
+                };
+                return Err(Problem::new(C::Conflict, format!("devices[{i}].{}", if own { "chd_diff_path" } else { "path" }), what));
+            }
+        }
         let slots = (0..self.devices.len()).map(|i| placement.at(i).and_then(|p| scsi_target(&placement.slots, p)).map(|(c, id)| scsi_slot(c, id)));
         for (i, dev, id) in self.devices.iter().zip(slots).enumerate().filter_map(|(i, (d, s))| Some((i, d.device.scsi()?, s?))) {
             let id = &id;
@@ -4648,6 +4677,33 @@ newport_mode = \"readback\"
         cards("a.raw", "b.raw").expect("two images");
         let e = cards("a.raw", "a.raw").unwrap_err();
         assert!(e.contains("nvme") && e.contains("a.raw"), "{e}");
+    }
+
+    #[test]
+    fn two_chd_disks_cannot_share_a_diff() {
+        let disks = |a: &str, b: &str| MachineConfig::from_toml_str(&format!(
+            "[machine]\nprofile = \"indy_ip24\"\n[[devices]]\ntype = \"hdd\"\nat = \"scsi0/t1\"\noverlay = true\n{a}\n\
+             [[devices]]\ntype = \"hdd\"\nat = \"scsi0/t2\"\noverlay = true\n{b}\n"
+        )).unwrap().check().map_err(|p| format!("{}: {}", p.key, p.message));
+        let diff = |p: &str| format!("path = \"a.chd\"\nchd_diff_path = \"{p}\"");
+        assert_eq!(disks(&diff("1.chd"), &diff("2.chd")), Ok(()), "one image, two diffs");
+        assert_eq!(disks("path = \"a.chd\"", &diff("2.chd")), Ok(()));
+        assert_eq!(disks(&diff("1.chd"), &diff("1.chd")), Err("devices[1].chd_diff_path: two disks keep their writes in 1.chd".into()));
+        assert_eq!(disks("path = \"a.chd\"", "path = \"a.chd\""), Err("devices[1].path: two disks use the image a.chd".into()));
+        let drive = |at| format!("[[devices]]\ntype = \"cdrom\"\nat = \"scsi0/t{at}\"\npath = \"a.chd\"\n");
+        let drives = format!("[machine]\nprofile = \"indy_ip24\"\n{}{}", drive(4), drive(5));
+        assert_eq!(MachineConfig::from_toml_str(&drives).unwrap().check().map_err(|p| p.key), Ok(()), "a disc is only read");
+    }
+
+    #[test]
+    fn a_loop_disk_keeps_the_rules_of_chd_diff_path() {
+        let disk = |keys: &str| MachineConfig::from_toml_str(&format!(
+            "[machine]\nprofile = \"origin3200_ip35\"\n[[devices]]\ntype = \"hdd\"\nat = \"xio15/pci0/1/loop0\"\nchd_diff_path = \"own.chd\"\n{keys}\n"
+        )).unwrap().check().map_err(|p| p.key);
+        assert_eq!(disk("path = \"x.chd\"\noverlay = true"), Ok(()));
+        for wrong in ["path = \"x.chd\"", "path = \"x.raw\"\noverlay = true", "path = \"x.chd\"\noverlay = true\nscratch = true"] {
+            assert_eq!(disk(wrong), Err("devices[0].chd_diff_path".into()), "{wrong}");
+        }
     }
 
     #[test]

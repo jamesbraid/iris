@@ -1,6 +1,7 @@
 use crate::i18n::{subtitle, ResponseExt};
 use eframe::egui::Ui;
 use iris::config::{MachineConfig, ScsiDeviceConfig};
+use iris_gui_core::controller::settings::drop_old_diff;
 use std::path::Path;
 
 /// What the user picked from a SCSI submenu, deferred for the App to act on
@@ -215,9 +216,15 @@ pub fn apply(cfg: &mut MachineConfig, action: ScsiAction) -> Option<String> {
             None
         }
         ScsiAction::ToggleOverlay { id } => {
-            let mut on = false;
-            if let Some(d) = cfg.disk_mut(id) { d.overlay = !d.overlay; on = d.overlay; }
-            Some(if on { t!("scsi-overlay-on", id = id) } else { t!("scsi-overlay-off", id = id) })
+            let (mut on, mut dropped) = (false, None);
+            if let Some(d) = cfg.disk_mut(id) {
+                let before = d.clone();
+                d.overlay = !d.overlay;
+                dropped = drop_old_diff(&before, d);
+                on = d.overlay;
+            }
+            let said = if on { t!("scsi-overlay-on", id = id) } else { t!("scsi-overlay-off", id = id) };
+            Some(dropped.map_or(said.clone(), |dropped| format!("{said} {dropped}")))
         }
         ScsiAction::RemountInIrix { .. } => None,
     }

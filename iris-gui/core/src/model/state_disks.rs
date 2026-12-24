@@ -10,7 +10,7 @@
 //! time they were last written, and is compared with them before it is used.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use iris::config::MachineConfig;
 
@@ -35,6 +35,8 @@ type Stamp = Option<(u64, u128)>;
 
 struct Disk {
     path: String,
+    /// A CHD's diff.
+    diff: Option<PathBuf>,
     /// The state holds what was written to it.
     held: bool,
 }
@@ -47,10 +49,10 @@ fn disks(cfg: &MachineConfig) -> Vec<Disk> {
         .chain(cfg.loop_disks())
         .filter_map(|(_, i)| cfg.devices[i].device.scsi())
         .filter(|d| !d.is_cdrom() && !d.is_daynaport())
-        .map(|d| (d.path.clone(), d.overlay));
-    scsi.chain(cfg.nvmes().map(|n| (n.path.clone(), n.overlay)))
-        .filter(|(p, _)| !p.trim().is_empty() && !iris::http_disk::is_url(p))
-        .map(|(path, overlay)| Disk { held: overlay && !iris::chd_disk::is_chd(&path), path })
+        .map(|d| (d.path.clone(), d.overlay, iris::chd_disk::is_chd(&d.path).then(|| d.chd_diff())));
+    scsi.chain(cfg.nvmes().map(|n| (n.path.clone(), n.overlay, iris::chd_disk::is_chd(&n.path).then(|| iris::chd_disk::diff_path_for(n.path.as_ref())))))
+        .filter(|(p, ..)| !p.trim().is_empty() && !iris::http_disk::is_url(p))
+        .map(|(path, overlay, diff)| Disk { held: overlay && !iris::chd_disk::is_chd(&path), path, diff })
         .collect()
 }
 
@@ -69,8 +71,8 @@ fn stamp(p: &Path) -> Stamp {
 /// The files behind `disk` as they are now, by the name the note has them under.
 fn stamps(dir: &Path, disk: &Disk) -> Vec<(String, Stamp)> {
     let mut v = vec![(disk.path.clone(), stamp(&machines::resolve(dir, &disk.path)))];
-    if !disk.held && iris::chd_disk::is_chd(&machines::resolve(dir, &disk.path).to_string_lossy()) {
-        v.push((format!("{}#diff", disk.path), stamp(&machines::chd_diff(dir, &disk.path))));
+    if let Some(diff) = &disk.diff {
+        v.push((format!("{}#diff", disk.path), stamp(&dir.join(diff))));
     }
     v
 }
@@ -184,12 +186,24 @@ mod tests {
             note(dir, SUSPENDED, &cfg, true).unwrap();
             assert!(suspended(dir));
             assert_eq!(changed(dir, SUSPENDED, &cfg), Vec::<String>::new());
-            let written = if beside == disk { dir.join(disk) } else { machines::chd_diff(dir, disk) };
+            let written = if beside == disk { dir.join(disk) } else { machines::chd_diff(dir, cfg.disk(1).unwrap()) };
             std::fs::write(written, "written since").unwrap();
             assert_eq!(changed(dir, SUSPENDED, &cfg), [disk]);
             forget(dir, SUSPENDED);
             assert!(!suspended(dir));
         }
+    }
+
+    #[test]
+    fn a_write_to_an_nvme_cards_chd_is_seen() {
+        let (root, mut cfg) = machine("nvme", "n.chd", false);
+        crate::model::hardware::clear_disks(&mut cfg);
+        let card = iris::config::NvmeConfig { path: "n.chd".into(), ..Default::default() };
+        cfg.devices.push(iris::devices::ConfiguredDevice::new("xio15/pci0/1", iris::devices::DeviceModel::Nvme(card)));
+        note(&root.0, SUSPENDED, &cfg, true).unwrap();
+        assert_eq!(changed(&root.0, SUSPENDED, &cfg), Vec::<String>::new());
+        std::fs::write(root.0.join("n.chd.diff.chd"), "written since").unwrap();
+        assert_eq!(changed(&root.0, SUSPENDED, &cfg), ["n.chd"]);
     }
 
     #[test]

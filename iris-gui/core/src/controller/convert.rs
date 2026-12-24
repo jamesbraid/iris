@@ -81,7 +81,8 @@ impl AppController {
     fn chd_disk_with(&self, key: u8, now: bool) -> Option<(String, String, ChdHeader)> {
         let cfg = self.config();
         let d = cfg.disk(key)?;
-        if d.is_cdrom() || d.path.trim().is_empty() {
+        // Converting rebuilds the image, which other diffs may stand on when this one is kept apart.
+        if d.is_cdrom() || d.path.trim().is_empty() || d.chd_diff_path.is_some() {
             return None;
         }
         let dir = self.machine_dir()?;
@@ -334,7 +335,7 @@ impl AppController {
             }
         }
         let job_path = PathBuf::from(&path);
-        let Some(job_diff) = self.machine_dir().zip(self.config().disk(key)).map(|(dir, d)| machines::chd_diff(&dir, &d.path)) else {
+        let Some(job_diff) = self.machine_dir().zip(self.config().disk(key)).map(|(dir, d)| machines::chd_diff(&dir, d)) else {
             return;
         };
         let job = Job::spawn(t!("convert-running", disk = label.as_str()), true, self.notify(), move |ctx| {

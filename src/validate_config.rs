@@ -86,6 +86,9 @@ pub fn problems(cfg: &MachineConfig) -> Vec<Problem> {
             ScsiKind::Disk if dev.scratch => missing_parent(&format!("{what} scratch volume"), &path_key, &dev.path, &mut problems),
             ScsiKind::Disk => missing_file(&what, &path_key, &dev.path, &mut problems),
         }
+        if let Some(diff) = &dev.chd_diff_path {
+            missing_parent(&format!("{what} chd_diff_path"), &format!("devices[{i}].chd_diff_path"), diff, &mut problems);
+        }
     }
 
     if profile == MachineProfile::O2Ip32 {
@@ -397,10 +400,18 @@ mod tests {
             (format!("{}[[devices]]\ntype = \"qla2200\"\nname = \"scsi1\"\n", octane.replace("devices = []\n", "")), C::InvalidValue, "devices[0].name"),
             ("[machine]\nprofile = \"o2_ip32\"\n[[devices]]\ntype = \"hdd\"\npath = \"/no/disk\"\n".into(), C::MissingFile, "devices[0].path"),
             ("[machine]\nprofile = \"o2_ip32\"\n[[devices]]\ntype = \"hdd\"\nscratch = true\n".into(), C::MissingFile, "devices[0].path"),
+            ("[machine]\nprofile = \"o2_ip32\"\n[[devices]]\ntype = \"hdd\"\npath = \"Cargo.toml\"\nchd_diff_path = \"d\"\n".into(), C::Conflict, "devices[0].chd_diff_path"),
             ("[machine]\nprofile = \"tezro_ip53\"\n[[devices]]\ntype = \"nvme\"\npath = \"x\"\nat = \"xio15/pci1/1\"\n".into(), C::NotOnMachine, "devices[0]"),
         ] {
             assert_eq!(of(&text), [(code, key.to_string())], "{text}");
         }
+    }
+
+    #[test]
+    fn a_diff_needs_a_directory_to_go_in() {
+        let cfg = MachineConfig::from_toml_str("[machine]\nprofile = \"o2_ip32\"\n[[devices]]\ntype = \"hdd\"\npath = \"a.chd\"\noverlay = true\nchd_diff_path = \"/no/such/d.chd\"\n").unwrap();
+        let found: Vec<_> = super::problems(&cfg).into_iter().map(|p| (p.code, p.key)).collect();
+        assert!(found.contains(&(C::MissingDirectory, "devices[0].chd_diff_path".into())), "{found:?}");
     }
 
     /// A file that does not read, an older key or an option at fault has its code and key too.

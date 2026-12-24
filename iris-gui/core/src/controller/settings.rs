@@ -489,6 +489,17 @@ fn any_file() -> PickKind {
     PickKind::File { filters: Vec::new() }
 }
 
+/// Take `chd_diff_path` off a disk that changed, since that diff was made for the disk as it was.
+/// Returns what to tell the user, who may want the writes in it.
+#[must_use]
+pub fn drop_old_diff(before: &ScsiDeviceConfig, now: &mut ScsiDeviceConfig) -> Option<String> {
+    let key = |d: &ScsiDeviceConfig| (d.path.clone(), d.kind(), d.overlay, d.scratch);
+    if key(before) == key(now) {
+        return None;
+    }
+    now.chd_diff_path.take().map(|path| t!("settings-diff-dropped", path = path))
+}
+
 impl SettingsController {
     /// The sections for `cfg`. `running` disables what only applies at power on.
     pub fn sections(&self, cfg: &MachineConfig, running: bool) -> Vec<Section> {
@@ -1086,7 +1097,9 @@ impl SettingsController {
                 }
                 DiskEdit::SetPath { key, path } => match cfg.disk_mut(key) {
                     Some(d) if d.path != path => {
+                        let before = d.clone();
                         d.path = path;
+                        fx.extend(drop_old_diff(&before, d).map(Effect::Toast));
                         true
                     }
                     _ => false,
@@ -1101,8 +1114,10 @@ impl SettingsController {
                 }
                 DiskEdit::SetKind { key, kind } => match cfg.disk_mut(key) {
                     Some(d) if d.kind() != kind => {
+                        let before = d.clone();
                         d.kind_field = kind;
                         d.cdrom = kind == ScsiKind::Cdrom;
+                        fx.extend(drop_old_diff(&before, d).map(Effect::Toast));
                         // A CD-ROM is read-only: no copy-on-write.
                         if d.cdrom {
                             d.overlay = false;
@@ -1113,14 +1128,18 @@ impl SettingsController {
                 },
                 DiskEdit::SetOverlay { key, on } => match cfg.disk_mut(key) {
                     Some(d) if d.overlay != on => {
+                        let before = d.clone();
                         d.overlay = on;
+                        fx.extend(drop_old_diff(&before, d).map(Effect::Toast));
                         true
                     }
                     _ => false,
                 },
                 DiskEdit::SetScratch { key, on } => match cfg.disk_mut(key) {
                     Some(d) if d.scratch != on => {
+                        let before = d.clone();
                         d.scratch = on;
+                        fx.extend(drop_old_diff(&before, d).map(Effect::Toast));
                         // A scratch volume is made at every start, so it has
                         // a size instead of an image, and never an overlay.
                         if on {
@@ -1636,6 +1655,24 @@ mod tests {
                 }
             }
             assert_eq!(p.is_ip35_bricks(), !sections.iter().any(|s| s.id == super::super::ids::settings::DISKS));
+        }
+    }
+
+    #[test]
+    fn a_changed_disk_drops_the_diff_made_for_it() {
+        for edit in [
+            DiskEdit::SetPath { key: 1, path: "other.chd".into() },
+            DiskEdit::SetKind { key: 1, kind: ScsiKind::Cdrom },
+            DiskEdit::SetOverlay { key: 1, on: false },
+            DiskEdit::SetScratch { key: 1, on: true },
+        ] {
+            let mut cfg = MachineConfig::default();
+            crate::model::hardware::clear_disks(&mut cfg);
+            let disk = ScsiDeviceConfig { path: "a.chd".into(), overlay: true, chd_diff_path: Some("own.chd".into()), ..Default::default() };
+            cfg.set_disk(1, disk);
+            let (_, fx) = SettingsController::default().apply(SettingsAction::Disk(edit.clone()), &mut cfg, None);
+            assert_eq!(cfg.disk(1).unwrap().chd_diff_path, None, "{edit:?}");
+            assert!(matches!(&fx[..], [Effect::Toast(said)] if said.contains("own.chd")), "{edit:?}: {fx:?}");
         }
     }
 

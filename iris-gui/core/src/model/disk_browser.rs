@@ -130,10 +130,11 @@ impl Seek for BlockIo {
 }
 
 /// Open a machine's image through the block layer. `overlay` is the disk's
-/// copy-on-write setting, so edits go where the guest's would.
-pub fn open_image(path: &str, cdrom: bool, overlay: bool) -> io::Result<BlockIo> {
+/// copy-on-write setting and `diff` its `chd_diff_path`, so edits go where the
+/// guest's would.
+pub fn open_image(path: &str, cdrom: bool, overlay: bool, diff: Option<&str>) -> io::Result<BlockIo> {
     let kind = if cdrom { ImageKind::Cdrom } else { ImageKind::Disk };
-    let node = iris::block_node::open_image(path, kind, overlay, None)?;
+    let node = iris::block_node::open_image(path, kind, overlay, diff)?;
     Ok(BlockIo::with_sector(node, if cdrom { 2048 } else { 512 }))
 }
 
@@ -514,7 +515,7 @@ mod tests {
         let root = crate::model::machines::testing::TempRoot::new("blockio");
         let path = root.0.join("d.img");
         std::fs::write(&path, vec![0u8; 4096]).unwrap();
-        let mut io = open_image(&path.to_string_lossy(), false, false).unwrap();
+        let mut io = open_image(&path.to_string_lossy(), false, false, None).unwrap();
         io.seek(SeekFrom::Start(4090)).unwrap();
         assert_eq!(io.write(b"abcdefghij").unwrap(), 6);
         io.flush().unwrap();
@@ -583,7 +584,7 @@ mod tests {
         let root = crate::model::machines::testing::TempRoot::new("nolabel");
         let path = root.0.join("blank.img");
         std::fs::write(&path, vec![0u8; 8192]).unwrap();
-        let mut io = open_image(&path.to_string_lossy(), false, false).unwrap();
+        let mut io = open_image(&path.to_string_lossy(), false, false, None).unwrap();
         assert!(partitions(&mut io).is_err());
     }
 }

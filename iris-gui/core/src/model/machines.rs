@@ -143,6 +143,7 @@ pub fn visit_paths(cfg: &mut MachineConfig, mut visit: impl FnMut(&mut String)) 
         match &mut d.device {
             DeviceModel::Scsi(dev) => {
                 visit(&mut dev.path);
+                dev.chd_diff_path.iter_mut().for_each(&mut visit);
                 for disc in &mut dev.discs {
                     visit(disc);
                 }
@@ -198,12 +199,12 @@ pub fn makes_blank(path: &str) -> bool {
     in_machine_folder(path) && Format::of(Path::new(path)) != Some(Format::Chd)
 }
 
-/// Where the emulator keeps the `.diff.chd` of the CHD the machine's TOML
-/// names as `path`. With `IRIS_CHD_DIFF_DIR` set (the App Store build) the
+/// Where the emulator keeps the `.diff.chd` of the CHD `disk` of the
+/// machine's TOML. With `IRIS_CHD_DIFF_DIR` set (the App Store build) the
 /// diff's name hashes the path as spelled, so this must start from the
 /// TOML's spelling, not from the resolved path.
-pub fn chd_diff(base: &Path, path: &str) -> PathBuf {
-    base.join(iris::chd_disk::diff_path_for(Path::new(path)))
+pub fn chd_diff(base: &Path, disk: &iris::config::ScsiDeviceConfig) -> PathBuf {
+    base.join(disk.chd_diff())
 }
 
 /// Express `path` relative to `base` only when it lives inside `base`. Paths
@@ -292,7 +293,7 @@ pub fn chd_dirs_needing_grant(cfg: &MachineConfig) -> Vec<ChdNeedsGrant> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut out: Vec<_> = crate::model::hardware::scsi_disks(cfg)
         .into_iter()
-        .filter(|(_, d)| !d.scratch && !d.is_cdrom() && d.path.to_ascii_lowercase().ends_with(".chd"))
+        .filter(|(_, d)| !d.scratch && !d.is_cdrom() && d.chd_diff_path.is_none() && d.path.to_ascii_lowercase().ends_with(".chd"))
         .filter_map(|(key, d)| {
             let parent = resolve(&cwd, &d.path).parent()?.to_path_buf();
             (!dir_writable(&parent)).then(|| ChdNeedsGrant {
@@ -481,7 +482,7 @@ pub fn migrate(root: &Path, name: &str, cfg: &MachineConfig, old_cwd: &Path) -> 
     // spelling for the hash. Keep the original for rollback.
     #[cfg(feature = "appstore")]
     for (dev, moved) in cfg.devices.iter().zip(&migrated.devices).filter_map(|(d, m)| Some((d.device.scsi()?, m.device.scsi()?))) {
-        if !iris::chd_disk::is_chd(&dev.path) {
+        if !iris::chd_disk::is_chd(&dev.path) || dev.chd_diff_path.is_some() {
             continue;
         }
         let source = root.join("chd-diffs").join(diff_name(&dev.path));
@@ -588,6 +589,7 @@ pub(crate) mod tests {
         cfg.nveeprom = dir.join("nveeprom.bin").to_string_lossy().into_owned();
         cfg.disk_mut(1).unwrap().path =
             dir.join("disks/root.chd").to_string_lossy().into_owned();
+        cfg.disk_mut(1).unwrap().chd_diff_path = Some(dir.join("disks/own.chd").to_string_lossy().into_owned());
         cfg.disk_mut(4).unwrap().path.clear();
         cfg.disk_mut(4).unwrap().discs =
             vec![root.0.join("install.iso").to_string_lossy().into_owned()];
@@ -611,6 +613,7 @@ pub(crate) mod tests {
         let back = read(&path).unwrap();
         // Saved in the host's spelling: disks\root.chd on Windows.
         assert_eq!(Path::new(&back.disk(1).unwrap().path), Path::new("disks/root.chd"));
+        assert_eq!(Path::new(back.disk(1).unwrap().chd_diff_path.as_ref().unwrap()), Path::new("disks/own.chd"));
         assert_eq!(back.disk(4).unwrap().path, "");
         // External paths keep their absolute spelling.
         assert_eq!(back.disk(4).unwrap().discs[0], root.0.join("install.iso").to_string_lossy());

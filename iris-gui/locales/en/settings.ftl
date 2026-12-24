@@ -29,6 +29,7 @@ settings-toml = Complete configuration
 settings-toml-help = The machine's TOML file. Applied only when it is valid.
 settings-no-free-id = There's no free SCSI ID on the first controller.
 settings-filter-disk-images = Disk images
+settings-diff-dropped = The disk changed, so its writes in { $path } are no longer used. The file is still there.
 settings-kind-disk = Hard disk
 settings-kind-cdrom = CD-ROM
 settings-kind-daynaport = DaynaPORT network

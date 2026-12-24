@@ -436,7 +436,7 @@ impl AppController {
                 // `IRIS_CHD_DIFF_DIR` is set, so the browser and the guest
                 // then write the same diff.
                 let path = d.path.clone();
-                Some((key, super::disk_browser::BrowseTarget { machine: name.to_string(), label, path, cdrom: d.is_cdrom(), overlay: d.overlay }))
+                Some((key, super::disk_browser::BrowseTarget { machine: name.to_string(), label, path, cdrom: d.is_cdrom(), overlay: d.overlay, diff: d.chd_diff_path.clone() }))
             })
             .collect()
     }
@@ -1541,6 +1541,10 @@ mod tests {
         let c = convert_question(&mut app, Duration::from_secs(60)).expect("a slow CHD is asked about when attached");
         assert_eq!(c.choices, [t!("convert-to-zlib"), t!("convert-to-uncompressed"), t!("convert-keep")]);
         assert!(app.suggest_convert(1), "the machine page points it out until answered");
+        assert!(app.convertible(1));
+        app.config_mut().disk_mut(1).unwrap().chd_diff_path = Some("own.chd".into());
+        assert!(!app.convertible(1) && !app.suggest_convert(1), "other diffs may stand on the image");
+        app.config_mut().disk_mut(1).unwrap().chd_diff_path = None;
         app.apply(AppAction::Answer(Answer::Chose { purpose: CONVERT_FORMAT, index: 2 }));
         assert!(!app.suggest_convert(1), "Keep As Is stops the suggestion");
         let saved = GuiSettings::load_in(root.0.clone(), &root.0);
@@ -1549,6 +1553,31 @@ mod tests {
         attach(&mut app);
         assert!(convert_question(&mut app, Duration::ZERO).is_none());
         assert!(app.disk_menu()[0].entries.iter().any(|e| e.id == "disk.convert:1"));
+        app.shutdown();
+    }
+
+    #[test]
+    fn the_browser_uses_the_diff_the_disk_names() {
+        use libchdman_rs::hd::{create_from_reader, HdCreateOptions};
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempRoot::new("browse-diff");
+        let mut app = app_in(&root, &["alpha"]);
+        let at = |name: &str| root.0.join(name).to_string_lossy().into_owned();
+        let opts = HdCreateOptions {
+            logical_size: 1 << 20,
+            hunk_size: 4096,
+            unit_size: 512,
+            codecs: [libchdman_rs::CHD_CODEC_ZLIB, 0, 0, 0],
+            geometry: None,
+            ident: None,
+        };
+        create_from_reader(&vec![7u8; 1 << 20][..], std::path::Path::new(&at("base.chd")), opts, &mut |_| {}, &|| false).unwrap();
+        crate::model::hardware::clear_disks(app.config_mut());
+        let disk = iris::config::ScsiDeviceConfig { path: at("base.chd"), overlay: true, chd_diff_path: Some(at("own.chd")), ..Default::default() };
+        app.config_mut().set_disk(1, disk);
+        app.open_browser(1, &mut Vec::new());
+        assert!(app.browser().is_some());
+        assert!(root.0.join("own.chd").exists() && !root.0.join("base.chd.diff.chd").exists());
         app.shutdown();
     }
 
@@ -1646,6 +1675,35 @@ mod tests {
         app.apply(AppAction::Answer(Answer::Chose { purpose: CONVERT_FORMAT, index: 3 }));
         assert!(!app.session().is_running());
         assert!(app.prefs().convert_declined.is_empty());
+        app.shutdown();
+    }
+
+    #[test]
+    fn a_disk_with_its_diff_elsewhere_is_not_committed_and_rolls_back_there() {
+        use super::super::session::SessionAction;
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempRoot::new("diff-path");
+        let mut app = app_in(&root, &["alpha"]);
+        let at = |name: &str| root.0.join(name).to_string_lossy().into_owned();
+        // A diff beside the image, which is another machine's.
+        for f in ["base.chd", "base.chd.diff.chd", "own.chd"] {
+            std::fs::write(at(f), "x").unwrap();
+        }
+        crate::model::hardware::clear_disks(app.config_mut());
+        let disk = iris::config::ScsiDeviceConfig { path: at("base.chd"), overlay: true, chd_diff_path: Some(at("own.chd")), ..Default::default() };
+        app.config_mut().set_disk(1, disk);
+        let fx = app.apply(AppAction::Session(SessionAction::ApplyChanges { key: 1 }));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Toast(t) if t.contains("chd_diff_path"))), "{fx:?}");
+        assert!(app.session().syncing.is_none());
+
+        app.apply(AppAction::Session(SessionAction::RollBack { key: 1 }));
+        app.apply(AppAction::Answer(Answer::Confirmed { purpose: super::super::session::ROLL_BACK, yes: true }));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::path::Path::new(&at("own.chd")).exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!std::path::Path::new(&at("own.chd")).exists(), "rolled back");
+        assert!(std::path::Path::new(&at("base.chd.diff.chd")).exists(), "the other machine's writes stay");
         app.shutdown();
     }
 

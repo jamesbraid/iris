@@ -174,7 +174,7 @@ pub struct DeviceTypeSpec {
 
 /// Every device type, one row each.
 pub const DEVICE_TYPES: &[DeviceTypeSpec] = &[
-    DeviceTypeSpec { name: "hdd", family: DeviceFamily::Disk, keys: &[required("path", KeyKind::File), key("write_cache", KeyKind::Bool), key("overlay", KeyKind::Bool), key("scratch", KeyKind::Bool), key("size_mb", KeyKind::Integer)], parse: scsi_target, slots: None },
+    DeviceTypeSpec { name: "hdd", family: DeviceFamily::Disk, keys: &[required("path", KeyKind::File), key("write_cache", KeyKind::Bool), key("overlay", KeyKind::Bool), key("chd_diff_path", KeyKind::File), key("scratch", KeyKind::Bool), key("size_mb", KeyKind::Integer)], parse: scsi_target, slots: None },
     DeviceTypeSpec { name: "cdrom", family: DeviceFamily::Scsi, keys: &[key("path", KeyKind::File), key("discs", KeyKind::List(&KeyKind::File)), key("overlay", KeyKind::Bool)], parse: scsi_target, slots: None },
     DeviceTypeSpec { name: "daynaport", family: DeviceFamily::Scsi, keys: &[key("mac", KeyKind::Text), key("subnet", KeyKind::Text)], parse: scsi_target, slots: None },
     DeviceTypeSpec { name: "pci_cage", family: DeviceFamily::Cage, keys: &[], parse: |_, _| Ok(DeviceModel::XioBoard(Kind::Cage)), slots: Some(|_, at, s| pci_bus_slots(s, &at.pci(0).to_string(), "PCI module", CAGE_SLOTS)) },

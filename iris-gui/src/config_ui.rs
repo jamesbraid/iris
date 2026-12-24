@@ -13,6 +13,7 @@ use iris::net::nfsudp::NfsVersion;
 use iris::dev::ng1::vc2_timings::NewportResolution;
 
 use crate::i18n::{subtitle, ResponseExt};
+use iris_gui_core::controller::settings::drop_old_diff;
 use iris_gui_core::model::hardware::ethernet;
 use crate::ram::{ram_summary, ram_presets};
 
@@ -184,6 +185,8 @@ pub struct TabOutcome {
     /// A SCSI image/disc path was just assigned via the Browse picker — the cue
     /// to (re)check CHD folder-grant permissions (see `check_chd_folder_grants`).
     pub disk_picked: bool,
+    /// Something to tell the user about the change.
+    pub notice: Option<String>,
 }
 
 pub fn show_tab(
@@ -197,7 +200,7 @@ pub fn show_tab(
 ) -> TabOutcome {
     ScrollArea::vertical().show(ui, |ui| match tab {
         Tab::General => TabOutcome { action: show_general(ui, cfg, mem_ctx), ..Default::default() },
-        Tab::Disks   => { let (e, a) = show_disks(ui, cfg); TabOutcome { action: a, disks_changed: e.changed, disk_picked: e.picked, ..Default::default() } }
+        Tab::Disks   => { let (e, a, notice) = show_disks(ui, cfg); TabOutcome { action: a, notice, disks_changed: e.changed, disk_picked: e.picked, ..Default::default() } }
         Tab::Network => {
             let net = show_network(ui, cfg, host, pcap_ifaces, mem_ctx.running);
             TabOutcome { action: net.action.clone(), net, ..Default::default() }
@@ -835,12 +838,13 @@ fn show_display(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
     }
 }
 
-fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) {
+fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction, Option<String>) {
     let mut edit = PathEdit::default();
+    let mut notice = None;
     let mut action = ConfigAction::None;
     if cfg.machine.profile.is_ip35_bricks() {
         crate::extra_ui::expansion(ui, cfg);
-        return (edit, action);
+        return (edit, action, notice);
     }
     ui.heading(t!("config-scsi"));
     ui.horizontal(|ui| {
@@ -910,6 +914,11 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                     subtitle(ui, t!("config-daynaport-subtitle"));
                     continue;
                 }
+                // The disk as it was before the path being typed, which counts once the field is left.
+                let typed = ui.id().with(("scsi_before", key));
+                let before = ui.data_mut(|d| d.remove_temp::<ScsiDeviceConfig>(typed));
+                let before = before.filter(|b| b.chd_diff_path == dev.chd_diff_path).unwrap_or_else(|| dev.clone());
+                let mut typing = false;
                 Grid::new(("scsi_grid", key)).num_columns(2).striped(true).show(ui, |ui| {
                     ui.label(t!("config-scsi-image"));
                     let e = path_row_disk(ui, ("scsi_path", key), &mut dev.path,
@@ -917,6 +926,7 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                         &disk_filters());
                     edit.changed |= e.changed;
                     edit.picked |= e.picked;
+                    typing = e.typing;
                     // For CD-ROMs, picking a path immediately loads the disc into
                     // the running machine (equivalent to Ctrl+F12). The core's
                     // count-driven queue decides whether this replaces the current
@@ -933,7 +943,7 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                     // size, so it's unambiguous that changes are landing here and that
                     // this is the file folded back into the disk on a clean exit.
                     if dev.path.ends_with(".chd") {
-                        let diff = iris::chd_disk::diff_path_for(Path::new(&dev.path));
+                        let diff = dev.chd_diff();
                         if let Ok(meta) = std::fs::metadata(&diff) {
                             let mb = meta.len() as f64 / (1024.0 * 1024.0);
                             ui.label(t!("config-scsi-overlay"));
@@ -999,6 +1009,11 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                         ui.end_row();
                     }
                 });
+                if typing {
+                    ui.data_mut(|d| d.insert_temp(typed, before));
+                } else {
+                    notice = drop_old_diff(&before, dev).or(notice);
+                }
 
                 if dev.is_cdrom() {
                     ui.label(t!("config-scsi-changer"));
@@ -1020,7 +1035,7 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
         }
     }
     if let Some(key) = to_delete { cfg.remove_disk(key); }
-    (edit, action)
+    (edit, action, notice)
 }
 
 /// A soft-invalid subnet the user just entered, surfaced to the app so it can
@@ -2222,6 +2237,8 @@ pub fn reveal_in_file_manager(path: &str) {
 pub(crate) struct PathEdit {
     changed: bool,
     picked: bool,
+    /// The text field has the keyboard, so the path may be half typed.
+    typing: bool,
 }
 
 /// SCSI target-type picker. `kind`/`cdrom` are two spellings of the same
@@ -2273,7 +2290,9 @@ fn path_row_in(
     let mut out = PathEdit::default();
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
-            out.changed |= ui.add(TextEdit::singleline(value).desired_width(320.0)).changed();
+            let field = ui.add(TextEdit::singleline(value).desired_width(320.0));
+            out.changed |= field.changed();
+            out.typing = field.has_focus();
             if ui.button("📁").tip(t!("common-browse")).clicked() {
                 // Open where this file lives, or is headed — never the OS's
                 // remembered folder. See `crate::filedialog`.

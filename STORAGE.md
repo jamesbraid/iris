@@ -198,9 +198,10 @@ Writes go to `scsi1.raw.overlay`. One emulator can use an overlay at a time: a
 second is refused at start-up, with `... is in use by another iris`, because two
 writers ruin the filesystem in it. The lock is on `scsi1.raw.overlay.lock`, an
 empty file that stays behind and can be ignored; the lock itself goes with the
-process, however it ends. A `--ci` run keeps its own overlay in the temporary
-directory (`$TMPDIR`, else `/tmp`), so any number can run beside an interactive
-iris.
+process, however it ends. A `--ci` run keeps its own overlay of a raw image in
+the temporary directory (`$TMPDIR`, else `/tmp`), so any number can run beside an
+interactive iris. A CHD's diff has no such copy: a `--ci` run uses the same one,
+and is refused while another iris has it.
 
 Monitor commands:
 - `cow status` - show dirty sector count
@@ -212,7 +213,12 @@ A compressed CHD gets the same protection automatically: writes go to a
 GUI's "Commit changes to disk") folds the diff back into the base. An
 uncompressed CHD is written in place unless `overlay = true`, which puts its
 writes in a diff too; that diff is kept apart until `cow commit`, and the
-folds above leave it alone.
+folds above leave it alone. `chd_diff_path` puts the diff of an
+`overlay = true` CHD somewhere else, such as beside the machine's own files
+when several machines share the image; that one is never folded into the base.
+Every machine that shares an image needs a `chd_diff_path` of its own: a diff
+stands on the image as it was, and one folded into it, or an uncompressed image
+written in place, spoils the diffs of the others.
 
 While a fold runs, the guest must be stopped and each disk being folded
 answers as a drive with its tray empty. When the fold ends every disk is

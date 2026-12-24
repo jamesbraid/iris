@@ -73,7 +73,11 @@ pub fn attach_table(
     log_prefix: Option<&str>,
 ) -> io::Result<()> {
     let (path, discs) = dev.media();
-    match bus.attach_device(id, &path, dev.is_cdrom(), discs, dev.overlay, ci_overlay, dev.write_cache) {
+    // A CHD's diff has its own option: `ci_overlay` is a raw image's file.
+    let chd = crate::chd_disk::is_chd(&path);
+    let ci_overlay = ci_overlay.filter(|_| !chd);
+    let overlay = if chd { dev.chd_diff_path.as_deref() } else { ci_overlay };
+    match bus.attach_device(id, &path, dev.is_cdrom(), discs, dev.overlay, overlay, dev.write_cache) {
         Ok(blocks) => {
             if let Some(prefix) = log_prefix {
                 if path.is_empty() {

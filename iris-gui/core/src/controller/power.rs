@@ -3,7 +3,7 @@
 //! machine is stopped, a folder grant goes into the preferences. The worker
 //! side is [`SessionController`](super::session::SessionController).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use iris::config::{MachineConfig, MachineProfile};
 
@@ -172,11 +172,13 @@ impl AppController {
                 }
             }
             SessionAction::ApplyChanges { key } => {
-                if let Some((base, chd)) = self.overlay(key) {
-                    if chd {
+                if self.config().disk(key).is_some_and(|d| d.chd_diff_path.is_some()) {
+                    fx.push(Effect::Toast(t!("emu-commit-failed", error = iris::chd_disk::NOT_COMMITTED)));
+                } else if let Some((base, diff)) = self.overlay(key) {
+                    if diff.is_some() {
                         self.session_mut().syncing = Some(session::SyncProgress { disk: 0, total: 1, fraction: 0.0 });
                     }
-                    self.session_mut().send(Cmd::CowCommit { base, chd });
+                    self.session_mut().send(Cmd::CowCommit { base, diff });
                 }
             }
             SessionAction::RollBack { key } => {
@@ -259,22 +261,22 @@ impl AppController {
         self.config()
             .disks()
             .into_iter()
-            .filter_map(|(k, _)| self.overlay(k).map(|(b, c)| (k, b, c)))
+            .filter_map(|(k, _)| self.overlay(k).map(|(b, d)| (k, b, d.is_some())))
             .collect()
     }
 
-    fn overlay(&self, key: u8) -> Option<(String, bool)> {
+    /// The disk at `key` with writes kept apart: its image, and a CHD's diff.
+    fn overlay(&self, key: u8) -> Option<(String, Option<PathBuf>)> {
         let dev = self.config().disk(key)?;
         if dev.is_cdrom() || dev.scratch || dev.path.trim().is_empty() {
             return None;
         }
-        let chd = iris::chd_disk::is_chd(&dev.path);
-        let exists = if chd {
-            iris::chd_disk::diff_path_for(Path::new(&dev.path)).exists()
-        } else {
-            dev.overlay && Path::new(&format!("{}.overlay", dev.path)).exists()
+        let diff = iris::chd_disk::is_chd(&dev.path).then(|| dev.chd_diff());
+        let exists = match &diff {
+            Some(diff) => diff.exists(),
+            None => dev.overlay && Path::new(&format!("{}.overlay", dev.path)).exists(),
         };
-        exists.then(|| (dev.path.clone(), chd))
+        exists.then(|| (dev.path.clone(), diff))
     }
 
     /// The drive number a disc command takes for the CD-ROM at `key`: the
@@ -612,8 +614,8 @@ impl AppController {
                 self.restore(name, fx)
             }
             (Answer::Confirmed { purpose: session::ROLL_BACK, yes: true }, Pending::RollBack(key)) => {
-                if let Some((base, chd)) = self.overlay(key) {
-                    self.session_mut().send(Cmd::CowReset { base, chd });
+                if let Some((base, diff)) = self.overlay(key) {
+                    self.session_mut().send(Cmd::CowReset { base, diff });
                 }
             }
             (Answer::Confirmed { purpose: session::RESET_NVRAM, yes: true }, _) => self.reset_nvram(fx),
