@@ -1331,14 +1331,10 @@ pub(super) fn pos_fixed(v: f64) -> i64 {
     (v * 256.0).round() as i64
 }
 
-/// An edge `x + s (yref - y)` (x in s.8, s.24 in units of x per row going
-/// down, from row `yref`) as the triangle walk takes it: (C, B) such that
-/// pixel i of row j is right of the edge's crossing at the row's centre,
-/// i + 0.5 >= x + s (yref - j - 0.5), exactly when i >= `edge_bound`.
-/// In units of 2^-25: (2i + 1) 2^24 >= x 2^17 + s (2 (yref - j) - 1).
-/// Wrapping: the model's edge arithmetic is 64-bit.
+/// (C, B) of edge `x + s (yref - y)` (x s.8, s s.24): pixel i of row j, sampled at
+/// (i + 0.5, j + 1), is right of it when i >= `edge_bound`. Wrapping 64-bit.
 pub(super) fn edge_coeffs(x: i64, s: i64, yref: i64) -> [i64; 2] {
-    let c = (1i64 << 24).wrapping_sub(x.wrapping_shl(17)).wrapping_sub(s.wrapping_mul(yref.wrapping_mul(2).wrapping_sub(1)));
+    let c = (1i64 << 24).wrapping_sub(x.wrapping_shl(17)).wrapping_sub(s.wrapping_mul(yref.wrapping_mul(2).wrapping_sub(2)));
     [c, s.wrapping_mul(2)]
 }
 
@@ -1350,10 +1346,10 @@ pub(super) fn edge_bound(e: [i64; 2], j: i32) -> i32 {
     (-(v >> 25)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-/// `ceil(v / 256 - 0.5)` of an s.8 value: the first pixel whose centre is
+/// `ceil(v / 256 - 1)` of an s.8 value: the first row sampled (at y = j + 1)
 /// at or past it.
-pub(super) fn first_centre(v: i64) -> i32 {
-    (-((128i64.wrapping_sub(v)) >> 8)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+pub(super) fn first_row(v: i64) -> i32 {
+    (-((256i64.wrapping_sub(v)) >> 8)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
 /// Words of the fog table (`reg::FOG_LUT`).
@@ -2267,9 +2263,8 @@ impl Rss {
     /// edge's integer step (de = dc/dy + trunc(dxdy0) * dx, less dx when the
     /// span direction and the slope's sign disagree).
     ///
-    /// Pixels are sampled at their centres with OpenGL's half-open rule
-    /// (bottom and left edges in). The real RE4's edge and tie rules are
-    /// not known; this is the GL rule.
+    /// Row j samples at y = j + 1, pixel centres in x (inferred from the diagnostic's images).
+    /// Ties on the left, top and bottom edges follow the GL half-open rule.
     fn triangle(&mut self, ltor: bool) -> bool {
         let Some(t) = self.tri_setup(ltor) else { return true };
         #[cfg(feature = "wgpu")]
@@ -2414,10 +2409,10 @@ impl Rss {
             yref_i: yref as i32,
             zp: fixed::zplane(zplane),
             tp: tplanes.map(fixed::iter_plane),
-            j0: first_centre(pos_fixed(ymin)),
-            j1: first_centre(pos_fixed(ymax)),
+            j0: first_row(pos_fixed(ymin)),
+            j1: first_row(pos_fixed(ymax)),
             edges,
-            jmid: first_centre(pos_fixed(ymid)),
+            jmid: first_row(pos_fixed(ymid)),
             ltor: ltor as u32,
             tex: texture as u32,
             fog: fog as u32,
@@ -3491,6 +3486,48 @@ mod tests {
         walked.recv_timeout(std::time::Duration::from_secs(10)).expect("the triangle did not finish");
     }
 
+    /// Register writes as the Octane's diagnostic sends them: bit 10 of the
+    /// number executes. Values from gr4's ide-raster-tests.md.
+    fn diag(r: &mut Rss, writes: &[(u32, u32)]) {
+        for &(n, v) in writes {
+            r.write(n & 0x3FF, v, n & 0x400 != 0);
+        }
+    }
+
+    /// The pixel processor state the diagnostic sets first.
+    const DIAG_INIT: &[(u32, u32)] = &[
+        (0x112, 0x4), (0x160, 0), (0x161, 0x4200), (0x162, 0xff), (0x163, 0xffff_ffff), (0x164, 0xffff_ffff), (0x165, 0x5884_0000),
+        (0x166, 0x7), (0x167, 0xffff), (0x168, 0x0fff_fff1), (0x169, 0x7), (0x16a, 0), (0x16d, 0x000c_8240), (0x16e, 0x25e), (0x16f, 0),
+        (0x68, 0), (0x69, 0), (0x176, 0x01a0_8190), (0x177, 0x0008_07f8), (0x178, 0x0008_07f8), (0x179, 0xfff0_0ff0),
+        (0x170, 0x0008_1a19), (0x171, 0x0008_807f), (0x172, 0x0008_807f), (0x173, 0xff), (0x17b, 0),
+    ];
+
+    /// Its red triangle (0,15), (23,7), (0,0).
+    const DIAG_RED_TRIANGLE: &[(u32, u32)] = &[
+        (0x4, 0x4740_0680), (0x5, 0x473f_ff80), (0x6, 0), (0x7, 0), (0x8, 0), (0x9, 0x02e0_0000), (0xa, 0xffff_ffff), (0xb, 0xfcb6_db6c),
+        (0x0, 0x473f_ff80), (0x1, 0x473f_ff80), (0x2, 0x4740_1680), (0x3, 0x4740_0e80),
+        (0x5c, 0x00ff_f000), (0x5f, 0x00ff_f000), (0x60, 0xffee_f000), (0x61, 0x0000_5ef4), (0x445, 0),
+    ];
+
+    /// `rows` by `cols` of the diagnostic's draw page from (0, 0).
+    fn diag_read(r: &Rss, rows: u32, cols: u32) -> Vec<u32> {
+        let b = Buffer::new(0x240, Kind::Wide, 0x25e);
+        (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))).map(|(x, y)| r.mem.get(&b, x, y) as u32).collect()
+    }
+
+    /// Row r of the diagnostic's stored table is the triangle at y = r + 1.
+    #[test]
+    fn the_diagnostics_triangle_covers_its_stored_rows() {
+        let mut r = Rss::new_boxed();
+        diag(&mut r, DIAG_INIT);
+        diag(&mut r, DIAG_RED_TRIANGLE);
+        let rows: Vec<usize> = diag_read(&r, 16, 24).chunks(24).map(|row| row.iter().filter(|&&p| p & 0xFF_FFFF != 0).count()).collect();
+        assert_eq!(rows, [3, 7, 10, 13, 16, 20, 23, 20, 17, 14, 11, 9, 6, 3, 0, 0]);
+        // Row 6's red: eight edge steps (0x60) below the start, then span steps (0x61) along x.
+        let red: Vec<u32> = [1, 2, 5, 10, 15].map(|x| diag_read(&r, 7, 24)[6 * 24 + x] & 0xFF).to_vec();
+        assert_eq!(red, [119, 120, 121, 123, 125]);
+    }
+
     fn block(r: &mut Rss, x0: u32, y0: u32, x1: u32, y1: u32) {
         r.write(reg::IR_ALIAS, 0x18, false);
         r.write(reg::BLOCKXYSTARTI, x0 << 16 | y0, false);
@@ -3553,7 +3590,7 @@ mod tests {
             let e = edge_coeffs(x, s, yref);
             for _ in 0..4 {
                 let j = (yref - (next() % 600) as i64) as i32;
-                let yc = j as f64 + 0.5;
+                let yc = j as f64 + 1.0;
                 let want = (x as f64 / 256.0 + s as f64 / (1u64 << 24) as f64 * (yref as f64 - yc) - 0.5).ceil() as i32;
                 assert_eq!(edge_bound(e, j), want, "x {x} s {s} yref {yref} row {j}");
             }
