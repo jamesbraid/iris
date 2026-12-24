@@ -31,8 +31,8 @@ jobs:
     container:
       # trixie, not bookworm: the workspace holds the GTK front end, which needs GTK 4.12 and libadwaita 1.5.
       image: code.forgejo.org/oci/node:22-trixie
-      # The runner ignores --shm-size, and ppmem's shared memory needs the room.
-      options: --tmpfs /dev/shm:rw,size=4g
+      # The runner ignores --shm-size. Guest memory lives here, and a snapshot test holds two machines.
+      options: --tmpfs /dev/shm:rw,size=16g
     steps:
     - uses: actions/checkout@v4
     - name: Install build dependencies
