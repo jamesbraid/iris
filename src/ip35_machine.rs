@@ -478,7 +478,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
         )
     } else {
         let product = crate::dev::kona::KonaProduct::of_board(board.model).ok_or_else(|| format!("{} is not a board of the Onyx 3000", board.model))?;
-        let pipe = attach_ir3(bedrock, &bridge, cfg, KonaConfig::new(product, board.raster_managers.into())?, &board, &status, widget)?;
+        let pipe = attach_ir3(bedrock, &bridge, cfg, KonaConfig::new(product, 1)?, &board, &status, widget)?;
         eprintln!("iris: {} on the G-brick at widget {widget} of {brick}", product.spec().label);
         // A link reset of the pipe's port resets the widget's Crosstalk registers, not the board.
         let (weak, reset) = (Arc::downgrade(&pipe), pipe.clone());
@@ -541,7 +541,7 @@ fn attach_ir3(
     status: &Arc<crate::status::MachineStatus>,
     widget: u8,
 ) -> Result<Arc<Kona>, String> {
-    let kona = kona.with_host(crate::dev::kona::KonaHost::Onyx3000).with_display(board.display).with_host_widget(HOST_WIDGET)?.with_widget(widget)?.with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
+    let kona = kona.with_host(crate::dev::kona::KonaHost::Onyx3000).with_raster_managers(board.raster_managers.into())?.with_display(board.display).with_host_widget(HOST_WIDGET)?.with_widget(widget)?.with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
     let flash = board.flash.as_deref().map(|p| crate::dev::kona::flash_file(Path::new(p))).transpose()?;
     // Its interrupt packets are the chip's inbound writes from that widget, to
     // the address the driver programmed.

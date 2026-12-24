@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- `raster_managers = 4` on a `kona` entry gives an Onyx 3000 pipe four Raster Managers.
 - `display = "dg5-2"` on a `kona` entry fits the two-channel display generator most InfiniteReality pipes had, not the DG5-8. Onyx2, Onyx 3000.
 - On an Onyx2 with two node boards, a Kona pipe's interrupts reach the node IRIX assigned them to.
 - After `machine-stop` and `machine-start`, a program on an InfiniteReality pipe can no longer hang in a buffer swap for up to a minute, until IRIX logs "swapbuffer timeout". Swaps also no longer wait an extra frame when several finish together.

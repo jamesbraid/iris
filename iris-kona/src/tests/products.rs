@@ -96,6 +96,24 @@ fn the_records_name_each_products_boards() {
     }
 }
 
+/// An Onyx 3000 graphics module's first pipe has four raster manager slots; three boards is no
+/// configuration of a pipe.
+#[test]
+fn an_onyx_3000_pipe_holds_four_raster_managers() {
+    let onyx = KonaConfig::new(Product::Ir3, 1).unwrap().with_host(Host::Onyx3000);
+    let cfg = onyx.with_raster_managers(4).unwrap();
+    let block = read_config(&Fixture::with(cfg, Recorder::default()));
+    assert_eq!((word(&block, 0x08), word(&block, 0x58)), (4, 4));
+    for rm in 0..4 {
+        assert_eq!((word(&block, 0x24 + 8 * rm), word(&block, 0x28 + 8 * rm)), (1, 4), "RM{rm}");
+        assert_eq!(field(&block, 0x3e8 + 0x4c * rm + 0x3c, 0x3e8 + 0x4c * rm + 0x4a), "RM9", "RM{rm}");
+        assert_eq!(field(&block, 0x564 + 0x4c * rm + 0x3c, 0x564 + 0x4c * rm + 0x4a), "TM8", "TM{rm}");
+    }
+    assert_eq!(word(&block, 0x344), 0x51bf_1002, "the fourth board's chips end where the display word starts");
+    assert_eq!(cfg.record_words(), 64);
+    assert!(onyx.with_raster_managers(3).is_err());
+}
+
 /// The DG5-2 reports two channels everywhere a guest counts them: the block's two counts and its
 /// channel chips. 0x6f7 starts the display board's part number.
 #[test]

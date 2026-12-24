@@ -4,10 +4,10 @@ Source: `iris-kona/src/`. Part of [Graphics boards](README.md).
 
 Iris models InfiniteReality2, InfiniteReality2E and InfiniteReality3 pipes with one or two
 Raster Managers in the [Onyx2 deskside](../onyx2-ip27.md), and an
-InfiniteReality3 pipe with one Raster Manager on the
+InfiniteReality3 pipe with one, two or four Raster Managers on the
 [Onyx 3000 G-brick](../onyx3000-ip35.md). The pipe's window is the machine's
 display. Select the product with the `model` of a `kona` device entry: `ir2`, `ir2e` or `ir3`
-on Onyx2 (`raster_managers` 1 or 2), and `ir3` on Onyx 3000.
+on Onyx2 (`raster_managers` 1 or 2), and `ir3` on Onyx 3000 (`raster_managers` 1, 2 or 4).
 
 The pipe is a crosstalk widget. The processor stores commands to one command page, in one of three grammars that share the page: the PROM's textport, the kernel and X server's commands, and the GL client's. A Host Interface Processor takes the words, answers the commands about the board itself (identity, configuration, flash, DMA, display lists) and passes everything that draws or changes display state on. The Geometry Distributor, Geometry Engines, Raster Managers and Display Generator behind it are the back end.
 
