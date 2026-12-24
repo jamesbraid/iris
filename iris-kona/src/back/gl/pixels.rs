@@ -38,7 +38,9 @@
 //!   skips (inferred from the client). A bigger read comes inside a select-feed bracket and goes
 //!   to the bracket's buffer by DMA, packed the same way: the bracket's descriptor carries the
 //!   gap between rows, and its address the skips (`read_dma`). A bigger read with no bracket, a
-//!   video-source copy and the convolution queries' wider replies are not modelled (counted).
+//!   video-source copy and the convolution queries' wider replies are not modelled (counted). A
+//!   bare read with no packed form or too big for the page gets zeros (our choice): the client
+//!   waits for a reply with no timeout.
 //! - A colour-index read in a colour-index window takes the indices from the same colour words
 //!   the draw wrote (`Gl::ci`), through the index shift, offset and index map. In a window of
 //!   colours it has nothing to read and is refused.
@@ -316,7 +318,7 @@ pub struct Counts {
     /// Reads delivered by DMA to a select-feed bracket's buffer.
     pub read_by_dma: u64,
     /// Reads too big for the return page that came with no bracket open, so with no buffer to go
-    /// to: not answered.
+    /// to: answered with zeros.
     pub read_no_buffer: u64,
     /// Queries answered with a model choice (overlap, convolution overlap, single component).
     pub queries: u64,
@@ -1072,7 +1074,13 @@ fn emit(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, img: &Image) {
 }
 
 /// The rectangle of the read buffer, as an image of `kind`. Pixels outside the window read zero.
+/// None for a rectangle of more than `MAX_IMAGE_PIXELS`.
 fn capture(gl: &Gl, canvas: &Canvas<'_>, x: i32, y: i32, w: usize, h: usize, kind: u32) -> Option<Image> {
+    if w as u64 * h as u64 > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    // An empty rectangle has no rows, whatever its other side says.
+    let (w, h) = if w == 0 || h == 0 { (0, 0) } else { (w, h) };
     let ds = &canvas.ds;
     let colour = (kind == COPY_COLOUR).then(|| read_word(gl, ds).and_then(|word| canvas.store.array(word))).flatten();
     let plain = ds.samples.is_none();
@@ -1165,14 +1173,15 @@ pub fn read_dma(gl: &Gl, c: &mut Counts, env: &Env<'_>, a: &[u32]) -> Option<(us
     };
     c.reads += 1;
     c.read_by_dma += 1;
-    let canvas = Canvas::new(env.store, env.ds);
-    let img = read_image(gl, c, &canvas, [x, y, w, h], format)?;
     let rec = gl.pix.pack.reply();
-    let (row, _) = row_bytes(img.w, format, ty, &rec)?;
-    let Some(bytes) = pack(&img, format, ty, 0, &rec) else {
+    if packed_len(w as usize, h as usize, format, ty, 0, &rec).is_none_or(|n| n > MAX_PACK_BYTES) {
         c.refused += 1;
         return None;
-    };
+    }
+    let canvas = Canvas::new(env.store, env.ds);
+    let img = read_image(gl, c, &canvas, [x, y, w, h], format)?;
+    let (row, _) = row_bytes(img.w, format, ty, &rec)?;
+    let bytes = pack(&img, format, ty, 0, &rec)?;
     Some((row, img.h as u32, bytes))
 }
 
@@ -1240,9 +1249,8 @@ pub fn plane_command(gl: &mut Gl, c: &mut Counts, env: &Env<'_>, selector: u32, 
         }
         (READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[x, y, w, h, format, ty, low]) => {
             c.reads += 1;
-            let Some(img) = read_image(gl, c, &canvas, [x, y, w, h], format) else {
-                return Out::Nothing;
-            };
+            // The client waits for a reply with no timeout, so a read the model cannot answer gets zeros.
+            let zeros = || Out::Reply(vec![0; READ_REPLY_LIMIT]);
             // The client library lays the rows out itself: it takes the reply as rows of the
             // width's own bytes and applies the alignment, row length and skips as it copies them
             // to the caller's buffer (inferred from the client: a 13 by 5 RED/UNSIGNED_BYTE read is
@@ -1250,15 +1258,16 @@ pub fn plane_command(gl: &mut Gl, c: &mut Counts, env: &Env<'_>, selector: u32, 
             // misplace the rows the same way). So the reply is packed without them. Byte swapping
             // and bit order stay the board's, which the client's swapped reads show.
             let rec = gl.pix.pack.reply();
-            let Some(bytes) = pack(&img, format, ty, low & 3, &rec) else {
-                c.refused += 1;
-                return Out::Nothing;
-            };
-            if bytes.len() > READ_REPLY_LIMIT {
-                c.read_no_buffer += 1;
-                return Out::Nothing;
+            // The size first, so that an image too big to answer is never built.
+            match packed_len(w as usize, h as usize, format, ty, low & 3, &rec) {
+                None => c.refused += 1,
+                Some(n) if n > READ_REPLY_LIMIT as u64 => c.read_no_buffer += 1,
+                Some(_) => {
+                    let img = read_image(gl, c, &canvas, [x, y, w, h], format);
+                    return img.and_then(|img| pack(&img, format, ty, low & 3, &rec)).map_or_else(zeros, Out::Reply);
+                }
             }
-            Out::Reply(bytes)
+            zeros()
         }
         (ACCUMULATION_BUFFER_OPERATION, &[op, value]) => {
             c.accumulations += 1;

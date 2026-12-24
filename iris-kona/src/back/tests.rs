@@ -907,9 +907,9 @@ fn a_pixel_read_inside_a_bracket_is_delivered_by_output_dma() {
     assert_eq!([r.ram.word(REASON_PAGE), r.ram.word(REASON_PAGE + 4), r.ram.word(REASON_PAGE + 8), r.ram.word(REASON_PAGE + 12)], [0x100, 7, 0, 0]);
     let text = run(&mut b, &["gl"]).1;
     assert!(text.contains("1 reads by DMA"), "{text}");
-    // The same size with no bracket has no buffer to go to, and is counted, not answered.
+    // The same size with no bracket has no buffer to go to: counted, and answered with zeros.
     r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &[0, 0, 64, 64, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0], packed: 0, handled: false });
-    assert_eq!(r.ram.bytes(RETURN_PAGE, 16), [0; 16]);
+    assert_eq!(r.ram.bytes(RETURN_PAGE, 16), [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert!(run(&mut b, &["gl"]).1.contains("1 reads too big for the page with no buffer"));
 }
 
@@ -1030,8 +1030,12 @@ fn a_colour_index_window_is_read_in_indices() {
     let c = b.contexts.select(None);
     let env = gl::pixels::Env { store: &b.store, ds };
     let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[0, 0, 1, 1, FORMAT_COLOUR_INDEX, TYPE_UNSIGNED_BYTE, 0]);
-    assert_eq!(out, gl::pixels::Out::Nothing);
+    let zeros = gl::pixels::Out::Reply(vec![0; READ_REPLY_LIMIT]);
+    assert_eq!(out, zeros);
     assert_eq!(b.pix_counts.refused, 1);
+    // A type with no packed form is answered the same way.
+    let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[0, 0, 1, 1, FORMAT_RGBA, 7, 0]);
+    assert_eq!(out, zeros);
 }
 
 /// The reply to a read within the page has the rows of the width's own bytes: the client lays
@@ -1069,8 +1073,37 @@ fn a_read_reply_is_not_padded_by_the_pack_record() {
     assert_eq!(read(&mut b, &[(PACK_BASE + 5, 4), (PACK_BASE + 2, 21), (PACK_BASE + 3, 2), (PACK_BASE + 4, 3)], &args), gl::pixels::Out::Reply(want));
 }
 
+/// A read or copy rectangle is the guest's, 32 bits each way: one past the limit is refused before anything is
+/// built. The client waits for a read's reply, so a refused read is answered with zeros.
+#[test]
+fn a_rectangle_past_the_limit_is_refused_before_it_is_built() {
+    use crate::defs::pixel::*;
+    let mut b = pixel_window();
+    at(&mut b, 1, 1);
+    let screen = b.gl.screen();
+    let ds = b.contexts.select(None).gl.draw_state(screen);
+    b.arrays(&ds);
+    let c = b.contexts.select(None);
+    let env = gl::pixels::Env { store: &b.store, ds };
+    for (n, (w, h)) in [(8193, 8192), (1 << 20, 1 << 20), (u32::MAX, 1), (1, u32::MAX), (u32::MAX, u32::MAX)].into_iter().enumerate() {
+        let n = n as u64 + 1;
+        // The last read's size does not fit 64 bits; the others are too big for the page.
+        let counts = [n + n / 5, n.min(4)];
+        let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, COPY_PIXEL_RECTANGLE_WITHIN_FRAME_BUFFER, &[0, 0, w, h, 0, COPY_COLOUR, 0]);
+        assert_eq!((out, b.pix_counts.refused), (gl::pixels::Out::Nothing, n), "copy {w} by {h}");
+        let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[0, 0, w, h, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0]);
+        assert_eq!((out, [b.pix_counts.refused, b.pix_counts.read_no_buffer]), (gl::pixels::Out::Reply(vec![0; READ_REPLY_LIMIT]), counts), "read {w} by {h}");
+    }
+    // A read of more than 16M pixels whose bytes fit the bracket is still answered.
+    let read = gl::pixels::read_dma(&c.gl, &mut b.pix_counts, &env, &[0, 0, 4097, 4096, FORMAT_LUMINANCE, TYPE_UNSIGNED_BYTE, 0]);
+    assert_eq!(read.map(|(_, rows, bytes)| (rows, bytes.len())), Some((4096, 4097 * 4096)));
+    // An empty rectangle has no rows to walk.
+    let read = gl::pixels::read_dma(&c.gl, &mut b.pix_counts, &env, &[0, 0, 0, 1 << 20, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0]);
+    assert_eq!(read.map(|(_, rows, _)| rows), Some(0));
+}
+
 /// The kernel kills the pipe when a read bracket's finish never completes, so a read the model cannot answer (a
-/// type the packer does not know) completes with zeros over the buffer.
+/// type the packer does not know, a rectangle past the limit) completes with zeros over the buffer.
 #[test]
 fn a_refused_read_in_a_bracket_completes_with_zeros() {
     use crate::defs::pixel::*;
@@ -1078,7 +1111,7 @@ fn a_refused_read_in_a_bracket_completes_with_zeros() {
     rig_pixel_window(&mut b, &mut r);
     let host = 0x40_0000u64;
     let dev = rig_map_host(&mut r, host, 2, 0);
-    for (slot, w, h, ty) in [(7, 64, 64, 7)] {
+    for (slot, w, h, ty) in [(7, 64, 64, 7), (8, 8193, 8192, TYPE_UNSIGNED_BYTE)] {
         r.ram.put(host, &[0xaa; 0x4004]);
         r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[(dev >> 12) as u32, 0x9000, 0x4000, 0x4000, 0, 0]);
         r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &[0, 0, w, h, FORMAT_RGBA, ty, 0], packed: 0, handled: false });
