@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- A Kona pipe can carry the graphics-to-video option board: `display = "dg5-2-gvo"` on the `kona` entry.
 - A Kona pipe can show each video channel in a window of its own: `heads = 2` (up to 8 with the DG5-8) on the `kona` entry, on the Onyx2 and the Onyx 3000.
 - Kona pipes run at the refresh rate of the video format `setmon` or `ircombine` loads, not always at 60 Hz.
 - A video combination stored in the pipe's flash (`setmon -x`, `ircombine -destination eeprom`) sets the screen size when the graphics next start; keep the flash with `flash = "FILE"`. InfiniteReality.

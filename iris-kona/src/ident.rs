@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 /// One board of the configuration: the name, part number and revision its
 /// one-wire record carries. A field the ported model leaves blank is empty.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BoardSpec {
     name: &'static str,
     part: &'static str,
@@ -36,6 +36,19 @@ pub(super) struct BoardSpec {
 /// Geometry engines, four on every product the model presents.
 const ENGINES: u32 = 4;
 const OCCUPANCY: u32 = 0xf;
+
+/// A video option board on a DG5-2, by the numbers the firmware and the setup tools give it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OptionBoard {
+    /// Its one-wire record, the last of the pipe's (`DGOPT`).
+    board: BoardSpec,
+    /// The physical channel its video output chip answers as.
+    pub channel: u32,
+    /// Its bit in the board configuration reply.
+    pub mask: u32,
+    /// Its number in the combination checker's hardware description.
+    checker: u32,
+}
 
 /// What a display generator board reports about itself. The identity word the
 /// configuration block ends its raster group with is built from these: the high
@@ -51,6 +64,7 @@ pub(super) struct Display {
     /// Bits 31 to 24 of the identity word.
     high: u32,
     pub board: BoardSpec,
+    pub option_board: Option<OptionBoard>,
 }
 
 impl Display {
@@ -73,6 +87,7 @@ pub(super) const DG5_8: Display = Display {
     external_gamma: true,
     high: 0x51,
     board: BoardSpec { name: "", part: "030-1087-001", revision: "" },
+    option_board: None,
 };
 /// The plain DG5-2 of the InfiniteReality2 captures: two channels, no external
 /// gamma and no display option.
@@ -83,6 +98,19 @@ pub(super) const DG5_2: Display = Display {
     external_gamma: false,
     high: 0xf9,
     board: BoardSpec { name: "DG5-2", part: "030-1055-001", revision: "" },
+    option_board: None,
+};
+/// The DG5-2 with the graphics-to-video option of the Onyx2 rack capture.
+pub(super) const DG5_2_GVO: Display = Display {
+    option: 6,
+    board: BoardSpec { name: "DG5-2", part: "030-1242-001", revision: "D" },
+    option_board: Some(OptionBoard {
+        board: BoardSpec { name: "GVO", part: "030-1184-002", revision: "B" },
+        channel: 0xc6,
+        mask: OPTION_GVO,
+        checker: 3,
+    }),
+    ..DG5_2
 };
 
 /// The display generators a pipe can carry, by the name a `kona` entry's `display` uses.
@@ -92,6 +120,8 @@ pub enum DisplayBoard {
     Dg5_8,
     #[serde(rename = "dg5-2")]
     Dg5_2,
+    #[serde(rename = "dg5-2-gvo")]
+    Dg5_2Gvo,
 }
 
 impl DisplayBoard {
@@ -99,6 +129,7 @@ impl DisplayBoard {
         match self {
             DisplayBoard::Dg5_8 => &DG5_8,
             DisplayBoard::Dg5_2 => &DG5_2,
+            DisplayBoard::Dg5_2Gvo => &DG5_2_GVO,
         }
     }
 }
@@ -411,10 +442,11 @@ impl KonaConfig {
         self
     }
 
-    /// A window for each of the first `heads` channels; none is one window over the managed area.
+    /// A window for each of the first `heads` channels, an option board's after the display's own; none is
+    /// one window over the managed area.
     pub fn with_heads(mut self, heads: Option<u8>) -> Result<Self, String> {
         self.heads = heads.unwrap_or(1).into();
-        let channels = self.display().channels;
+        let channels = self.display().channels + self.display().option_board.is_some() as u32;
         if !(1..=channels).contains(&self.heads) {
             return Err(format!("kona: heads {}: the display generator has {channels} channels", self.heads));
         }
@@ -630,6 +662,7 @@ const CFG_RM_TEXTURE: usize = 0x28;
 const CFG_DG_CHANNEL_COUNT: usize = 0x44;
 /// The display board's revision: bits 4 to 1 of its identity word.
 const CFG_DG_LOW_BITS: usize = 0x48;
+const CFG_DG_OPTION: usize = 0x4c;
 const CFG_ACTIVE_ENGINES: usize = 0x54;
 const CFG_ACTIVE_RMS: usize = 0x58;
 const CFG_OCCUPANCY: usize = 0x5c;
@@ -646,6 +679,7 @@ const CFG_DG_CHANNELS: usize = 0x35c;
 const CFG_NIC_RM: usize = 0x3e8;
 const CFG_NIC_TM: usize = 0x564;
 const CFG_NIC_DG: usize = 0x6e0;
+const CFG_NIC_DGOPT: usize = 0x72c;
 
 /// The block's size in bytes, and where the answer puts it on the return
 /// page.
@@ -694,6 +728,10 @@ pub(super) fn config_block(cfg: &KonaConfig, (width, height): (u32, u32), depth:
     put(&mut b, CFG_FIFO_RAM, FIFO_RAM_4MB_EXTERNAL);
     put(&mut b, CFG_CHANNELS, display.channels);
     put(&mut b, CFG_VIDEO_OPTION, display.option);
+    if let Some(option) = &display.option_board {
+        put(&mut b, CFG_DG_OPTION, option.checker);
+        put_record(&mut b[CFG_NIC_DGOPT..][..0x4c], &option.board, base + 11);
+    }
     put(&mut b, CFG_GAMMA, display.external_gamma as u32);
     // The display generator's own channel count, which the combination
     // checker compares a combination's enabled channels against.
@@ -817,7 +855,7 @@ pub(in crate) mod tests {
     fn the_display_word_follows_the_display_board() {
         assert_eq!(DG5_8.word(), 0x51bf_1002);
         assert_eq!(DG5_2.word(), 0xf939_1002);
-        assert_eq!(Display { option: 6, ..DG5_2 }.word(), 0xf931_1002);
+        assert_eq!(DG5_2_GVO.word(), 0xf931_1002);
     }
 
     #[test]

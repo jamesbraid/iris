@@ -1066,7 +1066,8 @@ path  = "cdrom4.iso"
 #   impact   model = "solid", "high" or "max"    ("solidimpact" and so on also work)
 #   vpro     model = "v6", "v8", "v10" or "v12"  (need IRIX 6.5.10 or later with the VPro driver, and PROM 4.0, or 4.5 for the V10 and V12)
 #   kona     model = "ir2", "ir2e", "ir3" or "ir4" (Onyx 3000: ir3 or ir4); raster_managers = 1 or 2 (or 4 on the Onyx 3000); flash = "pipe.flash" keeps the pipe's flash EEPROM;
-#            display = "dg5-2" fits the two-channel display generator in place of the eight-channel DG5-8;
+#            display = "dg5-2" fits the two-channel display generator in place of the eight-channel DG5-8,
+#            "dg5-2-gvo" the same with the graphics-to-video option board;
 #            heads = 2 gives each of the first two video channels a window, for a multi-screen video combination
 # With no `at`, or `at = "graphics"`, the entry replaces the machine's own board (Indy, Indigo2: newport;
 # Octane: impact solid; Onyx 3000: kona ir3; none on the others). An entry at another slot adds to it.

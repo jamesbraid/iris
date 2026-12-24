@@ -31,7 +31,9 @@
 //! sizes are the server's tables (`tables::VIDEO_REPLY`), and the words not set by `reply_words`
 //! are zero:
 //!
-//! - GetBoardConfig: version 1, the board mask (bit n: physical channel n exists).
+//! - GetBoardConfig: version 1, the board mask (bit n: physical channel n exists), 0, the option
+//!   board's mask.
+//! - LoadXilinx: whether the piece of option-board logic was taken.
 //! - GetChannelConfig: word 0 bit 0x1 present, 0x2 the encoder (channel 0), 0xc enabled and
 //!   active; words 1 to 17 the format's name and datestamp, as LoadFormat gave them; word 18 the
 //!   cursor priority.
@@ -71,6 +73,7 @@
 
 use crate::back::store::layout::{managed_pixels, FrameMemory};
 use crate::defs::*;
+use crate::ident::OptionBoard;
 use crate::stream::Stream;
 use crate::devlog::LogModule;
 use crate::display::VideoTiming;
@@ -174,7 +177,8 @@ impl Channel {
 /// The display generator's video state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Channels {
-    pub channel: [Channel; CHANNELS],
+    /// The display's channels, then the option board's.
+    pub channel: [Channel; CHANNELS + 1],
     /// TempBlankAllChannels' last word.
     pub blanked: bool,
     /// The managed area SetupFrameBuffer last named.
@@ -188,6 +192,7 @@ pub struct Channels {
     memory: FrameMemory,
     /// The board's channels: those past it do not exist.
     count: usize,
+    option: Option<OptionBoard>,
 }
 
 impl Channels {
@@ -198,14 +203,14 @@ impl Channels {
     /// power-up; the board runs one only when the firmware is released (`start`), so a reset
     /// starts the single-channel state every captured pipe can show.
     pub fn new(rm_count: u32) -> Channels {
-        let mut channel: [Channel; CHANNELS] = std::array::from_fn(Channel::off);
+        let mut channel: [Channel; CHANNELS + 1] = std::array::from_fn(Channel::off);
         let c = &mut channel[0];
         c.enabled = true;
         c.loaded = true;
         c.format = FB;
         c.timing = FB_TIMING;
         c.input = [0, FB.1 - 1, FB.0, FB.1];
-        Channels { channel, blanked: false, frame: FB, depth: POWER_UP_DEPTH, error: false, rm_count, memory: FrameMemory::Mb80, count: CHANNELS }
+        Channels { channel, blanked: false, frame: FB, depth: POWER_UP_DEPTH, error: false, rm_count, memory: FrameMemory::Mb80, count: CHANNELS, option: None }
     }
 
     /// The channels of a board that drives `count`.
@@ -219,17 +224,41 @@ impl Channels {
         self
     }
 
-    pub fn count(&self) -> usize {
-        self.count
+    /// The option board, whose channel is known by its own physical number.
+    pub fn with_option(mut self, option: Option<OptionBoard>) -> Channels {
+        self.option = option;
+        self.channel[CHANNELS].source = self.physical(CHANNELS);
+        self
+    }
+
+    /// The board's channels, each with its physical number.
+    pub fn present(&self) -> impl Iterator<Item = (u32, &Channel)> {
+        (0..self.count).chain(self.option.map(|_| CHANNELS)).map(|i| (self.physical(i), &self.channel[i]))
+    }
+
+    /// The physical number of the channel at `index`.
+    fn physical(&self, index: usize) -> u32 {
+        match &self.option {
+            Some(option) if index == CHANNELS => option.channel,
+            _ => index as u32,
+        }
+    }
+
+    /// Where the channel a request names by its physical number is, None when the board lacks it.
+    fn slot(&self, physical: u32) -> Option<usize> {
+        match &self.option {
+            Some(option) if physical == option.channel => Some(CHANNELS),
+            _ => Some(physical as usize).filter(|&n| n < self.count),
+        }
     }
 
     pub fn reset(&mut self) {
-        *self = Channels::new(self.rm_count).with_count(self.count).with_memory(self.memory);
+        *self = Channels::new(self.rm_count).with_count(self.count).with_memory(self.memory).with_option(self.option);
     }
 
     /// The state, as the stream module reads and writes it.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
-        let Self { channel: _, blanked: _, frame: _, depth: _, error: _, rm_count: _, memory: _, count: _ } = self;
+        let Self { channel: _, blanked: _, frame: _, depth: _, error: _, rm_count: _, memory: _, count: _, option: _ } = self;
         self.channel.iter_mut().for_each(|c| c.visit(s));
         s.bool(&mut self.blanked);
         s.u32(&mut self.frame.0);
@@ -273,13 +302,14 @@ impl Channels {
     /// The channel whose picture and timing channel `n` has: the one Vampire named, if it is on, else its own.
     /// One hop: a source that copies another shows its own.
     fn shown(&self, n: usize) -> usize {
-        let source = self.channel[n].source as usize;
-        if source < self.count && self.channel[source].enabled { source } else { n }
+        self.slot(self.channel[n].source).filter(|&source| self.channel[source].enabled).unwrap_or(n)
     }
 
     /// What output `n` shows of a managed area `area`: its channel's input rectangle, or black of that size while
     /// off or blanked. Approximated: a pipe scales it to the format's size, with a filter no source describes.
     pub fn picture(&self, n: usize, area: (u32, u32)) -> Picture {
+        // The option board's output is the one after the display's.
+        let n = if n < self.count { n } else { CHANNELS };
         let c = &self.channel[self.shown(n)];
         let [x, top, w, h] = c.input;
         // The rectangle names its top row from the bottom of the area.
@@ -303,19 +333,29 @@ impl Channels {
     /// one past the table, or a per-channel Get naming a channel the board lacks (logged).
     pub fn reply(&self, command: u32, data: &[u32]) -> Option<Vec<u8>> {
         let (id, bytes) = crate::tables::VIDEO_REPLY.get(command as usize).copied().flatten()?;
-        let channel = if names_channel(command) { data.first().copied().unwrap_or(0) as usize } else { 0 };
-        if channel >= self.count {
-            crate::dlog!(LogModule::Kona, "kona: unsupported video channel {channel} for {command:#x}");
+        let named = if names_channel(command) { data.first().copied().unwrap_or(0) } else { 0 };
+        let Some(channel) = self.slot(named) else {
+            crate::dlog!(LogModule::Kona, "kona: unsupported video channel {named} for {command:#x}");
             return None;
-        }
+        };
         let mut words = vec![0u32; bytes as usize / 4];
         self.reply_words(command, channel, &mut words);
+        if command == VIDEO_LOAD_XILINX {
+            words[0] = self.takes_logic(data) as u32;
+        }
         let sum = words.iter().fold(id as u32, |s, w| s.wrapping_add(*w));
         let mut out = Vec::with_capacity(8 + bytes as usize);
         out.extend_from_slice(&(id as u32).to_be_bytes());
         out.extend(words.iter().flat_map(|w| w.to_be_bytes()));
         out.extend_from_slice(&sum.to_be_bytes());
         Some(out)
+    }
+
+    /// Whether a piece of an option board's logic loads: the clear (a count of -1) and up to sixteen bytes
+    /// for the GVO, the one board whose logic the X server sends. What the logic does is unknown and it is dropped.
+    fn takes_logic(&self, data: &[u32]) -> bool {
+        let gvo = self.option.is_some_and(|o| o.mask == OPTION_GVO);
+        gvo && matches!(data, [0, u32::MAX | 0..=16, ..])
     }
 
     /// The data words of a Get's reply, from the channel state.
@@ -329,7 +369,7 @@ impl Channels {
             }
         };
         match command {
-            VIDEO_GET_BOARD_CONFIG => put(0, &[1, (1u32 << self.count) - 1]),
+            VIDEO_GET_BOARD_CONFIG => put(0, &[1, (1u32 << self.count) - 1, 0, self.option.map_or(0, |o| o.mask)]),
             VIDEO_GET_CHANNEL_CONFIG => {
                 put(0, &[1 | if channel == 0 { 2 } else { 0 } | if ch.enabled { 0xc } else { 0 }]);
                 put(1, &ch.name);
@@ -353,10 +393,11 @@ impl Channels {
     /// words and the cursor priority keep their values. Then every channel is blanked, as the
     /// display set-up that follows does.
     fn default_state(&mut self) {
-        for (i, ch) in self.channel.iter_mut().enumerate() {
+        let numbers: [u32; CHANNELS + 1] = std::array::from_fn(|i| self.physical(i));
+        for (ch, number) in self.channel.iter_mut().zip(numbers) {
             ch.enabled = false;
             ch.loaded = false;
-            ch.source = i as u32;
+            ch.source = number;
             ch.name[0] = 0;
             ch.name[NAME_WORDS - 1] = 0;
             ch.pan = [0, 0, FB.0, FB.1];
@@ -412,11 +453,10 @@ impl Channels {
             }
             VIDEO_SETUP_FRAME_BUFFER => self.setup_frame_buffer(d(0), d(1), d(2)),
             VIDEO_DISABLE_CHANNEL | VIDEO_LOAD_FORMAT | VIDEO_ENABLE_CHANNEL | VIDEO_RESIZE | VIDEO_CHANNEL_BLANKING | VIDEO_CHANNEL_GAMMA_MAP | VIDEO_CURSOR_PRIORITY | VIDEO_VAMPIRE | VIDEO_BIND_TO_X_WINDOW | VIDEO_PLACEMENT_RES => {
-                let channel = d(0) as usize;
-                if channel >= self.count {
-                    crate::dlog!(LogModule::Kona, "kona: unsupported video channel {channel} for {command:#x}");
+                let Some(channel) = self.slot(d(0)) else {
+                    crate::dlog!(LogModule::Kona, "kona: unsupported video channel {} for {command:#x}", d(0));
                     return;
-                }
+                };
                 self.set_channel(command, channel, data);
             }
             _ => {}
@@ -484,7 +524,7 @@ impl Channels {
             VIDEO_CURSOR_PRIORITY => ch.cursor_priority = d(1),
             VIDEO_VAMPIRE => {
                 ch.source = d(1);
-                if d(1) as usize >= self.count {
+                if self.slot(d(1)).is_none() {
                     crate::dlog!(LogModule::Kona, "kona: channel {channel} copies channel {}, which the board lacks: it shows its own", d(1));
                 }
             }
@@ -750,7 +790,36 @@ mod tests {
         c.set(VIDEO_LOAD_FORMAT, &format(2, "a.vfo", 0, 640, 486));
         assert!(!c.channel[2].enabled);
         c.reset();
-        assert_eq!(c.count(), 2, "a reset does not change the board");
+        assert_eq!(c.present().count(), 2, "a reset does not change the board");
+    }
+
+    /// A GVO adds its channel, known by its physical number and its own source until told otherwise, says so
+    /// in the board configuration, and takes its logic; its picture is the output after the display's.
+    #[test]
+    fn a_gvo_adds_a_channel_of_its_own_number() {
+        use crate::ident::{DG5_2, DG5_2_GVO};
+        let mut c = Channels::new(2).with_count(2).with_option(DG5_2_GVO.option_board);
+        assert_eq!(&words(&c.reply(VIDEO_GET_BOARD_CONFIG, &[0]).unwrap())[1..5], &[1, 0x3, 0, 0x10]);
+        c.set(VIDEO_LOAD_FORMAT, &format(0xc6, "CCIR601_525_DGO.vfo", 1, 720, 486));
+        c.set(VIDEO_RESIZE, &[0xc6, 0, 1023, 720, 486, 1, 1, 0]);
+        let config = words(&c.reply(VIDEO_GET_CHANNEL_CONFIG, &[0xc6]).unwrap());
+        assert_eq!((config[1], config[2]), (0xd, u32::from_be_bytes(*b"CCIR")));
+        assert_eq!(words(&c.reply(VIDEO_GET_VAMPIRE, &[0xc6]).unwrap())[1], 0xc6);
+        assert_eq!(c.picture(2, FB), Picture::Part(Part { x: 0, y: 0, w: 720, h: 486 }));
+        c.set(VIDEO_VAMPIRE, &[0xc6, 0]);
+        assert_eq!(c.picture(2, FB), c.picture(0, FB));
+        c.set(VIDEO_CHANNEL_BLANKING, &[0xc6, 1]);
+        assert_eq!(c.picture(2, FB), Picture::Black(FB.0 as usize, FB.1 as usize), "its own blank counts while it copies");
+        assert_eq!(c.present().map(|(n, _)| n).collect::<Vec<_>>(), [0, 1, 0xc6]);
+        c.start(&[]);
+        assert_eq!((c.channel[CHANNELS].source, c.channel[CHANNELS].enabled), (0xc6, false));
+        let took = |c: &Channels, data: &[u32]| words(&c.reply(VIDEO_LOAD_XILINX, data).unwrap());
+        assert_eq!(took(&c, &[0, u32::MAX, 0, 0, 0, 0]), [27, 1, 28]);
+        assert_eq!((took(&c, &[0, 16, 1, 2, 3, 4])[1], took(&c, &[0, 17, 0, 0, 0, 0])[1], took(&c, &[1, 1, 0, 0, 0, 0])[1]), (1, 0, 0));
+        // A plain DG5-2 has neither the channel nor the logic.
+        let plain = Channels::new(2).with_count(2).with_option(DG5_2.option_board);
+        assert!(plain.reply(VIDEO_GET_CHANNEL_CONFIG, &[0xc6]).is_none());
+        assert_eq!(took(&plain, &[0, u32::MAX, 0, 0, 0, 0])[1], 0);
     }
 
     #[test]

@@ -361,6 +361,9 @@ pub const VIDEO_GET_CHANNEL_ENABLES: u32 = 0x42;
 pub const VIDEO_PLACEMENT_RES: u32 = 0x43;
 pub const VIDEO_GET_FORMAT_INFO: u32 = 0x4a;
 pub const VIDEO_VAMPIRE: u32 = 0x4f;
+pub const VIDEO_LOAD_XILINX: u32 = 0x52;
+/// The GVO's bit in GetBoardConfig's option mask.
+pub const OPTION_GVO: u32 = 0x10;
 
 /// The gamma-map word that means the linear map.
 pub const VIDEO_GAMMA_MAP_LINEAR: u32 = 0xffff_fffe;
