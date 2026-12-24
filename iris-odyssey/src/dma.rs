@@ -195,7 +195,7 @@ impl Board {
         let drawable = base & dma::SENTINEL != 0;
         let addr = if drawable { if read { self.read_word } else { self.draw_word } } else { base } & ADDR_MASK;
         let surface = Surface::new(addr, hdr[dma::HDR_WIDTH] & PITCH_MASK, ((fmt >> 16) & 0xf) as u8 + 1);
-        let bytes = 2u8 << ((fmt >> 13) & 7);
+        let bytes = super::copy::field_bytes(fmt >> 13);
         // The field's packing: the pixel mode's when the transfer goes to the
         // surface it selects (the library selects a level before it uploads
         // to it) and the mode's field there is word 4's size, else what word
@@ -321,7 +321,7 @@ impl Board {
         // holds the pixel where it names the packing (copy::write_codec):
         // the pixel mode can still be another window's.
         if !memory {
-            let bytes = 2u8 << ((hdr[dma::HDR_FORMAT] >> 13) & 7);
+            let bytes = super::copy::field_bytes(hdr[dma::HDR_FORMAT] >> 13);
             if let (Some(c), super::view::Kind::Coded(_) | super::view::Kind::Rgba8) = (super::copy::write_codec(bytes, hdr[dma::HDR_CONTROL]), to.v.kind) {
                 to = Rows::new(to.mem(), to.v.with_codec(c));
             }
