@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- `hinv -v` on an Onyx 3000 with an InfiniteReality pipe lists the KTOWN2 link board.
 - `model = "ir4"` puts an InfiniteReality4 pipe (1 GB of texture per Raster Manager) in the Onyx2 or Onyx 3000. IRIX 6.5.17 or later drives it.
 - `raster_managers = 4` on a `kona` entry gives an Onyx 3000 pipe four Raster Managers.
 - `display = "dg5-2"` on a `kona` entry fits the two-channel display generator most InfiniteReality pipes had, not the DG5-8. Onyx2, Onyx 3000.

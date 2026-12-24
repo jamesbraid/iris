@@ -8,9 +8,9 @@
 //! raster managers each with a TM7 texture board of 64 MB, and a DG5 display
 //! generator of eight channels. The InfiniteReality2E, 3 and 4
 //! change the boards, the board set and the texture size. A configuration may
-//! fit the two-channel DG5-2 instead of the DG5-8. The deskside has no second
-//! host-interface record, so the one-wire chain holds the geometry board's
-//! alone. Part numbers, names and revisions are those of the ported model of
+//! fit the two-channel DG5-2 instead of the DG5-8. The one-wire chain
+//! holds the geometry board's record, and in an Onyx 3000 the Ktown2's: the
+//! deskside has no link board. Part numbers, names and revisions are those of the ported model of
 //! that pipe, or the capture a product's row names; ROM serials and barcodes
 //! are synthetic and marked so (the serial's top 32 bits are the marker
 //! 0x51454d55 and the barcode starts "EMU"; both follow the ported
@@ -502,7 +502,10 @@ fn barcode(letter: char, n: u32) -> String {
     format!("EMU{letter}{n:0w$}", w = width - 4)
 }
 
-/// The identity bus: the geometry board's record on a DS2502.
+/// The Ktown2 of a graphics module, which carries the pipe's link to its host.
+const KTOWN2: BoardRecord<'static> = BoardRecord { barcode: "EMUK00", part: "030-1593-001", revision: "H", name: "KTOWN2" };
+
+/// The identity bus: the geometry board's record on a DS2502, and the Ktown2's on an Onyx 3000's first pipe.
 pub(super) struct Identity {
     pub bus: Bus,
 }
@@ -522,6 +525,10 @@ impl Identity {
         };
         let mut bus = Bus::new();
         bus.add(Box::new(Ds2502::new(ONEWIRE_FAMILY, synthetic_serial(b'G', n), &record.image())));
+        // The two pipes of a graphics module share one, which only the first shows.
+        if cfg.host == Host::Onyx3000 && cfg.identity_index == 0 {
+            bus.add(Box::new(Ds2502::new(ONEWIRE_FAMILY, synthetic_serial(b'K', n), &KTOWN2.image())));
+        }
         Identity { bus }
     }
 
