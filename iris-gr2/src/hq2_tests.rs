@@ -3606,3 +3606,42 @@ fn a_window_whose_far_edge_is_past_any_coordinate_still_draws() {
         }
     });
 }
+
+/// The bits of FIN2 (2) or FIN3 (1) once raised, or 0 if the board never raises them.
+fn raised(g: &Gr2, flag: u32) -> u32 {
+    let up = crate::test_board::until(|| {
+        let r = g.read32(GR2_BASE + 0x6a040);
+        r.status != BUS_BUSY && r.data & flag != 0
+    });
+    if up { flag } else { 0 }
+}
+
+/// Draw four pixels of colour 5 at (50, 6), and ask for four pixels a word.
+fn pixels_to_read(g: &Gr2) {
+    use super::hq2::*;
+    cmd(g, HQ2_2D_BEGIN, 0);
+    cmd(g, HQ2_2D_MODE, 0x1009);
+    cmd(g, HQ2_2D_ROP, 5);
+    for v in [0xff, 3, 0] { data(g, v); }
+    cmd(g, HQ2_2D_LINE_SEG, 0);
+    for v in [50, 6, 54, 6, 0, 0, 0, 0] { data(g, v); }
+    cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+    cmd(g, HQ2_2D_BUF_SELECT, 2);
+    data(g, 0);
+}
+
+/// A DMA read that nobody drains is given up when the port is full. The words left in the port are not there for the
+/// next reader.
+#[test]
+fn a_pixel_dma_read_given_up_leaves_nothing_in_the_port() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        pixels_to_read(g);
+        w32(g, 0x6a04c, 0);
+        cmd(g, super::hq2::HQ2_2D_DMA_READ_PIXELS, 50);
+        for v in [6, 8, 5, 4096, 0, 0] { cmd(g, 0, v); }
+        assert_eq!(raised(g, 2), 2, "FIN2");
+        g.wait_idle();
+        assert_eq!(r32(g, 0x6a068), 0, "an empty port");
+    });
+}
