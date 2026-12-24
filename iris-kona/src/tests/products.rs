@@ -135,6 +135,25 @@ fn a_dg5_2_pipe_reports_two_channels() {
     assert_eq!(field(&block, 0x6f7, 0x70a), "030-1055-001");
 }
 
+/// The option board shows in the identity word, the two option numbers the setup tools read, and the
+/// pipe's last one-wire record, at 0x72c; a plain board has none of them.
+#[test]
+fn an_option_board_reports_its_numbers_and_record() {
+    for (display, id, numbers, dg, part, name) in [
+        (DisplayBoard::Dg5_2, 0xf939_1002, (7, 0), "030-1055-001", "", ""),
+        (DisplayBoard::Dg5_2Gvo, 0xf931_1002, (6, 3), "030-1242-001", "030-1184-002", "GVO"),
+    ] {
+        let cfg = KonaConfig::new(Product::Ir3, 1).unwrap().with_display(Some(display));
+        let block = read_config(&Fixture::with(cfg, Recorder::default()));
+        assert_eq!((word(&block, 0x344), word(&block, 0x18), word(&block, 0x4c)), (id, numbers.0, numbers.1));
+        assert_eq!(word(&block, 0x48), 1);
+        assert_eq!((word(&block, 0x14), field(&block, 0x6f7, 0x70a)), (2, dg.into()));
+        let text = |from, to| field(&block, from, to).trim_matches('\0').to_string();
+        assert_eq!((text(0x743, 0x756), text(0x768, 0x776)), (part.into(), name.into()));
+        assert_eq!(cfg.with_heads(Some(3)).is_ok(), name != "", "the option's channel can have a window");
+    }
+}
+
 /// The attach names a pipe InfiniteReality2E when the geometry board's record
 /// holds "GE16-", so the one-wire record is what makes the guest's `hinv`
 /// differ between the 2 and the 2E.
