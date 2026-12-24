@@ -271,6 +271,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Testing and builds
 
+- Linux: `kill -SEGV` on a running Octane takes it down; the first signal was
+  lost.
 - The real-time clocks' calendar arithmetic is a crate of its own,
   `iris-time`, which `iris::config` re-exports; `cargo test -p iris-time`
   runs it without building the emulator. No behaviour change.

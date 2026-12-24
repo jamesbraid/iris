@@ -759,7 +759,12 @@ mod fault {
         const SIGNALS: [libc::c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
 
         unsafe extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
-            if !info.is_null() {
+            // Linux marks a sent signal with si_code <= 0, and its siginfo holds the
+            // sender where a fault has an address. macOS reports a fault's code for both.
+            let sent = cfg!(any(target_os = "linux", target_os = "android"))
+                && !info.is_null()
+                && unsafe { (*info).si_code } <= 0;
+            if !info.is_null() && !sent {
                 let addr = unsafe { (*info).si_addr() } as usize;
                 if super::REGISTRY.dispatch(addr) {
                     return; // the load re-executes against the new page
@@ -767,6 +772,19 @@ mod fault {
             }
             let idx = SIGNALS.iter().position(|&s| s == sig).unwrap_or(0);
             let prev = unsafe { (*PREV.0.get())[idx] };
+            unsafe { chain(prev, sig, info, ctx) };
+            // A signal someone sent has no access to repeat: if the chain only
+            // restored the default, raise it again or it is lost.
+            if sent {
+                let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+                unsafe { libc::sigaction(sig, std::ptr::null(), &mut now) };
+                if now.sa_sigaction == libc::SIG_DFL {
+                    unsafe { libc::raise(sig) };
+                }
+            }
+        }
+
+        unsafe fn chain(prev: libc::sigaction, sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
             if prev.sa_flags & libc::SA_SIGINFO != 0 {
                 let f: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
                     unsafe { std::mem::transmute(prev.sa_sigaction) };
@@ -861,6 +879,27 @@ mod tests {
 
     fn entry_at(m: &SparseDeviceMap, slot: u64) -> Entry {
         unsafe { std::ptr::read_volatile(m.base().add(slot as usize)) }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sent_sigsegv_kills_the_process() {
+        super::fault::install();
+        // SAFETY: the child makes only async-signal-safe calls.
+        let status = unsafe {
+            let child = libc::fork();
+            assert!(child >= 0);
+            if child == 0 {
+                libc::setrlimit(libc::RLIMIT_CORE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 });
+                libc::kill(libc::getpid(), libc::SIGSEGV);
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            status
+        };
+        assert!(libc::WIFSIGNALED(status), "the signal was swallowed");
+        assert_eq!(libc::WTERMSIG(status), libc::SIGSEGV);
     }
 
     #[test]
