@@ -167,6 +167,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   O2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
+- VPro: a guest store to the board status word no longer crashes the emulator, and a copy or DMA naming
+  field-size code 7 no longer reads and writes the wrong bits (debug builds crashed).
+- VPro GPU raster (`raster = "wgpu"`): a large copy or a surface based past 4 GiB no longer stops the board, and
+  NaN and out-of-range texture coordinates match the CPU raster.
 - Lines and boxes far off the screen, and huge pixel draws, reads and copies, no longer freeze the graphics, hang the
   program or exhaust host memory. GR2, VPro with the CPU raster unit, and InfiniteReality (Onyx2, Onyx 3000).
 - `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
