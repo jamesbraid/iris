@@ -209,9 +209,9 @@ impl<J: Send, F: Fn(&J, Tile) + Sync> TilePool<J, F> {
         }
     }
 
-    /// The next slot to write, once retired.
+    /// Write `job` into the next slot, once retired.
     #[inline]
-    fn slot(&self) -> &mut J {
+    fn put(&self, job: J) {
         let staged = self.staged.load(Relaxed);
         let slots = self.ring.len() as u64;
 
@@ -220,7 +220,7 @@ impl<J: Send, F: Fn(&J, Tile) + Sync> TilePool<J, F> {
         }
         // SAFETY: the slot is retired and on no tile's queue: only the
         // producer reaches it.
-        unsafe { &mut *self.ring[(staged & (slots - 1)) as usize].get() }
+        unsafe { *self.ring[(staged & (slots - 1)) as usize].get() = job }
     }
 
     /// The tile holding plane pixel (x, y).
@@ -234,7 +234,7 @@ impl<J: Send, F: Fn(&J, Tile) + Sync> TilePool<J, F> {
     /// `bbox`.
     #[inline]
     pub fn push(&self, job: J, bbox: Rect) {
-        *self.slot() = job;
+        self.put(job);
         self.commit(bbox);
     }
 
