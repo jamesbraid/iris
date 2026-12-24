@@ -13,6 +13,10 @@ capture interface to automatic selection also survives a backend restart.
 These are runtime choices; saving the configuration for a later emulator
 launch remains the frontend's responsibility.
 
+The NAT passes a UDP datagram to the guest only from an address the guest has
+sent to on that port. A reply from another address of the same server is dropped,
+and so is an XDMCP answer to an indirect query that comes from another host.
+
 ## PCAP bridged networking (`--features pcap`)
 
 By default IRIS gives the guest networking through a built-in software NAT

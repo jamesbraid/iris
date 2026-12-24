@@ -1454,6 +1454,36 @@ fn udp_reply_from_another_port_keeps_its_source() {
     assert_eq!((src, sport, got.as_slice()), (gw, new_port, &b"rrq"[..]));
 }
 
+/// A host the guest has not sent to cannot reach it through the open socket.
+#[test]
+fn udp_from_a_host_the_guest_never_sent_to_is_dropped() {
+    let mut net = TestNet::default();
+    let gw = net.gw_ip;
+    let stranger = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let send = |net: &mut TestNet, dst, port| {
+        let id = net.next_id();
+        let f = net.route_to(dst).udp(id, 51003, port, b"out");
+        net.send(f);
+    };
+    send(&mut net, Ipv4Addr::new(192, 0, 2, 1), 9);
+    let port = net.e.udp_nat.values().next().unwrap().sock.local_addr().unwrap().port();
+    stranger.send_to(b"early", (Ipv4Addr::LOCALHOST, port)).unwrap();
+    for _ in 0..20 {
+        net.pump();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(net.inbox.is_empty());
+    send(&mut net, gw, 9);
+    stranger.send_to(b"late", (Ipv4Addr::LOCALHOST, port)).unwrap();
+    assert_eq!(net.wait_udp(51003).2, b"late");
+    // Another datagram to a known host leaves a full list alone.
+    let peers = |net: &mut TestNet| net.e.udp_nat.values().next().unwrap().peers.len();
+    let entry = net.e.udp_nat.values_mut().next().unwrap();
+    entry.peers.extend((entry.peers.len()..super::nat_udp::UDP_PEERS).map(|i| Ipv4Addr::from(0x0a00_0000 + i as u32)));
+    send(&mut net, gw, 9);
+    assert_eq!(peers(&mut net), super::nat_udp::UDP_PEERS);
+}
+
 /// One guest port, two peers: one host socket, each reply from its own peer.
 #[test]
 fn udp_one_guest_port_two_peers() {

@@ -3,12 +3,13 @@
 //!
 //! The mapping is endpoint-independent (RFC 4787): a guest port talks to any
 //! number of peers through the same host socket, and replies are presented
-//! from wherever they really came from. Protocols that answer from a new port
-//! (TFTP, some RPC) work. Where the guest addressed something the host knows
+//! from wherever they really came from. Only a host the guest has sent to gets
+//! through, from any port, so protocols that answer from a new one (TFTP, some
+//! RPC) work. Where the guest addressed something the host knows
 //! by another name (the gateway is host loopback, the DNS server the guest
 //! asked is our upstream), an alias maps the real address back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ use super::wake::Watched;
 use crate::devlog::LogModule;
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
+/// The most hosts remembered for one guest port; past it the list starts over.
+pub(super) const UDP_PEERS: usize = 4096;
 /// The most queries a configured resolver works on at once.
 const DNS_QUERIES: usize = 32;
 
@@ -39,6 +42,8 @@ pub(super) struct NatUdpEntry {
     client_mac: MacAddr,
     /// Real peer address → the address the guest sent to.
     aliases: HashMap<SocketAddrV4, SocketAddrV4>,
+    /// The hosts and groups the guest has sent to.
+    pub(super) peers: HashSet<Ipv4Addr>,
     /// The last destination, for status display.
     pub(super) last_dst: SocketAddrV4,
     pub(super) last_use: Instant,
@@ -170,13 +175,17 @@ impl NatEngine {
                 dlog_dev!(LogModule::Net, "NAT UDP: cannot watch the host socket for guest :{}", sport);
                 return;
             };
-            self.udp_nat.insert(key, NatUdpEntry { sock, client_mac, aliases: HashMap::new(),
+            self.udp_nat.insert(key, NatUdpEntry { sock, client_mac, aliases: HashMap::new(), peers: HashSet::new(),
                                                    last_dst: visible, last_use: Instant::now() });
         }
         let entry = self.udp_nat.get_mut(&key).unwrap();
         if real != visible {
             entry.aliases.insert(real, visible);
         }
+        if entry.peers.len() >= UDP_PEERS && !entry.peers.contains(real.ip()) {
+            entry.peers.clear();
+        }
+        entry.peers.insert(*real.ip());
         entry.client_mac = client_mac;
         entry.last_dst = visible;
         entry.last_use = Instant::now();
@@ -199,6 +208,11 @@ impl NatEngine {
         for (&key, entry) in &mut self.udp_nat {
             while let Ok((n, from)) = entry.sock.recv_from(&mut buf) {
                 let SocketAddr::V4(from) = from else { continue };
+                // Any host may answer what the guest sent to a multicast group.
+                if !entry.peers.contains(from.ip()) && !entry.peers.iter().any(Ipv4Addr::is_multicast) {
+                    dlog_dev!(LogModule::Net, "NAT UDP: dropped a datagram for guest :{} from {}, which it never sent to", key.1, from);
+                    continue;
+                }
                 let shown = entry.aliases.get(&from).copied().unwrap_or(from);
                 dlog_dev!(LogModule::Net, "NAT UDP reply {} (as {}) → guest :{} len={}", from, shown, key.1, n);
                 entry.last_use = Instant::now();

@@ -289,6 +289,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - `isolate_host_loopback = true` under `[network]` keeps the guest off the services on the host's loopback, which it
   reaches at the NAT gateway. All machines.
+- NAT: a UDP datagram reaches the guest only from a host the guest has sent to; before, anyone who found the
+  open port could send it one. All machines.
 - Live subnet, port-forward and capture-interface changes survive network-backend restarts, including
   guest resets. All machines using the shared network link.
 - IRIX 5.3 no longer freezes during NFS writes or other heavy transmit traffic. A packet could go out before
