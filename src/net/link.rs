@@ -84,7 +84,8 @@ impl Session {
             Err(e) => eprintln!("iris: {name}: network: {e}; down after this run"),
         }
         self.running = None;
-        eprintln!("iris: {name}: backend = {}", link.describe());
+        // One write: stderr is unbuffered, and another thread's line would land between the pieces.
+        eprint!("{}", format!("iris: {name}: backend = {}\n", link.describe()));
         self.running = link.spawn(name);
         let reporter = link.reporter();
         Some((link.rings.take(), reporter))
