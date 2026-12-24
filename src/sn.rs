@@ -1086,6 +1086,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
 
 impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + NodeSnapshot + 'static> Workstation for Machine<C, F> {
     fn start(&mut self) {
+        self.monitor.set_power_off(None);
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to start machine after fatal device failure: {fault}");
             return;
@@ -1125,6 +1126,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         }
     }
     fn reset(&mut self) {
+        self.monitor.set_power_off(None);
         self.stop();
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to reset machine after fatal device failure: {fault}");

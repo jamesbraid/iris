@@ -111,6 +111,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Front ends
 
+- iris-gui: stopping the CPU from the monitor no longer counts as a guest
+  power-off, and a power-off whose disks could not be flushed is reported and
+  leaves the machine up.
 - A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
   Resume); it used to start cold, with its disks as after a power cut. The guest is kept still from the save to the stop:
   it could run on for a moment and write to a disk the saved state then no longer matched. A resumed state is deleted,

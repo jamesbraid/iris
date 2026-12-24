@@ -75,7 +75,7 @@ pub enum Cmd {
 
 // Command completions come from the worker; Status arrives on its periodic
 // tick. PowerOff is reserved and has no producer; the GUI detects a guest
-// shutdown through Status::cpu_stopped.
+// shutdown through Status::guest_power_off.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum Evt {
@@ -137,11 +137,11 @@ pub struct Status {
     /// PROM after an IRIX `halt` (0 MIPS). When set, the guest has shut down and
     /// stopping the machine can't corrupt a disk — see [`crate::model::safe_stop`].
     pub cpu_halted: bool,
-    /// The CPU thread has actually stopped — a soft power-off called
-    /// `Machine::stop`. Unlike `cpu_halted` this is NOT set by mere 0-MIPS idle
-    /// (PROM prompt, idle desktop), so it's the precise "the machine powered
-    /// off" signal the framebuffer overlay uses.
+    /// The CPU thread is not running: a power-off or a monitor `stop`, not mere
+    /// 0-MIPS idle. A guest power-off is `guest_power_off`.
     pub cpu_stopped: bool,
+    /// The guest powered itself off; whether its disks then flushed.
+    pub guest_power_off: Option<bool>,
     /// At least one attached CHD has diff-borne changes pending a fold-back into
     /// its base on a clean shutdown — drives the "Synchronizing disks" step.
     pub chd_sync_pending: bool,
@@ -225,6 +225,7 @@ impl Status {
         self.dirty_cow = s.dirty_cow;
         self.cpu_halted = s.cpu_halted;
         self.cpu_stopped = s.cpu_stopped;
+        self.guest_power_off = s.guest_power_off;
         self.chd_sync_pending = s.chd_sync_pending;
         self.net_frames = s.net_frames;
         self.net_guest_ip = s.net_guest_ip;
@@ -424,6 +425,7 @@ impl EmulatorHandle {
                     // Clear a stale stop from the previous run so the new boot
                     // isn't dimmed before the first status tick lands.
                     self.status.cpu_stopped = false;
+                    self.status.guest_power_off = None;
                     // Fresh machine → fresh NAT counter (starts at 0); reset our
                     // tracking so the indicator starts red and only greens on
                     // this run's first observed NAT traffic.
@@ -622,11 +624,11 @@ fn worker_loop(
                     rates = r;
                 }
                 let (mips, kernel_hz) = rates;
-                // A stopped CPU thread can signal guest power-off. Zero
-                // throughput can also mean an idle or halted guest; keep
+                // Zero throughput can also mean an idle or halted guest; keep
                 // that separate from the actual thread lifecycle.
                 let cpu_stopped = machine.as_ref().map_or(true, |m| !m.cpu_is_running());
                 let cpu_halted = cpu_stopped || mips == 0.0;
+                let guest_power_off = machine.as_ref().and_then(|m| m.guest_power_off()).map(|p| p.flushed);
                 let chd_sync_pending = machine.as_ref().map_or(false, |m| m.pending_chd_sync_count() > 0);
                 let net_frames = machine.as_ref().map_or(0, |m| m.net_guest_frames());
                 let net_guest_ip = machine.as_ref().and_then(|m| m.net_observed_guest_ip());
@@ -637,7 +639,7 @@ fn worker_loop(
                 let (disks, audio_moving, has_audio) =
                     machine.as_ref().map_or((Vec::new(), false, false), |m| lights.sample(&**m));
                 let status = Status {
-                    mips, kernel_hz, cpu_halted, cpu_stopped, chd_sync_pending,
+                    mips, kernel_hz, cpu_halted, cpu_stopped, guest_power_off, chd_sync_pending,
                     net_frames, net_guest_ip, net_guest_gateway, net_nat_gateway,
                     pcap_status, disks, audio_moving, has_audio,
                     ..Status::default()
