@@ -299,9 +299,9 @@ impl Product {
 pub struct KonaConfig {
     /// The product the pipe is, a row of `PRODUCTS`.
     pub product: Product,
-    /// The chassis: the Onyx 3000 carries another part of the GE16-4.
+    /// The chassis: how many raster managers fit, and which part the GE16-4 is.
     pub host: Host,
-    /// Raster managers: the deskside holds one or two.
+    /// Raster managers: one or two, or four in a graphics module.
     pub rm_count: u32,
     /// The display generator, when not the product's usual one.
     pub display: Option<DisplayBoard>,
@@ -330,14 +330,22 @@ pub struct KonaConfig {
 }
 
 impl KonaConfig {
-    /// A `product` pipe with `rm_count` raster managers in pipe slot 0.
+    /// A `product` pipe with `rm_count` raster managers in pipe slot 0 of an Onyx2 deskside.
     pub fn new(product: Product, rm_count: u32) -> Result<Self, String> {
-        if rm_count != 1 && rm_count != 2 {
-            return Err(format!(
-                "kona: rm-count {rm_count}: an Onyx2 deskside pipe holds one or two raster managers"
-            ));
+        KonaConfig { product, ..KonaConfig::default() }.with_raster_managers(rm_count)
+    }
+
+    /// `rm_count` raster managers, as many as `host` holds: name the chassis first.
+    pub fn with_raster_managers(mut self, rm_count: u32) -> Result<Self, String> {
+        // The first pipe of a graphics module has four raster manager slots, the deskside two.
+        match (self.host, rm_count) {
+            (_, 1 | 2) => {}
+            (Host::Onyx2Deskside, _) => return Err(format!("kona: rm-count {rm_count}: an Onyx2 deskside pipe holds one or two raster managers")),
+            (_, 4) => {}
+            _ => return Err(format!("kona: rm-count {rm_count}: an {} pipe holds one, two or four raster managers", self.host.name())),
         }
-        Ok(KonaConfig { product, rm_count, ..KonaConfig::default() })
+        self.rm_count = rm_count;
+        Ok(self)
     }
 
     /// An InfiniteReality2 with `rm_count` RM7 boards in pipe slot 0.
