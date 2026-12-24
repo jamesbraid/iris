@@ -277,11 +277,12 @@ impl Background {
             .map_or(Ok(()), |f| f.sync_all())
             .and(record.map_or(Ok(()), |f| f.sync_all()))
             .and(durable.map_or(Ok(()), |d| d.sync_data()));
-        if synced.is_err() {
-            self.pending.store(true, Ordering::Relaxed);
-        }
-        if synced.is_ok() {
-            self.syncs.fetch_add(1, Ordering::Relaxed);
+        match &synced {
+            Ok(()) => _ = self.syncs.fetch_add(1, Ordering::Relaxed),
+            Err(e) => {
+                self.pending.store(true, Ordering::Relaxed);
+                note_write_error(e);
+            }
         }
         synced.map(|()| true)
     }
@@ -333,6 +334,22 @@ impl Background {
         if let Some(t) = self.waker.get() {
             t.unpark();
         }
+    }
+}
+
+static HOST_DISK_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// How many writes and syncs of disk images have failed in this process
+/// because the host's disk was full. The guest sees only a write error, and a
+/// host that watches this can pause it until there is room.
+pub fn host_disk_full_errors() -> u64 {
+    HOST_DISK_FULL.load(Ordering::Acquire)
+}
+
+/// Count `e`, from a write or sync of a disk image, if the host's disk is full.
+pub(crate) fn note_write_error(e: &io::Error) {
+    if e.kind() == io::ErrorKind::StorageFull {
+        HOST_DISK_FULL.fetch_add(1, Ordering::AcqRel);
     }
 }
 

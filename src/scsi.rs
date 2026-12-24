@@ -19,7 +19,7 @@ mod bus;
 pub use attach::{attach_failed, attach_from_config, attach_table, Attached, DaynaportRef, TableRef};
 pub use bus::{DiskActivity, DiskCounts, ScsiBus, ScsiIdentities, ScsiTarget, Targets};
 
-use crate::block_node::{Background, ChangerNode, Removable, BlockNode};
+use crate::block_node::{note_write_error, Background, ChangerNode, Removable, BlockNode};
 
 /// Attach the SCSI devices of a machine whose Ethernet is built in, and return its scratch
 /// image and its disks as a snapshot manifest records them. A `daynaport` entry is refused,
@@ -339,6 +339,11 @@ impl ScsiDevice {
         self
     }
 
+    /// Put what the guest wrote on the host's disk.
+    fn store_writes(&mut self) -> io::Result<()> {
+        self.media.node_mut().flush_data().inspect_err(note_write_error)
+    }
+
     /// Whether physical media is loaded. For HDDs always true; for CD-ROMs
     /// false when the tray is empty.
     pub fn has_media(&self) -> bool { self.media.present() }
@@ -599,13 +604,14 @@ impl ScsiDevice {
         // The guest sees only "write error", so the host's reason, such as a
         // full disk under the image, goes to the log.
         if let Err(e) = self.media.node_mut().write(lba * self.logical_block_size, data) {
+            note_write_error(&e);
             eprintln!("SCSI WRITE failed on the host: lba={lba} count={count}: {e}");
             return Ok(self.check_condition(0x03, 0x0c, 0x00)); // MEDIUM ERROR: write error
         }
         // The backend has the data, but only a sync puts it on the host's disk.
         // The guest asks for that with FUA, or for every write by clearing WCE.
         if fua || !self.write_cache {
-            if let Err(e) = self.media.node_mut().flush_data() {
+            if let Err(e) = self.store_writes() {
                 eprintln!("SCSI WRITE sync failed on the host: lba={lba} count={count}: {e}");
                 return Ok(self.check_condition(0x03, 0x0c, 0x00));
             }
@@ -849,7 +855,7 @@ impl ScsiDevice {
         self.write_cache = write_cache;
         // A guest that clears WCE believes what it wrote so far is stored.
         if cleared {
-            if let Err(e) = self.media.node_mut().flush_data() {
+            if let Err(e) = self.store_writes() {
                 eprintln!("SCSI MODE SELECT sync failed on the host: {e}");
                 return Err(self.check_condition(0x03, 0x0c, 0x00)); // MEDIUM ERROR: write error
             }
@@ -1274,7 +1280,7 @@ impl ScsiTarget for ScsiDevice {
             // disk is synced before the command completes.
             scsi_cmd::SYNCHRONIZE_CACHE_10 | scsi_cmd::SYNCHRONIZE_CACHE_16 => {
                 if !self.is_cdrom() {
-                    self.media.node_mut().flush_data()?;
+                    self.store_writes()?;
                 }
                 ScsiResponse { status: 0x00, data: vec![] }
             }
@@ -1749,6 +1755,14 @@ mod tests {
     struct Counts {
         flushes: AtomicU64,
         data_syncs: AtomicU64,
+        /// The host's disk has no room for a write, or for a sync.
+        no_room: [std::sync::atomic::AtomicBool; 2],
+    }
+
+    impl Counts {
+        fn room(&self, sync: bool) -> io::Result<()> {
+            if self.no_room[usize::from(sync)].load(Ordering::SeqCst) { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+        }
     }
 
     impl CountingNode {
@@ -1767,6 +1781,7 @@ mod tests {
             Ok(())
         }
         fn write(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.counts.room(false)?;
             self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
             Ok(())
         }
@@ -1775,6 +1790,7 @@ mod tests {
             Ok(())
         }
         fn flush_data(&mut self) -> io::Result<()> {
+            self.counts.room(true)?;
             self.counts.data_syncs.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1783,6 +1799,24 @@ mod tests {
             Ok(crate::block_node::BlockStatus::data(len))
         }
         fn backing(&self) -> Option<&dyn crate::block_node::BlockNode> { None }
+    }
+
+    #[test]
+    fn a_full_host_disk_is_counted_and_the_guest_gets_a_write_error() {
+        use crate::block_node::host_disk_full_errors;
+        let (dev, counts) = CountingNode::device(8);
+        let mut dev = dev.with_write_cache(false);
+        let write = request(&[0x2a, 0, 0, 0, 0, 1, 0, 0, 1, 0], Some(vec![1; 512]));
+        for full in &counts.no_room {
+            let before = host_disk_full_errors();
+            full.store(true, Ordering::SeqCst);
+            assert_eq!(dev.request(&write).unwrap().status, 0x02);
+            let sense = run(&mut dev, &[0x03, 0, 0, 0, 18, 0]);
+            assert_eq!((sense.data[2], sense.data[12]), (0x03, 0x0c));
+            assert!(host_disk_full_errors() > before);
+            full.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(dev.request(&write).unwrap().status, 0x00);
     }
 
     #[test]

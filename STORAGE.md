@@ -161,6 +161,10 @@ to the table above if it holds accepted writes in memory. Tests to copy, in
 ignored `kill_mid_write_leaves_a_chd_that_opens` in
 `src/block_node_sync_bench.rs`.
 
+When the host's disk is full, the guest gets a write error and the host's
+reason goes to the log. A program that runs iris as a library can read
+`block_node::host_disk_full_errors()`, which counts these, and pause the guest.
+
 ## Copy-on-write disk overlay
 
 Protects disk images from corruption during development and testing. The base
