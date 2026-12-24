@@ -22,7 +22,7 @@
 
 // The modules here were written as part of `iris` and name the layers
 // below through `crate::`; these keep those paths.
-pub(crate) use iris_base::{devlog, gfifo, gl, host_simd, trace_sink, traits};
+pub(crate) use iris_base::{chunk_store, devlog, gfifo, gl, host_simd, trace_sink, traits};
 #[cfg(feature = "perfetto")]
 pub(crate) use iris_base::perfetto;
 #[cfg(test)]
