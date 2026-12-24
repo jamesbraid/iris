@@ -1721,3 +1721,12 @@ fn a_float_colour_channel_is_stored_as_floor_of_256_times_it() {
         assert_eq!(float_channel(bits), want, "{bits:#x}");
     }
 }
+
+/// Source code 0x68 carries an alpha like the other luminance-alpha codes.
+#[test]
+fn a_16_bit_luminance_alpha_burst_stores_its_alpha() {
+    let (mut s, _) = window();
+    burst_image(&mut s, (40, 61, 42, 60), 0x0f00_1068, image::FMT_CI, &[0x1122_5566, 0xd3d3_7a7a]);
+    assert_eq!(pixel(&s, 0, 40, 60), 0x1111_1155);
+    assert_eq!(pixel(&s, 0, 41, 60), 0xd3d3_d37a);
+}
