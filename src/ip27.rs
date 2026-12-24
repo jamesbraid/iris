@@ -475,7 +475,7 @@ pub(crate) fn pci_devices(
         ],
         disks,
         disk_slots,
-        vpro: Vec::new(),
+        boards: Vec::new(),
         blockers: Vec::new(),
         cards: None,
     };

@@ -1088,6 +1088,14 @@ impl OctaneMachine {
             .collect()
     }
 
+    /// The graphics boards a snapshot keeps, in load order.
+    fn saved_boards(&self) -> Vec<crate::snapshot::BoardRef<'_>> {
+        use crate::snapshot::{BoardList, BoardRef};
+        let impact = self.gfx.iter().map(|(at, g)| -> BoardRef { (board_state("impact", at, self.gfx.len()), BoardList::Impact, &**g) });
+        let vpro = self.vpro.iter().map(|(at, v)| -> BoardRef { (board_state("vpro", at, self.vpro.len()), BoardList::Vpro, &**v) });
+        impact.chain(vpro).collect()
+    }
+
     /// Every device's state but the CPU's. Called with the machine stopped.
     fn save_board(&self) -> toml::Value {
         let lines = self.flash_lines.iter().map(|f| f.save_state()).collect();
@@ -1257,13 +1265,10 @@ impl Workstation for OctaneMachine {
         self.cards.snapshot_blocker()
     }
     fn snapshot_layout(&self) -> crate::snapshot::Layout {
-        use crate::snapshot::BoardList;
         let cpu = &self.cpus[0];
         let mut states: Vec<String> = (0..self.cpus.len()).map(cpu_state).collect();
         states.push("octane".into());
         states.extend((!self.cards.is_empty()).then(|| "cards".to_string()));
-        let impact = self.gfx.iter().map(|(at, _)| (board_state("impact", at, self.gfx.len()), BoardList::Impact));
-        let vpro = self.vpro.iter().map(|(at, _)| (board_state("vpro", at, self.vpro.len()), BoardList::Vpro));
         crate::snapshot::Layout {
             machine: Some(SNAPSHOT_MACHINE),
             disks: self.disks.clone(),
@@ -1274,24 +1279,21 @@ impl Workstation for OctaneMachine {
             states,
             files: vec![("flash.bin".into(), self.flash.size())],
             memory: vec![self.ram.bank_words().iter().map(|b| b.len()).sum()],
-            boards: impact.chain(vpro).collect(),
+            boards: self.saved_boards().into_iter().map(|(state, list, _)| (state, list)).collect(),
             ..Default::default()
         }
     }
     fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> {
-        use crate::snapshot::{Board, BoardList};
         let mut states: Vec<_> = self.cpus.iter().enumerate().map(|(n, c)| (cpu_state(n), c.save_state())).collect();
         states.push(("octane".into(), self.save_board()));
         if !self.cards.is_empty() {
             states.push(("cards".into(), self.cards.save_state()));
         }
-        let impact = self.gfx.iter().map(|(at, g)| g.snapshot_parts().map(|p| Board::new(board_state("impact", at, self.gfx.len()), BoardList::Impact, p)));
-        let vpro = self.vpro.iter().map(|(at, v)| v.snapshot_parts().map(|p| Board::new(board_state("vpro", at, self.vpro.len()), BoardList::Vpro, p)));
         Ok(crate::snapshot::Image {
             states,
             files: vec![("flash.bin".into(), self.flash.contents())],
             memory: self.ram.bank_words().into_iter().map(|w| (0, w.into())).collect(),
-            boards: impact.chain(vpro).collect::<Result<_, String>>()?,
+            boards: crate::snapshot::Board::capture(self.saved_boards())?,
             ..Default::default()
         })
     }
@@ -1305,15 +1307,7 @@ impl Workstation for OctaneMachine {
         self.ram.restore_bank_words(&image.memory[0].1)?;
         let none = toml::Value::Table(Default::default());
         self.load_board(image.state("octane")?, image.state("cards").unwrap_or(&none))?;
-        for (at, gfx) in &self.gfx {
-            let b = image.board(&board_state("impact", at, self.gfx.len())).ok_or_else(|| format!("snapshot has no state for the IMPACT board at {at}"))?;
-            gfx.restore_snapshot_parts(&b.metadata, &b.parts)?;
-        }
-        for (at, vpro) in &self.vpro {
-            let b = image.board(&board_state("vpro", at, self.vpro.len())).ok_or_else(|| format!("snapshot has no state for the VPro board at {at}"))?;
-            vpro.restore_snapshot_parts(&b.metadata, &b.parts)?;
-        }
-        Ok(())
+        image.restore_boards(self.saved_boards())
     }
     fn with_disk_buses(&self, f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
         let places = crate::topology::scsi_buses(&MachineProfile::OctaneIp30.slots()).into_iter().map(|b| b.1);
@@ -2432,6 +2426,7 @@ mod snapshot_tests {
             crate::snapshot::save_in(&mut m, &saves, "x").unwrap();
             let names: Vec<_> = Snapshot::new(saves.join("x")).read_chunks_manifest().unwrap().mgras_chunks.into_iter().map(|c| c.name).collect();
             assert!(names.iter().any(|n| n.starts_with("impact_xio12/")) && names.iter().any(|n| n.starts_with("impact_xio11/")), "{names:?}");
+            crate::snapshot::assert_boards_saved(&m, &saves, "x", &[("impact_xio12", &*m.gfx[0].1), ("impact_xio11", &*m.gfx[1].1)]);
             set(&m, [0xaaaa_aaaa, 0xbbbb_bbbb]);
             crate::snapshot::load_in(&mut m, &saves, "x").unwrap();
             for (w, v) in [(12, 0x1111_2222), (11, 0x3333_4444)] {
@@ -2477,6 +2472,7 @@ mod snapshot_tests {
             let mut names: Vec<_> = snap.read_chunks_manifest().unwrap().odyssey_chunks.into_iter().map(|c| c.name).collect();
             names.sort_unstable();
             assert_eq!(names, ["vpro_xio10/state", "vpro_xio10/vram", "vpro_xio11/state", "vpro_xio11/vram"]);
+            crate::snapshot::assert_boards_saved(&m, &saves, "x", &[("vpro_xio11", &*m.vpro[0].1), ("vpro_xio10", &*m.vpro[1].1)]);
 
             m.restart_peripherals();
             for (w, v) in [(11, 0xaaaa_aaaa), (10, 0xbbbb_bbbb)] {

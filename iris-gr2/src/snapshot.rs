@@ -1,6 +1,7 @@
 use super::hq2::Hq2Engine;
 use super::re3::{Re3Context, FB_H, FB_W, REGMASK, STREAM_WRITE};
 use super::{Gr2, Gr2Regs, Gr2Variant, GEDMA_OUT_WORDS};
+use crate::traits::{BoardParts, SaveableBoard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -8,8 +9,6 @@ use std::sync::atomic::Ordering;
 
 const GR2_SNAPSHOT_VERSION: u32 = 1;
 const GR2_STATE_MAX_BYTES: usize = 8 << 20;
-
-pub type Gr2SnapshotParts = (String, Vec<(String, Vec<u32>)>);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,10 +158,10 @@ fn validate_re3(ctx: &Re3Context) -> Result<(), String> {
     Ok(())
 }
 
-impl Gr2 {
+impl SaveableBoard for Gr2 {
     /// Complete architectural GR2 state split into exact named word streams.
     /// HQ2, RE3, and the display worker must already be stopped.
-    pub fn snapshot_parts(&self) -> Result<Gr2SnapshotParts, String> {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
         if self.running.load(Ordering::Acquire) {
             return Err("GR2 workers must be stopped before taking a snapshot".into());
         }
@@ -233,7 +232,7 @@ impl Gr2 {
 
     /// Restore a complete GR2 snapshot. All payloads are decoded and
     /// validated before any live architectural state changes.
-    pub fn restore_snapshot_parts(
+    fn restore_snapshot_parts(
         &self,
         metadata: &str,
         parts: &[(String, Vec<u32>)],
@@ -432,6 +431,34 @@ mod tests {
             #[cfg(feature = "gr2-jit")]
             assert_eq!(unsafe { (*g.re3.get()).jit.mode }, jit_mode);
         }
+    }
+
+    /// Every block of the state: a fresh board that loads it saves the same parts.
+    #[test]
+    fn a_fresh_board_saves_what_it_loaded() {
+        let g = live_gr2(Gr2Variant::Xz);
+        command(&g, PUC_INIT, 1);
+        command(&g, PUC_RECTI2D, 10);
+        data(&g, 20);
+        g.wait_idle();
+        assert!(g.gedma_push(0xfeed_cafe));
+        g.stop();
+        unsafe {
+            (*g.regs.get()).ab1 = 0x12;
+            let re3 = &mut *g.re3.get();
+            re3.ctx.reg[crate::re3::REG_R] = 0x31;
+            re3.vram[5] = 0x52;
+            re3.zbuf[5] = 0x73;
+        }
+        g.fin2_wait.store(1, Ordering::Release);
+        let saved = g.snapshot_parts().unwrap();
+        // The names are in saved files.
+        assert_eq!(saved.1.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["state", "vram", "zbuf"]);
+
+        let fresh = live_gr2(Gr2Variant::Xz);
+        fresh.stop();
+        fresh.restore_snapshot_parts(&saved.0, &saved.1).unwrap();
+        assert!(fresh.snapshot_parts().unwrap() == saved);
     }
 
     #[test]

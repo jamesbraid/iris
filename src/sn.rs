@@ -23,6 +23,7 @@ use crate::monitor::{Monitor, DEFAULT_PORT as DEFAULT_MONITOR_PORT};
 use crate::net::{GatewayConfig, Link};
 use crate::perf_monitor::PerfMonitor;
 use crate::scsi::ScsiBus;
+use crate::snapshot::BoardList;
 use crate::workstation::{register_system_controller, DiscChanger, MachineRef, MachineSlot, Workstation};
 use crate::physical::{BankMapping, Physical};
 use crate::ppmem::devmap::{Entry, SLOT_SHIFT};
@@ -772,9 +773,8 @@ pub struct IoSnapshot {
     pub blockers: Vec<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// The option cards, saved as the `cards` part with their disks and slots.
     pub cards: Option<Arc<crate::devices::AttachedCards>>,
-    /// The VPro boards, each under the state its metadata is kept in; their memory goes in the
-    /// snapshot's VPro list.
-    pub vpro: Vec<(String, Arc<crate::dev::odyssey::Odyssey>)>,
+    /// The graphics boards, as [`crate::snapshot::BoardRef`] has them.
+    pub boards: Vec<(String, BoardList, Arc<dyn SaveableBoard>)>,
 }
 
 /// How a bus's disks sit under its slot in a snapshot's manifest.
@@ -1026,6 +1026,10 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         lens
     }
 
+    fn saved_boards(&self) -> Vec<crate::snapshot::BoardRef<'_>> {
+        self.io.snapshot.iter().flat_map(|s| &s.boards).map(|(state, list, board)| (state.clone(), *list, &**board as _)).collect()
+    }
+
     fn save_board(&self) -> Result<toml::Value, String> {
         let io = self.io.snapshot.as_ref().ok_or("the board's I/O has no saved state")?;
         let nodes = self.nodes.iter().enumerate().map(|(i, n)| {
@@ -1209,7 +1213,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             cpus: self.cpus().count(),
             states,
             memory: self.memory_lens(),
-            boards: self.io.snapshot.iter().flat_map(|s| &s.vpro).map(|(state, _)| (state.clone(), crate::snapshot::BoardList::Vpro)).collect(),
+            boards: self.saved_boards().into_iter().map(|(state, list, _)| (state, list)).collect(),
             files: self.nodes.iter().enumerate().filter_map(|(n, node)| node.flash.contents_len().map(|len| (flash_file(n), len))).collect(),
             ..Default::default()
         }
@@ -1218,9 +1222,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         let mut states: Vec<_> = self.cpus().enumerate().map(|(n, c)| (cpu_state(n), c.save_state())).collect();
         states.push((SNAPSHOT_STATE.into(), self.save_board()?));
         let files = self.nodes.iter().enumerate().filter_map(|(n, node)| node.flash.contents().map(|b| (flash_file(n), b))).collect();
-        let boards = self.io.snapshot.iter().flat_map(|s| &s.vpro)
-            .map(|(state, v)| v.snapshot_parts().map(|p| crate::snapshot::Board::new(state.clone(), crate::snapshot::BoardList::Vpro, p)))
-            .collect::<Result<_, String>>()?;
+        let boards = crate::snapshot::Board::capture(self.saved_boards())?;
         // Node by node, so each list holds node 0's words, then node 1's.
         let memory = self.nodes.iter().flat_map(|n| n.chip.memory()).collect();
         Ok(crate::snapshot::Image { states, files, boards, memory, ..Default::default() })
@@ -1252,11 +1254,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             }
         }
         self.load_board(image.state(SNAPSHOT_STATE)?)?;
-        for (state, vpro) in self.io.snapshot.iter().flat_map(|s| &s.vpro) {
-            let b = image.board(state).ok_or_else(|| format!("snapshot has no state for the VPro board {state}"))?;
-            vpro.restore_snapshot_parts(&b.metadata, &b.parts)?;
-        }
-        Ok(())
+        image.restore_boards(self.saved_boards())
     }
     fn with_disk_buses(&self, f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
         let Some(io) = &self.io.snapshot else { return f(&[]) };

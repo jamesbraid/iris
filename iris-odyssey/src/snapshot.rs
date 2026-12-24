@@ -5,6 +5,7 @@ use super::display_fifo::DisplayFifoSnapshot;
 use super::interface::HostInterfaceSnapshot;
 use super::reader::DisplayRegsSnapshot;
 use super::Odyssey;
+use crate::traits::{BoardParts, SaveableBoard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -93,10 +94,10 @@ fn decode_state(bytes: &[u8]) -> Result<OdysseyState, String> {
     Ok(state)
 }
 
-impl Odyssey {
+impl SaveableBoard for Odyssey {
     /// Architectural state and VRAM split into named word streams. The
     /// board and raster workers must already be stopped.
-    pub fn snapshot_parts(&self) -> Result<(String, Vec<(String, Vec<u32>)>), String> {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
         if self.running.load(Ordering::Acquire) {
             return Err("VPro workers must be stopped before taking a snapshot".into());
         }
@@ -148,7 +149,7 @@ impl Odyssey {
 
     /// Restore a complete VPro snapshot after the machine's power-on reset.
     /// Every named payload is decoded and validated before live state changes.
-    pub fn restore_snapshot_parts(
+    fn restore_snapshot_parts(
         &self,
         metadata: &str,
         parts: &[(String, Vec<u32>)],
@@ -391,6 +392,27 @@ mod tests {
                 "{product}"
             );
         }
+    }
+
+    /// Every block of the state: a fresh board that loads it saves the same parts.
+    #[test]
+    fn a_fresh_board_saves_what_it_loaded() {
+        let vpro = board("v6");
+        vpro.state.with_stopped_board(|board| {
+            board.widget.memory_control = 0x1111;
+            board.vram.ptr_shared().write_words_untracked(0, &[0x2222]);
+            board.restore_raster_snapshot(5).unwrap();
+        });
+        vpro.state.front.lock().sw_token = 0x3333;
+        vpro.state.display_fifo.lock().index = 4;
+        let mut regs = vpro.state.shared.regs.read();
+        regs.lut[7] = 0x4444;
+        vpro.state.shared.regs.restore(&regs).unwrap();
+        let saved = vpro.snapshot_parts().unwrap();
+
+        let fresh = board("v6");
+        fresh.restore_snapshot_parts(&saved.0, &saved.1).unwrap();
+        assert!(fresh.snapshot_parts().unwrap() == saved);
     }
 
     #[test]

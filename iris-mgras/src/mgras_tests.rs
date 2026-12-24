@@ -13,7 +13,7 @@ use super::record::tests::{live_board, live_board_of, poll_until, read, replay_r
 use super::record::load_text;
 use super::Mgras;
 use crate::gfx_display::GraphicsBoard;
-use crate::traits::{BusDevice, BusRead32, BusRead8, BUS_OK};
+use crate::traits::{BusDevice, BusRead32, BusRead8, SaveableBoard, BUS_OK};
 
 const CFIFO: u32 = 0x70080;
 const RASTER: u32 = 0x7C000;
@@ -178,6 +178,45 @@ fn snapshots_round_trip_and_drawing_continues_on_every_impact_product() {
         block(&m, 31, 40, 31, 40);
         assert_eq!(m.fb_pixel(31, 40), 0x12, "continued {kind:?}");
         m.stop_engines();
+    }
+}
+
+/// Every part and the metadata: a fresh board that loads them saves the same.
+#[test]
+fn a_fresh_board_saves_what_it_loaded() {
+    let m = live_board_of(GraphicsBoard::MaxImpact);
+    x_server(&m);
+    direct_rss(&m, FILLMODE, FILL_FAST, false);
+    direct_rss(&m, FILL_COLOR_R, 0x12, false);
+    block(&m, 30, 40, 30, 40);
+    m.stop_engines();
+    unsafe {
+        (*m.front.get()).ge_revision = 7;
+        (*m.eng.get()).dma_regs[5] = 0x1234;
+        let planes = &mut *m.planes.get();
+        planes.cid[77] = 3;
+        // A texel in the middle of texture memory.
+        let mut te = planes.te.snapshot_bytes().unwrap();
+        let mid = te.len() / 2;
+        te[mid] ^= 0x5a;
+        planes.te.apply_snapshot(crate::te1::Te1::decode_snapshot(&te).unwrap());
+    }
+    m.probe[0].store(9, std::sync::atomic::Ordering::Release);
+    let saved = m.snapshot_parts().unwrap();
+    // The names are in saved files.
+    assert_eq!(saved.1.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["front", "hq3", "rss0", "rss1", "pixmem", "cid", "te1"]);
+
+    let fresh = live_board_of(GraphicsBoard::MaxImpact);
+    fresh.stop_engines();
+    let blank = fresh.snapshot_parts().unwrap();
+    for (part, blank) in saved.1.iter().zip(&blank.1) {
+        assert!(part != blank, "{} is blank and tests nothing", part.0);
+    }
+    fresh.restore_snapshot_parts(&saved.0, &saved.1).unwrap();
+    let loaded = fresh.snapshot_parts().unwrap();
+    assert_eq!(loaded.0, saved.0);
+    for (part, want) in loaded.1.iter().zip(&saved.1) {
+        assert!(part == want, "{}", part.0);
     }
 }
 

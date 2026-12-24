@@ -1505,8 +1505,16 @@ impl Machine {
         Ok((rex3.save_state(), rex3.snapshot_framebuffers_inmem()))
     }
 
+    /// The boards a snapshot keeps in parts, in load order. Newport's planes are the image's framebuffer.
+    fn saved_boards(&self) -> Vec<crate::snapshot::BoardRef<'_>> {
+        use crate::snapshot::{BoardList, BoardRef};
+        let b = &self.board;
+        let impact = [(&b.mgras, "mgras"), (&b.mgras_head1, MGRAS_HEAD1_STATE)];
+        let impact = impact.into_iter().filter_map(|(m, state)| Some((state.into(), BoardList::Impact, &**m.as_ref()? as _)));
+        impact.chain(b.gr2.as_ref().map(|g| -> BoardRef { ("gr2".into(), BoardList::Gr2, &**g) })).collect()
+    }
+
     fn capture_image(&self) -> Result<crate::snapshot::Image<'static>, String> {
-        use crate::snapshot::{Board, BoardList};
         let mut image = crate::snapshot::Image::default();
         self.each_saved_device(&mut |name, dev| Ok(image.states.push((name.into(), dev.save_state()))))?;
         if let Some(rex3) = &self.board.rex3 {
@@ -1520,10 +1528,7 @@ impl Machine {
             let be = |words: Vec<u32>| words.iter().flat_map(|w| w.to_be_bytes()).collect();
             image.files = vec![("rex3_head1_rgb.bin".into(), be(rgb)), ("rex3_head1_aux.bin".into(), be(aux))];
         }
-        let mgras = [(&self.board.mgras, "mgras"), (&self.board.mgras_head1, MGRAS_HEAD1_STATE)]
-            .into_iter().filter_map(|(m, state)| Some(m.as_ref()?.snapshot_parts().map(|p| Board::new(state, BoardList::Impact, p))));
-        let gr2 = self.board.gr2.as_ref().map(|g| g.snapshot_parts().map(|p| Board::new("gr2", BoardList::Gr2, p)));
-        image.boards = mgras.chain(gr2).collect::<Result<_, _>>()?;
+        image.boards = crate::snapshot::Board::capture(self.saved_boards())?;
         image.memory = (0..4).map(|i| (i, self.board.phys.snapshot_bank_inmem(i).into())).collect();
         Ok(image)
     }
@@ -1599,15 +1604,11 @@ impl Workstation for Machine {
         self.board.virtio_9p.as_ref().map(|_| "a virtio-9p share keeps the guest's open files, which a snapshot does not hold".into())
     }
     fn snapshot_layout(&self) -> crate::snapshot::Layout {
-        use crate::snapshot::BoardList;
         let mut states = Vec::new();
         let _ = self.each_saved_device(&mut |name, _| Ok(states.push(name.to_string())));
         states.extend(self.board.rex3.iter().map(|_| "rex3".to_string()));
         states.extend(self.board.rex3_head1.iter().map(|_| "rex3_head1".to_string()));
         let head1 = |f: &str| (f.to_string(), 0);
-        let impact = [(&self.board.mgras, "mgras"), (&self.board.mgras_head1, MGRAS_HEAD1_STATE)]
-            .map(|(m, state)| m.is_some().then(|| (state.to_string(), BoardList::Impact)));
-        let boards = impact.into_iter().chain([self.board.gr2.is_some().then_some(("gr2".to_string(), BoardList::Gr2))]);
         crate::snapshot::Layout {
             disks: self.disks.clone(),
             slots: self.gio_slots.clone(),
@@ -1617,7 +1618,7 @@ impl Workstation for Machine {
             files: if self.board.rex3_head1.is_some() { vec![head1("rex3_head1_rgb.bin"), head1("rex3_head1_aux.bin")] } else { Vec::new() },
             memory: self.board.phys.banks().iter().map(|b| b.size() / 4).collect(),
             framebuffer: self.board.rex3.is_some(),
-            boards: boards.flatten().collect(),
+            boards: self.saved_boards().into_iter().map(|(state, list, _)| (state, list)).collect(),
             ..Default::default()
         }
     }
@@ -1640,19 +1641,7 @@ impl Workstation for Machine {
         if let (Some(rex3), Some((rgb, aux))) = (&self.board.rex3, &image.framebuffer) {
             rex3.try_restore_framebuffers_inmem(rgb, aux).map_err(|e| format!("restore REX3 framebuffers: {e}"))?;
         }
-        if let Some(mgras) = &self.board.mgras {
-            let b = image.board("mgras").ok_or("image has no state for the configured IMPACT board")?;
-            mgras.restore_snapshot_parts(&b.metadata, &b.parts)?;
-        }
-        if let Some(mgras) = &self.board.mgras_head1 {
-            let b = image.board(MGRAS_HEAD1_STATE).ok_or("image has no state for the IMPACT board in gio0")?;
-            mgras.restore_snapshot_parts(&b.metadata, &b.parts)?;
-        }
-        if let Some(gr2) = &self.board.gr2 {
-            let b = image.board("gr2").ok_or("image has no state for the configured GR2 board")?;
-            gr2.restore_snapshot_parts(&b.metadata, &b.parts)?;
-        }
-        Ok(())
+        image.restore_boards(self.saved_boards())
     }
     fn with_disk_buses(&self, f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
         f(&crate::snapshot::disk_buses((0..).map(Hpc3::scsi_at), self.scsi_buses(), None))
@@ -2574,6 +2563,12 @@ mod virtio_tests {
                     };
                     both(&m, [0x11_1222, 0x33_3444]);
                     crate::snapshot::save_in(&mut m, &saves, "x").unwrap();
+                    let b = &m.board;
+                    let main: (&str, &dyn crate::traits::SaveableBoard) = match &b.gr2 {
+                        Some(gr2) => ("gr2", &**gr2),
+                        None => ("mgras", &**b.mgras.as_ref().unwrap()),
+                    };
+                    crate::snapshot::assert_boards_saved(&m, &saves, "x", &[main, ("mgras_gio0", &**b.mgras_head1.as_ref().unwrap())]);
                     both(&m, [0xaa_aaaa, 0xbb_bbbb]);
                     crate::snapshot::load_in(&mut m, &saves, "x").unwrap();
                     assert_eq!(m.board.phys.read32(base + reg).data, 0x33_3444, "{first}: the second board's own state");

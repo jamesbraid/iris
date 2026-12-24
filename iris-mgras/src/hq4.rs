@@ -65,7 +65,7 @@ use crate::w1::sgi::{board_record_part, BoardRecord};
 use crate::widget::widget_small_base;
 use crate::irq::{InterruptController, IrqLine};
 use crate::traits::{
-    BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, BUS_ERR, BUS_OK,
+    BoardParts, BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, SaveableBoard, BUS_ERR, BUS_OK,
 };
 
 /// The widget number of HEART, the only interrupt target on the Octane.
@@ -820,8 +820,10 @@ impl ImpactXio {
     pub fn display(&self) -> Arc<dyn crate::gfx_display::GfxDisplay> {
         self.mgras.clone()
     }
+}
 
-    pub fn snapshot_parts(&self) -> Result<(String, Vec<(String, Vec<u32>)>), String> {
+impl SaveableBoard for ImpactXio {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
         let (mgras, mut parts) = self.mgras.snapshot_parts()?;
         let s = self.shared.hq4.lock();
         let mut plain: Vec<_> = s.plain.iter().map(|(&k, &v)| (k, v)).collect();
@@ -881,7 +883,7 @@ impl ImpactXio {
         Ok((metadata, parts))
     }
 
-    pub fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+    fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
         let meta: ImpactSnapshot =
             toml::from_str(metadata).map_err(|e| format!("decode IMPACT XIO snapshot metadata: {e}"))?;
         if meta.version != 1 {
@@ -997,7 +999,9 @@ impl ImpactXio {
         }
         Ok(())
     }
+}
 
+impl ImpactXio {
     /// Put the board's locks in the `locks` monitor listing.
     pub fn register_locks(self: &Arc<Self>) {
         use crate::locks::register_mutex_fn;
@@ -1747,6 +1751,7 @@ mod tests {
         assert_eq!(r.b.mgras().fb_pixel(70, 80), 0x12);
         r.b.mgras().stop_engines();
         let (metadata, parts) = r.b.snapshot_parts().unwrap();
+        assert!(parts.iter().any(|p| p.0 == "hq4"), "the name is in saved files");
 
         r.b.mgras().start_engines();
         r.w32(CONTROL, 0x0102_0304);
