@@ -115,6 +115,17 @@ fn the_geometry_boards_one_wire_record_is_the_products() {
     }
 }
 
+#[test]
+fn an_onyx_3000_pipe_carries_the_002_geometry_board() {
+    let cfg = KonaConfig::new(Product::Ir3, 2).unwrap().with_host(Host::Onyx3000);
+    let f = Fixture::with(cfg, Recorder::default());
+    let w = Wire::new(&f, ONEWIRE);
+    assert!(w.match_rom(&geometry_rom()));
+    let (_, mem) = w.read_memory(0, 64);
+    let text = |a: usize, n: usize| String::from_utf8(mem[a..a + n].to_vec()).unwrap();
+    assert_eq!((format!("{}{}", text(21, 9), text(35, 3)), text(38, 1)), ("030-1398-002".into(), "B".into()));
+}
+
 /// After selecting 0x8800 the attach reads the product in the low two bits:
 /// 1 classes the pipe InfiniteReality3. After 0xb00 bit 10 stays clear for all.
 #[test]
