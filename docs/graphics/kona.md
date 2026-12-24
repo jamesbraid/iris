@@ -58,7 +58,7 @@ flowchart LR
   TEX[("texture store")] --> WORK
   STORE --> DISP["Display-Refresh<br/>compose at retrace"]
   DISP --> SCR["GfxDisplay screen"]
-  DISP -- "retrace tag, video irq" --> HOST
+  DISP -- "video irq" --> HOST
 ```
 
 The machine gives the board an `InterruptController`, a `BusDevice` for host memory, the status-bar source and, optionally, a flash file. The board names no Hub or Bridge type. Each interrupt packet is one `set_line(vector, true)`: it sets the vector's pending bit, and the board never clears one. A full ring answers the bus busy and the processor retries the store. The credit register reads the graphics FIFO's fill level (the words the pipe holds, the commands still arriving and the stores waiting in the ring); flow-control credits are not counted.
@@ -83,7 +83,7 @@ flowchart LR
 
 `kona-hip` runs the front end, the token layer and set-up. A draw's set-up goes into the next slot of a ring, and the slot's index goes on the queue of every screen tile the draw can touch. A `kona-tile-N` worker takes a ready tile and owns it until its queue is empty, so every pixel sees its work in command order. `[graphics] threads` sets the worker count (default 2) and `[graphics] tile` the tile size in pixels (default 32). A work budget in estimated pixels stops `kona-hip` running far ahead of the workers. A panic in a worker poisons the scheduler, and the board reports itself dead.
 
-Anything that reads or writes pixels outside the workers, such as an integer fill, a pixel read, a swap or a retrace request, drains the tiles first. The display thread waits for nothing and reads the store without a lock. It composes the whole frame at 60 Hz with no change tracking. At each frame boundary it completes the retrace requests made since the last one and raises the video interrupt, through a handle to the register file. A reset begins a new epoch, so a call from a previous one is dropped.
+Anything that reads or writes pixels outside the workers, such as an integer fill, a pixel read, a swap or a retrace request, drains the tiles first. The display thread waits for nothing and reads the store without a lock. It composes the whole frame at each retrace with no change tracking. At each frame boundary it raises the video interrupt, through a handle to the register file. The retrace tag the driver reads in that interrupt is set by `kona-hip` as it reaches each retrace token, so a tag stands for work already done. A reset begins a new epoch, so a call from a previous one is dropped.
 
 ## The display generator's channels
 
@@ -162,7 +162,7 @@ The code comments grade each choice. In short:
 - The snap to 1/256, the 1/8 rounding rule, the sample rule and the half-pixel offset are the model's. The range clipped in depth and the depth representation are unknown, and the fourth texture word is inferred.
 - Fragment-operation order, blend and dither arithmetic, line and point rules, stipple, texture filtering and format rounding are unknown or the model's own. So are the fog table's steps and rounding (the model evaluates the function per fragment instead), the smoothing coverage rules and the edges a strip or fan draws in the line mode; the sampling-class values for smoothing and the state the pipe keeps are established.
 - Texture-coordinate generation and user clip planes use OpenGL's arithmetic and eye-space plane convention in single precision. The engines' own arithmetic and the pipe's handling of a plane under a singular matrix are unknown.
-- Completion is by draining the tiles. The retrace register changes at the next frame boundary, and the frame rate is a fixed 60 Hz.
+- Completion is by draining the tiles. The retrace register changes when the token behind the work is reached (whether a pipe holds the host's view of it until the retrace is unknown), and the frame rate is a fixed 60 Hz.
 - One pixel store and one texture store stand in for the Raster Managers' memory. The products differ only in what they report (board set, board records, the class word the driver reads, texture size) and in the texture store's size; the three draw alike, because no source shows a difference in how the 2E or 3 renders. The 2E's raster slot word is the 2's (type 6, 64 MB), its geometry identity word is inferred, and its RM9 and TM7 revisions and chip words are unknown (the chip words are the 2's). Every product presents the DG5-8 display generator: the DG5-2 with a GVO option has its identity word checked in a test and is not presented, and presenting it would need the display channel arrays sized by the board. The GL renderer string's letter for the 2E comes from the guest's own reading of board set 4, not from the model.
 
 The pipe can save its own state, pixel store and cursor memory as snapshot

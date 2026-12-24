@@ -95,10 +95,10 @@ fn the_board_routes_the_kona_command() {
     assert!(kona.execute_command("kona", &["frob"], Box::new(out)).is_err());
 }
 
-/// Jobs are counted by kind, a retrace completes at once and the managed
+/// Jobs are counted by kind, a retrace token sets the tag and the managed
 /// area is reported when the firmware starts.
 #[test]
-fn jobs_are_counted_and_retraces_complete() {
+fn jobs_are_counted_and_retrace_tags_stored() {
     let (_host, kona) = board();
     let w = |off: u64, v: u32| assert_eq!(kona.test_write(off, 4, v as u64), crate::traits::BUS_OK);
     w(0xc10000, 1);
@@ -282,25 +282,33 @@ fn a_stipple_is_stored_loaded_and_masks_a_fill() {
     assert_eq!(command(&mut b, Grammar::Kernel, STORE_WINDOW_SYSTEM_STIPPLE, &[4, 2, 0]), Reply::Done);
 }
 
-/// With the board running, a retrace request waits for the display thread's
-/// next frame boundary; the tag register then reads its tag and `status` shows
-/// the thread and its frames.
+/// A retrace token needs no frame to set the tag, and a swap ahead of it has been made by then. The tag
+/// survives a stop and a snapshot before the next frame. A firmware start and a reset clear it.
 #[test]
-fn a_retrace_completes_at_a_frame_boundary_on_a_running_board() {
-    use crate::traits::Device;
+fn a_retrace_tag_needs_no_frame_and_outlives_a_stop_and_a_snapshot() {
+    use crate::traits::{Device, Resettable};
+    let tag = |k: &Kona| k.bus_read(0x800248, 4).1;
+    let bank = |k: &Kona| k.shared.pipe.lock().backend.tables.lock().bank(13);
     let (_host, kona) = board();
     kona.start();
-    for w in [0x1e7u32, 0x77] {
-        assert_eq!(kona.bus_write(0xc10000, 4, w as u64), crate::traits::BUS_OK);
+    kona.shared.pipe.lock().backend.quiesce();
+    for w in [1u32, 2, 7, 0x1e6, 0x3c0001, 13, 1, 0x1e7, 0x76, 0x1e7, 0x77] {
+        assert_eq!(kona.test_write(0xc10000, 4, w as u64), crate::traits::BUS_OK);
     }
-    crate::test_board::until(|| kona.bus_read(0x800248, 4).1 == 0x77);
-    assert_eq!(kona.bus_read(0x800248, 4).1, 0x77);
-    // The counter follows the completion within the same frame.
-    crate::test_board::until(|| monitor(&kona, &["status"]).1.contains("1 retraces completed"));
-    let text = monitor(&kona, &["status"]).1;
-    assert!(text.contains("thread running"), "{text}");
+    assert!(crate::test_board::until(|| tag(&kona) == 0x77), "no frame runs, and the tag is there");
+    assert_eq!(bank(&kona), 1, "the swap ahead of it is made");
+    kona.shared.pipe.lock().backend.resume();
     kona.stop();
     assert!(monitor(&kona, &["status"]).1.contains("thread stopped"));
+    assert_eq!(tag(&kona), 0x77);
+    let blob = kona.state_bytes(&mut kona.shared.pipe.lock()).unwrap();
+    let (_other_host, other) = board();
+    other.load_state(&mut other.shared.pipe.lock(), &blob).unwrap();
+    assert_eq!((tag(&other), bank(&other)), (0x77, 1));
+    other.power_on();
+    assert_eq!(tag(&other), 0);
+    assert_eq!(kona.test_write(0x800328, 4, 1), crate::traits::BUS_OK);
+    assert_eq!(tag(&kona), 0, "the firmware starts");
 }
 
 /// What the pixel tests send jobs through: a front end with a context
