@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- On an Onyx2 with two node boards, a Kona pipe's interrupts reach the node IRIX assigned them to.
 - After `machine-stop` and `machine-start`, a program on an InfiniteReality pipe can no longer hang in a buffer swap for up to a minute, until IRIX logs "swapbuffer timeout". Swaps also no longer wait an extra frame when several finish together.
 - `kona status` says why a Kona pipe stopped taking commands. It was only in the log.
 - X on an InfiniteReality pipe no longer loses or misreads a drawing command when the pipe switches between programs in the

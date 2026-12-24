@@ -61,7 +61,7 @@ flowchart LR
   DISP -- "video irq" --> HOST
 ```
 
-The machine gives the board an `InterruptController`, a `BusDevice` for host memory, the status-bar source and, optionally, a flash file. The board names no Hub or Bridge type. Each interrupt packet is one `set_line(vector, true)`: it sets the vector's pending bit, and the board never clears one. A full ring answers the bus busy and the processor retries the store. The credit register reads the graphics FIFO's fill level (the words the pipe holds, the commands still arriving and the stores waiting in the ring); flow-control credits are not counted.
+The machine gives the board an `InterruptController`, a `BusDevice` for host memory, the status-bar source and, optionally, a flash file. The board names no Hub or Bridge type. Each interrupt packet goes to the controller with the address the guest programmed (`InterruptController::packet`), from which a machine with several nodes picks one: it sets the vector's pending bit, and the board never clears one. A full ring answers the bus busy and the processor retries the store. The credit register reads the graphics FIFO's fill level (the words the pipe holds, the commands still arriving and the stores waiting in the ring); flow-control credits are not counted.
 
 `Shared::pipe`, a mutex over the front end's state and the back end, is held by `kona-hip` for each batch of stores, across calls to the machine's memory and interrupt controller. That cannot deadlock, because the machine never calls back into the board. A processor access only `try_lock`s it, for a read that has to wait for the stream, and answers busy when it is out. The register file has its own short lock, never held across a call out of the board.
 
