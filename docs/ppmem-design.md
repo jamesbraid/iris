@@ -352,10 +352,11 @@ not own would silently unmap someone else's mapping (the JIT arena in
 also allocate) and produce corruption with no error at the call site.
 
 **The only macOS difference is how the fd is created.** `memfd_create` is
-Linux-only; macOS uses POSIX `shm_open`. `shm_open` also works on Linux, and
-**that is the key to testing**: the macOS code path can be exercised on Linux
-(verified — §10), so macOS is not an untested backend, it is the same backend
-with a different constructor.
+Linux-only; macOS uses POSIX `shm_open`. Linux uses `memfd_create`, because a
+shm object is bounded by the `/dev/shm` mount and touching a page past it is
+SIGBUS. `shm_open` also works on Linux, and **that is the key to testing**: the
+macOS code path is run by a test on Linux, so macOS is not an untested backend,
+it is the same backend with a different constructor.
 
 **Mandatory Darwin recipe.** macOS supports `ftruncate` on a shm object exactly
 **once** — a second call returns `EINVAL` because `PSHM_ALLOCATED` is set — and
@@ -369,9 +370,8 @@ shm_unlink(name);                                   /* fd keeps it alive; nothin
 ftruncate(fd, size);                                /* exactly once, before any mapping */
 ```
 
-Use this sequence on **both** Unix platforms so the tested path and the shipped
-macOS path are identical. (`memfd_create` may be used on Linux as an
-optimisation later, but it is not needed and diverges the code paths.)
+A test runs this sequence on Linux too, so the shipped macOS path is a tested
+one; Linux itself uses `memfd_create`.
 
 The macOS App Sandbox (the Mac App Store build) refuses this `shm_open`: a
 sandboxed app may only open POSIX shared memory under an application-group
@@ -499,7 +499,7 @@ Three files:
 
 | File | Contents |
 |---|---|
-| `iris-mem/src/ppmem/map_unix.rs` | Linux **and** macOS — `shm_open` + `mmap`. One impl. |
+| `iris-mem/src/ppmem/map_unix.rs` | Linux **and** macOS — `memfd_create` or `shm_open`, + `mmap`. One impl. |
 | `iris-mem/src/ppmem/map_windows.rs` | placeholder API per §7.3 |
 | `iris-mem/src/ppmem/map.rs` | the types above, `#[cfg]` re-export, shared tests |
 

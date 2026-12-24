@@ -2,10 +2,8 @@
 //! both**, see `docs/ppmem-design.md` §7.2.
 //!
 //! The two platforms differ in exactly one place: how the anonymous shared
-//! memory object is created. Linux has `memfd_create`; macOS does not. Since
-//! POSIX `shm_open` works on both, this uses `shm_open` everywhere — which
-//! means the macOS code path is exercised by running these tests on Linux.
-//! That matters because macOS is not routinely testable here.
+//! memory object is created. Linux has `memfd_create`; macOS does not, and
+//! uses POSIX `shm_open`. Linux tries `shm_open` when `memfd_create` fails.
 //!
 //! ## The Darwin `ftruncate` trap
 //!
@@ -35,8 +33,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Anonymous shared memory that can be mapped at several addresses at once.
 ///
-/// Backed by a POSIX shm object that is unlinked immediately after creation,
-/// so it is anonymous in every sense that matters: invisible to other
+/// Backed by a memfd, or a POSIX shm object that is unlinked immediately after
+/// creation, so it is anonymous in every sense that matters: invisible to other
 /// processes, and reclaimed when the fd closes. Nothing reaches the disk —
 /// this is tmpfs/RAM on both platforms.
 pub struct SharedMem {
@@ -46,7 +44,7 @@ pub struct SharedMem {
 
 /// What holds a [`SharedMem`]'s pages.
 enum Backing {
-    /// An unlinked POSIX shm object.
+    /// A memfd or an unlinked POSIX shm object.
     Fd(libc::c_int),
     /// A named Mach memory entry (macOS, where `shm_open` is refused).
     #[cfg(target_vendor = "apple")]
@@ -85,7 +83,10 @@ impl SharedMem {
         }
         #[cfg(target_os = "android")]
         return Self::new_memfd(len);
-        #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+        // A POSIX shm object lives in /dev/shm, and the first touch past that mount's size (64 MiB in a container) is SIGBUS.
+        #[cfg(target_os = "linux")]
+        return Self::new_memfd(len).or_else(|_| Self::new_shm(len));
+        #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
         Self::new_shm(len)
     }
 
@@ -97,7 +98,7 @@ impl SharedMem {
 
     /// A memfd of `len` bytes, zero-filled. Android's C library has no
     /// `shm_open`, and gives an app no tmpfs to put a file on.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn new_memfd(len: usize) -> io::Result<Self> {
         let fd = unsafe { libc::memfd_create(c"iris-ppmem".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
@@ -558,9 +559,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn discard_zeroes_every_alias() {
+        // The shm object too, which is what macOS runs on.
+        discard_zeroes(SharedMem::new);
+        discard_zeroes(SharedMem::new_shm);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn discard_zeroes(new: fn(usize) -> io::Result<SharedMem>) {
         let g = super::super::granularity();
         let len = 4 * g;
-        let mem = SharedMem::new(len).unwrap();
+        let mem = new(len).unwrap();
         let space = AddrSpace::reserve(len * 2).unwrap();
         unsafe { space.map(0, len, &mem, 0, Prot::ReadWrite) }.unwrap();
         unsafe { space.map(len, len, &mem, 0, Prot::ReadWrite) }.unwrap();
