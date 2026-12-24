@@ -1311,6 +1311,9 @@ pub(super) struct GlLineSetup {
     pub dir: i32,
     pub p0: i32,
     pub p1: i32,
+    /// Stipple steps before and after the window's part of the line.
+    pub skip_before: u32,
+    pub skip_after: u32,
     pub xmajor: u32,
     /// The first minor pixel at major pixel p, `(qk + qs p) >> 32`
     /// (`gl_line_q0`): the minor position as a DDA at 2^-32, its slope
@@ -2486,19 +2489,30 @@ impl Rss {
     /// written again.
     fn gl_line(&mut self) -> bool {
         let Some(l) = self.gl_line_setup() else { return true };
+        // The stipple also counts the steps off the window.
+        let count = |skipped: u32| if l.stipple != 0 { skipped } else { 0 };
+        self.gl_line_stipple_pos = self.gl_line_stipple_pos.wrapping_add(count(l.skip_before));
+        if l.p0 != l.p1 {
+            self.gl_line_walk(&l);
+        }
+        self.gl_line_stipple_pos = self.gl_line_stipple_pos.wrapping_add(count(l.skip_after));
+        true
+    }
+
+    fn gl_line_walk(&mut self, l: &GlLineSetup) {
         #[cfg(feature = "wgpu")]
         if let Some(g) = self.gpu.get() {
             let pos = self.gl_line_stipple_pos;
-            g.gl_line(self, &l, pos);
+            g.gl_line(self, l, pos);
             // The stipple counts every step of a stippled line.
             if l.stipple != 0 {
                 self.gl_line_stipple_pos = pos.wrapping_add(l.p1.wrapping_sub(l.p0).wrapping_mul(l.dir) as u32);
             }
-            return true;
+            return;
         }
         #[cfg(feature = "gr4-jit")]
-        if super::rss_jit::gl_line(self, &l) {
-            return true;
+        if super::rss_jit::gl_line(self, l) {
+            return;
         }
         let smp = (l.tex != 0).then(|| self.te.sampler(&self.regs));
         let fogp = (l.fog != 0).then(|| self.fog_params());
@@ -2531,7 +2545,6 @@ impl Rss {
             p = p.wrapping_add(l.dir);
             k = k.wrapping_add(1);
         }
-        true
     }
 
     /// A GL line's per-primitive setup (see `gl_line`). None when it draws
@@ -2579,9 +2592,18 @@ impl Rss {
             (if a0 > s + d0 { s } else { s - 1.0 }, if e + d1 >= a1 { e - 1.0 } else { e })
         };
         let (p0, p1) = (p0 as i32, p1 as i32);
-        if (p1 - p0) * dir <= 0 {
+        let total = (p1 as i64 - p0 as i64) * dir as i64;
+        if total <= 0 {
             return None;
         }
+        // Our bound: walk only the window's pixels, however far the line reaches.
+        let (x_lo, x_hi, y_lo, y_hi) = self.window_span();
+        let (lo, hi) = if xmajor { (x_lo, x_hi) } else { (y_lo, y_hi) };
+        let (first, end) = if dir > 0 { (p0.max(lo), p1.min(hi + 1)) } else { (p0.min(hi), p1.max(lo - 1)) };
+        let skip_before = ((first as i64 - p0 as i64) * dir as i64).min(total);
+        let walk = ((end as i64 - first as i64) * dir as i64).clamp(0, total - skip_before);
+        let p0 = (p0 as i64 + skip_before * dir as i64) as i32;
+        let p1 = p0 + walk as i32 * dir;
         // Colours and depth at the first pixel's centre, t0 along the line
         // (before the start when that centre is: the board extrapolates,
         // and the colour clamps); each pixel after it is one further.
@@ -2613,6 +2635,8 @@ impl Rss {
             dir,
             p0,
             p1,
+            skip_before: skip_before as u32,
+            skip_after: (total - skip_before - walk) as u32,
             xmajor: xmajor as u32,
             pattern: self.reg(reg::LINE_STIPPLE) & 0xFFFF,
             repeat: (self.reg(reg::LSCRL) & 0xFF) + 1,
@@ -3469,6 +3493,29 @@ mod tests {
         v1[0] = 1;
         back.apply_snapshot(Rss::decode_snapshot(&v1).unwrap());
         assert!(back.tex_lut.iter().all(|&e| e == 0));
+    }
+
+    #[test]
+    fn a_line_reaching_far_off_the_window_walks_only_the_window() {
+        let f = |v: f64| ((v + 49151.5) as f32).to_bits();
+        for (from, to) in [(-100_004.0f64, 100_004.0), (100_004.0, -100_004.0)] {
+            let mut r = Rss::new_boxed();
+            diag(&mut r, DIAG_INIT);
+            r.write(reg::FILLMODE, FILL_LINE_STIPPLE, false);
+            r.write(reg::LINE_STIPPLE, 0xFF00, false);
+            for (n, v) in [(0x00C, f(from)), (0x00D, f(10.5)), (0x00E, f(to)), (0x00F, f(10.5)), (0x05C, 0x00ff_f000)] {
+                r.write(n, v, false);
+            }
+            let l = r.gl_line_setup().unwrap();
+            assert_eq!((l.p1 - l.p0).abs(), WIDTH as i32);
+            r.write(reg::IR, OP_GL_LINE, true);
+            assert_eq!(r.gl_line_stipple_pos, l.skip_before + WIDTH as u32 + l.skip_after);
+            // The first pixel of the line, off the window, starts the pattern.
+            let first = if to > from { from as i32 } else { from as i32 - 1 };
+            let drawn: Vec<bool> = diag_read(&r, 11, 40)[400..].iter().map(|&p| p & 0xFF_FFFF != 0).collect();
+            let want: Vec<bool> = (0..40).map(|x: i32| (x - first).abs() % 16 < 8).collect();
+            assert_eq!(drawn, want, "from {from}");
+        }
     }
 
     #[test]
