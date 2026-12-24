@@ -204,6 +204,20 @@ fn re3_reg(reg: usize) -> u32 {
 }
 
 #[test]
+fn dropping_a_started_board_ends_its_engine_threads() {
+    let g = Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
+    let alive = g.engines_alive.clone();
+    g.start();
+    while Arc::strong_count(&alive) < 4 {
+        std::thread::yield_now();
+    }
+    // Or the refresh thread may be holding the board mid-step.
+    g.head.stop();
+    drop(g);
+    assert_eq!(Arc::strong_count(&alive), 1);
+}
+
+#[test]
 fn cpu_register_window_draws_and_reads_back() {
     let g = &live_gr2(Gr2Variant::Xz);
     w32(g, re3_reg(REG_FUNC), ROP_COPY);
