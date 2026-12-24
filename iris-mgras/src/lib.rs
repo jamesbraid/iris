@@ -40,7 +40,7 @@
 // below through `crate::`; these keep those paths. The board has its own
 // `gl`, `disp` and `wgpu` modules, so the lower crates' modules of those
 // names are spelled out where used.
-pub(crate) use iris_base::{gfifo, gpu_fault, host_simd, irq, locks, rgb_pack, smp, state_toml, trace_sink, traits, w1, widget};
+pub(crate) use iris_base::{chunk_store, gfifo, gpu_fault, host_simd, irq, locks, rgb_pack, smp, state_toml, trace_sink, traits, w1, widget};
 #[cfg(feature = "perfetto")]
 pub(crate) use iris_base::perfetto;
 pub(crate) use iris_base::{pf_begin, pf_end, pf_instant, pf_level, pf_scope, pf_value, PfBits, PfLevel, PfValue};
@@ -90,6 +90,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::gfx_display::GraphicsBoard;
+use crate::chunk_store::{pack_bytes, unpack_bytes};
 use crate::display::Renderer;
 use crate::gfifo::GFifo;
 use crate::locks::SpinLock;
@@ -164,36 +165,6 @@ const RSS_SRC_CPU: u32 = 0x800;
 /// A raster write as `rss_fifo` carries it.
 fn rss_entry(r: u32, exec: bool) -> u32 {
     (r & 0x3FF) << 1 | exec as u32
-}
-
-fn pack_snapshot_bytes(bytes: &[u8]) -> Vec<u32> {
-    let mut words = Vec::with_capacity(1 + bytes.len().div_ceil(4));
-    words.push(bytes.len() as u32);
-    for chunk in bytes.chunks(4) {
-        let mut word = [0; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        words.push(u32::from_be_bytes(word));
-    }
-    words
-}
-
-fn unpack_snapshot_bytes(name: &str, words: &[u32]) -> Result<Vec<u8>, String> {
-    let Some((&len, body)) = words.split_first() else {
-        return Err(format!("IMPACT snapshot part {name} is empty"));
-    };
-    let len = len as usize;
-    if body.len() != len.div_ceil(4) {
-        return Err(format!(
-            "IMPACT snapshot part {name} has {} payload words for {len} bytes",
-            body.len()
-        ));
-    }
-    let mut bytes = Vec::with_capacity(body.len() * 4);
-    for word in body {
-        bytes.extend_from_slice(&word.to_be_bytes());
-    }
-    bytes.truncate(len);
-    Ok(bytes)
 }
 
 /// CPU-side board state: host interface registers, the geometry engines'
@@ -774,21 +745,21 @@ impl SaveableBoard for Mgras {
             busy_bound: self.busy_bound.load(Ordering::Acquire),
         };
         let metadata = toml::to_string(&meta).map_err(|e| format!("encode IMPACT snapshot metadata: {e}"))?;
-        let mut parts = vec![("front".into(), pack_snapshot_bytes(&front))];
+        let mut parts = vec![("front".into(), pack_bytes(&front)?)];
         let hq = unsafe { &*self.eng.get() }.snapshot_bytes()?;
-        parts.push(("hq3".into(), pack_snapshot_bytes(&hq)));
+        parts.push(("hq3".into(), pack_bytes(&hq)?));
         for id in 0..self.nrss {
             let rss = unsafe { &*self.engine_cell(id).get() }.snapshot_bytes()?;
-            parts.push((format!("rss{id}"), pack_snapshot_bytes(&rss)));
+            parts.push((format!("rss{id}"), pack_bytes(&rss)?));
         }
         let planes = unsafe { &*self.planes.get() };
         let mut pixels = Vec::with_capacity(planes.mem.words.len() * 8);
         for word in &planes.mem.words {
             pixels.extend_from_slice(&word.to_le_bytes());
         }
-        parts.push(("pixmem".into(), pack_snapshot_bytes(&pixels)));
-        parts.push(("cid".into(), pack_snapshot_bytes(&planes.cid)));
-        parts.push(("te1".into(), pack_snapshot_bytes(&planes.te.snapshot_bytes()?)));
+        parts.push(("pixmem".into(), pack_bytes(&pixels)?));
+        parts.push(("cid".into(), pack_bytes(&planes.cid)?));
+        parts.push(("te1".into(), pack_bytes(&planes.te.snapshot_bytes()?)?));
         Ok((metadata, parts))
     }
 
@@ -828,7 +799,7 @@ impl SaveableBoard for Mgras {
         }
         let mut take = |name: &str| -> Result<Vec<u8>, String> {
             let words = named.remove(name).ok_or_else(|| format!("IMPACT snapshot part {name} is missing"))?;
-            unpack_snapshot_bytes(name, words)
+            unpack_bytes(name, words)
         };
         let front = take("front")?;
         if front.len() != std::mem::size_of::<Front>() {
