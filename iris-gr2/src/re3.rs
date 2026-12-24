@@ -216,13 +216,7 @@ pub const RE3_OP_STENCIL: u32 = 0xFFFF_1006;
 pub const RE3_OP_ZFILL_A: u32 = 0xFFFF_1007;
 pub const RE3_OP_ZFILL_B: u32 = 0xFFFF_1008;
 pub const ZBUF_STENCIL_SHIFT: u32 = 24;
-/// EMULATOR EXTENSION, not RE3 hardware. Real RE3 has no blend unit and no
-/// alpha iterator: on GR2 the GE7 microcode does blending (reading the
-/// destination back through RE3 and writing the result). Doing it here, per
-/// pixel inside RE3, gives the same pixels without a span read-modify-write
-/// round trip (GR2.h "BLENDING AND ALPHA TEST"; verified against a real Indy
-/// XZ with glprim --scene blendsmooth). There is deliberately no alpha test:
-/// libglcore sends only the fragments that pass.
+/// The model's own blend stage, not the hardware registers. No alpha test.
 ///
 /// Emulator-private blend control: val = enable (bit 0) | src factor << 1 |
 /// dst factor << 4 (libglcore __glExpPassBlendFunc codes: 0 ZERO, 1 ONE,
@@ -271,6 +265,14 @@ pub struct Re3Context {
     pub blend: u32,
     pub a: i64,
     pub da: i64,
+}
+
+impl Re3Context {
+    /// The colour stage takes blend or logic op, not both, so only a COPY op blends.
+    #[inline]
+    pub fn blends(&self) -> bool {
+        self.blend & 1 != 0 && self.reg[REG_FUNC] & 0xf == ROP_COPY
+    }
 }
 
 pub const SPAN_BUCKET_LIMITS: [u32; 8] = [4, 8, 16, 32, 64, 256, 1024, u32::MAX];
@@ -385,7 +387,7 @@ impl Re3 {
 
         let fb_reads_per_pixel = 1
             + u64::from(c.reg[REG_ENABWID] != 0)
-            + u64::from(c.blend & 1 != 0);
+            + u64::from(c.blends());
         s.framebuffer_read_words = s
             .framebuffer_read_words
             .saturating_add(pixels.saturating_mul(fb_reads_per_pixel));
@@ -558,7 +560,7 @@ impl Re3 {
     fn color_blended(&self, x: i32, y: i32, off: usize) -> u32 {
         let c = &self.ctx;
         // No blending in colour-index mode (GL).
-        if c.blend & 1 == 0 || c.pixfmt == PIXFMT_CI12 || c.pixfmt == PIXFMT_CI8 {
+        if !c.blends() || c.pixfmt == PIXFMT_CI12 || c.pixfmt == PIXFMT_CI8 {
             return self.color(x, y);
         }
         let ch = |v: i64| (v >> 11).clamp(0, 255) as u32;
