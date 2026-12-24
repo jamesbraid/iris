@@ -224,13 +224,23 @@ fn read_word4(class: u32, code: u32) -> u32 {
 /// `word4` at `bytes` bytes a pixel, into a guest page pre-filled with
 /// 0xa5 guard bytes. Returns the 64 bytes at the start of the page.
 fn dma_read(s: &mut Board, ram: &Ram, (x, y, w): (u32, u32, u32), word4: u32, bytes: u32) -> Vec<u8> {
+    dma_read_from(s, ram, dma::SENTINEL_READ, (x, y, w), word4, bytes)
+}
+
+/// The same from the source word 0 `from` names: a sentinel, or a board address.
+fn dma_read_from(s: &mut Board, ram: &Ram, from: u32, (x, y, w): (u32, u32, u32), word4: u32, bytes: u32) -> Vec<u8> {
+    dma_read_coded(s, ram, from, (x, y, w), word4, bytes, 0)
+}
+
+/// The same with the source code in word 7's low bits.
+fn dma_read_coded(s: &mut Board, ram: &Ram, from: u32, (x, y, w): (u32, u32, u32), word4: u32, bytes: u32, code: u32) -> Vec<u8> {
     let bpp_code = DMA_BPP.iter().position(|&b| b as u32 == bytes).expect("a size the header can name") as u32;
 
     ram.put(PAGE_A, &[0xa5; 64]);
     put_table(
         ram,
         TABLE,
-        [dma::SENTINEL_READ, y << 16 | x, 0x50, 1 << 16 | w, word4, 0, w * bytes, dma::TO_HOST | bpp_code << 16],
+        [from, y << 16 | x, 0x50, 1 << 16 | w, word4, 0, w * bytes, dma::TO_HOST | bpp_code << 16 | code],
         &[pte(PAGE_A, w * bytes)],
     );
     descriptor(s, TABLE);
@@ -352,6 +362,93 @@ fn a_colour_index_read_returns_the_index() {
     s.regs().set_dispmode((0) as usize, ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT);
     let got = dma_read(&mut s, &ram, (30, 40, 1), read_word4(0, 1), 1);
     assert_eq!(got[..2], [0xa5, 0xa5], "the red byte of 0xa55a3cff");
+}
+
+/// The X server's GetImage reads a colour-index window by the screen's address.
+#[test]
+fn an_index_read_at_the_screens_address_returns_the_index() {
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    pixel_write(&mut s, 31, 40, 0x2a);
+    s.regs().set_dispmode((0) as usize, 0);
+    let got = dma_read_from(&mut s, &ram, screen, (31, 40, 1), read_word4(0, 1), 1);
+    assert_eq!(got[..2], [0x2a, 0xa5], "an index window gives its index");
+}
+
+/// An index group returns the index byte; over an RGB mode the byte comes back as the field stands.
+#[test]
+fn an_index_read_of_the_screen_follows_the_display_mode_of_the_id_under_the_pixel() {
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    s.regs().set_dispmode(0, 0x004b_5f10);
+    // The mode's index field: unit 6, two bytes, the index in its low bits.
+    let field = Field { at: 6, codec: Codec::Texel { bytes: 2, field: crate::field::FIELD_INDEX } };
+    Rows::new(s.vram_ptr(), View::colour(&Surface::new(screen, 80, 4), field, MAX_DIM)).store_word(31, 40, 0xff);
+    let got = dma_read_coded(&mut s, &ram, screen, (31, 40, 1), 0x8333_1008, 1, 0x41);
+    assert_eq!(got[..2], [0xff, 0xa5], "an index window gives its index byte");
+
+    s.regs().set_dispmode(0, ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT);
+    let got = dma_read_coded(&mut s, &ram, screen, (31, 40, 1), 0x8333_1008, 1, 0x41);
+    assert_eq!(got[..2], [0x00, 0xa5], "an RGB pixel is not refused");
+}
+
+/// Window 0 is an index mode and window 1 packed RGB, both two-byte fields at unit 6.
+/// Both are read through the drawable; by address only the index pixel is.
+#[test]
+fn a_read_across_two_windows_decodes_each_pixel_by_its_own_display_mode() {
+    use crate::field::FIELD_PACKED;
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    let index_mode = 0x004b_5f10u32;
+    let packed_mode = (index_mode & !(0xf << 9) & !(0x1f << 4)) | 0xb << 9 | ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT;
+    s.regs().set_dispmode(0, index_mode);
+    s.regs().set_dispmode(1, packed_mode);
+    set_aux(&mut s, 0, 40 * 1280 + 32, 1 << 3);
+    let surface = Surface::new(screen, 80, 4);
+    let index = Field { at: 6, codec: Codec::Texel { bytes: 2, field: crate::field::FIELD_INDEX } };
+    let packed = Field { at: 6, codec: Codec::Texel { bytes: 2, field: FIELD_PACKED } };
+    Rows::new(s.vram_ptr(), View::colour(&surface, index, MAX_DIM)).store_word(31, 40, 0x2a);
+    let rgb = Rows::new(s.vram_ptr(), View::colour(&surface, packed, MAX_DIM));
+    rgb.store_word(32, 40, 0xc800_00ff);
+    let red = (rgb.load_word(32, 40).unwrap() >> 24) as u8;
+    let as_index = Rows::new(s.vram_ptr(), View::colour(&surface, index, MAX_DIM)).load_word(32, 40).unwrap();
+    assert_ne!(as_index & 0xff, red as u32, "the two decodings differ, so the test can tell them apart");
+
+    // By address the RGB window's byte is the field's as the read names it.
+    let named = Field { at: 6, codec: crate::copy::source_codec(2, 8) };
+    let stands = (Rows::new(s.vram_ptr(), View::colour(&surface, named, MAX_DIM)).load_word(32, 40).unwrap() >> 24) as u8;
+    let got = dma_read_from(&mut s, &ram, screen, (31, 40, 2), 0x9333_1008, 1);
+    assert_eq!(got[..3], [0x2a, stands, 0xa5], "by the screen's address");
+    let got = dma_read(&mut s, &ram, (31, 40, 2), 0x9333_1008, 1);
+    assert_eq!(got[..3], [0x2a, red, 0xa5], "by the read sentinel");
+}
+
+/// The window's mode names no field where the index sits, so the read keeps the selected mode's codec.
+#[test]
+fn an_index_read_by_address_keeps_the_selected_codec_under_a_mode_without_the_field() {
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    s.pixel_mode = [screen, 0x50, 0x2008_6a00, 0];
+    s.regs().set_dispmode(0, 0);
+    let index = Field { at: 6, codec: Codec::Texel { bytes: 2, field: crate::field::FIELD_INDEX } };
+    Rows::new(s.vram_ptr(), View::colour(&Surface::new(screen, 80, 4), index, MAX_DIM)).store_word(31, 40, 0x2a);
+    let got = dma_read_coded(&mut s, &ram, screen, (31, 40, 1), 0x8333_1008, 1, 0x41);
+    assert_eq!(got[..2], [0x2a, 0xa5]);
+}
+
+/// A pixel buffer has no window: the mode of the id under its coordinates does not decode it.
+#[test]
+fn a_pixel_buffer_read_ignores_the_window_under_it() {
+    use crate::frame::mode;
+    let (mut s, ram) = read_window();
+    let pb = Surface::new(0x16_a800, 0x50, 4);
+    let field = Field { at: 12, codec: Codec::Texel { bytes: 4, field: 5 } };
+    Rows::new(s.vram_ptr(), View::colour(&pb, field, MAX_DIM)).store_word(30, 40, READ_PIXEL);
+    // The window there packs the same four bytes as 10:10:10:2.
+    let packed = mode::RGB10 << mode::FORMAT_SHIFT | 6 << mode::A_SHIFT | 6 << mode::B_SHIFT;
+    s.regs().set_dispmode(0, packed | ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT);
+    bind_read_drawable(&mut s, 0x8016_a800);
+    assert_eq!(dma_read(&mut s, &ram, (30, 40, 1), read_word4(2, 8), 4)[..4], READ_PIXEL.to_be_bytes());
 }
 
 /// A GL image write by DMA to the draw drawable: the table at `TABLE` names
