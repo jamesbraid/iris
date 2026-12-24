@@ -18,7 +18,11 @@ A key is only a problem when the struct that would receive it is
 `deny_unknown_fields`; serde ignores an unknown key anywhere else, which
 loses the setting but still loads the file. Those are reported separately.
 
-Exit status is 1 if any key would be refused, so this can gate a release.
+A key that still reads can hold a value that is now refused, which the structs
+do not show. `--iris BIN` also has that build of iris check each file in
+`tools/config-compat/`, configurations that older versions accept.
+
+Exit status is 1 if any key or file would be refused, so this can gate a release.
 
 This reads the structs as text rather than compiling them. It understands
 `rename`, `alias`, `skip`, `skip_serializing` and `deny_unknown_fields`; it
@@ -29,6 +33,7 @@ treat a clean run as good evidence rather than proof.
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 SOURCES = ("src/config.rs", "src/config/legacy.rs", "src/config/modules.rs")
 
@@ -145,16 +150,34 @@ def compare(old, new, on_purpose, root="MachineConfig"):
     return sorted(set(broken)), sorted(set(told)), sorted(set(ignored))
 
 
+def check_files(iris):
+    """The files of the corpus that the build `iris` refuses, with what it says."""
+    files = sorted((Path(__file__).parent / "config-compat").glob("*.toml"))
+    print(f"\n=== {len(files)} file(s) older versions accept -> {iris} ===")
+    refused = 0
+    for f in files:
+        run = subprocess.run([iris, "--config", str(f), "--validate"], capture_output=True, text=True)
+        if run.returncode:
+            refused += 1
+            print(f"  BROKEN: {f.name}\n    {run.stderr.strip()}")
+    if not refused:
+        print("  BROKEN: none")
+    return refused
+
+
 def main(argv):
-    if not argv:
+    iris = None
+    if argv[:1] == ["--iris"] and len(argv) > 1:
+        iris, argv = argv[1], argv[2:]
+    if not argv and not iris:
         print(__doc__.strip().split("\n\n")[0], file=sys.stderr)
-        print(f"\nusage: {sys.argv[0]} <rev> [<rev> ...]", file=sys.stderr)
+        print(f"\nusage: {sys.argv[0]} [--iris BIN] <rev> [<rev> ...]", file=sys.stderr)
         return 2
     new = structs(None)
     if "MachineConfig" not in new:
         print("error: no MachineConfig in the working tree's config sources", file=sys.stderr)
         return 2
-    worst = 0
+    worst = 1 if iris and check_files(iris) else 0
     for rev in argv:
         old = structs(rev)
         if "MachineConfig" not in old:

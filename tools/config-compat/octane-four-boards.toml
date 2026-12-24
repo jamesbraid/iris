@@ -1,0 +1,23 @@
+# A board in each XIO slot of an Octane, which iris accepts without a limit of its own.
+[machine]
+profile = "octane_ip30"
+
+[[devices]]
+type = "impact"
+model = "solid"
+at = "xio9"
+
+[[devices]]
+type = "impact"
+model = "solid"
+at = "xio10"
+
+[[devices]]
+type = "impact"
+model = "solid"
+at = "xio11"
+
+[[devices]]
+type = "impact"
+model = "solid"
+at = "xio12"

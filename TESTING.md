@@ -431,7 +431,9 @@ but the setting is silently lost — fold it to keep it). It exits 1 on
 last nightly after retiring or renaming any key. It reads the structs as
 text, so it understands `rename`, `alias`, `skip`, `skip_serializing` and
 `deny_unknown_fields`, but not a hand-written `Deserialize` impl: a clean run
-is good evidence, not proof.
+is good evidence, not proof. Nor does it see a value that is newly refused:
+`--iris BIN` has a build of iris check the files in `tools/config-compat/`,
+which older versions accept. Add one when a check has refused what it should not.
 
 ## Strict synthetic REX3 replay corpus
 
