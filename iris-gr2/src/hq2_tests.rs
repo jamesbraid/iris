@@ -29,6 +29,38 @@ fn tp_init(g: &Gr2) {
     data(g, 1023);
 }
 
+/// The R3000 Indigo PROM clears FIN1, sends slot 417, moves the pixels, polls status bit 2 and compares low bytes.
+#[test]
+fn prom_pixel_transfer_reads_back_in_order_and_raises_fin1() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    tp_init(g);
+    let xfer = |dir: u32, rect: [u32; 4]| {
+        w32(g, 0x6a048, 0);
+        cmd(g, hq2::CMD_PROM_PIXEL_XFER, dir);
+        rect.iter().for_each(|&w| cmd(g, 0, w));
+    };
+    // The PROM's ramp on rows 0 and 1023, and two rows of an offset rectangle.
+    for [x0, y0, x1, y1] in [[0, 0, 255, 0], [0, 1023, 255, 1023], [3, 10, 6, 11]] {
+        let n = (x1 - x0 + 1) * (y1 - y0 + 1);
+        xfer(1, [x0, y0, x1, y1]);
+        (0..n).for_each(|i| w32(g, 0x6a068, i));
+        g.wait_idle();
+        assert_eq!(r32(g, 0x6a040) & 4, 4, "write at ({x0}, {y0})");
+        xfer(0, [x0, y0, x1, y1]);
+        let back: Vec<u32> = (0..n).map(|_| r32(g, 0x6a068) & 0xff).collect();
+        assert_eq!(back, (0..n).collect::<Vec<_>>(), "read at ({x0}, {y0})");
+        g.wait_idle();
+        assert_eq!(r32(g, 0x6a040) & 4, 4, "read at ({x0}, {y0})");
+    }
+    assert_eq!((pixel(g, 3, 10), pixel(g, 3, 11), pixel(g, 7, 10)), (0, 4, 0), "rows go up from y0");
+
+    // An empty rectangle takes no words.
+    xfer(1, [5, 5, 4, 4]);
+    w32(g, 0x6a068, 0x99);
+    g.wait_idle();
+    assert_eq!((r32(g, 0x6a040) & 4, pixel(g, 5, 5)), (4, 0));
+}
+
 #[test]
 fn hq_ucode_and_ge_staging_verify_like_the_prom() {
     let g = &live_gr2(Gr2Variant::Extreme);
