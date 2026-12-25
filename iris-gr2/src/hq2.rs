@@ -115,6 +115,8 @@ pub const GL_SWAP_BUFFERS: u32 = 0x1e7;
 
 // ── 2D (Xsgi DDX) commands, GL microcode (HQ2.h section 8) ─────────────────
 pub const HQ2_2D_BEGIN: u32 = 0x12c; // 0x404b0, sent first by expInitHW (1 word)
+/// Point list: DATA x, y per point (X-style, top-down).
+pub const HQ2_2D_POINTS: u32 = 303;
 pub const HQ2_2D_SOLID_RECT: u32 = 304; // stream: 4 DATA words per box
 pub const HQ2_2D_COLOR_AUX: u32 = 309; // aux-plane write mask
 /// Colour for CLEAR bits of glyphs/mono images/stipples when drawn opaque
@@ -410,7 +412,7 @@ pub fn token_name(index: u32) -> Option<&'static str> {
         HQ2_DMA_WRITE_PIXELS => "DMA_WRITE_PIXELS",
         HQ_PCX_1E0 => "PCX_1E0", HQ_PCX_1E6 => "PCX_1E6", HQ_GL_FIN3 => "2D_SYNC",
         GL_FINISH => "GL_FINISH", GL_FLUSH => "GL_FLUSH", GL_SWAP_BUFFERS => "GL_SWAP_BUFFERS",
-        HQ2_2D_BEGIN => "2D_BEGIN", HQ2_2D_LINE_SEG => "2D_LINE_SEG", 303 => "2D_POINTS",
+        HQ2_2D_BEGIN => "2D_BEGIN", HQ2_2D_LINE_SEG => "2D_LINE_SEG", HQ2_2D_POINTS => "2D_POINTS",
         HQ2_2D_SOLID_RECT => "2D_SOLID_RECT", 305 => "2D_POLY_SPAN", 307 => "2D_LINE",
         HQ2_2D_COLOR_AUX => "2D_COLOR_AUX", HQ2_2D_COLOR_OFF => "2D_COLOR_OFF", HQ2_2D_COLOR_ON => "2D_COLOR_ON",
         313 => "2D_STIPPLE_AUX", HQ2_2D_TILE_SETUP => "2D_TILE_SETUP", 315..=318 => "2D_TILE_DATA",
@@ -762,7 +764,7 @@ impl Hq2Engine {
             HQ2_2D_STIPPLE_RECT | HQ2_2D_STIPPLE_BOX_POW2 | HQ2_2D_STIPPLE_BOX => 7,
             HQ2_2D_STIPPLED_SPAN_A | HQ2_2D_STIPPLED_SPAN_B => STREAM,
             HQ2_2D_POLY_SPAN | HQ2_2D_POLYLINE | HQ2_2D_POLYLINE_ALT | HQ2_2D_SEGMENTS | HQ2_2D_LINE_SEG
-            | HQ2_2D_POLYPOINT => STREAM,
+            | HQ2_2D_POLYPOINT | HQ2_2D_POINTS => STREAM,
             HQ2_2D_SOLID_RECT => STREAM,
             HQ2_2D_TILE_RECT | HQ2_2D_TILE_RECT_ODD => 7,
             HQ2_2D_DRAW_IMAGE | HQ2_2D_DRAW_IMAGE_SMALL | HQ2_DMA_WRITE_PIXELS
@@ -787,6 +789,7 @@ impl Hq2Engine {
             if self.need == OPEN {
                 self.complete(out, &mut done);
             }
+            self.end_short_raster_pos(out, &mut done);
             self.need = 0;
             self.nargs = 0;
             self.restarted = 1;
@@ -833,6 +836,7 @@ impl Hq2Engine {
             }
             self.nargs += 1;
         } else {
+            self.end_short_raster_pos(out, &mut done);
             // GL self-streaming ports (matrix, vertex, colour, normal): every
             // word goes to the same index; they close any open command.
             let mid_fixed = self.need != 0 && self.need != OPEN && self.need != STREAM && self.nargs < self.need;
@@ -908,6 +912,13 @@ impl Hq2Engine {
         }
     }
 
+    /// IRIX 6.2 sends no operands, so the command ends where the next one starts.
+    fn end_short_raster_pos(&mut self, out: &mut dyn Re3Sink, done: &mut Option<&mut dyn FnMut(String)>) {
+        if self.cmd == gl::T_RASTER_POS && self.need == 4 && self.nargs == 1 {
+            self.complete(out, done);
+        }
+    }
+
     fn tile_push(&mut self, val: u32) {
         if (self.tile_len as usize) < TILE_WORDS {
             self.tile[self.tile_len as usize] = val;
@@ -957,7 +968,7 @@ impl Hq2Engine {
         }
         let group = match self.cmd {
             HQ2_2D_POLY_SPAN => 3,
-            HQ2_2D_POLYLINE | HQ2_2D_POLYLINE_ALT | HQ2_2D_POLYPOINT => 2,
+            HQ2_2D_POLYLINE | HQ2_2D_POLYLINE_ALT | HQ2_2D_POLYPOINT | HQ2_2D_POINTS => 2,
             HQ2_2D_SEGMENTS | HQ2_2D_LINE_SEG | HQ2_2D_STIPPLED_SPAN_A | HQ2_2D_STIPPLED_SPAN_B => 4,
             _ => 0,
         };
@@ -989,6 +1000,11 @@ impl Hq2Engine {
                         if let Some(f) = done.as_mut() {
                             f(format!("2D_STIPPLED_SPAN ({}, {}) w={} pattern={:#010x} opaque={} on={:#x} off={:#x}",
                                 a[1] as i32, a[2] as i32, a[3] as i32, a[4], self.stipple_opaque, self.s2d.color_on, self.s2d.color_off));
+                        }
+                    }
+                    HQ2_2D_POINTS => {
+                        if a[1] < PAD_X && a[2] < PAD_Y {
+                            self.span(a[1] as i32, SCREEN_H - 1 - a[2] as i32, 1, None, out);
                         }
                     }
                     HQ2_2D_POLYPOINT => {

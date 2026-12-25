@@ -32,7 +32,7 @@ flowchart LR
   C["<b>Set-up</b><br/>Hardware: hand-off format to RE3 not documented<br/>Iris: gr2/gl.rs writes RE3 span registers"]
   D["<b>Rasterisation</b><br/>Hardware: RE3 draws; hand-off not documented<br/>Iris: GR2-RE3, interpreter or span JIT"]
   E["<b>Shading and texture</b><br/>Hardware: colour stepping not documented.<br/>No texture on this board<br/>Iris: same span routine"]
-  G["<b>Per-fragment operations</b><br/>Hardware: per-pixel list not documented;<br/>blending and alpha test not documented<br/>Iris: same span routine; RE3 pattern, window-ID, Z,<br/>stencil and logic op; Iris blends in the span routine"]
+  G["<b>Per-fragment operations</b><br/>Hardware: blending or a logic op (Elan TR);<br/>order and alpha test not documented<br/>Iris: same span routine; RE3 pattern, window-ID, Z,<br/>stencil and logic op; Iris blends in the span routine"]
   H[("<b>Frame buffer</b><br/>Hardware: video memory boards and a Z-buffer board<br/>(type not documented)<br/>Iris: one word per pixel, in Re3")]
   I["<b>Scan-out</b><br/>Hardware: XMAP5, Bt457; VC1 timing (inferred)<br/>Iris: Display-Refresh, gr2comp"]
   A --> B --> C --> D --> E --> G --> H --> I
@@ -74,7 +74,7 @@ staged and pushed in batches.
 
 The GL side (`gl.rs`, `gl_light.rs`) keeps the GL state, assembles primitives,
 transforms and clips them through the shared GL core (`iris-base/src/gl/`), and emits
-RE3 spans. Iris blends in its RE3 span routine (`RE3_OP_BLEND`, `RE3_OP_ALPHA`). Where the real board blends is not documented. The board has no alpha test. The guest's GL library rasterizes alpha-tested primitives on the CPU and sends the surviving fragments, which Iris draws through `gl_fragment`.
+RE3 spans. Iris blends in its RE3 span routine (`RE3_OP_BLEND`, `RE3_OP_ALPHA`). The Elan Graphics Technical Report puts blending or a logic op, not both, in the raster engine; Iris blends only when the logic op is COPY. The board's alpha test is not modelled. The guest's GL library rasterizes alpha-tested primitives on the CPU and sends the surviving fragments, which Iris draws through `gl_fragment`.
 
 The RE3 thread (`re3_loop`) applies register writes in order. An IR write runs
 `Re3::execute` (`re3.rs`). The span kinds are SHADED (`draw_shaded_span`) and
@@ -111,6 +111,7 @@ The display thread reads the frame buffer with no lock. Tearing is tolerated.
 
 The interpreter is the reference. `draw_shaded_span` runs each pixel in order:
 clip, pattern, window-ID test, Z and stencil tests, colour with blend, then store.
+A FLAT span with a test or blending on runs the same stages per pixel (`flat_span_tested`).
 The file header calls it generic and unoptimised.
 
 The span JIT (`re3_jit/`) compiles the same pipeline per shape. It is not in the
@@ -120,7 +121,7 @@ default build: `gr2-jit` is a separate feature. The mode comes from `IRIS_GR2_JI
 
 - The key is `SpanKey` (`re3_jit/key.rs`). It names the instruction (SHADED, FLAT
   or FLAT4), the pixel format and dither, the raster op, the pattern mode, the WID
-  test, and for SHADED spans the depth, stencil and blend. Fields that cannot change
+  test, depth, stencil and blend. Fields that cannot change
   the result are zeroed, so equivalent configurations share one shader.
 - `run` looks the key up. A hit calls the shader, which takes the `Re3` as its only
   argument and reads its registers and iterators at fixed offsets. A miss runs the

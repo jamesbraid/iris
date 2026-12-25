@@ -623,6 +623,26 @@ fn ddx_draw_image_and_copy_rect() {
     assert_eq!(copied, vec![0x11, 0x12, 0x13, 0x14, 0x15, 0x16]);
 }
 
+/// Slot 303 takes (x, y) pairs in X's top-down y.
+#[test]
+fn ddx_point_list_draws_one_pixel_per_pair() {
+    use super::hq2::*;
+    let g = &live_gr2(Gr2Variant::Xz);
+    cmd(g, HQ2_2D_BEGIN, 0);
+    cmd(g, HQ2_2D_MODE, 0x1009);
+    cmd(g, HQ2_2D_ROP, 7);
+    for v in [0xff, 3, 0] { data(g, v); }
+    cmd(g, HQ2_2D_POINTS, 0);
+    let on = [(0x30, 0x40), (0x31, 0x41), (0x300, 0x50)];
+    let off = [(0x500, 0x10), (0x20, 0x400), (-5, 0x60), (0x70, -5)];
+    for (x, y) in on.into_iter().chain(off) { data(g, x as u32); data(g, y as u32); }
+    cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+    g.wait_idle();
+    let px = |x: usize, y: usize| g.vram()[(1023 - y) * FB_W + x] & 0xff_ffff;
+    for (x, y) in on { assert_eq!(px(x as usize, y as usize), 7, "({x:#x}, {y:#x})"); }
+    assert_eq!(g.vram().iter().filter(|&&p| p & 0xff_ffff != 0).count(), on.len());
+}
+
 /// Terminal glyphs, spans, lines and stipples as Xsgi sends them (trace
 /// replays), plus overlay composition through the aux CLUT block.
 #[test]
@@ -1607,11 +1627,16 @@ fn gl_czclear_packed_colour() {
     assert_eq!(gl_px(g, 200, 150), 0x0000_ff00, "cleared to the packed colour (green)");
 }
 
-/// glprim --scene stencil: stencil cleared to 0; a triangle writes 1 with
-/// colour writes off (ALWAYS, zpass REPLACE); a full-window blue quad with
-/// EQUAL 1 lands only inside the triangle.
-#[test]
-fn gl_stencil_mask_quad() {
+/// glprim --scene stencil: a triangle runs `zpass` `tris` times with colour writes off, then
+/// a blue quad EQUAL `qref` under `qmask`; returns its pixels inside the triangle and at two corners.
+fn gl_stencil_quad(zpass: u32, tris: usize, qref: u32, qmask: u32) -> (u32, u32, u32) {
+    gl_stencil_then(zpass, tris, qref, 2, qmask, |g| {
+        gl_quad3(g, [0., 0., 1.], [[0., 0., 0.], [400., 0., 0.], [400., 300., 0.], [0., 300., 0.]]);
+    })
+}
+
+/// `gl_stencil_quad`'s setup with stencil test `qfunc`, then `draw`.
+fn gl_stencil_then(zpass: u32, tris: usize, qref: u32, qfunc: u32, qmask: u32, draw: impl Fn(&Gr2)) -> (u32, u32, u32) {
     let g = &live_gr2(Gr2Variant::Xz);
     gl_setup_window_z(g, 20);
     let fl = |v: f32| v.to_bits();
@@ -1621,30 +1646,45 @@ fn gl_stencil_mask_quad() {
     data(g, 0xf);
     cmd(g, 0x010, 0xf);
     cmd(g, 0x00f, 1);
-    for v in [1, 7, 0xf, 0, 0, 3] { data(g, v); }
+    for v in [1, 7, 0xf, 0, 0, zpass] { data(g, v); }
     cmd(g, 0x10b, 0);
     cmd(g, 0x10b, 0);
-    cmd(g, 0x0f0, 0);
-    cmd(g, 0x4f2, 0);
-    for p in [[80.0f32, 60.], [320., 60.], [200., 240.]] {
-        for x in [1.0f32, 1., 1.] { cmd(g, 0x1982, fl(x)); }
-        for x in p { cmd(g, 0x1263, fl(x)); }
+    for _ in 0..tris {
+        cmd(g, 0x0f0, 0);
+        cmd(g, 0x4f2, 0);
+        for p in [[80.0f32, 60.], [320., 60.], [200., 240.]] {
+            for x in [1.0f32, 1., 1.] { cmd(g, 0x1982, fl(x)); }
+            for x in p { cmd(g, 0x1263, fl(x)); }
+        }
+        cmd(g, 0x0f1, 0);
+        cmd(g, 0x465, 0);
     }
-    cmd(g, 0x0f1, 0);
-    cmd(g, 0x465, 0);
     cmd(g, 0x10b, 0xffffff);
     cmd(g, 0x10b, 0xffffff);
     cmd(g, 0x00f, 1);
-    for v in [1, 2, 0xf, 0, 0, 0] { data(g, v); }
-    gl_quad3(g, [0., 0., 1.], [[0., 0., 0.], [400., 0., 0.], [400., 300., 0.], [0., 300., 0.]]);
+    for v in [qref, qfunc, qmask, 0, 0, 0] { data(g, v); }
+    draw(g);
     cmd(g, 0x00f, 0);
     for _ in 0..6 { data(g, 0); }
     g.wait_idle();
+    (gl_px(g, 200, 120), gl_px(g, 20, 20), gl_px(g, 380, 280))
+}
+
+/// 4-bit operands: ref 0x11 and mask 0xff act as 1 and 0xf.
+#[test]
+fn gl_stencil_mask_quad() {
+    let (inside, outside, corner) = gl_stencil_quad(3, 1, 0x11, 0xff);
     // 0.75 is 192: the GE takes min(255, floor(v * 256)) (real Indy XZ).
     let pink = 0xff | (0x80 << 8) | (0xc0 << 16);
-    assert_eq!(gl_px(g, 200, 120), 0xff << 16, "inside the stencilled triangle: blue");
-    assert_eq!(gl_px(g, 20, 20), pink, "outside: stencil 0, quad rejected");
-    assert_eq!(gl_px(g, 380, 280), pink);
+    assert_eq!(inside, 0xff << 16, "inside the stencilled triangle: blue");
+    assert_eq!(outside, pink, "outside: stencil 0, quad rejected");
+    assert_eq!(corner, pink);
+}
+
+#[test]
+fn gl_stencil_incr_saturates_at_15() {
+    let (inside, ..) = gl_stencil_quad(4, 17, 15, 0xf);
+    assert_eq!(inside, 0xff << 16, "stencil saturated at 15");
 }
 
 /// glprim --scene blend: red quad, then a blue triangle with alpha 0.5
@@ -1676,6 +1716,197 @@ fn gl_blend_src_alpha() {
     let (r, gg, b) = c(gl_px(g, 300, 120));
     assert!(r.abs_diff(128) <= 1 && gg.abs_diff(64) <= 1 && b.abs_diff(223) <= 1, "pink (255,128,191) under 50% blue: {:?}", (r, gg, b));
     assert_eq!(gl_px(g, 60, 60), 0xff, "unblended red");
+}
+
+/// A GL point (begin 0x11d, routine 0x523) of colour `c` at window `p`.
+fn gl_point3(g: &Gr2, c: [f32; 3], p: [f32; 3]) {
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x11d, 0);
+    cmd(g, 0x523, 0);
+    for x in c { cmd(g, 0x1982, fl(x)); }
+    for x in p { cmd(g, 0xa63, fl(x)); }
+    cmd(g, 0x168, 0);
+    cmd(g, 0x465, 0);
+}
+
+/// GL_LESS over a cleared window (larger object z is nearer), then a red quad at z 0.
+fn gl_depth_scene(g: &Gr2) {
+    let fl = |v: f32| v.to_bits();
+    gl_setup_window_z(g, 23);
+    cmd(g, 0x014, 1);
+    cmd(g, 0x024, 1);
+    cmd(g, 0x00a, 0x7fffff);
+    cmd(g, 0x0a0, fl(0.0));
+    for v in [0, 0, 0, 0x7fffff, 0xffff_ffff] { data(g, v); }
+    gl_quad3(g, [1., 0., 0.], [[40., 100., 0.], [240., 100., 0.], [240., 200., 0.], [40., 200., 0.]]);
+}
+
+#[test]
+fn gl_point_is_depth_tested() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    gl_point3(g, [0., 0., 1.], [100.5, 150.5, -0.5]);
+    gl_point3(g, [0., 1., 0.], [120.5, 150.5, 0.5]);
+    gl_point3(g, [0., 1., 0.], [300.5, 150.5, -0.5]);
+    cmd(g, 0x014, 0);
+    gl_point3(g, [1., 1., 0.], [140.5, 150.5, -0.5]);
+    g.wait_idle();
+    assert_eq!(gl_px(g, 100, 150), 0xff, "behind the quad: rejected");
+    assert_eq!(gl_px(g, 120, 150), 0xff00, "in front: drawn");
+    assert_eq!(gl_px(g, 300, 150), 0xff00, "off the quad: drawn");
+    assert_eq!(gl_px(g, 140, 150), 0xffff, "depth test off: drawn over the quad");
+}
+
+#[test]
+fn gl_point_is_stencil_tested() {
+    let (inside, outside, corner) = gl_stencil_then(3, 1, 1, 2, 0xf, |g| {
+        gl_point3(g, [0., 0., 1.], [200.5, 120.5, 0.]);
+        gl_point3(g, [0., 0., 1.], [20.5, 20.5, 0.]);
+    });
+    let pink = 0xff | (0x80 << 8) | (0xc0 << 16);
+    assert_eq!((inside, outside, corner), (0xff << 16, pink, pink));
+}
+
+#[test]
+fn gl_bitmap_is_depth_tested_at_the_raster_z() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x6913, 0x00ff_0000);
+    for (x, z) in [(100.0f32, -0.5), (120.0, 0.5)] {
+        cmd(g, 0x105, fl(x));
+        for v in [150.0f32, z, 1.0] { data(g, fl(v)); }
+        for v in [(8u32 << 16) | 1, fl(0.0), fl(0.0), fl(9.0), fl(0.0), 1] { cmd(g, 0x18c, v); }
+        for r in 0..9u32 { data(g, if r == 0 { 0xff00_0000 } else { 0 }); }
+    }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 100, 150), 0xff, "raster z behind the quad: rejected");
+    assert_eq!(gl_px(g, 120, 150), 0xff_0000, "in front: drawn");
+    assert_eq!(gl_px(g, 127, 150), 0xff_0000, "to the end of the row");
+}
+
+/// Red under 50% blue is (128, 0, 128), as in `gl_blend_src_alpha`.
+#[test]
+fn gl_bitmap_and_pixel_row_blend() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    gl_quad3(g, [1., 0., 0.], [[40., 30., 0.], [240., 30., 0.], [240., 180., 0.], [40., 180., 0.]]);
+    cmd(g, 0x026, 1);
+    for v in [0.0f32, 0., 1., 0.5] { cmd(g, 0x2182, fl(v)); }
+    cmd(g, 0x105, fl(50.0));
+    for v in [60.0f32, 0.0, 1.0] { data(g, fl(v)); }
+    for v in [(8u32 << 16) | 1, fl(0.0), fl(0.0), fl(9.0), fl(0.0), 1] { cmd(g, 0x18c, v); }
+    for r in 0..9u32 { data(g, if r == 0 { 0xff00_0000 } else { 0 }); }
+    gl_draw_row(g, 0, 1.0, 37, 100, 6, &[0x80ff_0000; 6]);
+    g.wait_idle();
+    let near = |p: u32, want: [u32; 3], what: &str| {
+        let got = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{what}: {got:?}");
+    };
+    near(gl_px(g, 53, 60), [128, 0, 128], "bitmap over the quad");
+    near(gl_px(g, 41, 100), [127, 0, 128], "row over the quad");
+    near(gl_px(g, 38, 100), [0, 0, 128], "row over the cleared window");
+}
+
+#[test]
+fn gl_pixel_rows_are_stencilled() {
+    let row = |g: &Gr2, x: u32, y: u32, dma: bool| {
+        if dma {
+            cmd(g, 0x0b5, x);
+            for v in [y, 6, 1, 6, 0, 0] { w32(g, 0x40000, v); }
+            for _ in 0..6 { w32(g, 0x6a068, 0xffff_ffff); }
+        } else {
+            gl_draw_row(g, 0, 1.0, x, y, 6, &[0xffff_ffff; 6]);
+        }
+    };
+    for dma in [false, true] {
+        let (inside, outside, _) = gl_stencil_then(3, 1, 1, 2, 0xf, |g| {
+            row(g, 198, 120, dma);
+            row(g, 18, 20, dma);
+        });
+        let pink = 0xff | (0x80 << 8) | (0xc0 << 16);
+        assert_eq!((inside, outside), (0xff_ffff, pink), "dma {dma}");
+    }
+}
+
+#[test]
+fn gl_pixel_row_is_not_depth_tested() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x105, fl(0.0));
+    for v in [120.0f32, -0.5, 1.0] { data(g, fl(v)); }
+    gl_draw_row(g, 0, 1.0, 37, 120, 6, &[0xffff_ffff; 6]);
+    g.wait_idle();
+    assert_eq!((37..43).map(|x| gl_px(g, x, 120)).collect::<Vec<_>>(), [0xff_ffff; 6]);
+}
+
+#[test]
+fn iris_lrectwrite_row_blends_and_ignores_depth() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x105, fl(0.0));
+    for v in [120.0f32, -0.5, 1.0] { data(g, fl(v)); }
+    let lrectwrite = |y: u32, px: u32| {
+        cmd(g, 0x0b5, 37);
+        for v in [y, 6, 1, 6, 0, 0] { w32(g, 0x40000, v); }
+        for _ in 0..6 { w32(g, 0x6a068, px); }
+    };
+    lrectwrite(120, 0xffff_ffff);
+    cmd(g, 0x026, 1);
+    lrectwrite(130, 0x80ff_0000);
+    g.wait_idle();
+    let row = |y: i32| (37..43).map(|x| gl_px(g, x, y)).collect::<Vec<_>>();
+    assert_eq!(row(120), [0xff_ffff; 6], "behind the quad at the raster Z: not rejected");
+    let near = |p: u32, want: [u32; 3]| {
+        let got = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{got:?}");
+    };
+    near(gl_px(g, 38, 130), [0, 0, 128]);
+    near(gl_px(g, 41, 130), [128, 0, 128]);
+}
+
+#[test]
+fn iris_sbox_and_glyph_are_depth_tested() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_depth_scene(g);
+    let fl = |v: f32| v.to_bits();
+    for v in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.0f32] { cmd(g, 0x037, fl(v)); }
+    cmd(g, 0x6913, 0x00ff_ffff);
+    cmd(g, 0x052, fl(20.0));
+    for v in [120.0f32, 60.0, 140.0] { data(g, fl(v)); }
+    let glyph = [0x0002_0003, 0x0000_0000, 0x0005_0000, 0xffff_0000, 0x8000_dead, 0xc000_4000, 0, 0, 0, 0, 0, 0, 0];
+    for (y, z) in [(150.0f32, 0.9), (170.0, -0.9)] {
+        for x in [50.0f32, y, z] { cmd(g, 0x866, fl(x)); }
+        for w in glyph { cmd(g, 0x069, w); }
+    }
+    // Z slopes with x (0.3 at the first corner, -0.1 at the second): the first corner's Z decides.
+    for v in [1., 0., -0.01, 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0.5, 1.0f32] { cmd(g, 0x037, fl(v)); }
+    cmd(g, 0x052, fl(20.0));
+    for v in [185.0f32, 60.0, 195.0] { data(g, fl(v)); }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 30, 120), 0xff_ffff, "box left of the quad");
+    assert_eq!(gl_px(g, 50, 120), 0xff, "box not in front of the quad: rejected");
+    assert_eq!(gl_px(g, 50, 185), 0xff_ffff, "box drawn at its first corner's Z, not the second's");
+    assert_eq!(gl_px(g, 50, 150), 0xff_ffff, "character in front");
+    assert_eq!(gl_px(g, 50, 170), 0xff, "character behind");
+}
+
+#[test]
+fn gl_clear_ignores_depth_and_blend() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window_z(g, 23);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x014, 1);
+    cmd(g, 0x024, 0);
+    cmd(g, 0x026, 1);
+    cmd(g, 0x104, fl(1.0));
+    for v in [0.0f32, 0.0, 0.5] { data(g, fl(v)); }
+    g.wait_idle();
+    assert_eq!(gl_px(g, 10, 10), 0xff, "cleared to red, not blended or depth-rejected");
+    assert_eq!(gl_px(g, 399, 299), 0xff);
 }
 
 /// Software fragments (GL_ALPHA_TEST path): ITOF token 0x2B = x + 6144;
@@ -1784,6 +2015,33 @@ fn gl_lighting_two_sided_from_trace() {
     let origin = (0x60, 0x274);
     assert_rgb_near(win_px(g, origin, 110, 150), 0x2424f0, 3, "front face");
     assert_rgb_near(win_px(g, origin, 290, 150), 0x0a0a0a, 3, "back face");
+}
+
+/// Drops every RE3 write: for tests that read the interpreter's word accounting.
+struct NullSink;
+impl hq2::Re3Sink for NullSink {
+    fn reg(&mut self, _: usize, _: u32) {}
+    fn copy(&mut self, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32) {}
+    fn finish(&mut self, _: usize) {}
+    fn read_image(&mut self, _: &hq2::ReadImage, _: hq2::ReadDest) {}
+    fn op(&mut self, _: u32, _: u64) {}
+    fn shram(&mut self, _: usize, _: u32) {}
+    fn gedma_out(&mut self, _: &[u32]) {}
+}
+
+#[test]
+fn a_raster_position_with_no_operands_ends_at_the_next_command() {
+    // SAFETY: the interpreter's state is plain data, valid when zeroed.
+    let mut e = unsafe { Box::<hq2::Hq2Engine>::new_zeroed().assume_init() };
+    let fl = |v: f32| v.to_bits();
+    let mut log = Vec::new();
+    let words = [(0x1982, fl(0.25)), (0x1982, fl(0.5)), (0x1982, fl(0.75)), (0x105, 0),
+                 (0x10d, 0), (0x10d, 0), (0x10d, 0), (hq2::PUC_DATA, 0)];
+    for (index, val) in words {
+        e.push(index, val, &mut NullSink, Some(&mut |s: String| log.push(s)));
+    }
+    assert!(log.iter().any(|s| s.starts_with("GL_RASTER_POS (colour only)") && s.contains("(0.250, 0.500, 0.750)")), "{log:?}");
+    assert_eq!(log.iter().filter(|s| s.starts_with("stray DATA")).count(), 1, "the normal took 3 words: {log:?}");
 }
 
 /// glprim --scene fog: linear fog start 0, end 1, green; white quad from

@@ -2,9 +2,9 @@
 //! with Cranelift, on the pattern of the IMPACT raster JIT (`mgras::rss_jit`).
 //!
 //! On GR2 the HQ2/GE7 side walks primitives and RE3 draws spans: SHADED
-//! (every iterator steps per pixel, with depth, stencil and the emulator's
-//! blend) and FLAT / FLAT4 (consecutive pixels, colour stepping every 5 or
-//! 20). The interpreter in `re3.rs` decides, pixel by pixel, from the
+//! (every iterator steps per pixel) and FLAT / FLAT4 (consecutive pixels,
+//! the iterators stepping every 5 or 20), both with depth, stencil and the
+//! emulator's blend. The interpreter in `re3.rs` decides, pixel by pixel, from the
 //! registers, what each stage does. A shader decides it once: the state that
 //! shapes the pipeline is reduced to a `SpanKey` (instruction, pixel format
 //! and dither, raster op, pattern mode, WID test, depth and stencil tests,
@@ -149,7 +149,7 @@ pub fn key_of(re3: &Re3, prim: Prim) -> SpanKey {
             zfail: ((st >> 32) & 0xf) as u8,
             zpass: ((st >> 36) & 0xf) as u8,
         }),
-        blend: (c.blend & 1 != 0).then_some(Blend { src: ((c.blend >> 1) & 7) as u8, dst: ((c.blend >> 4) & 7) as u8 }),
+        blend: c.blends().then_some(Blend { src: ((c.blend >> 1) & 7) as u8, dst: ((c.blend >> 4) & 7) as u8 }),
     }
     .normalized()
 }

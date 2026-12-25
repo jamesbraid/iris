@@ -138,6 +138,10 @@ impl Pair {
         st &= !(0xffff_f << 28);
         st |= (rng.below(16) << 28) | (rng.below(16) << 32) | (rng.below(16) << 36);
         let blend = rng.below(2) as u32 | (rng.below(8) as u32) << 1 | (rng.below(8) as u32) << 4;
+        // Blending runs only with COPY, so give it that logic op most of the time.
+        if blend & 1 != 0 && rng.chance(0.75) {
+            regs[0] = (REG_FUNC, ROP_COPY);
+        }
         let (a, da) = (rng.below(0x8_0000), rng.range(-0x2000, 0x2000));
         for (r, v) in regs {
             self.reg(r, v);
@@ -310,6 +314,60 @@ fn state_changes_drop_the_memoised_shader() {
         let k = p.span();
         p.assert_same(1, &k);
         assert_eq!(SpanKey::unpack(p.jit.jit.last_key()).fmt, Fmt::of(fmt));
+    }
+}
+
+#[test]
+fn logic_op_replaces_blending_in_shaders() {
+    if re3_jit::forbidden() {
+        return;
+    }
+    let mut p = Pair::new(seed(4));
+    p.configure();
+    p.both(|r| r.set_blend(1));
+    p.reg(REG_FUNC, 6);
+    for _ in 0..8 {
+        let k = p.span();
+        assert!(k.blend.is_none());
+        p.assert_same(0, &k);
+    }
+}
+
+/// FLAT spans with every test on key their own shaders and match the interpreter.
+#[test]
+fn flat_spans_test_depth_stencil_and_blend() {
+    if re3_jit::forbidden() {
+        return;
+    }
+    let mut p = Pair::new(seed(6));
+    p.both(|r| {
+        r.set_pixfmt(0);
+        r.set_zctl(1 | 1 << 1 | 0x00ff_ffff << 8);
+        r.set_stencil(1 | 5 << 1 | 5 << 4 | 0xf << 12 | 0xf << 20 | 1 << 28 | 3 << 32 | 4 << 36);
+        r.set_blend(1 | 4 << 1 | 5 << 4);
+        r.ctx.a = 0x80 << 11;
+        r.ctx.da = 0x100;
+    });
+    for (reg, v) in [
+        (REG_FUNC, ROP_COPY),
+        (REG_PIXMASK, 0x00ff_ffff),
+        (REG_XMAX, FB_W as u32 - 1),
+        (REG_YMAX, FB_H as u32 - 1),
+        (REG_R, 0xf0 << 11),
+        (REG_Z, 0x80),
+        (REG_DZF, 0x2000),
+        (REG_X, 3),
+        (REG_Y, 0),
+    ] {
+        p.reg(reg, v);
+    }
+    for (i, draw_op) in [IR_FLAT, IR_FLAT4].into_iter().enumerate() {
+        let key = re3_jit::key_of(&p.jit, Prim::of_ir(draw_op).unwrap());
+        assert!(key.z.is_some() && key.stencil.is_some() && key.blend.is_some(), "{key}");
+        p.reg(REG_NUMPIX, 47);
+        p.reg(REG_IR, draw_op);
+        assert_eq!(p.jit.jit.hits, i as u64 + 1);
+        p.assert_same(i, &key);
     }
 }
 
