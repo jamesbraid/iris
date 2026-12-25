@@ -19,10 +19,14 @@ use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::engine::make_room;
+
 pub const BLOCK_SIZE: usize = 512;
 /// Give up on a transfer after this many unanswered retransmits of one block.
 pub const MAX_RETRIES: u8 = 5;
 pub const RETRANSMIT_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Our limit: each transfer holds a file open, and a PROM boot needs one.
+const MAX_TRANSFERS: usize = 16;
 
 const OP_RRQ: u16 = 1;
 const OP_WRQ: u16 = 2;
@@ -163,6 +167,9 @@ impl TftpServer {
             return error_packet(ERR_NOT_DEFINED, "malformed request");
         };
         ttrace!("{} RRQ {:?} ({})", who(client), name, mode);
+        if !self.transfers.contains_key(&client) {
+            make_room(&mut self.transfers, MAX_TRANSFERS, |t| t.sent_at);
+        }
         // The PROM always asks for octet; command-line clients default to netascii.
         let netascii = mode.eq_ignore_ascii_case("netascii");
         if !netascii && !mode.eq_ignore_ascii_case("octet") {
@@ -669,6 +676,21 @@ mod tests {
         err.extend_from_slice(b"disk full\0");
         assert!(s.handle(CLIENT, &err, now).is_none());
         assert_eq!(s.active_transfers(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_transfer_replaces_the_one_quiet_longest_past_the_limit() {
+        let root = tmp_root("limit");
+        std::fs::write(root.join("f"), [0u8; 2000]).unwrap();
+        let mut s = TftpServer::new(root.clone());
+        let start = Instant::now();
+        let client = |i: usize| (CLIENT.0, 2000 + i as u16);
+        for i in 0..MAX_TRANSFERS + 8 {
+            s.handle(client(i), &rrq("f", "octet"), start + Duration::from_millis(i as u64)).unwrap();
+        }
+        assert_eq!(s.active_transfers(), MAX_TRANSFERS);
+        assert!(s.handle(client(MAX_TRANSFERS + 7), &ack(1), start).is_some(), "the newest goes on");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
