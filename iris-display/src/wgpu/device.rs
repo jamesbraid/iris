@@ -26,6 +26,9 @@ pub fn set_display(display: winit::event_loop::OwnedDisplayHandle) {
 /// One device opens at a time: Vulkan loaders before SDK 1.4.350 walk every instance's drivers in
 /// vkGetDeviceProcAddr while another thread's vkEnumeratePhysicalDevices frees some of them.
 static OPENING: Mutex<()> = Mutex::new(());
+/// Kept for the life of the process, so the Vulkan drivers stay loaded: one NVIDIA driver could not
+/// be loaded again after about 26 times.
+static VULKAN: OnceLock<wgpu::Instance> = OnceLock::new();
 
 /// How to open the GPU. All fields have defaults; `backend` is the only
 /// one users set.
@@ -499,6 +502,9 @@ impl Gpu {
             int64_atomic_min_max: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX),
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
         };
+        if caps.backend == wgpu::Backend::Vulkan {
+            VULKAN.get_or_init(|| instance.clone());
+        }
         let uploads = Mutex::new(Uploads::new(&device));
         Ok(Arc::new(Gpu { instance, adapter, device, queue, caps, error, failed, uploads }))
     }
@@ -667,4 +673,21 @@ fn candidates(backend: &str) -> Result<Vec<(&'static str, wgpu::Backends)>, Stri
         "auto" => vec![("vulkan", wgpu::Backends::VULKAN), ("gl", wgpu::Backends::GL)],
         other => return Err(format!("backend={other}: want auto, vulkan, metal, dx12 or gl")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process that opens and drops devices keeps finding the GPU. Only NVIDIA's Vulkan driver ever lost it.
+    #[test]
+    fn many_opens_in_turn_keep_finding_the_gpu() {
+        let Some(first) = crate::wgpu::test_gpu::gpu() else { return };
+        let adapter = first.caps.adapter.clone();
+        drop(first);
+        for i in 2..=40 {
+            let gpu = crate::wgpu::test_gpu::gpu().unwrap_or_else(|| panic!("open {i} found none"));
+            assert_eq!(gpu.caps.adapter, adapter, "open {i}");
+        }
+    }
 }
