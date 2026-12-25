@@ -1046,6 +1046,149 @@ fn gl_setup_window(m: &Mgras, w: u32, h: u32, clear: [f32; 3]) {
     fifo_token(m, 0xBA, &[f(clear[0]), f(clear[1]), f(clear[2]), f(1.0)]);
 }
 
+/// Host memory: a page table at 0x1000 and an image's pages from 0x10000.
+struct FlatMem(Vec<u8>);
+
+impl BusDevice for FlatMem {
+    fn read8(&self, addr: u64) -> BusRead8 {
+        BusRead8::ok(self.0.get(addr as usize).copied().unwrap_or(0))
+    }
+    fn write8(&self, _: u64, _: u8) -> u32 {
+        BUS_OK
+    }
+    fn read32(&self, addr: u64) -> BusRead32 {
+        let at = addr as usize;
+        BusRead32::ok(self.0.get(at..at + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap())))
+    }
+    fn mem_ptr(&self, addr: u64) -> Option<*const u64> {
+        self.0.get(addr as usize..).map(|b| b.as_ptr() as *const u64)
+    }
+    fn read_block(&self, addr: u64, buf: &mut [u64]) -> u32 {
+        for (i, w) in buf.iter_mut().enumerate() {
+            let at = addr as usize + 8 * i;
+            *w = self.0.get(at..at + 8).map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap()));
+        }
+        BUS_OK
+    }
+}
+
+/// A GL window (`x`, `y`, `w`, `h`) set up for glDrawPixels of bytes in
+/// transfer mode `xfrmode`, through the pipeline libGLcore loads: to floats,
+/// RGB to RGBA with `expand`, and clamped back to bytes.
+fn draw_pixels_setup(m: &Mgras, [x, y, w, h]: [u32; 4], xfrmode: u32, expand: bool) {
+    x_server(m);
+    switch_to_gl_context(m, 0xC, x, y, w, h);
+    fifo_token(m, 0x33, &[0, 0, w, h]);
+    fifo_token(m, 0x2A, &[0x1701]);
+    fifo_token(m, 0x2C, &[]);
+    fifo_token(m, 0x35, &[f(0.0), f(w as f32), f(0.0), f(h as f32), f(-1.0), f(1.0)]);
+    fifo_token(m, 0x2A, &[0x1700]);
+    fifo_token(m, 0x2C, &[]);
+    fifo_token(m, 0x15, &[]);
+    fifo_token(m, 0x7F, &[1, 2]);
+    write(m, 32, CFIFO, 0x8000_0008);
+    write(m, 32, CFIFO, 0x159);
+    write(m, 32, CFIFO, xfrmode as u64);
+    if expand {
+        ge_state(m, 0x80, 0x13B, &[0x1F44, 0, 0x1655, 0xD05, 0x3E65, 0x1D6, 0x156A, 0x1B4, 0x352D, 0xD67]);
+        ge_state(m, 0x80, 0x1D6, &[0x50C, 0, 0x50C, 2, 4, 6, 0, f(1.0), f(1.0), f(1.0)]);
+    } else {
+        ge_state(m, 0x80, 0x13B, &[0x1F44, 0, 0x3E65, 0xD05, 0x156A, 0x1B4, 0x352D, 0xD67]);
+    }
+    ge_state(m, 0xCD, 0xD05, &[0x34, 0x4064, 0x50C, 2, 4, f(1.0 / 255.0)]);
+    ge_state(m, 0x80, 0x1B4, &[6, 4, 0, 0x50C, 0x50C]);
+    let mut clamp = vec![0x50C, 0x1A000, 0x50C, 2, 4];
+    clamp.extend([f(255.0); 12]);
+    ge_state(m, 0xCD, 0xD67, &clamp);
+    ge_state(m, 0xCD, 0xDB7, &[0, 0, 0, 0, 1, 0]);
+}
+
+/// Pseudo-random bytes in the board's host memory, behind its page table.
+fn draw_pixels_memory(m: &Mgras, len: usize, mut seed: u32) -> Vec<u8> {
+    let image: Vec<u8> = (0..len).map(|_| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    }).collect();
+    let mut mem = vec![0u8; 0x10000];
+    for p in 0..len.div_ceil(0x1000) {
+        mem[0x1000 + 4 * p..][..4].copy_from_slice(&(0x10 + p as u32).to_be_bytes());
+    }
+    mem.extend(&image);
+    mem.resize(mem.len().next_multiple_of(0x1000), 0);
+    m.set_phys(Arc::new(FlatMem(mem)));
+    fifo_dma(m, 0x21, 0x1000);
+    image
+}
+
+/// One glDrawPixels by host DMA of `w` x `h` pixels, `line` bytes a row, at
+/// `at`, with its rectangle (pixel state 0xDA8).
+fn draw_pixels_dma(m: &Mgras, at: [f32; 2], rect: [u32; 4], [w, h]: [usize; 2], line: usize) {
+    for (reg, val) in [(0x06, 0), (0x05, 0), (0x04, line as u32), (0x07, h as u32), (0x08, line as u32)] {
+        fifo_dma(m, reg, val);
+    }
+    fifo_token(m, 0x38, &[f(at[0]), f(at[1]), f(0.0)]);
+    ge_state(m, 0xCD, 0xDA8, &[rect[0], rect[1], rect[2], rect[3], (h as u32) << 16 | w as u32, 1]);
+    fifo_token(m, 0x8D, &[(line / 4) as u32, 0, 0, h as u32, 0, 1, 0x49D0, 0x18]);
+    fifo_dma(m, 0x0B, 1);
+}
+
+/// glDrawPixels by host DMA puts each byte where OpenGL says, in the formats
+/// libGLcore sends, upright and upside down, cut by the window and a scissor.
+fn check_drawn_pixels(m: &Mgras, what: &str) {
+    let (wx, wy, ww, wh) = (37, 21, 150, 130);
+    let [sx0, sx1, sy0, sy1] = [36u32, 121, 9, 84];
+    // (transfer mode, bytes a pixel, whether the pipeline adds the alpha)
+    for (n, (xfrmode, bpp, expand)) in [(0xC0_0080, 4, false), (0x80, 4, false), (0x70, 3, false), (0xC0_0080, 3, true)].into_iter().enumerate() {
+        // Below and above the size the pipeline is tabled for.
+        for (w, h, flip) in [(13usize, 7usize, false), (103, 60, false), (103, 60, true)] {
+            draw_pixels_setup(m, [wx, wy, ww, wh], xfrmode, expand);
+            fifo_token(m, 0x39, &[sx0, sx1 - sx0, sy0, sy1 - sy0]);
+            fifo_token(m, 0x6E, &[1]);
+            let line = (w * bpp).next_multiple_of(4);
+            let image = draw_pixels_memory(m, line * h, 77 + n as u32);
+            let (x0, y0) = (31u32, 40u32);
+            let rect = if flip { [0, h as u32 - 1, w as u32 - 1, 0] } else { [0, 0, w as u32 - 1, h as u32 - 1] };
+            draw_pixels_dma(m, [x0 as f32, y0 as f32], rect, [w, h], line);
+            let mut drawn = 0;
+            for (row, col) in (0..h).flat_map(|r| (0..w).map(move |c| (r, c))) {
+                let y = y0 + if flip { h - 1 - row } else { row } as u32;
+                let x = x0 + col as u32;
+                if !(sx0..=sx1).contains(&x) || !(sy0..=sy1).contains(&y) {
+                    continue;
+                }
+                let p = &image[row * line + col * bpp..];
+                let want = p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16;
+                let got = m.fb_pixel((wx + x) as usize, 1023 - (wy + y) as usize);
+                assert_eq!(got, want, "{what}: mode {xfrmode:#x} {w}x{h} flip {flip} at ({x}, {y})");
+                drawn += 1;
+            }
+            assert!(drawn > 50, "{drawn} pixels");
+            // Nothing past the scissor on either side.
+            for x in [sx0 - 1, sx1 + 1] {
+                assert_eq!(m.fb_pixel((wx + x) as usize, 1023 - (wy + y0 + 3) as usize), 0, "{what}: past the scissor at {x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn draw_pixels_by_dma_put_each_byte_in_its_place() {
+    for kind in [GraphicsBoard::HighImpact, GraphicsBoard::MaxImpact] {
+        let m = live_board_of(kind);
+        check_drawn_pixels(&m, &format!("{kind:?}"));
+        m.stop_engines();
+    }
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn wgpu_draw_pixels_by_dma_put_each_byte_in_its_place() {
+    if let Some(m) = super::record::tests::gpu_board(GraphicsBoard::HighImpact) {
+        check_drawn_pixels(&m, "GPU");
+        m.stop_engines();
+    }
+}
+
 /// Two GL contexts, each with its own window and clear colour, switched in
 /// and out: each clear lands in its own window in its own colour (window
 /// and GL state belong to the context, not the board), and the X server's
