@@ -163,6 +163,17 @@ impl View {
             _ => self.len(),
         }
     }
+
+    /// What the field stores for word `w`.
+    #[inline(always)]
+    fn value(&self, w: u32) -> u64 {
+        match self.kind {
+            Kind::Coded(_) => self.field().store(w),
+            Kind::Z24 => w as u64 & 0xff_ffff,
+            Kind::Byte => w as u64 & 0xff,
+            _ => w as u64,
+        }
+    }
 }
 
 /// A surface as a draw mark's store: its first byte, its pitch in tiles
@@ -269,13 +280,21 @@ impl Rows {
     #[inline(always)]
     pub fn store_word(&self, x: i32, y: i32, w: u32) {
         let Some(a) = self.v.offset(x, y) else { return };
-        let v = match self.v.kind {
-            Kind::Coded(_) => self.v.field().store(w),
-            Kind::Z24 => w as u64 & 0xff_ffff,
-            Kind::Byte => w as u64 & 0xff,
-            _ => w as u64,
-        };
-        self.mem.store(a, self.v.value_len(), v);
+        self.mem.store(a, self.v.value_len(), self.v.value(w));
+    }
+
+    /// `store_word` for each of `words` from (x, y) along the row.
+    pub fn store_row(&self, x: i32, y: i32, words: &[u32]) {
+        let x = x as i64;
+        let (x0, x1) = (x.max(0), (x + words.len() as i64).min(self.v.width as i64));
+        if self.v.kind == Kind::None || y < 0 || y as u32 >= self.v.height || x0 >= x1 {
+            return;
+        }
+        let len = self.v.value_len();
+        for (px, &w) in (x0 as i32..).zip(&words[(x0 - x) as usize..(x1 - x) as usize]) {
+            self.mem.store_quiet(self.v.addr(px, y), len, self.v.value(w));
+        }
+        self.mem.mark_written();
     }
 
     #[inline(always)]
@@ -309,12 +328,7 @@ impl Rows {
         if self.v.kind == Kind::None || y < 0 || y as u32 >= self.v.height || x0 > x1 {
             return;
         }
-        let v = match self.v.kind {
-            Kind::Coded(_) => self.v.field().store(w),
-            Kind::Z24 => w as u64 & 0xff_ffff,
-            Kind::Byte => w as u64 & 0xff,
-            _ => w as u64,
-        };
+        let v = self.v.value(w);
         let len = self.v.value_len();
         for x in x0..=x1 {
             self.mem.store_quiet(self.v.addr(x, y), len, v);

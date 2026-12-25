@@ -990,7 +990,7 @@ impl Board {
     /// Decode one pixel of a byte-stream source format whose bytes are b[0 ..]:
     /// its 0xRRGGBBAA word, or for 0x41 and 0x61 the raw index. None for a code
     /// this model does not know.
-    pub fn decode_pixel(&mut self, code: u32, b: &[u8]) -> Option<u32> {
+    pub fn decode_pixel(&self, code: u32, b: &[u8]) -> Option<u32> {
         match code {
             image::CODE_ABGR => Some((pack_pixel(b[3] as u32, b[2] as u32, b[1] as u32) & !0xffu32) | b[0] as u32),
             image::CODE_FALLBACK_XRGB => Some(pack_pixel(b[1] as u32, b[2] as u32, b[3] as u32)),

@@ -879,6 +879,29 @@ fn blit_runs_store_as_the_cpu_paint_path() {
     }
 }
 
+/// `blit_row` stores as the CPU does, with rows that cross the end of a nearly full stage.
+#[test]
+fn blit_rows_store_as_the_cpu_paint_path() {
+    let Some(gpu) = gpu() else { return };
+    let mut rng = Lcg(50);
+    let mut p = Pair::new(&gpu, &mut rng, &RGBA_MODE);
+    let planes = p.planes();
+    let slot = Slot::clear(&planes, &RasterWords::default()).unwrap();
+    let key = super::super::gpu_unit::BlitKey::store(0, u32::MAX);
+    for round in 0..40 {
+        if round % 10 == 5 {
+            // All but the stage's last few words taken.
+            p.gpu.flush();
+            p.gpu.stage.resize(super::STAGE_WORDS - rng.range(1, 30) as usize, 0);
+        }
+        let (x, y) = (rng.range(-9, 100), rng.range(0, 255));
+        let row: Vec<u32> = (0..rng.range(1, 150)).map(|_| rng.next()).collect();
+        planes.colour[0].store_row(x, y, &row);
+        p.gpu.blit_row(&slot, &key, x, y, &row);
+    }
+    p.check("blit rows");
+}
+
 /// The scan-out on the GPU against `Frame::compose`: random display
 /// modes, lookup RAM, overlay modes and cursor over random memory, whole
 /// frames compared.

@@ -772,3 +772,84 @@ fn upload_timings() {
         }
     }
 }
+
+/// The boards an upload is checked on: the CPU unit's and, with an adapter, the GPU unit's.
+fn upload_boards() -> Vec<(&'static str, Box<Board>, Arc<Ram>)> {
+    let (s, _, ram) = board_with_ram();
+    #[allow(unused_mut, reason = "the GPU unit's board joins it with the wgpu feature")]
+    let mut boards = vec![("cpu", s, ram)];
+    #[cfg(feature = "wgpu")]
+    if let Some(gpu) = iris_display::wgpu::test_gpu::for_boards(&[iris_display::wgpu::gate::RasterBoard::Vpro]) {
+        let (mut s, _, ram) = board_with_ram();
+        if !s.gpu_unit() {
+            s.enable_gpu(&gpu).expect("the GPU unit");
+        }
+        boards.push(("gpu", s, ram));
+    }
+    boards
+}
+
+/// Fail unless `s` and `want` hold the same memory.
+fn same_memory(s: &Board, want: &Board, what: &str) {
+    s.gpu_sync();
+    want.gpu_sync();
+    let (a, b) = (s.vram.ptr_shared(), want.vram.ptr_shared());
+    let (a, b) = (a.words_at(0, a.size()), b.words_at(0, b.size()));
+    if let Some(i) = a.iter().zip(b).position(|(p, q)| p != q) {
+        panic!("{what}: word {:#x} is {:#018x}, pixel by pixel {:#018x}", 8 * i, a[i], b[i]);
+    }
+}
+
+/// An image to the screen's address, stored a row at a time, lands as its pixels sent one a descriptor. Sources of
+/// each size, a scaled one, fields of each kind, and rows that leave the plane, up to the widest a header names.
+#[test]
+fn an_image_to_the_screen_lands_as_its_pixels_sent_one_by_one() {
+    let rects = [(200u32, 300u32, 3u32, 2u32), (15, 13, 17, 5), (5, 7, 300, 3), (1270, 10, 20, 3), (0, 4090, 5, 10), (5, 40, 0xffff, 2)];
+    // Word 4: a 16-byte pixel's front and back fields, 4- and 8-byte pixels, then a coded 2-byte field.
+    let fields = [0x8263_305au32, 0x0263_305a, 0x8001_305a, 0x8022_305a, 0x8263_005a];
+    // XRGB, RGBA, ABGR, 3-byte RGB and 1-byte indices.
+    let sources = [(0x3201_0000u32, 4u32), (0x3201_004b, 4), (0x3201_004c, 4), (0x3207_0049, 3), (0x3205_0041, 1)];
+    let mut cases: Vec<_> = sources.iter().map(|&s| (fields[0], s, false)).collect();
+    cases.extend(fields[1..].iter().map(|&f| (f, sources[2], false)));
+    cases.push((fields[0], sources[1], true));
+    let mut rng = crate::raster_bench::Lcg(7);
+    for (unit, mut s, ram) in upload_boards() {
+        let (mut one, _, one_ram) = board_with_ram();
+        for &(word4, (control, bytes), scaled) in &cases {
+            for b in [&mut s, &mut one] {
+                colour_destination(b);
+                b.tex_mut().scale_bias[0] = if scaled { 2048 } else { crate::consts::tex::SCALE_BIAS_ONE };
+            }
+            let mut first = Vec::new();
+            // The GPU unit covers 2048 rows.
+            for (x, y, w, h) in rects.into_iter().filter(|r| unit == "cpu" || r.1 < 2048) {
+                let rowbytes = w * bytes;
+                let src: Vec<u8> = (0..rowbytes * h).map(|_| rng.next_u32() as u8).collect();
+                if first.is_empty() {
+                    first = src[..bytes as usize].to_vec();
+                }
+                let at = 0x40_0ff0u64;
+                ram.put(at, &src);
+                one_ram.put(at, &src);
+                let header = |x, y, w, h| [0x2000, y << 16 | x, 0x50, h << 16 | w, word4, 0, w * bytes, control];
+                let entries: Vec<u64> = (0..rowbytes * h).step_by(0xffff).map(|o| pte(at + o as u64, (rowbytes * h - o).min(0xffff))).collect();
+                put_table(&ram, TABLE, header(x, y, w, h), &entries);
+                s.vram.ptr().take_written();
+                descriptor(&mut s, TABLE);
+                assert!(s.gpu_unit() || s.vram.ptr().take_written(), "the display is told of the store");
+                // One pixel past the plane's edge stands for all the pixels there.
+                for (c, r) in (0..h).flat_map(|r| (0..w.min(1281 - x)).map(move |c| (c, r))) {
+                    put_table(&one_ram, TABLE, header(x + c, y + r, 1, 1), &[pte(at + (r * rowbytes + c * bytes) as u64, bytes)]);
+                    descriptor(&mut one, TABLE);
+                }
+            }
+            if scaled {
+                // Both boards scale in the same code: check one pixel's value.
+                let word = s.decode_pixel(control & crate::consts::image::CODE_MASK, &first).unwrap() | 0xff;
+                let want = s.image_transfer(word, false);
+                assert!(want != word && pixel(&s, 0, 200, 300) == want, "{unit}, a scaled pixel");
+            }
+            same_memory(&s, &one, &format!("{unit}, word 4 {word4:#x}, control {control:#x}, scaled {scaled}"));
+        }
+    }
+}
