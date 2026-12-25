@@ -742,6 +742,13 @@ pub fn store() -> &'static Store {
     STORE.get_or_init(|| Store { map: RwLock::new(HashMap::new()), tx: Mutex::new(None) })
 }
 
+/// Say once why shader `key` failed; each key counts on its own, or most would go unnamed. The count said, if any.
+fn say_failed(key: u64, why: &str) -> Option<u64> {
+    let n = crate::devlog::notice_due((file!(), line!()), key)?;
+    crate::devlog::notice_say(format_args!("GR4 JIT: no shader for {}, the interpreter draws it: {why}", PipeKey::unpack(key)), n);
+    Some(n)
+}
+
 impl Store {
     fn sender(&self) -> SyncSender<Request> {
         let mut tx = self.tx.lock().unwrap();
@@ -757,8 +764,11 @@ impl Store {
                         if !settled {
                             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| comp.compile(req.key)));
                             let entry = match r {
-                                Ok(Some((f, bytes))) => Entry::Ready(f, bytes),
-                                Ok(None) => Entry::Failed,
+                                Ok(Ok((f, bytes))) => Entry::Ready(f, bytes),
+                                Ok(Err(why)) => {
+                                    say_failed(req.key, &why);
+                                    Entry::Failed
+                                }
                                 Err(_) => {
                                     eprintln!("GR4 JIT: compiler panicked on {}", PipeKey::unpack(req.key));
                                     comp = compiler::Compiler::new();
@@ -840,5 +850,18 @@ impl Store {
             .collect();
         v.sort_unstable();
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shader that fails is named, however many failed before it.
+    #[test]
+    fn each_failed_shader_is_named() {
+        for key in 0..10 {
+            assert_eq!(say_failed(key, "test"), Some(1), "shader {key}");
+        }
     }
 }

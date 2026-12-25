@@ -145,6 +145,9 @@ catalogue! {
     /// The InfiniteReality (KONA) graphics pipe's host interface: guest
     /// accesses and command words the model does not support.
     Kona "kona" &[],
+    /// The IMPACT (MGRAS) boards: host DMAs, display lists and shaders that
+    /// failed to compile.
+    Mgras "mgras" &[],
     /// The ICE1724 audio controller: accesses and values nothing
     /// establishes.
     Ice1724 "ice1724" &[],
