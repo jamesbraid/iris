@@ -427,9 +427,8 @@ impl VramPtr {
     /// marking the dirty map: a readback from the GPU, which the GPU
     /// already holds.
     ///
-    /// It does not mark the memory written: the GPU unit's board always
-    /// composes every frame (`DisplayShared::gpu_scanout`), so no flag is
-    /// read there.
+    /// It does not mark the memory written: the frame is composed from the
+    /// GPU's memory (`DisplayShared::gpu_scanout`), which has not changed.
     #[cfg_attr(not(feature = "wgpu"), allow(dead_code, reason = "used by the GPU raster unit"))]
     pub fn write_words_untracked(&self, off: u64, words: &[u64]) {
         debug_assert!(off % 8 == 0 && off + 8 * words.len() as u64 <= self.size());
