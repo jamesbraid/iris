@@ -230,6 +230,13 @@ pub struct Xmap {
     regs: RegMap<1024>,
 }
 
+impl Xmap {
+    /// A read of the PP1 revision, which the board's identity answers.
+    pub fn at_revision(&self, t: &Txn) -> bool {
+        t.dev == DEV_XMAP && t.crs == xmap::CONFIG && self.index == XMAP_REV_INDEX
+    }
+}
+
 /// An XMAP register file key: the select in the top byte, the index below.
 fn key(crs: u32, index: u32) -> u32 {
     crs << 24 | (index & 0xFF_FFFF)
@@ -301,7 +308,8 @@ impl Xmap {
                 let v = self.config >> (8 * (4 - self.index - n));
                 if n == 4 { v } else { v & ((1 << (8 * n)) - 1) }
             }
-            xmap::CONFIG if self.index == XMAP_REV_INDEX => 1,
+            // PP1 rev A, as `gfxinfo` prints for every board modelled here.
+            xmap::CONFIG if self.index == XMAP_REV_INDEX => 0,
             // Polled nonzero before every display-mode write (room for a mode
             // update); IRIX's diagnostic requires 1 in the low nibble.
             xmap::CONFIG if self.index == XMAP_MODE_ROOM_INDEX => 1,
@@ -556,6 +564,11 @@ impl Dcb {
         self.cmap[1].rev = cmap_rev[1];
         self.dac.init();
         self.bdvers = bdvers;
+    }
+
+    /// What `init` was last given.
+    pub(crate) fn identity(&self) -> ([u32; 2], [u32; 2]) {
+        (self.bdvers, [self.cmap[0].rev, self.cmap[1].rev])
     }
 
     /// The video timing the guest programmed: the VC3's totals and the

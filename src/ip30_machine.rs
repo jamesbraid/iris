@@ -2225,6 +2225,20 @@ mod snapshot_tests {
         assert_eq!(cpu_state(1), "cpu1");
     }
 
+    #[test]
+    fn a_reset_clears_the_octane_impact_board() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("impact-reset");
+            let prom = empty_prom(&dir);
+            let mut m = machine_with(&prom, &dir, |cfg| cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact))));
+            let board = m.gfx[0].1.mgras().clone();
+            crate::machine::impact_test::draw_one_pixel(&board);
+            m.reset();
+            assert_eq!(board.fb_pixel(25, 35), 0);
+            m.stop();
+        }).unwrap().join().unwrap();
+    }
+
     /// The Octane wrapper and its IMPACT pipeline return to the saved point.
     #[test]
     fn an_octane_impact_board_round_trips_through_a_machine_snapshot() {

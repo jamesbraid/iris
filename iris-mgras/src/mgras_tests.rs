@@ -200,6 +200,77 @@ fn snapshots_round_trip_and_drawing_continues_on_every_impact_product() {
 }
 
 #[test]
+fn power_on_returns_every_impact_product_to_a_new_boards_state() {
+    for kind in [GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact, GraphicsBoard::MaxImpact] {
+        let irqs = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+        let new = Mgras::new(kind, irqs, crate::status::MachineStatus::detached());
+        let m = live_board_of(kind);
+        x_server(&m);
+        direct_rss(&m, FILLMODE, FILL_FAST, false);
+        direct_rss(&m, FILL_COLOR_R, 0x12, false);
+        block(&m, 30, 40, 30, 40);
+        write(&m, 32, 0x40000, 1); // HQ microcode RAM
+        write(&m, 32, CFIFO, (((0x1000 | FILL_COLOR_R) << 8) | 4) as u64); // half a packet
+        assert_eq!(m.fb_pixel(30, 40), 0x12, "{kind:?}");
+        m.stop_engines();
+        let (_, dirty) = m.snapshot_parts().unwrap();
+
+        crate::traits::Resettable::power_on(&*m);
+        let (metadata, parts) = m.snapshot_parts().unwrap();
+        let (want_metadata, want) = new.snapshot_parts().unwrap();
+        assert_eq!(metadata, want_metadata, "{kind:?}");
+        for ((name, got), ((_, want), (_, before))) in parts.iter().zip(want.iter().zip(&dirty)) {
+            assert!(got == want, "{kind:?} {name} kept state");
+            if ["front", "hq3", "rss0", "pixmem"].contains(&name.as_str()) {
+                assert!(before != want, "{kind:?} {name} was never dirtied");
+            }
+        }
+    }
+}
+
+#[test]
+fn power_on_lowers_the_general_interrupt() {
+    #[derive(Default)]
+    struct Levels(AtomicU64);
+    impl crate::irq::InterruptController for Levels {
+        fn set_line(&self, line: u32, level: bool) {
+            let bit = 1 << line;
+            if level { self.0.fetch_or(bit, Ordering::SeqCst); } else { self.0.fetch_and(!bit, Ordering::SeqCst); }
+        }
+    }
+    let levels = Arc::new(Levels::default());
+    let irqs = std::array::from_fn(|i| crate::irq::IrqLine::new(levels.clone(), i as u32));
+    let m = Mgras::new(GraphicsBoard::HighImpact, irqs, crate::status::MachineStatus::detached());
+    m.start_engines();
+    write(&m, 32, 0x50018, 1); // INTERRUPT_ENABLE_SET
+    write(&m, 32, FLAGS, 1);
+    poll_until(|| (levels.0.load(Ordering::SeqCst) == 2).then_some(())).expect("the general line never rose");
+    m.stop_engines();
+    crate::traits::Resettable::power_on(&*m);
+    assert_eq!(levels.0.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn wgpu_power_on_clears_the_resident_mirror() {
+    let Some(m) = super::record::tests::gpu_board(GraphicsBoard::HighImpact) else { return };
+    x_server(&m);
+    direct_rss(&m, FILLMODE, FILL_FAST, false);
+    direct_rss(&m, FILL_COLOR_R, 0x21, false);
+    block(&m, 45, 55, 45, 55);
+    assert_eq!(m.fb_pixel(45, 55), 0x21);
+    m.stop_engines();
+    crate::traits::Resettable::power_on(&*m);
+    m.start_engines();
+    x_server(&m);
+    direct_rss(&m, FILLMODE, FILL_FAST, false);
+    direct_rss(&m, FILL_COLOR_R, 0x65, false);
+    block(&m, 46, 55, 46, 55);
+    assert_eq!((m.fb_pixel(45, 55), m.fb_pixel(46, 55)), (0, 0x65));
+    m.stop_engines();
+}
+
+#[test]
 fn snapshot_preserves_a_partial_command_fifo_packet() {
     let m = live_board();
     x_server(&m);
@@ -4665,4 +4736,35 @@ fn a_stop_and_start_keeps_the_picture() {
     }
     m.blank_screen();
     assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "power-on");
+}
+
+#[test]
+fn xmap_index_4_reads_pp1_revision_a() {
+    use crate::gfx_display::GraphicsBoard;
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let m = Mgras::new(GraphicsBoard::SolidImpact, lines, crate::status::MachineStatus::detached());
+    let base = crate::MGRAS_SLOT_GFX_BASE as u64;
+    m.write8(base + 0x61c88, 4);
+    m.write32(base + 0x61d00, 7);
+    assert_eq!(m.read32(base + 0x61d00).data, 0);
+    // Index 8 answers 1, so these addresses do reach the XMAP.
+    m.write8(base + 0x61c88, 8);
+    assert_eq!(m.read32(base + 0x61d00).data, 1);
+}
+
+#[test]
+fn set_identity_answers_a_later_boards_pp1_revision() {
+    use crate::gfx_display::GraphicsBoard;
+    use crate::traits::Resettable;
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let m = Mgras::new(GraphicsBoard::SolidImpact, lines, crate::status::MachineStatus::detached());
+    let base = crate::MGRAS_SLOT_GFX_BASE as u64;
+    let revision = || {
+        m.write8(base + 0x61c88, 4);
+        m.read32(base + 0x61d00).data
+    };
+    m.set_identity([0, 0], [0, 0], 2, 7);
+    assert_eq!(revision(), 7);
+    m.power_on();
+    assert_eq!(revision(), 7, "power-on");
 }

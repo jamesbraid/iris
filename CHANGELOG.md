@@ -21,6 +21,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - IMPACT (Indigo2, Octane): the X server's screen saver blanks the screen.
 - IMPACT: saving a snapshot no longer leaves the window black until the next retrace.
+- IMPACT: `gfxinfo` prints PP1 rev A, not B, as captures from real boards do.
 - IMPACT: more of IRIX's standalone graphics diagnostic is answered as a board would (DAC, XMAP and VC3 registers,
   the rows its triangles cover).
 - IMPACT: a guest-sized triangle or line can no longer stall the emulator, and a `glDrawPixels` row narrower than a
@@ -41,6 +42,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - VNC: a viewer that disconnects in the middle of a click no longer leaves the mouse button held down. All machines.
 - Linux: guest RAM no longer depends on the size of `/dev/shm`; a small one
   ended the emulator with SIGBUS.
+- The Origin 2000 takes a Solid IMPACT board (SGI's SI Viz Console) in an XIO slot.
+- On the Origin 2000, IMPACT DMA reads the 8-byte page tables that IRIX builds there; on an Octane it reaches memory above 4 GB.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
@@ -229,6 +232,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   O2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
+- IMPACT (Indigo2, Octane): a machine reset returns the board to its power-on state.
 - Opening the GPU more than about 26 times in one process no longer fails on NVIDIA (Linux, Vulkan).
 - VPro: reading a colour-index window back (the X server's GetImage) no longer returns zeros when another window's
   pixel mode was selected last, and reads across windows of different visuals decode each pixel by its own window.
