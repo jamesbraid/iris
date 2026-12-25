@@ -435,6 +435,11 @@ impl Pool {
         }
     }
 
+    /// Primitives retired so far.
+    pub(super) fn retired(&self) -> u64 {
+        self.tail.load(Relaxed)
+    }
+
     /// Whether every primitive queued has been drawn. Raster thread only.
     pub(super) fn idle(&self) -> bool {
         self.retire();

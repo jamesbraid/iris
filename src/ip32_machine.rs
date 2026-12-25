@@ -454,8 +454,8 @@ impl O2Machine {
         }
     }
 
-    /// Stop the CPU, the pump and the Ethernet's receive thread, let the
-    /// rendering engine finish what it was given, and save the PROM's flash.
+    /// Stop the CPU, the pump and the Ethernet's receive thread, save the
+    /// PROM's flash, and let the rendering engine finish what it was given.
     /// The display thread and the monitor run on until the machine is
     /// dropped; [`Self::restart_peripherals`] starts the rest again.
     pub fn stop(&mut self) {
@@ -474,15 +474,16 @@ impl O2Machine {
         for c in self.bus.cards.get().into_iter().flat_map(|c| c.devices()) {
             c.stop();
         }
-        if !self.bus.crime.re.drain(Duration::from_secs(2)) {
-            eprintln!("iris: O2 stopped with rendering engine writes still queued");
-        }
         self.bus.save_flash();
         self.bus.save_rtc();
         // Not through the display: this stop leaves the guest's writes durable
         // whatever follows it.
         if let Err(e) = self.bus.flush_disks() {
             eprintln!("iris: disk flush at stop failed: {e} (guest writes may be lost)");
+        }
+        // Last of the waits: it can be long, and iris-gui gives a stop 5 seconds.
+        if !self.bus.crime.re.finish() {
+            eprintln!("iris: O2 stopped with rendering engine writes still queued");
         }
         self.run_uarts(false);
         self.timer_manager.clock().stop();
@@ -712,7 +713,8 @@ impl Workstation for O2Machine {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 
     fn snapshot_refusal(&self) -> Option<String> {
-        self.bus.cards.get().and_then(|c| c.snapshot_blocker())
+        let stuck = || self.bus.crime.re.stuck().then(|| crate::dev::o2gfx::STUCK.to_string());
+        self.bus.cards.get().and_then(|c| c.snapshot_blocker()).or_else(stuck)
     }
     fn snapshot_layout(&self) -> crate::snapshot::Layout {
         let cards = self.bus.cards.get();
@@ -732,6 +734,9 @@ impl Workstation for O2Machine {
     }
     fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> {
         use crate::traits::Saveable;
+        if !self.bus.crime.re.finish() {
+            return Err(crate::dev::o2gfx::STUCK.into());
+        }
         let mut states = vec![("cpu".to_string(), self.cpu.save_state()), ("o2".into(), self.bus.save_state()), ("boot".into(), self.boot.save())];
         states.extend(self.bus.cards.get().filter(|c| !c.is_empty()).map(|c| ("cards".to_string(), c.save_state())));
         Ok(crate::snapshot::Image {
@@ -1223,6 +1228,67 @@ mod drop_tests {
         let child = crate::snapshot::Snapshot::new("saves/o2-child").read_manifest().unwrap().unwrap();
         assert_eq!(child.parent.as_deref(), Some("o2-rollback"), "a save names the restore it followed");
         drop(machine);
+    }
+
+    /// With the rendering engine's thread gone, a save, a restore and a
+    /// rollback are refused, and the machine runs on.
+    #[test]
+    fn a_dead_rendering_engine_refuses_a_snapshot_and_the_machine_runs_on() {
+        use crate::snapshot::{ci_restore, ci_rollback, save_in};
+        use crate::traits::{BusDevice, BUS_OK};
+        let dir = scratch("o2-dead-engine");
+        let cfg = config(&dir, MachineProfile::O2Ip32, None);
+        let mut machine = big_stack(move || O2Machine::new(&cfg).expect("O2"));
+        save_in(&mut machine, &dir, "good").unwrap();
+        ci_restore(&mut machine, &dir, "good").unwrap();
+        assert!(machine.cpu_is_running());
+        machine.bus.crime.re.stop();
+        let fg = crate::ip32::CRIME_RE_BASE as u64 + crate::dev::o2gfx::re_reg::FG as u64;
+        assert_eq!(machine.bus.crime.re.write32(fg, 1), BUS_OK);
+        type Attempt<'a> = &'a dyn Fn(&mut O2Machine) -> Result<(), String>;
+        let attempts: [(&str, Attempt); 3] = [
+            ("save", &|m| save_in(m, &dir, "bad")),
+            ("restore", &|m| ci_restore(m, &dir, "good")),
+            ("rollback", &|m| ci_rollback(m, &dir)),
+        ];
+        for (what, attempt) in attempts {
+            assert_eq!(attempt(&mut machine), Err(crate::dev::o2gfx::STUCK.to_string()), "{what}");
+            assert!(machine.cpu_is_running(), "the machine stopped after a refused {what}");
+        }
+        assert!(!dir.join("bad").exists());
+    }
+
+    /// A stop saves the flash before it waits for a stuck rendering engine:
+    /// iris-gui gives up on a stop after 5 seconds, and may then end the
+    /// process. The test runs again as a child that does so.
+    #[test]
+    fn a_stop_given_up_on_has_saved_the_flash() {
+        use crate::dev::o2gfx::re_reg::MTE_MODE;
+        use crate::traits::{BusDevice, BUS_OK};
+        const CHILD: &str = "IRIS_O2_STOP_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let cfg = config(std::path::Path::new(&dir), MachineProfile::O2Ip32, None);
+            let mut machine = big_stack(move || Box::new(O2Machine::new(&cfg).expect("O2")));
+            let fill = crate::ip32::CRIME_RE_BASE as u64 + (MTE_MODE | 0x800) as u64;
+            assert_eq!(machine.bus.crime.re.write32(fill, 0x11), BUS_OK);
+            let (done, stopped) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                machine.stop();
+                let _ = done.send(());
+            });
+            assert!(stopped.recv_timeout(Duration::from_secs(5)).is_err(), "the engine was not stuck");
+            std::process::exit(0);
+        }
+        let dir = scratch("o2-stop-given-up");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, &*dir)
+            .env("IRIS_CRIME_RE_LAG_US", "60000000")
+            .args(["--exact", "ip32_machine::drop_tests::a_stop_given_up_on_has_saved_the_flash",
+                   "--nocapture", "--test-threads=1"])
+            .output().unwrap();
+        assert!(output.status.success(), "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(dir.join("nvram").exists(), "the flash was not saved");
     }
 
     /// `[nvme]` puts a card in the "PCI option" slot and records its disk;

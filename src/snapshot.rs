@@ -914,8 +914,12 @@ pub fn read<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str) -> Result<
 }
 
 /// Put a read snapshot into the machine, with its disks' overlays. The machine runs on only if `run`.
-/// A failure leaves it stopped, with its devices reset or part loaded, wanting a reset or another load.
+/// A refusal leaves it as it was. A later failure leaves it stopped, with its devices reset or
+/// part loaded, wanting a reset or another load.
 pub fn restore<W: Workstation + ?Sized>(m: &mut W, kept: &Kept, run: bool) -> Result<(), String> {
+    if let Some(why) = m.snapshot_refusal() {
+        return Err(why);
+    }
     m.stop();
     m.apply_image(&kept.image)?;
     m.with_disk_buses(&mut |buses| import_overlays(&kept.dir, buses, &kept.overlays))?;
