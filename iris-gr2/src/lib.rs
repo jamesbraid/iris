@@ -69,6 +69,7 @@ use std::ptr::addr_of_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -128,6 +129,16 @@ pub const RE3_FIFO_DEPTH: usize = 65536;
 pub const GEDMA_OUT_WORDS: usize = (re3::FB_W * re3::FB_H).next_power_of_two();
 /// How long the HQ2 waits for a reader when the read port is full, a limit of ours.
 const GEDMA_OUT_STALL_LIMIT_NS: u64 = 2_000_000_000;
+
+/// How long an engine thread sleeps if nothing wakes it: only a backstop for a
+/// wake the fence protocol should never lose, so sized for idle cost.
+const ENGINE_SLEEP: Duration = Duration::from_millis(50);
+/// Before that the HQ2 spins across the gap between two stores, then dozes a
+/// few times. Stores do not end a doze, reading the board does (`kick_hq`).
+const HQ_SPIN: Duration = Duration::from_micros(2);
+const HQ_DOZE: Duration = Duration::from_micros(50);
+/// None on Windows, which rounds a park up to a millisecond or more.
+const HQ_DOZES: u32 = if cfg!(windows) { 0 } else { 4 };
 
 /// Which board is installed. Same hardware family; only the probe answers differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +260,8 @@ pub struct Gr2 {
     /// so a push reads a line nobody writes instead of taking the thread's
     /// slot lock and unparking it every time. Each on its own cache line.
     hq_asleep: crossbeam_utils::CachePadded<AtomicBool>,
+    /// As `hq_asleep`, but a store leaves the thread be: `kick_hq` ends a doze.
+    hq_dozing: crossbeam_utils::CachePadded<AtomicBool>,
     /// Bumped by every CPU write to the RE3 registers: HQ2's register
     /// shadow (`hq_loop`'s Sink) no longer knows what RE3 holds then.
     re3_cpu_writes: crossbeam_utils::CachePadded<AtomicU32>,
@@ -486,6 +499,7 @@ impl Gr2 {
     pub fn wait_idle(&self) {
         let backoff = crossbeam_utils::Backoff::new();
         while !self.idle() {
+            self.kick_hq();
             backoff.snooze();
         }
     }
@@ -560,23 +574,24 @@ impl Gr2 {
         }
     }
 
-    /// An engine thread with nothing to do: park for up to 50 ms, unless
-    /// `has_work` finds a push made before `asleep` was raised. The timeout
-    /// is only a backstop for a wake the fence protocol should never lose,
-    /// so it is long enough that an idle engine costs ~20 wakeups/s rather
-    /// than 500; a hypothetical missed wake would cost one interval of
-    /// latency, never correctness.
-    fn sleep(asleep: &AtomicBool, has_work: impl FnOnce() -> bool) {
+    /// An engine thread with nothing to do: park for up to `limit`, unless
+    /// `has_work` finds a push made before `asleep` was raised.
+    fn sleep(asleep: &AtomicBool, limit: Duration, has_work: impl FnOnce() -> bool) {
         asleep.store(true, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::SeqCst);
         if !has_work() {
-            thread::park_timeout(std::time::Duration::from_millis(50));
+            thread::park_timeout(limit);
         }
         asleep.store(false, Ordering::Relaxed);
     }
 
     fn wake_hq(&self) {
         Self::wake(&self.hq_asleep, &self.hq_thread);
+    }
+
+    /// End the HQ2's doze, if it is in one: for whoever may see that it lags.
+    fn kick_hq(&self) {
+        Self::wake(&self.hq_dozing, &self.hq_thread);
     }
 
     fn wake_re3(&self) {
@@ -599,6 +614,7 @@ impl Gr2 {
     // ── CPU register access (32-bit; narrower widths share the same decode) ──
 
     fn reg_read(&self, off: u32) -> BusRead32 {
+        self.kick_hq();
         let res = self.reg_read_inner(off);
         if res.status == BUS_OK && !(FIFO..FIFO_END).contains(&off) && self.tracing(debug::TRACE_CPU) {
             self.trace_cpu(false, off, res.data);
@@ -1008,7 +1024,8 @@ impl Gr2 {
         let _alive = self.engines_alive.clone();
         *self.hq_thread.lock() = Some(thread::current());
         let mut sink = Sink { g: self, stage: [(0, 0); STAGE], n: 0, shadow: [0; 64], known: 0, cpu_writes: 0 };
-        let backoff = crossbeam_utils::Backoff::new();
+        let mut idle_since: Option<Instant> = None;
+        let mut dozes = 0;
         while self.running.load(Ordering::Relaxed) {
             if let Some((index, val)) = self.hq_fifo.peek() {
                 if index == u32::MAX {
@@ -1031,17 +1048,21 @@ impl Gr2 {
                         |n| Some(n.saturating_sub(1)));
                 }
                 self.hq_fifo.consume();
-                backoff.reset();
+                idle_since = None;
+                dozes = 0;
             } else {
                 // Out of work: what is staged goes to RE3 before HQ2 reports
                 // idle.
                 sink.flush();
                 self.hq_fifo.flush_head();
                 self.hq_busy.store(false, Ordering::Release);
-                if backoff.is_completed() {
-                    Self::sleep(&self.hq_asleep, || self.hq_fifo.peek().is_some());
+                if idle_since.get_or_insert_with(Instant::now).elapsed() < HQ_SPIN {
+                    std::hint::spin_loop();
+                } else if dozes < HQ_DOZES {
+                    dozes += 1;
+                    Self::sleep(&self.hq_dozing, HQ_DOZE, || self.hq_fifo.peek().is_some());
                 } else {
-                    backoff.snooze();
+                    Self::sleep(&self.hq_asleep, ENGINE_SLEEP, || self.hq_fifo.peek().is_some());
                 }
             }
         }
@@ -1136,7 +1157,7 @@ impl Gr2 {
                 self.re3_fifo.flush_head();
                 self.re3_busy.store(false, Ordering::Release);
                 if backoff.is_completed() {
-                    Self::sleep(&self.re3_asleep, || self.re3_fifo.peek().is_some());
+                    Self::sleep(&self.re3_asleep, ENGINE_SLEEP, || self.re3_fifo.peek().is_some());
                 } else {
                     backoff.snooze();
                 }

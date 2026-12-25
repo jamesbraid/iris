@@ -215,6 +215,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - GR2 under a 1024x768, NTSC or PAL timing from `setmon`: the pointer is no longer 100 to 190 pixels off
   horizontally. The picture is still 1280x1024.
 - GR2 under IRIX 6.2: setting the OpenGL raster position no longer swallows the command that follows it.
+- GR2 (XZ/Elan/Extreme): scrolling text no longer keeps most of a host core busy waiting for the next word. Indy and
+  Indigo2.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in

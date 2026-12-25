@@ -262,6 +262,64 @@ fn re3_reg(reg: usize) -> u32 {
     if reg < 0x20 { 0x6c200 + reg as u32 * 4 } else { 0x6c280 + (reg as u32 - 0x20) * 4 }
 }
 
+/// A FIFO store of a colour, as GL sends them.
+const HQ_STORE: u32 = 0x40000 + 4 * hq2::PUC_COLOR;
+
+/// Sleep as the HQ2 thread would, with `event` arriving after its last look at the FIFO.
+fn sleep_through(g: &Gr2, flag: &AtomicBool, event: impl FnOnce()) -> Duration {
+    *g.hq_thread.lock() = Some(thread::current());
+    let t = Instant::now();
+    Gr2::sleep(flag, Duration::from_secs(20), || {
+        event();
+        false
+    });
+    t.elapsed()
+}
+
+#[test]
+fn a_store_as_the_hq2_falls_asleep_wakes_it() {
+    let g = &Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
+    assert!(sleep_through(g, &g.hq_asleep, || w32(g, HQ_STORE, 1)) < Duration::from_secs(10));
+}
+
+/// Whoever may be waiting for the HQ2 ends its doze.
+#[test]
+fn a_waiter_ends_the_hq2_doze() {
+    let g = &Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
+    let soon = Duration::from_secs(10);
+    for off in [0, 0x6a040, 0x6a068, 0x6b000, re3_reg(REG_RWDATA)] {
+        let t = sleep_through(g, &g.hq_dozing, || _ = g.read32(GR2_BASE + off as u64));
+        assert!(t < soon, "read of {off:#x}");
+    }
+    // Stop and snapshots.
+    thread::scope(|s| {
+        let t = sleep_through(g, &g.hq_dozing, || {
+            g.hq_busy.store(true, Ordering::Release);
+            s.spawn(|| g.wait_idle());
+        });
+        g.hq_busy.store(false, Ordering::Release);
+        assert!(t < soon, "wait_idle");
+    });
+}
+
+/// Stores at every stage of the thread's way to sleep, with nobody asking for them.
+#[test]
+fn stores_do_not_wait_for_the_backstop() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    let late = (0..200u64).filter(|i| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_micros(i * 5) {}
+        w32(g, HQ_STORE, 1);
+        let t = Instant::now();
+        while !g.idle() {
+            std::hint::spin_loop();
+        }
+        t.elapsed() > ENGINE_SLEEP / 2
+    }).count();
+    // A few, since a busy host may hold the thread up.
+    assert!(late < 20, "{late} of 200 stores waited");
+}
+
 #[test]
 fn dropping_a_started_board_ends_its_engine_threads() {
     let g = Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached());
