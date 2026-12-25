@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::plain::RegMap;
 
+use crate::devlog::LogModule;
 use crate::traits::BusDevice;
 
 /// Host interface register offsets.
@@ -528,8 +529,6 @@ pub struct Hq3Engine {
     /// One parser per FIFO port (user, privileged): the two may interleave.
     /// The third runs display lists.
     cfifo: [Cfifo; 3],
-    /// Display-list branches logged so far (bring-up).
-    dl_logged: u32,
     /// Host DMA engine registers as 32-bit words; an eight-byte register
     /// takes two, high word first.
     pub dma_regs: [u32; 0x80],
@@ -554,8 +553,6 @@ pub struct Hq3Engine {
     kick_read_ran: bool,
     /// Hooks for a board outside the Indigo2.
     pub board: Option<Box<dyn Hq3Board>>,
-    /// DMA transfers logged so far (bring-up).
-    dma_logged: u32,
     /// The GE11s' OpenGL state (HLE) for the current context, the context
     /// it belongs to (image word 0, constant per context), and the other
     /// contexts' state, parked until they are switched back in (the real
@@ -613,6 +610,7 @@ pub(super) struct Hq3Snapshot {
     context_words: u32,
     context_image: Vec<u32>,
     cfifo: [Vec<u32>; 3],
+    /// Unused, like `dma_logged`: saved states have the fields.
     dl_logged: u32,
     dma_regs: Vec<u32>,
     raster_if_regs: Vec<u32>,
@@ -647,7 +645,6 @@ impl Hq3Engine {
             context_words: 0,
             context_image: [0; host::CONTEXT_SWITCH_WORDS as usize],
             cfifo: [Cfifo::EMPTY; 3],
-            dl_logged: 0,
             dma_regs: [0; 0x80],
             raster_if_regs: [0; 0x10],
             formatter: 0,
@@ -655,7 +652,6 @@ impl Hq3Engine {
             kick_starts_read: false,
             kick_read_ran: false,
             board: None,
-            dma_logged: 0,
             ge_return: None,
             last_token: None,
             // SAFETY: plain data, valid zeroed (see `Gl`).
@@ -700,14 +696,14 @@ impl Hq3Engine {
             context_words: self.context_words,
             context_image: self.context_image.to_vec(),
             cfifo,
-            dl_logged: self.dl_logged,
+            dl_logged: 0,
             dma_regs: self.dma_regs.to_vec(),
             raster_if_regs: self.raster_if_regs.to_vec(),
             formatter: self.formatter,
             dma_read_pending: self.dma_read_pending,
             kick_starts_read: self.kick_starts_read,
             kick_read_ran: self.kick_read_ran,
-            dma_logged: self.dma_logged,
+            dma_logged: 0,
             gl,
             slot: self.slot,
             nosave_next: self.nosave_next,
@@ -769,14 +765,12 @@ impl Hq3Engine {
         self.context_words = s.context_words;
         self.context_image.copy_from_slice(&s.context_image);
         self.cfifo = std::array::from_fn(|i| Cfifo::load(&s.cfifo[i]));
-        self.dl_logged = s.dl_logged;
         self.dma_regs.copy_from_slice(&s.dma_regs);
         self.raster_if_regs.copy_from_slice(&s.raster_if_regs);
         self.formatter = s.formatter;
         self.dma_read_pending = s.dma_read_pending;
         self.kick_starts_read = s.kick_starts_read;
         self.kick_read_ran = s.kick_read_ran;
-        self.dma_logged = s.dma_logged;
         // SAFETY: decode_snapshot checked the exact rounded word count, and
         // Gl is plain numeric state.
         unsafe {
@@ -1491,10 +1485,7 @@ impl Hq3Engine {
                 }
             }
         }
-        if self.dl_logged < 2 {
-            self.dl_logged += 1;
-            eprintln!("mgras: display list at {offset:#x} ({words} words) ran {segments} segments");
-        }
+        crate::dlog!(LogModule::Mgras, "mgras: display list at {offset:#x} ({words} words) ran {segments} segments");
         self.stats.dl_calls += 1;
         self.cfifo[DL_PORT] = saved;
     }
@@ -1559,10 +1550,7 @@ impl Hq3Engine {
         if sink.tracing() {
             sink.trace(desc());
         }
-        if self.dma_logged < 16 {
-            self.dma_logged += 1;
-            eprintln!("mgras: {}", desc());
-        }
+        crate::dlog!(LogModule::Mgras, "mgras: {}", desc());
         // The kernel maps a large buffer a window of pages at a time
         // (MAX_PTR_OFFSET entries; a 400 KB glReadPixels on IP28 got 4) and
         // the board's virtual DMA asks for the next window on a graphics TLB
@@ -1576,13 +1564,13 @@ impl Hq3Engine {
             let idx = if list.is_empty() { page } else { *list.get(page as usize)? };
             if window != 0 && idx >= window {
                 if !stop_logged.replace(true) {
-                    eprintln!("mgras: {} stops at page {idx}, past the {window} the kernel mapped (TLB-miss refill not modelled)", desc());
+                    crate::notice!((), "mgras: {} stops at page {idx}, past the {window} the kernel mapped (TLB-miss refill not modelled)", desc());
                 }
                 return None;
             }
             let r = mem.read32(table.wrapping_add(4 * idx) as u64);
             if r.is_ok() && r.data == 0 && !stop_logged.replace(true) {
-                eprintln!("mgras: {} reaches page {page} (table entry {idx}) = frame 0", desc());
+                crate::notice!((), "mgras: {} reaches page {page} (table entry {idx}) = frame 0", desc());
             }
             r.is_ok().then_some(r.data << 12)
         };

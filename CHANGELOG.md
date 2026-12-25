@@ -239,6 +239,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   the guest kept running against a board that answered only bus errors.
 - IMPACT with `raster = "wgpu"`: a pixel read (`glReadPixels`, `XGetImage`) wider or longer than its block no longer
   returns stale pixels for the part outside it. Indigo2 and Octane.
+- IMPACT: the terminal no longer lists each host DMA or display list, or the code of a shader that failed to compile.
+  `log mgras on` shows them. Failures are still reported.
 
 ### Machines
 
