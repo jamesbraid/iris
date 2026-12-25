@@ -310,6 +310,12 @@ no IPv4 DNS server, `8.8.8.8` is used.  `nat_dns = "IP:PORT"` names another
 server (IPv4, UDP only: a query the guest retries over TCP goes to the address
 it asked).
 
+### Keep the guest away from the host
+
+The gateway address leads to the host's loopback ports. `nat_isolate_host = true`
+closes that and the host's other addresses; [NETWORKING.md](NETWORKING.md#keeping-the-guest-away-from-the-host-nat_isolate_host)
+says what stays reachable.
+
 ### Change the subnet
 
 If `192.168.0.x` conflicts with your local network, set `nat_subnet` in

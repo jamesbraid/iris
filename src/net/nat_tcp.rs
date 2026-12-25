@@ -144,7 +144,11 @@ impl NatEngine {
         } else if let Some(root) = self.config.rsh_dir.as_ref().filter(|_| to_gw && dport == RSH_PORT) {
             Backend::Service(ServiceConn::new(Box::new(RshSession::new(root.clone()))))
         } else {
-            let (host_ip, host_port) = self.gateway_to_host(dst_ip, dport);
+            let Some((host_ip, host_port)) = self.gateway_to_host(dst_ip, dport) else {
+                dlog_dev!(LogModule::Net, "NAT TCP {}:{} → {}:{}: the host, refused", src_ip, syn.sport(), dst_ip, dport);
+                self.tcp_reset(client_mac, src_ip, dst_ip, syn);
+                return;
+            };
             dlog_dev!(LogModule::Net, "NAT TCP connect {}:{} → {}:{}", src_ip, syn.sport(), host_ip, host_port);
             match HostConn::connect(SocketAddr::new(IpAddr::V4(host_ip), host_port), &self.tx_wake) {
                 Ok(h) => Backend::Host(h),
