@@ -318,6 +318,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Testing and builds
 
+- Debug builds no longer name Vulkan objects or log Vulkan validation messages by default, which stops a crash in
+  parallel GPU tests. `WGPU_DEBUG=1` restores both.
 - The real-time clocks' calendar arithmetic is a crate of its own,
   `iris-time`, which `iris::config` re-exports; `cargo test -p iris-time`
   runs it without building the emulator. No behaviour change.
