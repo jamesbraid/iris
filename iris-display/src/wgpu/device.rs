@@ -14,13 +14,13 @@ use parking_lot::Mutex;
 /// present, so a board's device could never draw the window. Vulkan, Metal
 /// and DX12 ignore it. Headless and windowless CI runs never set it, and
 /// their instances open without one, as before.
-static DISPLAY: OnceLock<winit::event_loop::OwnedDisplayHandle> = OnceLock::new();
+static DISPLAY: OnceLock<Arc<dyn wgpu::wgt::WgpuHasDisplayHandle>> = OnceLock::new();
 
 /// Bind every instance opened from now on to `display`: the event loop's,
 /// so the window's surface is on the same connection. Set it before the
 /// machine is built, so a board's device can present. The first call wins.
-pub fn set_display(display: winit::event_loop::OwnedDisplayHandle) {
-    let _ = DISPLAY.set(display);
+pub fn set_display(display: impl wgpu::wgt::WgpuHasDisplayHandle) {
+    let _ = DISPLAY.set(Arc::new(display));
 }
 
 /// One device opens at a time: Vulkan loaders before SDK 1.4.350 walk every instance's drivers in
@@ -392,7 +392,7 @@ impl Gpu {
         Err(format!("no usable GPU for backend={}: {}", opts.backend, failures.join("; ")))
     }
 
-    fn open(backends: wgpu::Backends, opts: &GpuOptions, display: Option<&winit::event_loop::OwnedDisplayHandle>) -> Result<Arc<Gpu>, String> {
+    fn open(backends: wgpu::Backends, opts: &GpuOptions, display: Option<&Arc<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> Result<Arc<Gpu>, String> {
         // The rest of wgpu's environment applies as well: the instance flags
         // (WGPU_DEBUG, WGPU_VALIDATION, ...) and the backend options
         // (WGPU_GL_FENCE_BEHAVIOR, WGPU_GLES_MINOR_VERSION, WGPU_DX12_COMPILER, ...).
