@@ -377,6 +377,11 @@ impl Gr2 {
 
     pub fn variant(&self) -> Gr2Variant { self.variant }
 
+    /// [`vc1::Vc1::picture_size`]. A racy read of the registers, as the display thread's compose does.
+    pub fn picture_size(&self) -> Option<(usize, usize)> {
+        self.regs().vc1.picture_size()
+    }
+
     pub fn telemetry_snapshot(&self) -> Gr2TelemetrySnapshot {
         Gr2TelemetrySnapshot {
             raster: self.published_raster.load(),
