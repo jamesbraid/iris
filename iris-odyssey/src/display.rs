@@ -73,11 +73,15 @@ impl Display {
         }
         let mut reader = self.reader.lock();
         reader.attach(shared);
+        // Checking the unchanged verdicts (`display::verify`): compose a
+        // frame the reader would leave, in memory, and compare.
+        let verify = iris_display::display::verify::on() && screen.width != 0;
         crate::pf_begin!(crate::perfetto::events::ODSY_FRAME_PLANES);
         #[cfg(feature = "wgpu")]
-        if want.gpu_is(shared.gpu_scanout.get().map(|s| s.lock().gpu()).as_ref()) {
-            if let Some((frame, width, height)) = reader.update_on_gpu() {
+        if !verify && want.gpu_is(shared.gpu_scanout.get().map(|s| s.lock().gpu()).as_ref()) {
+            if let Some(updated) = reader.update_on_gpu() {
                 crate::pf_end!(crate::perfetto::events::ODSY_FRAME_PLANES);
+                let Some((frame, width, height)) = updated else { return Composed::Unchanged };
                 screen.width = (width as usize).min(FB_STRIDE);
                 screen.height = height as usize;
                 return Composed::Gpu { frame, width, height };
@@ -88,9 +92,6 @@ impl Display {
         }
         let _ = want;
         reader.screen_order = true;
-        // Checking the unchanged verdicts (`display::verify`): compose a
-        // frame the reader would leave, and compare.
-        let verify = iris_display::display::verify::on() && screen.width != 0;
         if verify {
             self.verify.lock().before(screen);
         }
@@ -98,9 +99,6 @@ impl Display {
         let composed = reader.update_to(Some((&mut screen.fb_rgb, FB_STRIDE)));
         if shared.gpu_fault.is_set() {
             return Composed::NotReady;
-        }
-        if verify && matches!(composed, super::reader::Composed::InTarget) {
-            self.verify.lock().after("vpro", screen, !reader.skipped);
         }
         crate::pf_end!(crate::perfetto::events::ODSY_FRAME_PLANES);
         let (width, height) = (reader.frame_width as usize, reader.frame_height as usize);
@@ -123,6 +121,9 @@ impl Display {
         }
         screen.width = w;
         screen.height = h;
+        if verify {
+            self.verify.lock().after("vpro", screen, !reader.skipped);
+        }
         Composed::Frame
     }
 }
@@ -143,7 +144,12 @@ impl Head for Scan {
         reader.attach(&self.state.shared);
         // The board raises its retrace once a frame, at the first field.
         if field == 0 {
+            let size = (reader.frame_width, reader.frame_height);
             reader.retrace();
+            // The screen's size is read (`screen info`, `ptr`) with no reader of its frames.
+            if size != (reader.frame_width, reader.frame_height) {
+                self.display.head.damage();
+            }
         }
         // The retrace runs at the rate of the mode the guest loaded (its
         // frame and line tables at its clock part's frequency).
@@ -152,10 +158,9 @@ impl Head for Scan {
         }
     }
 
-    /// What the scan-out reads changes without a mark the display could
-    /// test for less than `compose` does.
+    /// Only while someone sees the frames: `compose` finds whether one changed.
     fn changed(&self) -> bool {
-        true
+        self.display.head.watched()
     }
 
     fn compose(&self, screen: &mut Screen, want: Want) -> Composed {

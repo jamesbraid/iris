@@ -1351,7 +1351,7 @@ impl Board {
         let _ = self.display.gpu_scanout.set(parking_lot::Mutex::new(scanout));
         // Flips latch only once the unit has submitted the drawing before
         // them (HostInterface::retrace).
-        unit.publish_stream(self.display.covered.clone());
+        unit.publish_stream(self.display.covered.clone(), self.display.gpu_written.clone());
         crate::dlog!(crate::devlog::LogModule::Odyssey, "sgi-odyssey: raster unit on the GPU: {}", gpu.caps);
         self.raster.run_now(|ctx| ctx.gpu = Some(Box::new(unit)));
         Ok(())

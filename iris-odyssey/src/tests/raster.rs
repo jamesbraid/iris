@@ -1073,3 +1073,62 @@ fn the_display_raises_its_retrace_at_the_first_field_only() {
     assert_eq!(display.reader.lock().retraces, 2, "four fields, two frames");
     h.raster.stop();
 }
+
+/// With nobody to see its frames the display composes only the first and one of a new size; a window, a
+/// capturing client, a frame request and a screenshot each get the board's memory as it is then.
+#[test]
+fn a_display_nobody_watches_composes_only_a_new_size() {
+    // The stores below go around the GPU unit.
+    if super::gpu_unit_tests() {
+        return;
+    }
+    use crate::scanout::ScanoutMode;
+    use iris_display::display::{Head, Renderer};
+    struct Window;
+    impl Renderer for Window {
+        fn present(&mut self, _: &crate::disp::Screen, _: &[u32]) {}
+        fn stop(&mut self) {}
+    }
+    let (h, _st, display) = display_rig();
+    let scan = Arc::new(crate::display::Scan { state: h.clone(), display: display.clone() });
+    let head: Arc<dyn Head> = scan.clone();
+    display.head.attach(Arc::downgrade(&head));
+    display.head.set_screenshot_files(false);
+    // Whether a frame, the board's first tile all `grey`, changes the pixel shown at (5, 5).
+    let shown = std::cell::Cell::new(0);
+    let grey = |grey: u32| {
+        h.raster.wait_idle();
+        let mem = h.test_board().vram.ptr();
+        for a in (0x2000 * 16..0x2000 * 16 + 4096).step_by(4) {
+            mem.store(a, 4, (grey * 0x0101_0101) as u64);
+        }
+        display.head.frame_now();
+        let screen = display.screen().lock();
+        let now = screen.fb_rgb[5 * crate::disp::FB_STRIDE + 5] & 0xff;
+        shown.replace(now) != now
+    };
+
+    assert!(grey(0x10), "the first frame");
+    assert!(!grey(0x20) && !grey(0x20), "nobody sees these");
+    display.head.request_frame();
+    assert!(grey(0x20) && !display.head.frame_pending(), "a frame request");
+    display.head.request_screenshot();
+    assert!(grey(0x30) && !display.head.screenshot_pending(), "a screenshot");
+    display.head.set_capture(true);
+    assert!(grey(0x40) && grey(0x50), "a capturing client");
+    display.head.set_capture(false);
+    assert!(!grey(0x60), "the client left");
+    *display.renderer().lock() = Some(Box::new(Window));
+    assert!(grey(0x60) && grey(0x70), "a window");
+    *display.renderer().lock() = None;
+    assert!(!grey(0x80), "the window closed");
+
+    let mode = ScanoutMode { width: 1024, height: 768, frame_clocks: 1344 * 806, clock_hz: 65_000_000, line_clocks: 1344, blank_lines: 38, fields: 1 };
+    h.test_board().display_fifo.lock().scanout.set_mode(&mode);
+    scan.vblank_start(0, 0);
+    display.head.frame_now();
+    let screen = display.screen().lock();
+    assert_eq!((screen.width, screen.height), (1024, 768), "a new mode's size");
+    drop(screen);
+    h.raster.stop();
+}
