@@ -581,3 +581,29 @@ fn compiled_texture_coordinates_match_tex_coord() {
     eprintln!("{n} coordinate pairs, {big} quotients past 2^50, {neg} negative");
     assert!(big > n / 20 && neg > n / 4);
 }
+
+/// A host that gives no memory for code, as macOS does without the
+/// entitlement: no kernel and no panic, and it is asked only once.
+#[test]
+#[cfg(feature = "crm-jit")]
+fn a_host_that_refuses_code_memory_leaves_the_interpreter() {
+    use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    struct Refuse(std::sync::Arc<AtomicU32>);
+    impl JITMemoryProvider for Refuse {
+        fn allocate(&mut self, _: usize, _: u64, _: JITMemoryKind) -> std::io::Result<*mut u8> {
+            self.0.fetch_add(1, Relaxed);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        unsafe fn free_memory(&mut self) {}
+        fn finalize(&mut self, _: BranchProtection) -> cranelift_module::ModuleResult<()> {
+            Ok(())
+        }
+    }
+    let asked = std::sync::Arc::new(AtomicU32::new(0));
+    let mut comp = super::compiler::Compiler::with_memory(Box::new(Refuse(asked.clone())));
+    for _ in 0..3 {
+        assert!(comp.compile(&Key::StProbe).is_none());
+    }
+    assert_eq!(asked.load(Relaxed), 1);
+}

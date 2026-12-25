@@ -31,6 +31,9 @@ cranelift-frontend = { version = "0.134", optional = true }
 cranelift-jit      = { version = "0.134", optional = true }
 cranelift-module   = { version = "0.134", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 iris-base = { path = "../iris-base", features = ["test-support"] }
 iris-mem = { path = "../iris-mem", features = ["test-support"] }
