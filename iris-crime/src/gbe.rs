@@ -797,13 +797,13 @@ impl Gbe {
                 // the other way round.
                 return if plain { Show::Plain } else { Show::Channels };
             }
-            // A type narrower than the frame buffer reads one half of the
-            // word: buf 10 the upper half, otherwise the lower.
-            let (shift, mask) = if bpp > 1 {
+            // Buf 11 reads the whole pixel, 10 its upper half, otherwise the
+            // lower.
+            let (shift, mask) = if bpp > 1 && wid & 3 != 3 {
                 let half = bpp as u32 * 4;
                 (if wid & 3 == 2 { half } else { 0 }, (1u32 << half) - 1)
             } else {
-                (0, 0xff)
+                (0, u32::MAX >> (32 - 8 * bpp))
             };
             // The bits of the value the type reads.
             let bits = match typ { 0 | 2 => 8, 1 | 3 => 12, _ => 15 };
@@ -1096,9 +1096,9 @@ impl Gbe {
                 let cm = (wid >> 5) & 0x1f;
                 let gamma = wid & (1 << 10) == 0;
                 let p = fetch((y * w + x) * bpp);
-                // A type narrower than the frame buffer reads one half of the
-                // word: buf 10 the upper half, otherwise the lower.
-                let p = if typ <= 4 && bpp > 1 {
+                // Buf 11 reads the whole pixel, 10 its upper half, otherwise
+                // the lower.
+                let p = if typ <= 4 && bpp > 1 && wid & 3 != 3 {
                     let half = bpp as u32 * 4;
                     let mask = (1u32 << half) - 1;
                     if wid & 3 == 2 { (p >> half) & mask } else { p & mask }
