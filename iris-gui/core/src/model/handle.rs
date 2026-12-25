@@ -564,6 +564,52 @@ impl Events {
     }
 }
 
+/// Fold the CHD diff at `diff` into `base`, unless another iris has it open.
+fn fold_diff(base: &str, diff: &std::path::Path, mut progress: impl FnMut(f32)) -> std::io::Result<()> {
+    let _lock = iris::cow_disk::lock_overlay(diff)?;
+    iris::chd_disk::flatten_diff(std::path::Path::new(base), diff, &mut progress, &|| false)
+}
+
+/// Delete the writes kept beside `base`, or in its CHD diff, unless another iris has them open.
+fn discard_overlay(base: &str, chd_diff: Option<std::path::PathBuf>) -> std::io::Result<()> {
+    let raw = chd_diff.is_none();
+    let target = chd_diff.unwrap_or_else(|| format!("{base}.overlay").into());
+    let _lock = iris::cow_disk::lock_overlay(&target)?;
+    if raw {
+        let _ = std::fs::remove_file(format!("{base}.overlay.dirty"));
+    }
+    match std::fs::remove_file(&target) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_overlay_another_iris_holds_is_neither_rolled_back_nor_committed() {
+    let dir = std::env::temp_dir().join(format!("iris-gui-held-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = dir.join("disk").to_str().unwrap().to_string();
+    let (diff, overlay) = (dir.join("writes.chd"), dir.join("disk.overlay"));
+    // A lock belongs to an open file, so this one is as good as another process's.
+    let hold = |of: &std::path::Path| {
+        std::fs::write(of, b"writes").unwrap();
+        let f = std::fs::File::create(format!("{}.lock", of.display())).unwrap();
+        f.try_lock().unwrap();
+        f
+    };
+    let _held = (hold(&diff), hold(&overlay));
+    for refused in [
+        fold_diff(&base, &diff, |_| {}),
+        discard_overlay(&base, Some(diff.clone())),
+        discard_overlay(&base, None),
+    ] {
+        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
+    }
+    assert!(diff.exists() && overlay.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn worker_loop(
     evt_tx: Events,
     frame_sink: FrameSink,
@@ -924,12 +970,8 @@ fn worker_loop(
                 if let Some(diff) = chd_diff {
                     if diff.exists() {
                         let _ = evt_tx.send(Evt::SyncProgress { disk: 0, total: 1, fraction: 0.0 });
-                        match iris::chd_disk::flatten_diff(
-                            std::path::Path::new(&base),
-                            &diff,
-                            &mut |f| { let _ = evt_tx.send(Evt::SyncProgress { disk: 0, total: 1, fraction: f }); },
-                            &|| false,
-                        ) {
+                        let progress = |f| { let _ = evt_tx.send(Evt::SyncProgress { disk: 0, total: 1, fraction: f }); };
+                        match fold_diff(&base, &diff, progress) {
                             Ok(()) => { let _ = evt_tx.send(Evt::SyncDone(1)); }
                             Err(e) => {
                                 let _ = evt_tx.send(Evt::Error(t!("emu-commit-failed", error = e.to_string())));
@@ -966,17 +1008,8 @@ fn worker_loop(
             }
             Ok(Cmd::CowReset { base, chd_diff }) => {
                 // Roll back: discard the overlay. File-level; stopped-only.
-                let target = if let Some(diff) = chd_diff {
-                    diff
-                } else {
-                    let _ = std::fs::remove_file(format!("{base}.overlay.dirty"));
-                    std::path::PathBuf::from(format!("{base}.overlay"))
-                };
-                match std::fs::remove_file(&target) {
+                match discard_overlay(&base, chd_diff) {
                     Ok(()) => { let _ = evt_tx.send(Evt::CowDone { committed: false }); }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let _ = evt_tx.send(Evt::CowDone { committed: false });
-                    }
                     Err(e) => { let _ = evt_tx.send(Evt::Error(t!("emu-rollback-failed", error = e.to_string()))); }
                 }
             }

@@ -219,7 +219,7 @@ pub(crate) fn save_dirty_sidecar(path: &Path, dirty: &HashSet<u64>) -> io::Resul
 
 /// A held lock on an overlay. The lock goes with the last clone, or with the
 /// process however it ends, so a crash leaves nothing to clean up.
-pub(crate) type OverlayLock = Arc<File>;
+pub type OverlayLock = Arc<File>;
 
 /// The locks this process holds, by overlay. A lock belongs to an open file,
 /// not a process, so without this the emulator would be shut out by itself
@@ -235,7 +235,7 @@ static HELD_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<File>>>> = LazyLock::new
 ///
 /// Fails with `ResourceBusy` if another process holds it. A filesystem that
 /// cannot lock gets a warning and no protection (`None`), not a refusal to run.
-pub(crate) fn lock_overlay(overlay_path: &Path) -> io::Result<Option<OverlayLock>> {
+pub fn lock_overlay(overlay_path: &Path) -> io::Result<Option<OverlayLock>> {
     let mut held = HELD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(lock) = held.get(overlay_path).and_then(Weak::upgrade) {
         return Ok(Some(lock));
