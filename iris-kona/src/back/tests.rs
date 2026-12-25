@@ -447,6 +447,58 @@ fn a_dma_pixel_write_takes_the_packet_that_follows() {
     assert!(text.contains("1 writes (1 by DMA)") && text.contains("1 with no write waiting"), "{text}");
 }
 
+/// GL leaves alpha in the top byte of a pixel's word, 0xff after `glColor3f`. X moves such a pixel whole, keeps its
+/// alpha through a masked fill, an image and a logic operation done twice, and reads back its colour.
+#[test]
+fn x_takes_pixels_that_gl_drew_with_alpha() {
+    use crate::defs::gl::FRONT;
+    use crate::defs::pixel::*;
+    use x::fill::X_BOX;
+    const DRAWN: [u32; 2] = [0xff11_2233, 0xff44_5566];
+    let gc = |mask: u32, logic: u32| [0xf_ff7f, 0xfbff_c000, 0, 0, mask, 0xff_ffff, 0x2804, 0x60001, 1, 2 * logic, 8, 0, 0];
+    let (mut b, mut r) = (pixel_window(), Rig::new());
+    command(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[FRONT]);
+    at(&mut b, 4, 4);
+    draw_pixels(&mut b, 2, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0x1122_33ff, 0x4455_66ff]);
+    // The two pixels of row 4 at `x`; the X server counts rows from the top.
+    let pair = |b: &KonaBackend, x: u32| [b.store.read(x, 4, 1), b.store.read(x + 1, 4, 1)];
+    assert_eq!(pair(&b, 4), DRAWN);
+    // A window copy and a plain one.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &[0, 0, 0, 0, 0xff_ffff, 0xff_ffff, 0x2804, 0x7c001, 1, 6, 17, 0, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[1, 3, 3, 0, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[4, 1019, 20, 1019]);
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc(0xff_ffff, 3));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[1, 2, 2, 0, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[4, 1019, 30, 1019]);
+    // An exclusive-or box, once and again, and an image.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc(0xff_ffff, 6));
+    r.x(&mut b, X_BOX, &[4 << 16 | 1019, 6 << 16 | 1020]);
+    let once = pair(&b, 4).map(|w| w & 0xff_ffff);
+    r.x(&mut b, X_BOX, &[4 << 16 | 1019, 6 << 16 | 1020]);
+    let twice = pair(&b, 4);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[0, 2, 2, 8, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[30, 1019]);
+    let image = [0x00ff_ffff, 0];
+    r.send(&mut b, Job::Data { grammar: Grammar::Kernel, selector: WINDOW_SYSTEM_PIXEL_WRITE, args: &[30, 1019], words: &image });
+    // White through the red planes alone.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &{
+        let mut red = gc(0xfff, 3);
+        red[5] = 0xff_f000;
+        red
+    });
+    r.x(&mut b, X_BOX, &[20 << 16 | 1019, 21 << 16 | 1020]);
+    // The read back.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc(0xff_ffff, 3));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[2, 2, 2, -8i32 as u32, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_READ, &[4, 1019]);
+    let read = r.ram.bytes(RETURN_PAGE + 8, 8);
+    let masked = pair(&b, 20).map(|w| w & 0xff_ffff);
+    assert_eq!(
+        (masked, pair(&b, 30), once, twice, read),
+        ([0xff_2233, 0x44_5566], [0xffee_ddcc, DRAWN[1]], [0xee_ddcc, 0xbb_aa99], DRAWN, vec![0, 0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66])
+    );
+}
+
 /// A set-up that arrives between a DMA write and its packet can name an image of another size. The rows of the
 /// write then draw nothing, the packet still completes, and the next write draws.
 #[test]

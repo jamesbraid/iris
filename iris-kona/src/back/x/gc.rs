@@ -199,8 +199,8 @@ impl Gc {
                 target: Target::MainRgb8,
                 foreground: 0,
                 background: 0,
-                mask: 0xff_ffff,
-                width_mask: 0xff_ffff,
+                mask: u32::MAX,
+                width_mask: u32::MAX,
                 gx: (w[GC_BLEND_AND_LOGIC] / 2) as u8,
                 first_selector: buffer as u8,
                 second_selector: buffer as u8,
@@ -280,7 +280,7 @@ fn decode(w: &[u32; GC_WORDS], native_index: bool) -> Result<Gc, Status> {
                 return Err(Status::BadFields);
             }
             gc.target = Target::MainRgb8;
-            gc.width_mask = 0xff_ffff;
+            gc.width_mask = u32::MAX;
         }
         0xc | 0x180c => {
             gc.target = if native_index { Target::MainIndex16 } else { Target::MainCi8 };
@@ -288,7 +288,7 @@ fn decode(w: &[u32; GC_WORDS], native_index: bool) -> Result<Gc, Status> {
         }
         4 | 0x2804 | 0x3804 => {
             gc.target = Target::MainRgb8;
-            gc.width_mask = 0xff_ffff;
+            gc.width_mask = u32::MAX;
         }
         0x2c | 0x182c | 0x102c => {
             gc.target = Target::Overlay0;
@@ -367,7 +367,8 @@ fn decode(w: &[u32; GC_WORDS], native_index: bool) -> Result<Gc, Status> {
         {
             return Err(Status::BadMask);
         }
-        gc.mask = (red >> 4) << 16 | (green >> 4) << 8 | (blue >> 4);
+        // The mask words leave alpha writable whatever the planes are.
+        gc.mask = 0xff << 24 | (red >> 4) << 16 | (green >> 4) << 8 | (blue >> 4);
     } else {
         if w[GC_FOREGROUND_HIGH] & !0xfff78 != 0 || w[GC_BACKGROUND_HIGH] & !0xfff78 != 0 || (w[GC_FOREGROUND_LOW] != 0 && w[GC_FOREGROUND_LOW] != 0x1ffe) || (w[GC_BACKGROUND_LOW] != 0 && w[GC_BACKGROUND_LOW] != 0x1ffe) {
             return Err(Status::BadColour);
@@ -470,7 +471,7 @@ mod tests {
             w[GC_WRITE_MASK_FIRST] = (component | component << 12) as u32;
             w[GC_WRITE_MASK_SECOND] = 0xfff000 | component as u32;
             let gc = ok(&w);
-            assert_eq!((gc.foreground, gc.mask), (b as u32 * 0x010101, b as u32 * 0x010101));
+            assert_eq!((gc.foreground, gc.mask), (b as u32 * 0x010101, 0xff00_0000 | b as u32 * 0x010101));
         }
         let mut w = RGB;
         for m in 0..4096u32 {
@@ -577,7 +578,7 @@ mod tests {
         (w[GC_FOREGROUND_HIGH], w[GC_FOREGROUND_LOW]) = words(0x123 << 20 | 0x2c7 << 10 | 0x0a5);
         (w[GC_BACKGROUND_HIGH], w[GC_BACKGROUND_LOW]) = words(0x3ff << 20 | 0x001 << 10 | 0x200);
         let gc = ok(&w);
-        assert_eq!((gc.target, gc.foreground, gc.background, gc.mask), (Target::MainRgb8, 0x48b129, 0xff0080, 0xffffff));
+        assert_eq!((gc.target, gc.foreground, gc.background, gc.mask), (Target::MainRgb8, 0x48b129, 0xff0080, u32::MAX));
         w[GC_OPERATION] = 1;
         w[GC_PIXEL_PACK_CODE] = 0;
         assert_eq!(ok(&w).foreground, 0x48b129);
