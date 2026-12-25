@@ -85,9 +85,11 @@ impl Drop for HostBuffer {
         if let Some(raw) = self.raw.take() {
             // The memory outlives every use of the buffer: wgpu releases
             // the buffer once the GPU is done with it, so wait for that.
+            // The memory leaks when that does not come.
             self.buffer.destroy();
-            let _ = self.gpu.wait(None);
-            raw.free();
+            if self.gpu.drain() {
+                raw.free();
+            }
         }
     }
 }

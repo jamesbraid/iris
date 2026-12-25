@@ -1724,15 +1724,14 @@ fn a_field_that_straddles_two_words_reads_zero_and_drops_its_stores() {
 fn a_copy_of_a_field_across_two_words_leaves_the_same_memory_on_both_units() {
     #[cfg(feature = "wgpu")]
     {
-        if iris_display::wgpu::test_gpu::gpu().is_none() {
-            return;
-        }
+        use iris_display::wgpu::{gate::RasterBoard, test_gpu};
+        let Some(gpu) = test_gpu::for_boards(&[RasterBoard::Vpro]) else { return };
         // Destination, then source, at byte 6 of the pixel with 4-byte fields.
         for (strides, word4) in [(0x0050_3050, 0x1263_3042), (0x0050_2050, 0x1363_3042)] {
             let run = |unit: bool| {
                 let (mut s, _) = window();
                 if unit {
-                    s.enable_gpu(&iris_display::wgpu::test_gpu::options()).expect("the GPU unit");
+                    s.enable_gpu(&gpu).expect("the GPU unit");
                 }
                 pixel_write(&mut s, 60, 40, 0x1122_3344);
                 pixel_write(&mut s, 61, 40, 0x5566_7788);
@@ -1766,11 +1765,10 @@ fn a_field_size_code_of_seven_is_the_largest_field_not_zero() {
 fn a_large_copy_on_a_gpu_board_runs_after_the_queued_draws() {
     #[cfg(feature = "wgpu")]
     {
-        if iris_display::wgpu::test_gpu::gpu().is_none() {
-            return;
-        }
+        use iris_display::wgpu::{gate::RasterBoard, test_gpu};
+        let Some(gpu) = test_gpu::for_boards(&[RasterBoard::Vpro]) else { return };
         let (mut s, _) = window();
-        s.enable_gpu(&iris_display::wgpu::test_gpu::options()).expect("the GPU unit");
+        s.enable_gpu(&gpu).expect("the GPU unit");
         // The source is memory the GPU has not written, so the copy's readbacks submit nothing.
         let src = 0x50_0000;
         let field = Field { at: 12, codec: Codec::Texel { bytes: 4, field: 5 } };

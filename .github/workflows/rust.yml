@@ -194,13 +194,13 @@ jobs:
         $dll = Join-Path $dir 'build\native\bin\x64\d3d10warp.dll'
         (Get-Item $dll).VersionInfo.FileVersion
         "IRIS_WGPU_WARP_DLL=$dll" >> $env:GITHUB_ENV
-        # The boards open their GPU through `auto`: make that WARP too.
+        # A machine opens its GPU through `auto`: make that WARP too.
         "IRIS_WGPU_ADAPTER=Microsoft Basic Render Driver" >> $env:GITHUB_ENV
     - uses: Swatinem/rust-cache@v2
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Build
-      run: cargo test -p iris -p iris-display -p iris-gr2 -p iris-mgras -p iris-odyssey --lib --features wgpu --no-run
+      run: cargo test -p iris -p iris-display -p iris-gr2 -p iris-mgras -p iris-odyssey --lib --test shared_gpu --features wgpu --no-run
     # The unit tests: each unit against the CPU engine, word for word.
     - name: Run the GPU unit tests
       continue-on-error: ${{ !matrix.gates }}
@@ -216,8 +216,8 @@ jobs:
         # Both runs go ahead whatever the first does (the shell has -e).
         {
           a=0; b=0; c=0
-          cargo test -p iris -p iris-mgras --lib --features wgpu -- --nocapture \
-            gpu_fault mgras_tests::wgpu_ mgras_tests::only_a_gpu_raster || a=$?
+          cargo test -p iris -p iris-mgras --lib --test shared_gpu --features wgpu -- --nocapture \
+            shared_gpu gpu_fault mgras_tests::wgpu_ mgras_tests::only_a_gpu_raster || a=$?
           cargo test -p iris-odyssey --lib --features wgpu -- --nocapture \
             gpu_fault tests::present tests::fault snapshot::tests::gpu_ || b=$?
           # The VPro golden scenes drawn by the GPU unit: a pixel a unit off

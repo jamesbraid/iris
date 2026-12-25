@@ -237,7 +237,7 @@ pub fn run_with(recs: &[Rec], setup: impl FnOnce(&mut Board), every: usize, opts
     if opts.gpu {
         #[cfg(feature = "wgpu")]
         {
-            b.enable_gpu(&iris_display::wgpu::GpuOptions::default()).expect("the GPU raster unit");
+            b.enable_gpu(&iris_display::wgpu::Gpu::new(&Default::default()).expect("a GPU")).expect("the GPU raster unit");
             // IRIS_VPRO_REPLAY_LAZY=1: no readbacks between checkpoints, to time
             // the GPU path alone (the planes the front end reads go stale,
             // so the checkpoints are not expected to hold).

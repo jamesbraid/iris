@@ -411,7 +411,6 @@ impl Timing {
 /// Sets made with the batch: enough for the submissions a running board
 /// keeps in flight. More are added, and kept, when all are busy.
 const BATCH_SETS: usize = 4;
-const SET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum SetPolicy {
@@ -802,7 +801,7 @@ impl<R: Pod, S: Pod> Batch<R, S> {
                     if self.sets[k].done.load(Ordering::Acquire) {
                         break Ok(());
                     }
-                    if start.elapsed() >= SET_WAIT_TIMEOUT {
+                    if start.elapsed() >= self.gpu.limit {
                         break Err("timed out waiting for the oldest wgpu batch set".into());
                     }
                     std::thread::sleep(Duration::from_micros(100));

@@ -1011,7 +1011,7 @@ cargo run --release --features rex-jit
 
 With `[graphics] raster = "wgpu"`, Newport uses the production resident
 backend rather than the CPU-canonical prototype below. One validated
-`Arc<Gpu>` is shared by both Newport heads. Complete linear 2048 x 1024 RGB
+`Arc<Gpu>` is shared by both Newport heads and any IMPACT beside them. Complete linear 2048 x 1024 RGB
 and auxiliary planes are seeded once, then ordinary DRAW, SCR2SCR, HostW,
 HostR ordering and scanout run through the bounded resident command stream.
 Unsupported work and device loss are fatal to the machine; neither can switch

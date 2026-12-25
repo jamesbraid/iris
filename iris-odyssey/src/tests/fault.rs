@@ -9,12 +9,8 @@ use crate::gpu_fault::GpuFaultKind;
 use crate::traits::{BusDevice, Resettable, BUS_ERR, BUS_OK};
 use std::sync::Arc;
 
-pub(super) fn board_on(raster: crate::gfx_display::RasterUnit) -> Result<Arc<Odyssey>, String> {
-    super::octane_board(VPRO_WIDGET as u8, "v12", raster)
-}
-
 fn board() -> Arc<Odyssey> {
-    board_on(crate::gfx_display::RasterUnit::Cpu).expect("board")
+    super::octane_board(VPRO_WIDGET as u8, "v12", None).expect("board")
 }
 
 fn identity() -> u64 {
@@ -64,7 +60,7 @@ fn a_device_failure_survives_power_on() {
 #[cfg(feature = "wgpu")]
 #[test]
 fn injected_device_loss_closes_the_gpu_board_for_good() {
-    let Some(v) = iris_display::wgpu::test_gpu::or_skip(board_on(crate::gfx_display::RasterUnit::Wgpu)) else { return };
+    let Some(v) = super::gpu_board("v12") else { return };
     let (tx, rx) = std::sync::mpsc::channel();
     v.set_fatal_sender(tx);
     assert_eq!(v.read32(identity()).status, BUS_OK);

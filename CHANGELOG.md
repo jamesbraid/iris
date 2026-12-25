@@ -186,6 +186,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - GL picking reports every hit of a selection pass; only the first came back. InfiniteReality.
 - `glGet` of the raster position's colour index and texture coordinates returns them instead of 0. InfiniteReality.
 - `glGet` of the current colour index returns it instead of 0. InfiniteReality (Onyx2, Onyx 3000).
+- An IMPACT no longer fails at its first draw when software Vulkan takes over 30 seconds to compile its shaders.
 - IMPACT block fills and VPro drawing are faster on small hosts: fills store whole tile rows at once instead of a
   pixel at a time, and the VPro raster setup does less work per quad. Octane, Indigo2 and the other IMPACT/VPro machines.
 - IMPACT textured drawing is faster in both the raster JIT and the interpreter: the JIT steps its colour and
@@ -196,6 +197,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   O2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
+- Opening the GPU more than about 26 times in one process no longer fails on NVIDIA (Linux, Vulkan).
 - VPro: reading a colour-index window back (the X server's GetImage) no longer returns zeros when another window's
   pixel mode was selected last, and reads across windows of different visuals decode each pixel by its own window.
 - VPro: uploads of RGBA32, 5-6-5, 10-10-10-2, BGRA and single-component images into textures store the right texels,
@@ -231,6 +233,11 @@ hashes are given where a change is easiest to understand by reading the commit.
 - VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
   comparators it checks.
 - VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
+- Losing the host GPU during an upload no longer crashes iris (Metal, Direct3D 12 and software Vulkan).
+- A host GPU that makes no progress for 30 seconds counts as hung (a software renderer: 5 minutes). It then stops the
+  machine instead of freezing a board in a large upload, or every board when the window is resized.
+- With `[graphics] raster = "wgpu"`, a machine opens one GPU device for all the boards that draw on the GPU, instead of
+  one for each IMPACT and VPro.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in

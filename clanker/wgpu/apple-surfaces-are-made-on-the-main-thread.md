@@ -52,7 +52,7 @@ that layer; wgpu sets the drawable's size when the shell calls
   The defaults are lowered to the adapter's (`or_worse_values_from`), and
   `Caps::below_default` names the first one that fell short. A window only
   draws a quad; a board's GPU raster is written against the defaults, so
-  `gate::open_raster_gpu` refuses a device with `below_default` set, as
+  `gate::check_device` refuses a device with `below_default` set, as
   the device request itself used to.
 
 **The Mac shell** (`iris-gui/frontends/appkit/src/display.rs`). Its
