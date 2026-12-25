@@ -2077,6 +2077,10 @@ impl Gl {
         if self.raster_valid == 0 || wpr == 0 || words.len() < wpr {
             return;
         }
+        let mut bytes = vec![0; words.len() * 4];
+        for (b, w) in bytes.chunks_exact_mut(4).zip(words) {
+            b.copy_from_slice(&w.to_be_bytes());
+        }
         // Rows: header words 3 + 3 * 4 (mandel 1 + 0, snoop 2 + 3 * 18 =
         // 56), else what came.
         let hdr_rows = (self.send_pixels[3] + 3 * self.send_pixels[4]) as usize;
@@ -2085,8 +2089,8 @@ impl Gl {
         // libGLcore's draws come with their GE pixel pipeline: the host's
         // elements in, the raster engine's pixels out.
         if self.pix.has_program() {
-            if let Some((ws, wpr2, rows2)) = self.run_pixel_pipeline(lut, words, wpr, rows, bpp) {
-                self.draw_pixels_words(&ws, wpr2, rows2, bpp, sink);
+            if let Some((out, wpr2, rows2)) = self.run_pixel_pipeline(lut, &bytes, wpr, rows, bpp) {
+                self.draw_pixel_rows(&out, wpr2, rows2, bpp, sink);
                 return;
             }
         }
@@ -2118,9 +2122,8 @@ impl Gl {
             _ => bpp,
         };
         let comp = if self.xfrmode & 0xF == 1 { 2 } else { 1 };
-        let words: std::borrow::Cow<[u32]> = if host_bpp != bpp && host_bpp % comp == 0 && host_bpp < bpp {
+        if host_bpp != bpp && host_bpp % comp == 0 && host_bpp < bpp {
             // Widen each pixel: its components, then ones (alpha).
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
             let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / host_bpp * bpp + 8);
             for row in bytes.chunks(wpr * 4).take(rows) {
                 let mut line: Vec<u8> = Vec::new();
@@ -2132,21 +2135,18 @@ impl Gl {
                 out.extend(line);
             }
             let wpr2 = out.len() / rows.max(1) / 4;
-            let ws: Vec<u32> = out.chunks(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
-            return self.draw_pixels_words(&ws, wpr2, rows, bpp, sink);
-        } else {
-            std::borrow::Cow::Borrowed(words)
-        };
-        self.draw_pixels_words(&words, wpr, rows, bpp, sink);
+            return self.draw_pixel_rows(&out, wpr2, rows, bpp, sink);
+        }
+        self.draw_pixel_rows(&bytes, wpr, rows, bpp, sink);
     }
 
     /// SEND_PIXELS' image through the GE pixel pipeline (`pixpipe`): the
-    /// raster engine's pixels (`bpp` bytes each), a row of words per image
+    /// raster engine's pixels (`bpp` bytes each), a row of whole words per image
     /// row, and the row count; None when the image's shape does not fit
     /// what came. The image is 0xDA8's transfer size; its rows come one a
     /// transport row, or packed together in fewer (libGLcore sends a
     /// short-row image as one).
-    fn run_pixel_pipeline(&self, lut: &[u32], words: &[u32], wpr: usize, rows: usize, bpp: usize) -> Option<(Vec<u32>, usize, usize)> {
+    fn run_pixel_pipeline(&self, lut: &[u32], bytes: &[u8], wpr: usize, rows: usize, bpp: usize) -> Option<(Vec<u8>, usize, usize)> {
         let xs = self.tl_rect[4];
         let (mut w, mut h) = ((xs & 0xFFFF) as usize, (xs >> 16) as usize);
         // Zoomed: 0xDA8's size is the GE's output (rows repeated, columns
@@ -2161,7 +2161,6 @@ impl Gl {
             return None;
         }
         let out_comps = super::rss::xfer_comps(self.xfrmode);
-        let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_be_bytes()).collect();
         let fit = if rows == h { wpr * 4 } else { bytes.len() / h };
         let (comps, esize, _) = self.pix.input_shape_fit(out_comps, Some((fit, w)));
         let row_in = if esize == 0 { (w * comps).div_ceil(8) } else { w * comps * esize };
@@ -2179,25 +2178,22 @@ impl Gl {
             _ => 0xFFFF_FFFF,
         };
         let wpr_out = (w * bpp).div_ceil(4);
-        let mut out = Vec::with_capacity(wpr_out * h);
-        let mut rb = Vec::with_capacity(wpr_out * 4);
+        let mut out = Vec::with_capacity(wpr_out * 4 * h);
         for r in 0..h {
-            rb.clear();
             for v in self.pix.run_row(lut, &bytes[r * stride..r * stride + row_in], w, out_comps) {
                 let v = if index { (v.round() as i64 & wrap) as f64 } else { v };
-                super::rss::pack_comp(ty, v, &mut rb);
+                super::rss::pack_comp(ty, v, &mut out);
             }
-            rb.resize(wpr_out * 4, 0);
-            out.extend(rb.chunks(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])));
+            out.resize(wpr_out * 4 * (r + 1), 0);
         }
         Some((out, wpr_out, h))
     }
 
-    /// A zoomed image (see `draw_pixels_words`): destination pixels from
+    /// A zoomed image (see `draw_pixel_rows`): destination pixels from
     /// 0xDA8's first to last, each taking the source pixel the GE's and the
     /// raster engine's steps give it.
     #[allow(clippy::too_many_arguments)]
-    fn draw_pixels_zoomed(&mut self, words: &[u32], wpr: usize, rows: usize, bpp: usize, ge_rep: usize, re_zoom: u32, sink: &mut dyn Hq3Sink) {
+    fn draw_pixels_zoomed(&mut self, bytes: &[u8], wpr: usize, rows: usize, bpp: usize, ge_rep: usize, re_zoom: u32, sink: &mut dyn Hq3Sink) {
         let r = [0, 1, 2, 3].map(|k| self.tl_rect[k] as i32);
         let (nx, ny) = ((r[2] - r[0]).abs() + 1, (r[3] - r[1]).abs() + 1);
         let (dx, dy) = (if r[2] < r[0] { -1 } else { 1 }, if r[3] < r[1] { -1 } else { 1 });
@@ -2243,27 +2239,25 @@ impl Gl {
         sink.rss_write(re::IR_ALIAS, IR_BLOCK_SETUP, false);
         sink.rss_write(re::BLOCK_XYSTARTI, xy(cx0, cy0), false);
         sink.rss_write(re::BLOCK_XYENDI, xy(cx1, cy1), true);
-        let byte = |i: usize| words.get(i / 4).map_or(0, |w| (w >> (24 - 8 * (i % 4))) as u8);
+        let byte = |i: usize| bytes.get(i).copied().unwrap_or(0);
         let rev = bpp == 4 && self.xfrmode & 0xFF == 0x80 && self.xfrmode & 1 << 22 == 0;
         for (line, y) in (cy0..=cy1).enumerate() {
             let sr = src_row(((y - fy0) * dy) as usize);
-            let mut bytes = Vec::with_capacity(w as usize * bpp);
+            let mut out = Vec::with_capacity(w as usize * bpp);
             for x in cx0..=cx1 {
                 let sc = src_col(((x - fx0) * dx) as usize);
                 let base = sr * wpr * 4 + sc * bpp;
-                let start = bytes.len();
-                bytes.extend((0..bpp).map(|k| byte(base + k)));
+                let start = out.len();
+                out.extend((0..bpp).map(|k| byte(base + k)));
                 if rev {
-                    bytes[start..start + 4].reverse();
+                    out[start..start + 4].reverse();
                 }
             }
-            sink.dma_write_line(line as u32, &bytes);
+            sink.dma_write_line(line as u32, &out);
         }
         self.end_raster(sink);
     }
 
-    /// glDrawPixels' rows, `wpr` words each, in the raster engine's format
-    /// (`bpp` bytes a pixel).
     /// Pixels a row of `wpr` words holds at `bpp` bytes a pixel: 0xDA8's
     /// transfer width when the padded row is that many pixels rounded up
     /// to words (13 16-bit indices come as 7 words, not 14 pixels), else
@@ -2278,7 +2272,9 @@ impl Gl {
         }
     }
 
-    fn draw_pixels_words(&mut self, words: &[u32], wpr: usize, rows: usize, bpp: usize, sink: &mut dyn Hq3Sink) {
+    /// glDrawPixels' rows, `wpr` words each, in the raster engine's format
+    /// (`bpp` bytes a pixel).
+    fn draw_pixel_rows(&mut self, image: &[u8], wpr: usize, rows: usize, bpp: usize, sink: &mut dyn Hq3Sink) {
         // Pixel zoom (same both ways, any factor): output pixel i takes
         // source pixel floor(i / zoom), as OpenGL's zoomed rectangles do
         // (the desks overview shrinks its miniatures, snoop magnifies 6x).
@@ -2300,7 +2296,7 @@ impl Gl {
         let ge_rep = self.pix.xzoom_rep();
         let re_zoom = self.xfrmode & (3 << 19);
         if xs != 0 && (re_zoom != 0 || ge_rep > 1 || (self.zoom_inv > 0.0 && self.zoom_inv != 1.0)) {
-            return self.draw_pixels_zoomed(words, wpr, rows, bpp, ge_rep, re_zoom, sink);
+            return self.draw_pixels_zoomed(image, wpr, rows, bpp, ge_rep, re_zoom, sink);
         }
         let src_w = self.row_pixels(wpr, bpp);
         let rect = xs != 0 && (xs >> 16) as usize == rows && (xs & 0xFFFF) as usize == src_w;
@@ -2341,19 +2337,34 @@ impl Gl {
         sink.rss_write(re::IR_ALIAS, IR_BLOCK_SETUP, false);
         sink.rss_write(re::BLOCK_XYSTARTI, xy(cx0, cy0), false);
         sink.rss_write(re::BLOCK_XYENDI, xy(cx1, cy1), true);
+        let rev = bpp == 4 && self.xfrmode & 0xFF == 0x80 && self.xfrmode & 1 << 22 == 0;
         let src_px = |r: usize, c: usize| -> [u8; 16] {
             let mut px = [0u8; 16];
             for (k, b) in px.iter_mut().enumerate().take(bpp) {
                 let i = r * wpr * 4 + c * bpp + k;
-                *b = words.get(i / 4).map_or(0, |w| (w >> (24 - 8 * (i % 4))) as u8);
+                *b = image.get(i).copied().unwrap_or(0);
             }
             // GE pixels are RGBA; byte RGBA with RGBorder clear goes to the
             // raster engine alpha first (`rss::xfer_format`).
-            if bpp == 4 && self.xfrmode & 0xFF == 0x80 && self.xfrmode & 1 << 22 == 0 {
+            if rev {
                 px[..4].reverse();
             }
             px
         };
+        if zoom == 1.0 && !flip_x && out_w as usize == src_w && image.len() >= rows * wpr * 4 {
+            // Each line is a run of the image's own bytes.
+            for (line, y) in (cy0..=cy1).enumerate() {
+                let sr = if flip_y { y0 - y } else { y - y0 } as usize;
+                let row = &image[sr * wpr * 4 + (cx0 - x0) as usize * bpp..][..w as usize * bpp];
+                if rev {
+                    let px: Vec<u8> = row.chunks_exact(4).flat_map(|p| [p[3], p[2], p[1], p[0]]).collect();
+                    sink.dma_write_line(line as u32, &px);
+                } else {
+                    sink.dma_write_line(line as u32, row);
+                }
+            }
+            return self.end_raster(sink);
+        }
         // Output pixel i from the first row / column takes source pixel
         // floor(i / zoom).
         let from = |p: i32, o: i32, flip: bool| if flip { o - p } else { p - o };
