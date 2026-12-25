@@ -16,8 +16,8 @@
 //! Aliasing — the same physical page visible at several addresses — requires a
 //! *named* backing object. Two anonymous mappings are two unrelated
 //! allocations; there is nothing to refer back to. `MAP_SHARED` shares across
-//! `fork()`, not across mappings. Hence `SharedMem`: a POSIX shm object on
-//! Unix, a section object on Windows. Nothing touches disk in either case.
+//! `fork()`, not across mappings. Hence `SharedMem`: a memfd or POSIX shm object
+//! on Unix, a section object on Windows. Nothing touches disk in either case.
 
 use std::io;
 

@@ -353,13 +353,7 @@ impl Machine {
         // size.
         // The buses are filled before the controllers exist and handed to them.
         let scsi_buses = Hpc3::new_scsi_buses(guinness);
-        let attached = match crate::scsi::attach_from_config(&cfg, None, &resolved, &scsi_buses.iter().collect::<Vec<_>>()) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("iris: fatal: {e}");
-                std::process::exit(1);
-            }
-        };
+        let attached = crate::scsi::attach_from_config(&cfg, None, &resolved, &scsi_buses.iter().collect::<Vec<_>>())?;
         let hpc3 = Hpc3::with_net(eeprom_hpc3.clone(), ioc.clone(), guinness, heartbeat.clone(), cfg.network(), cfg.no_audio, cfg.audio(), cfg.nvram.clone(), cfg.rtc_offset, cfg.scsi_deferred_int, scsi_buses, &timer_manager);
 
         // Backdoor-inject the configured (or default) Ethernet station
@@ -384,23 +378,16 @@ impl Machine {
         }
 
         // A DaynaPort is built where the gateway is, by Hpc3; a target that
-        // will not attach ends the run (see `attach_from_config`).
-        let daynaports = || -> Result<(), String> {
-            for d in &attached.daynaports {
-                let at = crate::config::scsi_label(d.controller, d.id);
-                match hpc3.add_scsi_daynaport(d.controller, d.id as usize, d.params) {
-                    Ok(()) => println!(
-                        "iris: DaynaPort SCSI/Link at {at} — MAC {}, gateway {} (guest {}/{})",
-                        crate::net::mac_str(&d.params.mac),
-                        d.params.subnet.gateway_ip, d.params.subnet.client_ip, d.params.subnet.netmask),
-                    Err(e) => crate::scsi::attach_failed(format!("could not attach DaynaPort to {at}: {e}"), &at)?,
-                }
+        // will not attach fails the start (see `attach_from_config`).
+        for d in &attached.daynaports {
+            let at = crate::config::scsi_label(d.controller, d.id);
+            match hpc3.add_scsi_daynaport(d.controller, d.id as usize, d.params) {
+                Ok(()) => println!(
+                    "iris: DaynaPort SCSI/Link at {at} — MAC {}, gateway {} (guest {}/{})",
+                    crate::net::mac_str(&d.params.mac),
+                    d.params.subnet.gateway_ip, d.params.subnet.client_ip, d.params.subnet.netmask),
+                Err(e) => crate::scsi::attach_failed(format!("could not attach DaynaPort to {at}: {e}"), &at)?,
             }
-            Ok(())
-        };
-        if let Err(e) = daynaports() {
-            eprintln!("iris: fatal: {e}");
-            std::process::exit(1);
         }
         let scratch_path = attached.scratch;
         // The Indy and Indigo2 have always listed CD-ROMs beside the disks.
@@ -1770,6 +1757,31 @@ mod controller_lifetime_tests {
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    /// A program linking iris keeps its process when a SCSI target cannot be set up.
+    #[test]
+    fn try_new_returns_a_bad_scsi_table_instead_of_exiting() {
+        let nv = TempPath::dir("machine-bad-scsi");
+        let nv_dir = nv.to_path_buf();
+        let error = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+                nvram_in(&mut cfg, &nv_dir);
+                let port = crate::config::ScsiDeviceConfig {
+                    kind_field: crate::config::ScsiKind::Daynaport,
+                    subnet: Some("not-a-subnet".into()),
+                    ..Default::default()
+                };
+                cfg.set_disk(2, port);
+                Machine::try_new(cfg).map(drop)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect_err("a bad DaynaPort table must not build");
+        assert!(error.contains("hpc3/c0/t2") && error.contains("IP/PREFIX"), "{error}");
     }
 
     /// A reset, or a restore of a live checkpoint, replaces the machine that
