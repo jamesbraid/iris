@@ -8,6 +8,29 @@
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut, Index};
 
+/// How a RAM keeps guest bytes in host memory.
+pub trait ByteOrder: Copy + 'static {
+    /// Whether byte `p` is at `base + p`; else it is at `base + (p ^ 3)`.
+    const GUEST: bool;
+}
+
+/// Each word's bytes reversed: an aligned word is the guest's big-endian
+/// value as a host u32.
+#[derive(Clone, Copy)]
+pub struct Swapped;
+
+impl ByteOrder for Swapped {
+    const GUEST: bool = false;
+}
+
+/// Bytes in the order the guest sees them.
+#[derive(Clone, Copy)]
+pub struct Guest;
+
+impl ByteOrder for Guest {
+    const GUEST: bool = true;
+}
+
 /// RAM the engine's threads each open a view of.
 pub trait Ram: Send + Sync + 'static {
     type View: RamView;
@@ -23,10 +46,11 @@ pub trait Ram: Send + Sync + 'static {
 /// and written with the rest of its word.
 /// Where [`Self::holds`] accepts `p` and `n` (64 KB at most), those bytes are
 /// readable and writable until the next [`Self::begin`], while the [`Ram`]
-/// the view came from lives: byte `p` at `base_ptr() + (p ^ 3)`, so an
-/// aligned word is the guest's big-endian value as a host u32. Compiled
-/// kernels check nothing else.
+/// the view came from lives, byte `p` where [`Self::Order`] puts it from
+/// `base_ptr()`. Compiled kernels check nothing else.
 pub unsafe trait RamView: Send + 'static {
+    type Order: ByteOrder;
+
     fn base_ptr(&self) -> *mut u8;
     /// The offset bus address `addr` reaches, if there is memory there.
     fn dma_offset(&self, addr: u32) -> Option<usize>;
@@ -75,7 +99,7 @@ impl<V: RamView> Mem<V> {
     #[inline(always)]
     unsafe fn at(&self, p: usize) -> *mut u8 {
         // SAFETY: the caller's.
-        unsafe { self.v.base_ptr().add(p ^ 3) }
+        unsafe { self.v.base_ptr().add(if V::Order::GUEST { p } else { p ^ 3 }) }
     }
 
     /// The big-endian value of the `n`-byte item (1, 2 or 4) at `p`,
@@ -88,7 +112,9 @@ impl<V: RamView> Mem<V> {
         unsafe {
             match n {
                 1 => *self.at(p) as u32,
+                2 if V::Order::GUEST => u16::from_be((base.add(p) as *const u16).read_unaligned()) as u32,
                 2 => (base.add(p ^ 2) as *const u16).read_unaligned() as u32,
+                _ if V::Order::GUEST => u32::from_be((base.add(p) as *const u32).read_unaligned()),
                 _ => (base.add(p) as *const u32).read_unaligned(),
             }
         }
@@ -104,7 +130,9 @@ impl<V: RamView> Mem<V> {
         unsafe {
             match n {
                 1 => *self.at(p) = v as u8,
+                2 if V::Order::GUEST => (base.add(p) as *mut u16).write_unaligned((v as u16).to_be()),
                 2 => (base.add(p ^ 2) as *mut u16).write_unaligned(v as u16),
+                _ if V::Order::GUEST => (base.add(p) as *mut u32).write_unaligned(v.to_be()),
                 _ => (base.add(p) as *mut u32).write_unaligned(v),
             }
         }
@@ -136,6 +164,7 @@ impl<V: RamView> Mem<V> {
             return;
         }
         assert!(p % 4 == 0 && self.v.holds(p, 4 * words), "O2 memory fill {p:#x}+{words} words");
+        let (val, mask) = if V::Order::GUEST { (val.to_be(), mask.to_be()) } else { (val, mask) };
         for i in 0..words {
             // SAFETY: the view holds the words.
             unsafe {

@@ -15,6 +15,8 @@
 //! unsigned compares, shifts and divisions where it uses them, and shift
 //! amounts taken modulo 64 as Cranelift's are.
 
+use crate::ram::ByteOrder;
+
 use super::{Ctx, DITHER_NIBBLES, CtxPlane, LineKey, Nar, OutKey, PaintKey, SCtx, TexKey, TriKey};
 
 // ── arithmetic as Cranelift does it ─────────────────────────────────────────
@@ -82,19 +84,21 @@ fn cmp(f: u8, a: i64, b: i64) -> bool {
 
 // ── memory ──────────────────────────────────────────────────────────────────
 
-/// The memory window's base and the two contexts.
+/// The memory window's base, its byte order and the two contexts.
 #[derive(Clone, Copy)]
-struct M<'a> {
+struct M<'a, O> {
     base: *mut u8,
+    order: std::marker::PhantomData<O>,
     s: &'a SCtx,
     c: &'a Ctx,
 }
 
-impl M<'_> {
+impl<O: ByteOrder> M<'_, O> {
     /// `E::addr`: host address of the `n`-byte item at guest offset `p`.
     #[inline(always)]
     fn addr(&self, p: i64, n: u32) -> *mut u8 {
         let p = match n {
+            _ if O::GUEST => p,
             1 => p ^ 3,
             2 => p ^ 2,
             _ => p,
@@ -109,7 +113,9 @@ impl M<'_> {
         unsafe {
             match n {
                 1 => *a as i64,
+                2 if O::GUEST => u16::from_be((a as *const u16).read_unaligned()) as i64,
                 2 => (a as *const u16).read_unaligned() as i64,
+                _ if O::GUEST => u32::from_be((a as *const u32).read_unaligned()) as i64,
                 _ => (a as *const u32).read_unaligned() as i64,
             }
         }
@@ -128,7 +134,9 @@ impl M<'_> {
         unsafe {
             match n {
                 1 => *a = v as u8,
+                2 if O::GUEST => (a as *mut u16).write_unaligned((v as u16).to_be()),
                 2 => (a as *mut u16).write_unaligned(v as u16),
+                _ if O::GUEST => (a as *mut u32).write_unaligned((v as u32).to_be()),
                 _ => (a as *mut u32).write_unaligned(v as u32),
             }
         }
@@ -330,7 +338,7 @@ fn pixel_at_rc(out: OutKey, co: i64, row512: i64, col: i64) -> (i64, u32) {
 
 /// `E::put`: the logic op, the plane mask and the byte lanes.
 #[inline(always)]
-unsafe fn put(m: M, out: OutKey, at: i64, n: u32, src: i64) {
+unsafe fn put(m: M<impl ByteOrder>, out: OutKey, at: i64, n: u32, src: i64) {
     let reads = out.logic.is_some() || out.plane_mask;
     // SAFETY (all loads and stores): `at` is a pixel of the block.
     let old = if reads { unsafe { m.load_px(at, n) } } else { 0 };
@@ -467,7 +475,7 @@ fn texel16(typ: u8, p: i64) -> [i64; 4] {
 /// `E::texel`: the texel at texture-TLB address `start + col + row`, zero
 /// through an invalid or unmapped entry.
 #[inline(always)]
-unsafe fn texel(m: M, k: TexKey, start: i64, col: i64, row: i64) -> [i64; 4] {
+unsafe fn texel(m: M<impl ByteOrder>, k: TexKey, start: i64, col: i64, row: i64) -> [i64; 4] {
     let addr = add(add(start, col), row);
     let entry = ushr(addr, 16);
     if (entry as u64) >= 128 {
@@ -480,13 +488,13 @@ unsafe fn texel(m: M, k: TexKey, start: i64, col: i64, row: i64) -> [i64; 4] {
     }
     let n = k.bpt as u32;
     // SAFETY: a mapped texture tile's byte.
-    let p = unsafe { M::load_host(m.addr(add(tb, addr & 0xffff), n), n) };
+    let p = unsafe { m.load_px(add(tb, addr & 0xffff), n) };
     if n == 4 { [ushr(p, 24), ushr(p, 16) & 0xff, ushr(p, 8) & 0xff, p & 0xff] } else { texel16(k.typ, p) }
 }
 
 /// `E::sample_level`: level `level` at (s, t), R, G, B, A in 8.8.
 #[inline(always)]
-unsafe fn sample_level(m: M, k: TexKey, level: i64, linear: bool, s: i64, t: i64) -> [i64; 4] {
+unsafe fn sample_level(m: M<impl ByteOrder>, k: TexKey, level: i64, linear: bool, s: i64, t: i64) -> [i64; 4] {
     let wl = sub(m.s.uw, level).max(0);
     let hl = sub(m.s.vw, level).max(0);
     let u = shl(sub(s, 16384 << 16), wl) >> 14;
@@ -529,7 +537,7 @@ fn bilerp(a: i64, b: i64, c: i64, d: i64, w: [i64; 4], bits: i64) -> i64 {
 
 /// `E::tex_sample`.
 #[inline(always)]
-unsafe fn tex_sample(m: M, k: TexKey, s: i64, t: i64, lod: i64) -> [i64; 4] {
+unsafe fn tex_sample(m: M<impl ByteOrder>, k: TexKey, s: i64, t: i64, lod: i64) -> [i64; 4] {
     let pos = lod > 0;
     // SAFETY (samples): as `texel`.
     let c = if k.min_filter < 2 {
@@ -688,8 +696,8 @@ struct Carry {
 
 /// `E::tri`: triangle block (bx, by)'s `mask`, colour at `co`, depth at `zo`.
 #[inline(always)]
-pub(super) unsafe fn tri(k: TriKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64, zo: i64, bx: i64, by: i64, mask: u64) {
-    let m = M { base, s, c };
+pub(super) unsafe fn tri<O: ByteOrder>(k: TriKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64, zo: i64, bx: i64, by: i64, mask: u64) {
+    let m = M::<O> { base, order: std::marker::PhantomData, s, c };
     let (dx0, dy0) = (sub(bx, c.rx), sub(by, c.ry));
     let mut row_v = Planes::default();
     row_v.step(k, c, Step::At(dx0, dy0));
@@ -729,7 +737,7 @@ pub(super) unsafe fn tri(k: TriKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64, z
 
 /// `E::tri_rgba_tex`: the fragment colour as RGBA, before fog.
 #[inline(always)]
-unsafe fn tri_rgba_tex(k: TriKey, m: M, px: &Planes, carry: &mut Carry, cin: Carry, chans: [i64; 4]) -> [i64; 4] {
+unsafe fn tri_rgba_tex(k: TriKey, m: M<impl ByteOrder>, px: &Planes, carry: &mut Carry, cin: Carry, chans: [i64; 4]) -> [i64; 4] {
     let Some(t) = k.tex else { return chans };
     let c = m.c;
     let [sv, tv, qv] = px.st;
@@ -753,7 +761,7 @@ unsafe fn tri_rgba_tex(k: TriKey, m: M, px: &Planes, carry: &mut Carry, cin: Car
 /// `E::tri_pixel`: one pixel at (x, y), row offset `row512`, column `col`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn tri_pixel(k: TriKey, m: M, px: &Planes, carry: &mut Carry, x: i64, y: i64, row512: i64, col: i64, co: i64, zo: i64) {
+unsafe fn tri_pixel(k: TriKey, m: M<impl ByteOrder>, px: &Planes, carry: &mut Carry, x: i64, y: i64, row512: i64, col: i64, co: i64, zo: i64) {
     let (s, c) = (m.s, m.c);
     // What the left-hand pixel carried; this pixel carries nothing on
     // unless it says so.
@@ -794,7 +802,7 @@ unsafe fn tri_pixel(k: TriKey, m: M, px: &Planes, carry: &mut Carry, x: i64, y: 
 
 /// A pixel's colour as RGBA, after texturing and fog.
 #[inline(always)]
-unsafe fn tri_rgba(k: TriKey, m: M, px: &Planes, carry: &mut Carry, cin: Carry) -> [i64; 4] {
+unsafe fn tri_rgba(k: TriKey, m: M<impl ByteOrder>, px: &Planes, carry: &mut Carry, cin: Carry) -> [i64; 4] {
     let ch = if k.shaded { [channel(px.shade[0]), channel(px.shade[1]), channel(px.shade[2]), channel(px.shade[3])] } else { wide4(m.c.cref) };
     // SAFETY: as `texel`.
     let col = unsafe { tri_rgba_tex(k, m, px, carry, cin, ch) };
@@ -838,7 +846,7 @@ fn sop(op: u8, sv: i64, sref: i64, swmask: i64) -> i64 {
 /// `E::depth_stencil`: the stencil and depth tests and writes; whether the
 /// fragment goes on.
 #[inline(always)]
-unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64) -> bool {
+unsafe fn depth_stencil(k: TriKey, m: M<impl ByteOrder>, zv: i64, row512: i64, col: i64, zo: i64) -> bool {
     let s = m.s;
     let zs = clamp(zv >> 12, 0, 0xff_ffff);
     let zg = add(add(zo, row512), shl(col, 2));
@@ -893,8 +901,8 @@ fn plane_at(p: &CtxPlane, d: i64) -> i64 {
 /// `E::line`: line block (bx, by)'s `mask`, coverage bytes at `cov`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64, zo: i64, bx: i64, by: i64, mask: u64, cov: *const u8) {
-    let m = M { base, s, c };
+pub(super) unsafe fn line<O: ByteOrder>(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64, zo: i64, bx: i64, by: i64, mask: u64, cov: *const u8) {
+    let m = M::<O> { base, order: std::marker::PhantomData, s, c };
     let at = plane_at;
     let mut bits = mask;
     while bits != 0 {
@@ -1001,8 +1009,8 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
 /// `E::paint`: register-colour block (bx, by)'s `mask`, FG where `fg` is set.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(super) unsafe fn paint(k: PaintKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64, bx: i64, by: i64, mask: u64, fg: u64) {
-    let m = M { base, s, c };
+pub(super) unsafe fn paint<O: ByteOrder>(k: PaintKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64, bx: i64, by: i64, mask: u64, fg: u64) {
+    let m = M::<O> { base, order: std::marker::PhantomData, s, c };
     let mut bits = mask;
     while bits != 0 {
         let i = bits.trailing_zeros() as i64;
@@ -1027,14 +1035,14 @@ pub(super) unsafe fn paint(k: PaintKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i6
 /// tests (the table's entries are the same code with the key a constant).
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn any_dyn(k: super::Key, s: &SCtx, c: &Ctx, base: *mut u8, co: u64, zo: u64, bx: u64, by: u64, mask: u64, extra: u64) {
+pub(super) unsafe fn any_dyn<O: ByteOrder>(k: super::Key, s: &SCtx, c: &Ctx, base: *mut u8, co: u64, zo: u64, bx: u64, by: u64, mask: u64, extra: u64) {
     let (co, zo, bx, by) = (co as i64, zo as i64, bx as i64, by as i64);
     // SAFETY: as the kernel ABI (`Compiled::run`).
     unsafe {
         match k {
-            super::Key::Tri(k) => tri(k, s, c, base, co, zo, bx, by, mask),
-            super::Key::Line(k) => line(k, s, c, base, co, zo, bx, by, mask, extra as *const u8),
-            super::Key::Paint(k) => paint(k, s, c, base, co, bx, by, mask, extra),
+            super::Key::Tri(k) => tri::<O>(k, s, c, base, co, zo, bx, by, mask),
+            super::Key::Line(k) => line::<O>(k, s, c, base, co, zo, bx, by, mask, extra as *const u8),
+            super::Key::Paint(k) => paint::<O>(k, s, c, base, co, bx, by, mask, extra),
             super::Key::StProbe => {}
         }
     }
@@ -1044,10 +1052,10 @@ pub(super) unsafe fn any_dyn(k: super::Key, s: &SCtx, c: &Ctx, base: *mut u8, co
 /// `KernelFn` ABI.
 macro_rules! crm_native_tri {
     ($name:ident, $key:expr) => {
-        unsafe extern "C" fn $name(s: *const super::SCtx, c: *const super::Ctx, base: *mut u8, co: u64, zo: u64, bx: u64, by: u64, mask: u64, _extra: u64) {
+        unsafe extern "C" fn $name<O: crate::ram::ByteOrder>(s: *const super::SCtx, c: *const super::Ctx, base: *mut u8, co: u64, zo: u64, bx: u64, by: u64, mask: u64, _extra: u64) {
             const K: super::TriKey = $key;
             // SAFETY: the kernel ABI (`Compiled::run`).
-            unsafe { super::native::tri(K, &*s, &*c, base, co as i64, zo as i64, bx as i64, by as i64, mask) }
+            unsafe { super::native::tri::<O>(K, &*s, &*c, base, co as i64, zo as i64, bx as i64, by as i64, mask) }
         }
     };
 }
@@ -1056,10 +1064,10 @@ macro_rules! crm_native_tri {
 #[allow(unused_macros)]
 macro_rules! crm_native_line {
     ($name:ident, $key:expr) => {
-        unsafe extern "C" fn $name(s: *const super::SCtx, c: *const super::Ctx, base: *mut u8, co: u64, zo: u64, bx: u64, by: u64, mask: u64, extra: u64) {
+        unsafe extern "C" fn $name<O: crate::ram::ByteOrder>(s: *const super::SCtx, c: *const super::Ctx, base: *mut u8, co: u64, zo: u64, bx: u64, by: u64, mask: u64, extra: u64) {
             const K: super::LineKey = $key;
             // SAFETY: the kernel ABI (`Compiled::run`).
-            unsafe { super::native::line(K, &*s, &*c, base, co as i64, zo as i64, bx as i64, by as i64, mask, extra as *const u8) }
+            unsafe { super::native::line::<O>(K, &*s, &*c, base, co as i64, zo as i64, bx as i64, by as i64, mask, extra as *const u8) }
         }
     };
 }
@@ -1068,10 +1076,10 @@ macro_rules! crm_native_line {
 #[allow(unused_macros)]
 macro_rules! crm_native_paint {
     ($name:ident, $key:expr) => {
-        unsafe extern "C" fn $name(s: *const super::SCtx, c: *const super::Ctx, base: *mut u8, co: u64, _zo: u64, bx: u64, by: u64, mask: u64, extra: u64) {
+        unsafe extern "C" fn $name<O: crate::ram::ByteOrder>(s: *const super::SCtx, c: *const super::Ctx, base: *mut u8, co: u64, _zo: u64, bx: u64, by: u64, mask: u64, extra: u64) {
             const K: super::PaintKey = $key;
             // SAFETY: the kernel ABI (`Compiled::run`).
-            unsafe { super::native::paint(K, &*s, &*c, base, co as i64, bx as i64, by as i64, mask, extra) }
+            unsafe { super::native::paint::<O>(K, &*s, &*c, base, co as i64, bx as i64, by as i64, mask, extra) }
         }
     };
 }

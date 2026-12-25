@@ -66,7 +66,7 @@ use crate::addr::{LOW_ALIAS_SIZE, RAM_BASE, RAM_WINDOW_SIZE};
 use crate::physical::{BankMapping, Physical, RamBank};
 use crate::ppmem::MappedMemory;
 use crate::ppmem::devmap::SLOT_SHIFT;
-use crate::ram::{Ram, RamView};
+use crate::ram::{Ram, RamView, Swapped};
 use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_ERR};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -730,6 +730,8 @@ impl Ram for O2Memory {
 // SAFETY: `base` is the ppmem window, which lives as long as the memory,
 // and `holds` checks its mapped slots.
 unsafe impl RamView for RamWindow {
+    type Order = Swapped;
+
     #[inline(always)]
     fn base_ptr(&self) -> *mut u8 {
         self.base

@@ -1012,7 +1012,7 @@ impl<M: Ram> crate::traits::Device for Engine<M> {
                             // Merged with the keys already there.
                             let mut keys: std::collections::BTreeSet<String> = std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_string).collect();
                             let before = keys.len();
-                            keys.extend(jit::store().keys());
+                            keys.extend(jit::store::<<M::View as RamView>::Order>().keys());
                             let body: String = keys.iter().map(|k| format!("{k}\n")).collect();
                             std::fs::write(path, body).map_err(|e| format!("{path}: {e}"))?;
                             writeln!(w, "{} keys in {path} ({} new)", keys.len(), keys.len() - before).ok();
@@ -1024,7 +1024,7 @@ impl<M: Ram> crate::traits::Device for Engine<M> {
                         None => {}
                         _ => return Err("Usage: re jit [on|off|sync] | re jit keys <file>".to_string()),
                     }
-                    writeln!(w, "{}", jit::report()).ok();
+                    writeln!(w, "{}", jit::report::<<M::View as RamView>::Order>()).ok();
                 }
             }
             "texenv" => {

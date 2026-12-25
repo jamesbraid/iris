@@ -73,6 +73,7 @@ def main() -> int:
         "use super::Key::{self, Line, Paint, Tri};",
         "use super::Nar::{Byte332, Half, Word};",
         "use super::{KernelFn, LineKey, OutKey, PaintKey, TexKey, TriKey};",
+        "use crate::ram::ByteOrder;",
         "",
     ]
     table = []
@@ -82,12 +83,17 @@ def main() -> int:
         name = f"k{n}_{kind.lower()}"
         out.append(f"// key: {key}")
         out.append(f"{KINDS[kind]}!({name}, {inner});")
-        table.append(f"    ({kind}({inner}), {name}),")
+        table.append(f"        ({kind}({inner}), {name}::<O>),")
     out.append("")
-    out.append("/// Every built-in kernel and its key.")
-    out.append("pub(super) static KERNELS: &[(Key, KernelFn)] = &[")
+    out.append("/// The built-in kernels for memory in byte order `O`.")
+    out.append("pub(super) struct Kernels<O>(std::marker::PhantomData<O>);")
+    out.append("")
+    out.append("impl<O: ByteOrder> Kernels<O> {")
+    out.append("    /// Every one and its key.")
+    out.append("    pub const ALL: &'static [(Key, KernelFn)] = &[")
     out.extend(table)
-    out.append("];")
+    out.append("    ];")
+    out.append("}")
     out.append("")
     args.out.write_text("\n".join(out))
     print(f"{len(keys)} kernels in {args.out}")

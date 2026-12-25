@@ -3,6 +3,7 @@ use super::texture::*;
 use crate::gbe::gbe_reg::*;
 use crate::gbe::*;
 use crate::heap_ram::HeapRam;
+use crate::ram::{Guest, Swapped};
 
 /// An engine on its own thread, for tests: `write32`/`write64` retry
 /// while the interface buffer is full and then wait for the engine, so
@@ -231,8 +232,8 @@ fn scene<M: Ram>(ram: M, bytes: impl Fn(&M, usize, usize) -> Vec<u8>) -> Vec<(&'
     steps
 }
 
-/// The machine's memory and a plain buffer hold the same bytes after each
-/// step of the same drawing, and every step draws.
+/// The machine's memory and a plain buffer in either byte order hold the
+/// same bytes after each step of the same drawing, and every step draws.
 #[test]
 fn a_plain_buffer_is_drawn_into_as_the_machine_s_memory_is() {
     let want = scene(O2Memory::single(32 << 20), O2Memory::bytes);
@@ -249,6 +250,7 @@ fn a_plain_buffer_is_drawn_into_as_the_machine_s_memory_is() {
         }
     };
     same(scene(HeapRam::new(32 << 20), HeapRam::bytes), "a plain buffer");
+    same(scene(HeapRam::<Guest>::zeroed(32 << 20), HeapRam::bytes), "a buffer in guest byte order");
 }
 
 /// How fast the engine replays a recorded trace, for comparing changes
@@ -323,10 +325,10 @@ fn replay_speed() {
         h.finish()
     };
     {
-        eprintln!("{}", super::jit::report());
+        eprintln!("{}", super::jit::report::<Swapped>());
         // IRIS_CRIME_SPEED_KEYS=file: the kernels' keys, for tools/gen_crm_kernels.py.
         if let Some(path) = iris_env::CRIME_SPEED_KEYS.get() {
-            let keys = super::jit::store().keys();
+            let keys = super::jit::store::<Swapped>().keys();
             std::fs::write(path, keys.iter().map(|k| format!("{k}\n")).collect::<String>()).unwrap();
             eprintln!("{} keys in {path}", keys.len());
         }

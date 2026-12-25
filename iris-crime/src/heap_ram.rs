@@ -1,22 +1,30 @@
 //! A plain buffer as the rendering engine's RAM, for tests: no bus and no
 //! mapped window.
 
+use std::marker::PhantomData;
 use std::ops::Index;
 use std::sync::Arc;
 
-use crate::ram::{Ram, RamView};
+use crate::ram::{ByteOrder, Ram, RamView, Swapped};
 
-/// `len` zeroed bytes.
+/// `len` zeroed bytes, in the machine's byte order unless told otherwise.
 #[derive(Clone)]
-pub struct HeapRam {
+pub struct HeapRam<O: ByteOrder = Swapped> {
     /// Words, so that aligned accesses are aligned in the host too.
     words: Arc<[std::sync::atomic::AtomicU32]>,
+    order: PhantomData<fn() -> O>,
 }
 
 impl HeapRam {
     pub fn new(len: usize) -> Self {
+        Self::zeroed(len)
+    }
+}
+
+impl<O: ByteOrder> HeapRam<O> {
+    pub fn zeroed(len: usize) -> Self {
         // SAFETY: a zeroed AtomicU32 is 0.
-        HeapRam { words: unsafe { Arc::new_zeroed_slice(len / 4).assume_init() } }
+        HeapRam { words: unsafe { Arc::new_zeroed_slice(len / 4).assume_init() }, order: PhantomData }
     }
 
     pub fn len(&self) -> usize {
@@ -26,7 +34,7 @@ impl HeapRam {
     fn host(&self, p: usize) -> *mut u8 {
         assert!(p < self.len(), "no memory at {p:#x}");
         // SAFETY: in the buffer.
-        unsafe { (self.words.as_ptr() as *mut u8).add(p ^ 3) }
+        unsafe { (self.words.as_ptr() as *mut u8).add(if O::GUEST { p } else { p ^ 3 }) }
     }
 
     pub fn write(&self, p: usize, data: &[u8]) {
@@ -53,7 +61,7 @@ impl HeapRam {
     }
 }
 
-impl Index<usize> for HeapRam {
+impl<O: ByteOrder> Index<usize> for HeapRam<O> {
     type Output = u8;
     fn index(&self, p: usize) -> &u8 {
         // SAFETY: `host` checked it.
@@ -61,15 +69,17 @@ impl Index<usize> for HeapRam {
     }
 }
 
-impl Ram for HeapRam {
-    type View = HeapRam;
-    fn view(&self) -> HeapRam {
+impl<O: ByteOrder> Ram for HeapRam<O> {
+    type View = HeapRam<O>;
+    fn view(&self) -> HeapRam<O> {
         self.clone()
     }
 }
 
 // SAFETY: `holds` checks the buffer's length, and the view keeps it alive.
-unsafe impl RamView for HeapRam {
+unsafe impl<O: ByteOrder> RamView for HeapRam<O> {
+    type Order = O;
+
     #[inline(always)]
     fn base_ptr(&self) -> *mut u8 {
         self.words.as_ptr() as *mut u8
