@@ -719,7 +719,7 @@ pub fn unpack(h: &Header, rec: &Record, bytes: &[u8]) -> Option<Image> {
         if h.row_mode == 0 {
             row_at.push(g.start % 4 + j * g.stride);
         } else {
-            let o = (g.start + j * g.stride) % 4;
+            let o = g.start.wrapping_add(j * g.stride) % 4;
             row_at.push(block + o);
             block += (o + g.row).div_ceil(4) * 4;
         }
@@ -1450,6 +1450,14 @@ mod tests {
         let decode = |w, h, bytes: &[u8]| unpack(&header(w, h, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0), &rec, bytes);
         assert!(decode(2, u32::MAX, &[0; 8]).is_none());
         assert_eq!(decode(0, u32::MAX, &[]).map(|i| (i.w, i.h)), Some((0, 0)));
+    }
+
+    /// The skips can put the first row near the top of the address range. The next row's start wraps, and only its
+    /// low bits are used. The draw is refused for its missing bytes.
+    #[test]
+    fn a_row_start_past_the_address_range_is_no_panic() {
+        let rec = Record { alignment: 1, row_length: 1 << 30, skip_rows: u32::MAX, skip_pixels: (1 << 30) - 1, ..Record::default() };
+        assert!(unpack(&header(1, 2, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 1), &rec, &[0; 8]).is_none());
     }
 
     /// By DMA the client sends a row's own bytes and the gap between rows, so one row under a longer row length
