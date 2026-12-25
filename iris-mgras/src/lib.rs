@@ -1018,8 +1018,9 @@ impl Mgras {
         }
     }
 
-    /// Wait until the board is idle. Holding `submit` keeps it idle.
-    fn wait_idle(&self) {
+    /// Wait until all queued work has run; the board stays idle only while nothing writes to it.
+    /// Never returns if work is queued with the engines stopped, or after an engine thread died.
+    pub fn wait_idle(&self) {
         let backoff = crossbeam_utils::Backoff::new();
         while !self.idle() {
             backoff.snooze();
