@@ -50,6 +50,11 @@ path*, sized as if it were the wake path:
 - **gr2 / mgras / o2gfx engine sleep()**: park backstop 2ms -> 50ms. A missed
   wake is impossible by the protocol; if one ever happened it would cost one
   50ms latency, never correctness.
+- **gr2 HQ2 idle** (`hq_loop` in `iris-gr2/src/lib.rs`): X writes a word
+  every few microseconds, so spin-then-park burned most of a core. It now
+  spins 2 us, dozes up to four times for 50 us, then parks. Stores do not end
+  a doze; every board read and `wait_idle` do (`kick_hq`), so a new way to
+  watch the HQ2 that is not a board read must call it too.
 - **ip32 service loop**: adaptive — 100µs while CRIME is interrupting
   (machine busy: net frames, audio, keys all raise interrupts), backing off
   to 2ms while it is quiet.
