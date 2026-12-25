@@ -1059,6 +1059,49 @@ fn gl_state_and_window_follow_the_context() {
     m.stop_engines();
 }
 
+/// Switch to a context with image word 3 `mode` and screen rectangles 0 to 3,
+/// which sit in words 11-12, 9-10, 7-8 and 5-6, as (x, y) inclusive spans.
+fn switch_to_gl_clip(m: &Mgras, origin: u32, mode: u32, rects: [[u32; 2]; 4]) {
+    write(m, 32, 0x7000C, 1 << 6);
+    write(m, 32, 0x50050, 0x4FC);
+    let mut img = [0u32; 63];
+    img[0] = SLOT_A;
+    img[2] = origin;
+    img[3] = mode;
+    for (i, [x, y]) in rects.into_iter().enumerate() {
+        (img[11 - 2 * i], img[12 - 2 * i]) = (x, y);
+    }
+    img[13] = 0x240;
+    (img[16], img[17]) = (1, 1);
+    for wd in img {
+        write(m, 32, CFIFO, wd as u64);
+    }
+    wait_flag(m, 1 << 6);
+}
+
+/// An Icon Catalog pane under winterm (word 3 0x13) and then an xclock (0x17),
+/// from traced context images: rectangle 0 is the pane, the others the covered parts.
+#[test]
+fn gl_clip_leaves_covered_rectangles_alone() {
+    let span = |first: u32, last: u32| first << 16 | last;
+    let rects = [[span(653, 1207), span(82, 404)], [span(653, 900), span(321, 404)], [span(942, 1057), span(196, 335)], [0, 0]];
+    for mode in [0x13, 0x17] {
+        let m = live_board();
+        x_server(&m);
+        switch_to_gl_clip(&m, 82 << 16 | 653, mode, rects);
+        gl_setup_window(&m, 1280, 1024, [1.0, 1.0, 1.0]);
+        fifo_token(&m, 0x15, &[]);
+        let at = |x: usize, y: usize| m.fb_pixel(x, y) & 0xFF_FFFF;
+        assert_eq!(at(700, 650), 0, "mode {mode:#x}: under winterm");
+        assert_eq!(at(900, 619), 0, "mode {mode:#x}: winterm's corner");
+        assert_eq!(at(901, 650), 0xFF_FFFF, "mode {mode:#x}: beside winterm");
+        assert_eq!(at(700, 703), 0xFF_FFFF, "mode {mode:#x}: below winterm");
+        assert_eq!(at(1000, 750), if mode == 0x17 { 0 } else { 0xFF_FFFF }, "mode {mode:#x}: the xclock's part");
+        assert_eq!(at(1100, 750), 0xFF_FFFF, "mode {mode:#x}: beside the xclock");
+        m.stop_engines();
+    }
+}
+
 /// A window whose visible region is too complex for the screen masks: the
 /// X server paints it with a clip ID (mgrasDrawCID: draw field 0x50, the ID
 /// in the fill colour, pp1winmode 0xC00, left set), and the kernel has the
