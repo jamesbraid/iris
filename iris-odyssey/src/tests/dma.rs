@@ -853,3 +853,61 @@ fn an_image_to_the_screen_lands_as_its_pixels_sent_one_by_one() {
         }
     }
 }
+
+/// An image drawn through the draw sentinel, stored a run at a time, lands as its pixels painted one by one: every
+/// form's size, clip rectangles, window origins, buffers, the id test and the id planes.
+#[test]
+fn a_drawn_image_lands_as_its_pixels_painted_one_by_one() {
+    use crate::clip::ClipRect;
+    use crate::consts::{ODSY_ID_COMPARE_ENABLE, ODSY_ID_COMPARE_MASK_SHIFT};
+    use crate::pixel_write::write_form;
+    // (bytes a pixel, bpp code, form): RGB, RGBA and ABGR bytes, luminance-alpha, 5-6-5.
+    let forms = [(3u32, 7u32, 0x049u32), (4, 1, 0x04b), (4, 1, 0x04c), (2, 0, 0x048), (2, 0, 0x189)];
+    let rects = [(30u32, 40u32, 1u32, 1u32), (30, 40, 17, 5), (0, 0, 300, 4), (1270, 10, 20, 3), (5, 120, 33, 20), (0, 4090, 5, 10), (5, 50, 0xffff, 2)];
+    // 16-byte pixels, 4-byte pixels, the id planes, a coded 2-byte field.
+    let modes = [0x0040_6d50u32, 0x2040_6d50, 0x0000_24d0, 0x2008_0080, 0x0000_2450];
+    let clips: [&[(i32, i32, i32, i32)]; 5] = [&[], &[(0, 0, 2047, 4095)], &[(10, 10, 100, 60)], &[(0, 0, 50, 50), (40, 30, 200, 130)], &[(0, 0, 20, 4), (30, 0, 31, 200), (35, 5, 90, 90), (1000, 0, 1900, 4095)]];
+    let mut rng = crate::raster_bench::Lcg(11);
+    for (unit, mut s, ram) in upload_boards() {
+        let (mut one, _, _) = board_with_ram();
+        for did in [s.dest_mem().did, one.dest_mem().did] {
+            for (x, y) in (0..128).flat_map(|y| (0..1280).map(move |x| (x, y))) {
+                did.store1(x, y, ((x >> 2) + y) as u8 & 3);
+            }
+        }
+        for case in 0..150 {
+            let mut pick = |n: usize| rng.next_u32() as usize % n;
+            let ((bytes, bpp, code), (x, y, w, h), mode) = (forms[pick(forms.len())], rects[pick(rects.len())], modes[pick(modes.len())]);
+            let (clip, mask, origin) = (clips[pick(clips.len())], [1, 4, 5, 0][pick(4)], [[0, 0], [7, 3], [-5, -2]][pick(3)]);
+            let id = [0, ODSY_ID_COMPARE_ENABLE | 3 << ODSY_ID_COMPARE_MASK_SHIFT | 1][pick(2)];
+            if unit == "gpu" && y >= 2048 {
+                continue; // the GPU unit covers 2048 rows
+            }
+            for b in [&mut s, &mut one] {
+                for v in [select(reg::DEST_SELECT), 0x2000, 0x50, mode, 0] {
+                    b.mmio_write(ODSY_USER_CMD_FIFO, v as u64, 4);
+                }
+                b.draw_mask = mask;
+                b.win.origin = origin;
+                b.win.id_compare = id;
+                b.win.clip_kept = clip.len() as u32;
+                for (r, &(x0, y0, x1, y1)) in b.win.clip_rect.iter_mut().zip(clip) {
+                    *r = ClipRect { x0, y0, x1, y1 };
+                }
+            }
+            let rowbytes = w * bytes;
+            let src: Vec<u8> = (0..rowbytes * h).map(|_| rng.next_u32() as u8).collect();
+            let at = 0x40_0ff0u64;
+            ram.put(at, &src);
+            let entries: Vec<u64> = (0..rowbytes * h).step_by(0xffff).map(|o| pte(at + o as u64, (rowbytes * h - o).min(0xffff))).collect();
+            put_table(&ram, TABLE, [dma::SENTINEL_DRAW, y << 16 | x, 0x50, h << 16 | w, 0x1000, 0, rowbytes, 1 << 30 | bpp << 16 | code], &entries);
+            descriptor(&mut s, TABLE);
+            let form = write_form(code).unwrap();
+            for (i, px) in src.chunks_exact(bytes as usize).enumerate() {
+                let (c, r) = (i as i64 % w as i64, i as i64 / w as i64);
+                one.paint_pixel(x as i64 + c + origin[0] as i64, y as i64 + h as i64 - 1 - r + origin[1] as i64, form.decode(px));
+            }
+            same_memory(&s, &one, &format!("{unit}, case {case}: form {code:#x}, {w}x{h} at {x},{y}, mode {mode:#x}, mask {mask}, clip {clip:?}, origin {origin:?}, id {id:#x}"));
+        }
+    }
+}
