@@ -8,7 +8,7 @@
 //! HQ4 on an XIO widget instead of an HQ3 on GIO. Its registers sit at
 //! other offsets in a 2 MB window, the kernel switches graphics contexts
 //! through a handshake of its own, DMA page tables are loaded through a
-//! separate mapping port, and interrupts are vectors sent to HEART. This
+//! separate mapping port, and interrupts are vectors sent to the host. This
 //! file is that front; everything behind it is `Mgras`, reached at the
 //! Indigo2 offsets.
 //!
@@ -45,9 +45,8 @@
 //! the command FIFO port. A guest that provokes those paths sees no error
 //! interrupt where the model would send one.
 //!
-//! Approximation: interrupt packets go to HEART whatever the programmed
-//! destination address is; only the destination widget is checked. The
-//! Bridge, by contrast, requires its own address.
+//! Approximation: an interrupt packet is sent only if its destination widget is
+//! the host's. HEART then ignores the programmed address; a Hub uses it.
 //!
 //! Ported from hw/misc/sgi-mgras.c and hw/misc/sgi-mgras-display.c in jamesbraid/qemu-sgi-origami.
 
@@ -431,9 +430,16 @@ impl Hq3Board for Hq4Quirks {
     }
 }
 
+/// An interrupt for the vector destination `dest` (the two registers' words).
+struct Packet {
+    vector: u8,
+    set: bool,
+    dest: [u32; 2],
+}
+
 /// The HQ4 state this front keeps. Plain values under one lock, which is
 /// never held while calling into `Mgras` (its interrupt lines come back
-/// here) or into HEART. Packets are decided under it and sent after it is
+/// here) or into the host. Packets are decided under it and sent after it is
 /// dropped, under `Shared::order` (see there).
 #[derive(Default)]
 struct Hq4 {
@@ -477,19 +483,16 @@ impl Hq4 {
         (self.vectors >> shift) as u8
     }
 
-    /// An HQ interrupt to the vector destination, if one is programmed and
-    /// it names HEART, the only interrupt target on the Octane.
-    fn send(&mut self, vector: u8, set: bool, out: &mut Vec<(u8, bool)>) {
-        let widget = (self.vector_dest[0] >> 24 & 0xF) as u8;
-        let why = if self.vector_dest == [0, 0] {
-            "no vector destination is programmed"
-        } else if widget != WIDGET_HEART {
-            "its destination is not HEART"
+    /// An HQ interrupt to the vector destination, if one is programmed.
+    fn send(&mut self, vector: u8, set: bool, out: &mut Vec<Packet>) {
+        if self.vector_dest == [0, 0] {
+            self.log_unsent("no vector destination is programmed");
         } else {
-            crate::pf_instant!(crate::perfetto::events::MGRAS_HEART_PACKET, (vector as u64) << 1 | set as u64);
-            out.push((vector, set));
-            return;
-        };
+            out.push(Packet { vector, set, dest: self.vector_dest });
+        }
+    }
+
+    fn log_unsent(&mut self, why: &str) {
         if !self.no_dest_logged {
             self.no_dest_logged = true;
             eprintln!("impact: HQ interrupt not sent: {why}");
@@ -499,7 +502,7 @@ impl Hq4 {
     /// Send a packet for each interrupt that changed, one a transition. The
     /// general interrupt stays raised while any enabled source is pending,
     /// since its handler serves one at a time.
-    fn update(&mut self, out: &mut Vec<(u8, bool)>) {
+    fn update(&mut self, out: &mut Vec<Packet>) {
         let lowater = self.pending & pending::LOWATER != 0;
         let general = self.pending & self.enable & pending::GENERAL != 0;
         if lowater != self.lowater_asserted {
@@ -660,10 +663,13 @@ struct Shared {
     /// The board's MicroLAN, built on the first access.
     nic: Mutex<Option<w1::Bus>>,
     irq: Arc<dyn InterruptController>,
-    /// Held from deciding a packet to HEART having it, so two threads
+    widget: u8,
+    /// The one widget the board can interrupt: HEART, or the host's Hub.
+    host_widget: u8,
+    /// Held from deciding a packet to the host having it, so two threads
     /// (the CPU and an engine thread) cannot send one line's packets out of
     /// the order they were decided in. Taken before `hq4`, never while
-    /// calling into `Mgras`; HEART must not call back into the board.
+    /// calling into `Mgras`; the host must not call back into the board.
     order: Mutex<()>,
     noted: Mutex<HashSet<String>>,
 }
@@ -671,14 +677,26 @@ struct Shared {
 impl Shared {
     /// Run `f` on the HQ4 state and send the packets it decides, outside
     /// the state lock and in decision order.
-    fn with_state<R>(&self, f: impl FnOnce(&mut Hq4, &mut Vec<(u8, bool)>) -> R) -> R {
+    fn with_state<R>(&self, f: impl FnOnce(&mut Hq4, &mut Vec<Packet>) -> R) -> R {
         let _order = self.order.lock();
         let mut out = Vec::new();
         let r = f(&mut self.hq4.lock(), &mut out);
-        for (vector, set) in out {
-            self.irq.set_line(vector as u32, set);
+        for p in out {
+            self.deliver(p);
         }
         r
+    }
+
+    /// A destination that is not the host, or that the host refuses, gets nothing.
+    fn deliver(&self, p: Packet) {
+        let widget = (p.dest[0] >> 24 & 0xF) as u8;
+        // Address bits 47:32 are the upper word's low half.
+        let address = u64::from(p.dest[0] & 0xFFFF) << 32 | u64::from(p.dest[1]);
+        if widget == self.host_widget && self.irq.packet(self.widget, address, p.vector as u32, p.set) {
+            crate::pf_instant!(crate::perfetto::events::MGRAS_HEART_PACKET, (p.vector as u64) << 1 | p.set as u64);
+        } else {
+            self.hq4.lock().log_unsent("its destination is not the host widget");
+        }
     }
 
     fn note(&self, what: String) {
@@ -771,12 +789,28 @@ impl ImpactXio {
         status: Arc<crate::status::MachineStatus>,
         gpu: Option<Arc<crate::gfx_display::Gpu>>,
     ) -> Result<Arc<Self>, String> {
+        Self::build(widget, WIDGET_HEART, kind, irq, mem, status, gpu)
+    }
+
+    /// `irq` takes the board's packets for `host_widget`.
+    #[allow(clippy::too_many_arguments, reason = "the board's wiring")]
+    fn build(
+        widget: u8,
+        host_widget: u8,
+        kind: GraphicsBoard,
+        irq: Arc<dyn InterruptController>,
+        mem: Arc<dyn BusDevice>,
+        status: Arc<crate::status::MachineStatus>,
+        gpu: Option<Arc<crate::gfx_display::Gpu>>,
+    ) -> Result<Arc<Self>, String> {
         let board = ImpactBoard::for_kind(kind).expect("an IMPACT board kind");
         let shared = Arc::new(Shared {
             hq4: Mutex::new(Hq4::default()),
             commands: AtomicBool::new(false),
             nic: Mutex::new(None),
             irq,
+            widget,
+            host_widget,
             order: Mutex::new(()),
             noted: Mutex::new(HashSet::new()),
         });
@@ -942,6 +976,7 @@ impl SaveableBoard for ImpactXio {
             (old.vector(0), old.lowater_asserted),
             (old.vector(8), old.general_asserted),
         ];
+        let old_dest = old.vector_dest;
         let mut ge = GeUpload {
             words: state.ge.words,
             write_ptr: state.ge.write_ptr,
@@ -985,17 +1020,20 @@ impl SaveableBoard for ImpactXio {
             (old.vector(0), old.lowater_asserted),
             (old.vector(8), old.general_asserted),
         ];
+        let new_dest = old.vector_dest;
         drop(old);
         self.shared.commands.store(state.commands, Ordering::Release);
         *self.shared.nic.lock() = nic.take();
         self.shared.noted.lock().clear();
         for (vector, set) in old_lines {
-            if set && !new_lines.contains(&(vector, true)) {
-                self.shared.irq.set_line(vector as u32, false);
+            if set && old_dest != [0, 0] && !new_lines.contains(&(vector, true)) {
+                self.shared.deliver(Packet { vector, set: false, dest: old_dest });
             }
         }
         for (vector, set) in new_lines {
-            self.shared.irq.set_line(vector as u32, set);
+            if new_dest != [0, 0] {
+                self.shared.deliver(Packet { vector, set, dest: new_dest });
+            }
         }
         Ok(())
     }
@@ -1953,6 +1991,31 @@ mod tests {
         r.b.mgras().state_hash();
         assert_eq!(r.peek(0x2001_0FFE, 2), [1, 2]);
         assert_eq!(r.peek(0x2001_1000, 2), [3, 4]);
+    }
+
+    /// A host that is not HEART (an Origin's Hub) gets the packet at the
+    /// guest's address; any other widget gets nothing.
+    #[test]
+    fn interrupts_go_to_the_host_widget_the_guest_names() {
+        #[derive(Default)]
+        struct Hub(Mutex<Vec<(u8, u64, u32, bool)>>);
+        impl InterruptController for Hub {
+            fn set_line(&self, _line: u32, _level: bool) {}
+            fn packet(&self, source: u8, address: u64, line: u32, level: bool) -> bool {
+                self.0.lock().push((source, address, line, level));
+                true
+            }
+        }
+        for (widget, sent) in [(9u32, true), (8, false)] {
+            let hub = Arc::new(Hub::default());
+            let ram = Arc::new(Ram(Mutex::new(vec![0; 1 << 12])));
+            let b = ImpactXio::build(11, 9, GraphicsBoard::SolidImpact, hub.clone(), ram, crate::status::MachineStatus::detached(), None).unwrap();
+            for (off, val) in [(0x011060u32, 0x2000_8000 | widget << 24), (0x011068, 0x0180_0090), (0x011070, 18 << 8), (0x011040, 0x80000), (0x011000, 0), (0x130500, 0x4FC)] {
+                assert_eq!(b.write(SH + u64::from(off), 32, u64::from(val)), BUS_OK);
+            }
+            let want: &[_] = if sent { &[(11, 0x8000_0180_0090, 18, true)] } else { &[] };
+            assert_eq!(*hub.0.lock(), want, "widget {widget}");
+        }
     }
 
     /// The swap command raises source 10 once the HQ reaches it; the
