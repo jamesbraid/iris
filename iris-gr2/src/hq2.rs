@@ -57,6 +57,8 @@ pub const PUC_CMOV2I: u32 = 406;
 pub const PUC_LINE2I: u32 = 407;
 pub const PUC_DRAWCHAR: u32 = 408;
 pub const PUC_RECTCOPY: u32 = 409;
+/// The R3000 Indigo PROM's pixel transfer: direction (1 = write), x0, y0, x1, y1; pixels on HQ2_GEDMA.
+pub const CMD_PROM_PIXEL_XFER: u32 = 417;
 pub const PUC_DATA: u32 = 479;
 
 /// Pseudo FIFO index for words the CPU or VDMA writes to `HQ2_GEDMA`
@@ -408,6 +410,7 @@ pub fn token_name(index: u32) -> Option<&'static str> {
         PUC_INIT => "PUC_INIT", PUC_COLOR => "PUC_COLOR", PUC_FINISH => "PUC_FINISH",
         PUC_PNT2I => "PUC_PNT2I", PUC_RECTI2D => "PUC_RECTI2D", PUC_CMOV2I => "PUC_CMOV2I",
         PUC_LINE2I => "PUC_LINE2I", PUC_DRAWCHAR => "PUC_DRAWCHAR", PUC_RECTCOPY => "PUC_RECTCOPY",
+        CMD_PROM_PIXEL_XFER => "PROM_PIXEL_XFER",
         PUC_DATA => "DATA", HQ_TOKEN_GEDMA => "GEDMA", HQ_TOKEN_UNSTALL => "UNSTALL",
         HQ2_DMA_WRITE_PIXELS => "DMA_WRITE_PIXELS",
         HQ_PCX_1E0 => "PCX_1E0", HQ_PCX_1E6 => "PCX_1E6", HQ_GL_FIN3 => "2D_SYNC",
@@ -723,6 +726,10 @@ impl Hq2Engine {
         if self.pix_n as usize > PIX_WORDS {
             return Err(format!("HQ2 pixel chunk contains {} words (maximum {PIX_WORDS})", self.pix_n));
         }
+        // The pixel transfer divides by the rectangle's width.
+        if self.cmd == CMD_PROM_PIXEL_XFER && self.need == STREAM && self.img_hdr[2] == 0 {
+            return Err("HQ2 pixel transfer of no width".into());
+        }
         self.gl.validate_snapshot()?;
         self.gl_ctx.validate_snapshot()?;
         Ok(())
@@ -732,6 +739,7 @@ impl Hq2Engine {
     fn arg_count(cmd: u32) -> u32 {
         match cmd {
             PUC_INIT | PUC_COLOR | PUC_FINISH => 1,
+            CMD_PROM_PIXEL_XFER => 5,
             PUC_PNT2I | PUC_CMOV2I => 2,
             PUC_RECTI2D | PUC_LINE2I => 4,
             PUC_DRAWCHAR => 25,
@@ -928,6 +936,9 @@ impl Hq2Engine {
 
     /// One DATA word for the active streaming command.
     fn stream_word(&mut self, val: u32, out: &mut dyn Re3Sink, done: &mut Option<&mut dyn FnMut(String)>) {
+        if self.cmd == CMD_PROM_PIXEL_XFER {
+            return self.prom_pixel_word(val, out);
+        }
         if self.cmd == GE_CX_RESTORE_MAIN {
             if self.gl_cx_restore_word(val) {
                 self.need = 0;
@@ -1081,6 +1092,39 @@ impl Hq2Engine {
         self.need = 0;
         self.nargs = 0;
         self.stream_words = 0;
+    }
+
+    /// The PROM checks a ramp read back and FIN1. Where pixels land and when FIN1 rises are our choice.
+    fn prom_pixel_xfer(&mut self, out: &mut dyn Re3Sink) {
+        let a = self.args;
+        let side = |lo: u32, hi: u32| (hi as i32).saturating_sub(lo as i32).saturating_add(1).max(0) as u32;
+        let (w, h) = (side(a[1], a[3]), side(a[2], a[4]));
+        if a[0] != 1 {
+            let top = (a[2] as i32).wrapping_add(h as i32).wrapping_sub(1);
+            let s2d = State2d { buf_select: 0, buf_offset: 0, ..self.s2d };
+            let decode = ReadDecode::Ci8 { bank: 0 };
+            out.read_image(&ReadImage { x: a[1] as i32, top, w, rows: h, words_per_row: w, s2d, decode, bottom_up: true }, ReadDest::Gedma);
+        } else if w != 0 && h != 0 {
+            self.need = STREAM;
+            self.stream_words = 0;
+            self.img_hdr[..4].copy_from_slice(&[a[1], a[2], w, h]);
+        }
+        out.finish(FIN1);
+    }
+
+    /// One word is one pixel, a colour index in its low byte, rows going up from y0.
+    fn prom_pixel_word(&mut self, val: u32, out: &mut dyn Re3Sink) {
+        let [x, y, w, h, ..] = self.img_hdr;
+        let n = self.stream_words;
+        self.stream_words = n.wrapping_add(1);
+        out.reg(re3::REG_R, (val & 0xff) << 11);
+        out.reg(re3::REG_G, 0);
+        out.reg(re3::REG_B, 0);
+        self.span((x as i32).wrapping_add((n % w) as i32), (y as i32).wrapping_add((n / w) as i32), 1, None, out);
+        if u64::from(self.stream_words) == u64::from(w) * u64::from(h) {
+            self.need = 0;
+            self.stream_words = 0;
+        }
     }
 
     /// 2D solid rectangle: X box (x2/y2 exclusive, y down from the top of
@@ -1575,6 +1619,7 @@ impl Hq2Engine {
                 out.reg(re3::REG_B, 0);
             }
             PUC_FINISH => {}
+            CMD_PROM_PIXEL_XFER => self.prom_pixel_xfer(out),
             // Context switch (Gr2PcxSwap): swap the HLE's GL state; the
             // kernel waits for FIN2.
             GE_HQMSAV => {
@@ -1818,5 +1863,19 @@ impl Hq2Engine {
         }
         self.cx = self.cx.wrapping_add(xmove);
         self.cy = self.cy.wrapping_add(ymove);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_streaming_a_pixel_transfer_of_no_width_is_refused() {
+        let mut e: Box<Hq2Engine> = unsafe { Box::new_zeroed().assume_init() };
+        (e.cmd, e.need, e.img_hdr[2]) = (CMD_PROM_PIXEL_XFER, STREAM, 1);
+        assert_eq!(e.validate_snapshot(), Ok(()));
+        e.img_hdr[2] = 0;
+        assert!(e.validate_snapshot().is_err());
     }
 }
