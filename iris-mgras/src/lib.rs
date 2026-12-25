@@ -556,6 +556,14 @@ impl Mgras {
         let _ = sender;
     }
 
+    /// The GPU raster's sticky fault, in a build that has a GPU raster.
+    pub fn gpu_fault(&self) -> Option<Arc<crate::gpu_fault::GpuFault>> {
+        #[cfg(feature = "wgpu")]
+        return Some(self.gpu_fault.clone());
+        #[cfg(not(feature = "wgpu"))]
+        None
+    }
+
     /// The `mgras probe` answer for GE readback address `addr`, if any.
     pub(crate) fn probe_answer(&self, addr: u32) -> Option<u32> {
         self.probe.iter().find_map(|p| {

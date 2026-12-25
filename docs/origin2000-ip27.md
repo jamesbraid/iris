@@ -32,6 +32,21 @@ first node's Crossbow has the BaseIO at widget 8 and the Hub at widget 9; the
 second's has the Hub at widget 10. The module has one controller, reached
 through an I2C adapter per node.
 
+## Graphics
+
+SGI's SI Viz Console option, taken here to be a Solid IMPACT, goes in an XIO
+slot: `impact`, `model = "solid"`, one in the machine, at IO3 to IO12 (the
+deskside owner's guide, 007-3453-002, p. 24). `at = "graphics"` is IO3; IO7 to
+IO12 are on the second node board and need `nodes = 2`. IRIX needs its
+graphics software for the option (IRIX 6.4 patch 2379, or 6.5).
+
+```toml
+[[devices]]
+type = "impact"
+model = "solid"
+at = "graphics"
+```
+
 ## The BaseIO PROM
 
 The machine runs two PROMs. The node PROM runs first; at "Loading BASEIO prom" it reads
@@ -69,8 +84,8 @@ console works without setup. `io_prom` names an image to use instead.
   Under heavy host load the PROM can also give up waiting for the second node
   board and go on with one (3 of 30 boots at two processors, 1 per node board;
   the same kind of PROM timeout on host time); that is not specific to pairs.
-- The BaseIO is the only board; the second Crossbow has no widgets but its
-  node.
+- The BaseIO and the graphics board are the only XIO cards. The machine has no
+  keyboard or mouse port.
 - The module's midplane one-wire part is not fitted.
 - A node that holds a nonzero number sends cached references to node zero's
   window beyond its cached alias to the Hub that holds zero, and its own RAM

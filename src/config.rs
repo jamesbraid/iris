@@ -3599,6 +3599,9 @@ impl MachineConfig {
             // Onyx2 and Onyx 3000 pipes are real; iris builds one board.
             return Err(format!("iris builds one graphics board on the {}; `none` at graphics drops its default", placement.machine()));
         }
+        if self.machine.profile == MachineProfile::Origin2000Ip27 && self.origin2000.nodes < 2 && placement.boards(false).any(|(_, at)| crate::ip27::on_second_node(at)) {
+            return Err("graphics board on node1: that XIO slot is on the second node board, so set [origin2000] nodes = 2".into());
+        }
         if placement.heads().count() > 0 && !self.machine.profile.second_newport_beside(board) {
             return Err("an Indy's second Newport head needs a Newport board in the graphics slot".into());
         }

@@ -375,6 +375,11 @@ const ORIGIN2000_SLOTS: [&str; 12] = [
 /// the graphics slot.
 const ONYX2_SLOTS: [&str; 6] = ["xio15", "xio11", "xio14", "xio8", "xio13", "xio12"];
 
+/// Whether an XIO slot is on the second node board.
+pub(crate) fn on_second_node(at: &crate::slot_path::MachineSlotPath) -> bool {
+    at.to_string().starts_with("node1/")
+}
+
 /// The slots of the Origin 200, Origin 2000 and Onyx2.
 pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>, profile: MachineProfile) {
     use crate::topology::DeviceFamily;
@@ -393,6 +398,13 @@ pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>, profile: MachineP
                 crate::topology::open_slot(s, at, &[DeviceFamily::Gfx], &[&alias, "graphics"]);
                 crate::topology::boards(s, at, &[crate::config::GraphicsBoard::Ir2, crate::config::GraphicsBoard::Ir2e, crate::config::GraphicsBoard::Ir3], None);
                 crate::topology::sole_board(s, at, "an Onyx2 deskside has one set of graphics slots, and its XIO 4 is the only graphics connection (007-3454-005 p. 8)");
+            }
+            // IO3 to IO12 of an Origin 2000 take an SI Viz Console; IO3 is where `graphics` puts it.
+            _ if profile == MachineProfile::Origin2000Ip27 && n >= 2 => {
+                let aliases: &[&str] = if n == 2 { &[&alias, "graphics"] } else { &[&alias] };
+                crate::topology::open_slot(s, at, &[DeviceFamily::Gfx], aliases);
+                crate::topology::boards(s, at, &[crate::config::GraphicsBoard::SolidImpact], None);
+                crate::topology::sole_board(s, at, "an Origin 2000 takes one SI Viz Console, in XIO slots 3 to 12 (007-3453-002 p. 24)");
             }
             _ => crate::topology::open_slot(s, at, &[], &[&alias]),
         }
