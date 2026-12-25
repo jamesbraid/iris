@@ -747,7 +747,13 @@ frame for every board:
 A test that must not sleep builds the status with
 `MachineStatus::with_refresh` over `Refresh::manual`, moves the clock itself and
 calls `Refresh::step`; what a board reports from display time (IMPACT's
-vertical-blank bit) reads that clock through `HeadHandle::now_ns`.
+vertical-blank bit) reads that clock through `HeadHandle::now_ns`. While the clock
+stands still no retrace is due, and `Refresh::serve_requests` answers the frame
+and screenshot requests without one. It holds the refresh's lock, so calling it from
+a head's callback or while a `Refresh::quiesce` guard is held deadlocks. A clock
+stopped inside the blank can show the picture before a buffer flip has finished.
+On a refresh with its own thread it does nothing, because a window's renderer
+belongs to that thread.
 
 The rate is the guest's timing or what the thread manages, whichever is
 slower. A retrace the thread reaches late (a compose that took longer than
