@@ -8,7 +8,8 @@
 //!    raises its retrace interrupt.
 //! 2. the blank period, waited out on the deadline clock;
 //! 3. vblank end: [`Head::vblank_end`];
-//! 4. capture: [`Head::capture`], when the picture changed. The board
+//! 4. capture: [`Head::capture`], when the picture changed and someone
+//!    watches ([`HeadHandle::watched`]). The board
 //!    takes what the frame needs from its live state (nothing, where the
 //!    frame is composed straight from board memory).
 //! 5. compose: [`Head::compose`];
@@ -217,7 +218,8 @@ pub trait Head: Send + Sync {
 
     /// Whether the picture changed since the last compose, for a board that
     /// finds out by looking. A board that knows when it draws calls
-    /// [`HeadHandle::damage`] and leaves this alone.
+    /// [`HeadHandle::damage`] and leaves this alone. Asked only while
+    /// someone watches, so what it consumes keeps until then.
     fn changed(&self) -> bool { false }
 
     /// Compose the captured frame into `screen`, whose lock the thread
@@ -999,9 +1001,11 @@ impl Slot {
         // The requests this frame serves: those made before it began.
         let (shot, frame_ticket) = (h.screenshot.taken(), h.frame_request.taken());
         let readback = Self::readback_wanted(h);
-        let said = h.damage.swap(false, Ordering::AcqRel) | head.changed();
+        // With nobody watching, the damage and the board's marks stay for the next viewer.
+        let look = !self.shown || h.watched();
+        let said = look && (h.damage.swap(false, Ordering::AcqRel) | head.changed());
         // Checking the verdicts: compose a frame the board would leave.
-        let verify = verify::on() && !said && self.shown && self.cpu_frame;
+        let verify = verify::on() && look && !said && self.shown && self.cpu_frame;
         let changed = said || verify;
         // A new frame is due when the picture changed, or a reader needs
         // one the screen does not hold.

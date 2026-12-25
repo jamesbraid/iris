@@ -539,6 +539,12 @@ impl crate::traits::Device for HostInput {
     fn execute_command(&self, cmd: &str, args: &[&str], mut w: Box<dyn Write + Send>) -> Result<(), String> {
         let sub = args.first().copied().unwrap_or("");
         let out = |w: &mut Box<dyn Write + Send>, s: String| { let _ = writeln!(w, "{s}"); };
+        // With nobody watching, the size and the cursor's position are an old frame's.
+        if matches!((cmd, sub), ("screen", "" | "info" | "cursor") | ("ptr", "" | "pos" | "move" | "click" | "drag" | "calibrate")) {
+            if let Some(d) = &self.display {
+                crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
+            }
+        }
         match (cmd, sub) {
             ("screen", "info") | ("screen", "") => {
                 let (sw, sh) = self.screen_size();
@@ -764,6 +770,32 @@ mod tests {
         let display: Arc<dyn GfxDisplay> = Arc::new(crate::gfx_display::testing::FakeDisplay::new(4, 2, false));
         let hi = HostInput::new(Some(display), Arc::new(Ps2Controller::new(None)));
         assert!(hi.wait_still(Duration::from_millis(1), Duration::from_secs(5)).unwrap(), "a composed, unchanging screen is still");
+    }
+
+    /// With nobody watching no frame has the size of a new video mode until one is asked for.
+    #[test]
+    fn screen_info_shows_a_mode_set_while_nobody_watched() {
+        struct Idle { stop: crate::gfx_display::DisplayStop, renderer: Mutex<Option<Box<dyn crate::display::Renderer>>>, screen: Mutex<crate::disp::Screen> }
+        impl GfxDisplay for Idle {
+            fn display_stop(&self) -> &crate::gfx_display::DisplayStop { &self.stop }
+            fn renderer_slot(&self) -> &Mutex<Option<Box<dyn crate::display::Renderer>>> { &self.renderer }
+            fn screen(&self) -> &Mutex<crate::disp::Screen> { &self.screen }
+            fn request_screenshot(&self) {}
+            fn cycles(&self) -> crate::traits::CyclesPtr { crate::traits::CyclesPtr::dangling() }
+            fn request_frame(&self) { let mut s = self.screen.lock(); (s.width, s.height) = (6, 3); }
+        }
+        #[derive(Clone, Default)]
+        struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Out {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(b); Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        use crate::traits::Device;
+        let display = Idle { stop: Default::default(), renderer: Mutex::new(None), screen: Mutex::new(crate::disp::Screen::new()) };
+        let hi = HostInput::new(Some(Arc::new(display)), Arc::new(Ps2Controller::new(None)));
+        let out = Out::default();
+        hi.execute_command("screen", &["info"], Box::new(out.clone())).unwrap();
+        assert!(String::from_utf8_lossy(&out.0.lock().unwrap()).starts_with("screen 6x3 "));
     }
 
     /// Equal frames hash equal and one changed pixel changes the hash.
