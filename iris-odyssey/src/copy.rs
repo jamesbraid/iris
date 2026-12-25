@@ -140,7 +140,7 @@ impl CopyOperands {
             stride: w[2] & PITCH_MASK,
             pixel_log2: ((w[4] >> 16) & 0xf) as u8 + 1,
             at: 2 * (if front { (w[4] >> 20) & 0xf } else { (w[4] >> 24) & 0xf }) as u8,
-            bytes: 2 << ((w[4] >> 13) & 7),
+            bytes: field_bytes(w[4] >> 13),
             format: w[4] & 0xff,
         }
     }
@@ -173,7 +173,7 @@ impl CopyOperands {
             stride: (w[2] >> 16) & PITCH_MASK,
             pixel_log2: ((w[7] >> 16) & 0xf) as u8 + 1,
             at: 2 * ((w[2] >> 12) & 0xf) as u8,
-            bytes: 2 << ((w[7] >> 13) & 7),
+            bytes: field_bytes(w[7] >> 13),
             format: 0,
         }
     }
@@ -189,6 +189,12 @@ pub(super) fn codec_bytes(c: Codec) -> u8 {
         Codec::Byte => 1,
         Codec::Texel { bytes, .. } => bytes,
     }
+}
+
+/// Bytes of the field the 3-bit size code in bits 2:0 of `v` names, 2 << code. Code 7 (256) wrapped
+/// to 0 in a byte, so it reads as 128; every size from 8 up takes the same 8-byte field.
+pub(super) fn field_bytes(v: u32) -> u8 {
+    (2u32 << (v & 7)).min(128) as u8
 }
 
 pub(super) fn source_codec(bytes: u8, format: u32) -> Codec {
@@ -232,7 +238,12 @@ impl Board {
     pub fn drawable_codec(&self, x: i32, y: i32, at: u8) -> Option<Codec> {
         // The id bytes are the front end's own: no wait (Board::id_compare_passes).
         let did = DestMem::of(self.vram_ptr(), &self.dest_views()).did.load1(x, y)? as u32;
-        let mode = self.regs().dispmode((did >> ODSY_DID_MAIN_SHIFT) as usize);
+        self.display_codec(did >> ODSY_DID_MAIN_SHIFT, at)
+    }
+
+    /// The codec window id `id`'s display mode gives the field at byte `at`, None where it names none.
+    pub fn display_codec(&self, id: u32, at: u8) -> Option<Codec> {
+        let mode = self.regs().dispmode(id as usize);
         super::frame::mode_fields(mode).into_iter().find(|f| f.at == at).map(|f| f.codec)
     }
 
@@ -379,7 +390,7 @@ impl Board {
         if gpu {
             // The unit copies within its own memory, in order with the
             // records and with no readback, when it can take the copy.
-            if !fragment {
+            if !fragment && super::gpu_unit::copy_fits(w, h) {
                 let op = self.copy_op(&c, &src, &dst, &from, ab.as_ref(), &to, (ox, oy), (dx0, dy0), (mirror_x, mirror_y), raw, byte_masks, filter);
                 match self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").copy(&op)) {
                     Ok(()) => return,
@@ -389,8 +400,12 @@ impl Board {
                     }
                 }
             }
-            // Otherwise the source and destination rectangles come back,
-            // current in the mirror, and the CPU copies.
+            // The CPU's stores are uploaded ahead of the open batch, so the queued draws run first.
+            if !fragment {
+                self.raster_wait();
+            }
+            // Otherwise (a fragment copy, or one past the unit's scratch) the source and
+            // destination rectangles come back, current in the mirror, and the CPU copies.
             let region = |rows: &Rows, x: i32, y: i32| {
                 self.raster.run_now(|ctx| {
                     if let Some(g) = &mut ctx.gpu {

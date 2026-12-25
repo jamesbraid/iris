@@ -72,7 +72,13 @@ pub(super) struct DmaSource {
     pub stencil: Rows,
     /// Word 0 names the read drawable, not an address.
     pub drawable: bool,
+    /// Word 0 is the address of the colour buffer the screen shows: an X server's GetImage.
+    pub screen: bool,
     pub front: bool,
+    /// What word 4 names the field as, and its size in bytes: a drawable or screen read holds
+    /// each pixel as its own window's display mode says, when that has this size.
+    pub named: Option<super::field::Codec>,
+    pub bytes: u8,
     pub x: i64,
     pub y: i64,
 }
@@ -195,7 +201,7 @@ impl Board {
         let drawable = base & dma::SENTINEL != 0;
         let addr = if drawable { if read { self.read_word } else { self.draw_word } } else { base } & ADDR_MASK;
         let surface = Surface::new(addr, hdr[dma::HDR_WIDTH] & PITCH_MASK, ((fmt >> 16) & 0xf) as u8 + 1);
-        let bytes = 2u8 << ((fmt >> 13) & 7);
+        let bytes = super::copy::field_bytes(fmt >> 13);
         // The field's packing: the pixel mode's when the transfer goes to the
         // surface it selects (the library selects a level before it uploads
         // to it) and the mode's field there is word 4's size, else what word
@@ -211,13 +217,6 @@ impl Board {
         let mode = Format::decode(self.pixel_mode[2]);
         let layout = super::field::Layout::of(mode);
         let selected = !drawable && addr == self.pixel_mode[0] & ADDR_MASK;
-        // A drawable read holds its colour as its window's display mode
-        // says, as the scan-out reads it (Board::drawable_codec()); the
-        // format byte is the packing the read asks for, as for a copy.
-        let origin = (
-            ((hdr[dma::HDR_ORIGIN] & 0xffff) as i32).wrapping_add(self.win.read_origin[0]),
-            ((hdr[dma::HDR_ORIGIN] >> 16) as i32).wrapping_add(self.win.read_origin[1]),
-        );
         // A luminance or luminance-alpha texture uploaded by address with
         // no level selected names 2-byte fields with format byte 0, which
         // would read as four 4-bit components; the source's bytes are the
@@ -242,9 +241,6 @@ impl Board {
             } else {
                 super::copy::source_codec(bytes, fmt & 0xff)
             };
-            if drawable && read {
-                return self.drawable_codec(origin.0, origin.1, at).filter(|c| super::copy::codec_bytes(*c) == bytes).unwrap_or(named);
-            }
             match [layout.front, layout.back].into_iter().find(|f| selected && f.at == at && (super::copy::codec_bytes(f.codec) == bytes || !fits)) {
                 Some(f) => f.codec,
                 None => named,
@@ -321,7 +317,7 @@ impl Board {
         // holds the pixel where it names the packing (copy::write_codec):
         // the pixel mode can still be another window's.
         if !memory {
-            let bytes = 2u8 << ((hdr[dma::HDR_FORMAT] >> 13) & 7);
+            let bytes = super::copy::field_bytes(hdr[dma::HDR_FORMAT] >> 13);
             if let (Some(c), super::view::Kind::Coded(_) | super::view::Kind::Rgba8) = (super::copy::write_codec(bytes, hdr[dma::HDR_CONTROL]), to.v.kind) {
                 to = Rows::new(to.mem(), to.v.with_codec(c));
             }
@@ -372,7 +368,11 @@ impl Board {
         // of a colour-index image (traced: LightWave's software-drawn
         // viewports, into the screen with an index pixel mode selected).
         let ci16 = bpp == 2 && (hdr[dma::HDR_CONTROL] & image::CODE_MASK) == image::CODE_CI16;
-        if bpp != 4 && bpp != 3 && bpp != 1 && !texel12 && !lum_alpha && !raw && !ci16 {
+        // Word 7's format and type pair (bits 4:0 and 8:5) for an object source the codes above do
+        // not name, when its pixel is this many bytes.
+        let known = pixel_bytes(hdr[dma::HDR_CONTROL] & image::CODE_MASK) == bpp || texel12 || lum_alpha || raw;
+        let form = if obj.is_some() && !known { write_form(hdr[dma::HDR_CONTROL] & write::CODE_MASK).filter(|f| f.bytes == bpp) } else { None };
+        if bpp != 4 && bpp != 3 && bpp != 1 && !texel12 && !lum_alpha && !raw && !ci16 && form.is_none() {
             if !self.diag.dma_bpp_reported {
                 self.diag.dma_bpp_reported = true;
                 crate::dlog!(
@@ -384,7 +384,7 @@ impl Board {
             }
             return;
         }
-        let code = if texel12 || raw {
+        let code = if texel12 || raw || form.is_some() {
             hdr[dma::HDR_CONTROL] & image::CODE_MASK
         } else {
             self.dma_code(hdr, bpp)
@@ -444,6 +444,10 @@ impl Board {
                     }
                     if let (true, Some(())) = (texel12, obj) {
                         to.store_word(ox, oy, decode_texel12(code, px, bpp != comps));
+                        continue;
+                    }
+                    if let (Some(form), true) = (&form, obj.is_some()) {
+                        to.store_word(ox, oy, form.decode(px));
                         continue;
                     }
                     if obj.is_some() {
@@ -964,7 +968,10 @@ impl Board {
         src.depth = depth_at(Kind::Z24, 0);
         src.stencil = depth_at(Kind::Byte, 3);
         src.drawable = drawable;
+        src.screen = !drawable && (base & ADDR_MASK) == self.pbj(super::frame::pbj::PIXEL_BASE);
         src.front = fmt & dma::FMT_FRONT != 0;
+        src.bytes = super::copy::field_bytes(fmt >> 13);
+        src.named = Some(super::copy::source_codec(src.bytes, fmt & 0xff));
         src.x = (hdr[dma::HDR_ORIGIN] & 0xffff) as i64;
         src.y = (hdr[dma::HDR_ORIGIN] >> 16) as i64;
         if drawable {
@@ -974,12 +981,18 @@ impl Board {
         true
     }
 
-    /// Source pixel (x, y) as the model's word: from a drawable, the field of
-    /// the buffer its window shows for a front read (the other for a back),
-    /// otherwise the A field for front and B for back.
-    pub fn dma_read_pixel(&mut self, src: &DmaSource, x: i64, y: i64) -> u32 {
+    /// Source pixel (x, y) as the model's word, from the front or back field. `id` is the window id of a
+    /// drawable or screen read, whose display mode says how the pixel holds its colour.
+    pub fn dma_read_pixel(&mut self, src: &DmaSource, x: i64, y: i64, id: Option<u32>) -> u32 {
         let b = if src.drawable { self.read_buffer(src.front, x, y) as usize } else { (!src.front) as usize };
-        src.fields[b & 1].load_word(x as i32, y as i32).unwrap_or(0)
+        let rows = src.fields[b & 1];
+        // A pixel buffer has no window: the ids under its coordinates are another window's.
+        let id = id.filter(|_| !(src.drawable && self.read_drawable_offscreen()));
+        let shown = id.and_then(|id| self.display_codec(id, rows.v.at())).filter(|c| super::copy::codec_bytes(*c) == src.bytes);
+        // By address a window that names no such field leaves the codec dma_fields chose.
+        let codec = if src.drawable { shown.or(src.named) } else { shown };
+        let rows = codec.map_or(rows, |c| Rows::new(rows.mem(), rows.v.with_codec(c)));
+        rows.load_word(x as i32, y as i32).unwrap_or(0)
     }
 
     /// Whether the bound read drawable is off screen (a pixel buffer): the
@@ -1059,9 +1072,9 @@ impl Board {
     /// taken only where scanout would take that word as an index: a
     /// colour-buffer pixel whose main drawable's display mode is an index
     /// group, with a word within eight bits; anything else refuses the whole
-    /// read, reported once. From board memory named by address there is no
-    /// window to ask, and the byte is the field's as it stands: the X server
-    /// saves screen pixels this way (the text cursor's save-under) and puts
+    /// read, reported once. Board memory named by address has a window to ask
+    /// only for an index pixel of the screen; otherwise the byte is the field's as it
+    /// stands: the X server saves screen pixels this way (the text cursor's save-under) and puts
     /// them back with an image write. A colour layout over an index-mode
     /// pixel returns the raw index word's bytes as colour and is reported
     /// once: no inverse colormap is applied.
@@ -1093,12 +1106,21 @@ impl Board {
                     o += n;
                     continue;
                 }
-                let word = self.dma_read_pixel(src, x, y);
                 let mut group = ODSY_GAMMA_GROUP;
+                let mut id = None;
 
-                if src.drawable {
-                    let id = self.main_id(x as u32, y as u32);
-                    group = self.display_group(id);
+                if src.drawable || src.screen {
+                    let main = self.main_id(x as u32, y as u32);
+                    let shown = self.display_group(main);
+                    // By address only an index pixel read as an index is decoded by its window.
+                    if src.drawable || ((index_read || index_or_red) && shown < ODSY_GAMMA_GROUP) {
+                        group = shown;
+                        id = Some(main);
+                    }
+                }
+                let mut word = self.dma_read_pixel(src, x, y, id);
+                if src.screen && id.is_some() && word > index_max {
+                    (word, group) = (self.dma_read_pixel(src, x, y, None), ODSY_GAMMA_GROUP);
                 }
                 let indexed = index_read || (index_or_red && group < ODSY_GAMMA_GROUP);
 
@@ -1629,17 +1651,10 @@ impl Board {
     }
 }
 
-/// Match the shared rasterizer's eight-bit channel conversion.
+/// A colour word's channel as the frame stores it: floor(256 c) limited to 255, the rasterizer's
+/// own conversion (`quantise8`), established on the vendor simulation frames.
 pub(super) fn float_channel(bits: u32) -> u32 {
-    let c = f64::from(odyssey_f32(bits));
-
-    if !(c > 0.0) {
-        return 0;
-    }
-    if c >= 1.0 {
-        return 255;
-    }
-    (c * 255.0 + 0.5) as u32
+    super::pipe::backend::quantise8(f64::from(odyssey_f32(bits)))
 }
 
 /// The GL library's conversion of a signed-integer colour or normal operand

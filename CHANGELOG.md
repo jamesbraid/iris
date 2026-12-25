@@ -196,6 +196,14 @@ hashes are given where a change is easiest to understand by reading the commit.
   O2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
+- VPro: reading a colour-index window back (the X server's GetImage) no longer returns zeros when another window's
+  pixel mode was selected last, and reads across windows of different visuals decode each pixel by its own window.
+- VPro: uploads of RGBA32, 5-6-5, 10-10-10-2, BGRA and single-component images into textures store the right texels,
+  16-bit luminance-alpha keeps its alpha, and float colours on integer-vertex primitives are no longer one step off.
+- VPro: a guest store to the board status word no longer crashes the emulator, and a copy or DMA naming
+  field-size code 7 no longer reads and writes the wrong bits (debug builds crashed).
+- VPro GPU raster (`raster = "wgpu"`): a large copy or a surface based past 4 GiB no longer stops the board, and
+  NaN and out-of-range texture coordinates match the CPU raster.
 - Lines and boxes far off the screen, and huge pixel draws, reads and copies, no longer freeze the graphics, hang the
   program or exhaust host memory. GR2, VPro with the CPU raster unit, and InfiniteReality (Onyx2, Onyx 3000).
 - `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
@@ -218,6 +226,11 @@ hashes are given where a change is easiest to understand by reading the commit.
 - GR2 (XZ/Elan/Extreme): scrolling text no longer keeps most of a host core busy waiting for the next word. Indy and
   Indigo2.
 - Opening the GPU more than about 26 times in one process no longer fails on NVIDIA (Linux, Vulkan).
+- VPro displays 1920x1200 formats whole; they were cut to 1280x1024. Older snapshots still load.
+- VPro: two-field video formats raise one retrace per frame, so video-sync timed playback runs at the right speed.
+- VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
+  comparators it checks.
+- VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in

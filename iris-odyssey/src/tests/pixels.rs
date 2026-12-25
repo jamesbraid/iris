@@ -4,7 +4,7 @@
 use crate::field::{Codec, Field};
 use crate::view::{Rows, View, MAX_DIM};
 use crate::vram::Surface;
-use crate::board::{Board, ODSY_HEIGHT, ODSY_WIDTH};
+use crate::board::{Board, ODSY_BOOT_HEIGHT, ODSY_BOOT_WIDTH};
 use crate::consts::{
     dest, dispmode, dma, gl_cmd, image, reg, self, swap, tex, write, ODSY_DRAW_MASK_BUFFER0,
     ODSY_DRAW_MASK_BUFFER1, ODSY_GAMMA_GROUP, ODSY_PLANE_MASK_SHIFT, ODSY_USER_CMD_FIFO,
@@ -22,7 +22,7 @@ use super::dma::{PAGE_A, TABLE, colour_destination, descriptor, pte, put_table};
 fn window() -> (Box<Board>, Arc<Ram>) {
     let (mut s, _, ram) = board_with_ram();
     s.win.clip_kept = 1;
-    s.win.clip_rect[0] = ClipRect { x0: 0, y0: 0, x1: ODSY_WIDTH as i32 - 1, y1: ODSY_HEIGHT as i32 - 1 };
+    s.win.clip_rect[0] = ClipRect { x0: 0, y0: 0, x1: ODSY_BOOT_WIDTH as i32 - 1, y1: ODSY_BOOT_HEIGHT as i32 - 1 };
     (s, ram)
 }
 
@@ -224,13 +224,23 @@ fn read_word4(class: u32, code: u32) -> u32 {
 /// `word4` at `bytes` bytes a pixel, into a guest page pre-filled with
 /// 0xa5 guard bytes. Returns the 64 bytes at the start of the page.
 fn dma_read(s: &mut Board, ram: &Ram, (x, y, w): (u32, u32, u32), word4: u32, bytes: u32) -> Vec<u8> {
+    dma_read_from(s, ram, dma::SENTINEL_READ, (x, y, w), word4, bytes)
+}
+
+/// The same from the source word 0 `from` names: a sentinel, or a board address.
+fn dma_read_from(s: &mut Board, ram: &Ram, from: u32, (x, y, w): (u32, u32, u32), word4: u32, bytes: u32) -> Vec<u8> {
+    dma_read_coded(s, ram, from, (x, y, w), word4, bytes, 0)
+}
+
+/// The same with the source code in word 7's low bits.
+fn dma_read_coded(s: &mut Board, ram: &Ram, from: u32, (x, y, w): (u32, u32, u32), word4: u32, bytes: u32, code: u32) -> Vec<u8> {
     let bpp_code = DMA_BPP.iter().position(|&b| b as u32 == bytes).expect("a size the header can name") as u32;
 
     ram.put(PAGE_A, &[0xa5; 64]);
     put_table(
         ram,
         TABLE,
-        [dma::SENTINEL_READ, y << 16 | x, 0x50, 1 << 16 | w, word4, 0, w * bytes, dma::TO_HOST | bpp_code << 16],
+        [from, y << 16 | x, 0x50, 1 << 16 | w, word4, 0, w * bytes, dma::TO_HOST | bpp_code << 16 | code],
         &[pte(PAGE_A, w * bytes)],
     );
     descriptor(s, TABLE);
@@ -352,6 +362,93 @@ fn a_colour_index_read_returns_the_index() {
     s.regs().set_dispmode((0) as usize, ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT);
     let got = dma_read(&mut s, &ram, (30, 40, 1), read_word4(0, 1), 1);
     assert_eq!(got[..2], [0xa5, 0xa5], "the red byte of 0xa55a3cff");
+}
+
+/// The X server's GetImage reads a colour-index window by the screen's address.
+#[test]
+fn an_index_read_at_the_screens_address_returns_the_index() {
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    pixel_write(&mut s, 31, 40, 0x2a);
+    s.regs().set_dispmode((0) as usize, 0);
+    let got = dma_read_from(&mut s, &ram, screen, (31, 40, 1), read_word4(0, 1), 1);
+    assert_eq!(got[..2], [0x2a, 0xa5], "an index window gives its index");
+}
+
+/// An index group returns the index byte; over an RGB mode the byte comes back as the field stands.
+#[test]
+fn an_index_read_of_the_screen_follows_the_display_mode_of_the_id_under_the_pixel() {
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    s.regs().set_dispmode(0, 0x004b_5f10);
+    // The mode's index field: unit 6, two bytes, the index in its low bits.
+    let field = Field { at: 6, codec: Codec::Texel { bytes: 2, field: crate::field::FIELD_INDEX } };
+    Rows::new(s.vram_ptr(), View::colour(&Surface::new(screen, 80, 4), field, MAX_DIM)).store_word(31, 40, 0xff);
+    let got = dma_read_coded(&mut s, &ram, screen, (31, 40, 1), 0x8333_1008, 1, 0x41);
+    assert_eq!(got[..2], [0xff, 0xa5], "an index window gives its index byte");
+
+    s.regs().set_dispmode(0, ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT);
+    let got = dma_read_coded(&mut s, &ram, screen, (31, 40, 1), 0x8333_1008, 1, 0x41);
+    assert_eq!(got[..2], [0x00, 0xa5], "an RGB pixel is not refused");
+}
+
+/// Window 0 is an index mode and window 1 packed RGB, both two-byte fields at unit 6.
+/// Both are read through the drawable; by address only the index pixel is.
+#[test]
+fn a_read_across_two_windows_decodes_each_pixel_by_its_own_display_mode() {
+    use crate::field::FIELD_PACKED;
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    let index_mode = 0x004b_5f10u32;
+    let packed_mode = (index_mode & !(0xf << 9) & !(0x1f << 4)) | 0xb << 9 | ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT;
+    s.regs().set_dispmode(0, index_mode);
+    s.regs().set_dispmode(1, packed_mode);
+    set_aux(&mut s, 0, 40 * 1280 + 32, 1 << 3);
+    let surface = Surface::new(screen, 80, 4);
+    let index = Field { at: 6, codec: Codec::Texel { bytes: 2, field: crate::field::FIELD_INDEX } };
+    let packed = Field { at: 6, codec: Codec::Texel { bytes: 2, field: FIELD_PACKED } };
+    Rows::new(s.vram_ptr(), View::colour(&surface, index, MAX_DIM)).store_word(31, 40, 0x2a);
+    let rgb = Rows::new(s.vram_ptr(), View::colour(&surface, packed, MAX_DIM));
+    rgb.store_word(32, 40, 0xc800_00ff);
+    let red = (rgb.load_word(32, 40).unwrap() >> 24) as u8;
+    let as_index = Rows::new(s.vram_ptr(), View::colour(&surface, index, MAX_DIM)).load_word(32, 40).unwrap();
+    assert_ne!(as_index & 0xff, red as u32, "the two decodings differ, so the test can tell them apart");
+
+    // By address the RGB window's byte is the field's as the read names it.
+    let named = Field { at: 6, codec: crate::copy::source_codec(2, 8) };
+    let stands = (Rows::new(s.vram_ptr(), View::colour(&surface, named, MAX_DIM)).load_word(32, 40).unwrap() >> 24) as u8;
+    let got = dma_read_from(&mut s, &ram, screen, (31, 40, 2), 0x9333_1008, 1);
+    assert_eq!(got[..3], [0x2a, stands, 0xa5], "by the screen's address");
+    let got = dma_read(&mut s, &ram, (31, 40, 2), 0x9333_1008, 1);
+    assert_eq!(got[..3], [0x2a, red, 0xa5], "by the read sentinel");
+}
+
+/// The window's mode names no field where the index sits, so the read keeps the selected mode's codec.
+#[test]
+fn an_index_read_by_address_keeps_the_selected_codec_under_a_mode_without_the_field() {
+    let (mut s, ram) = read_window();
+    let screen = s.pbj(crate::frame::pbj::PIXEL_BASE);
+    s.pixel_mode = [screen, 0x50, 0x2008_6a00, 0];
+    s.regs().set_dispmode(0, 0);
+    let index = Field { at: 6, codec: Codec::Texel { bytes: 2, field: crate::field::FIELD_INDEX } };
+    Rows::new(s.vram_ptr(), View::colour(&Surface::new(screen, 80, 4), index, MAX_DIM)).store_word(31, 40, 0x2a);
+    let got = dma_read_coded(&mut s, &ram, screen, (31, 40, 1), 0x8333_1008, 1, 0x41);
+    assert_eq!(got[..2], [0x2a, 0xa5]);
+}
+
+/// A pixel buffer has no window: the mode of the id under its coordinates does not decode it.
+#[test]
+fn a_pixel_buffer_read_ignores_the_window_under_it() {
+    use crate::frame::mode;
+    let (mut s, ram) = read_window();
+    let pb = Surface::new(0x16_a800, 0x50, 4);
+    let field = Field { at: 12, codec: Codec::Texel { bytes: 4, field: 5 } };
+    Rows::new(s.vram_ptr(), View::colour(&pb, field, MAX_DIM)).store_word(30, 40, READ_PIXEL);
+    // The window there packs the same four bytes as 10:10:10:2.
+    let packed = mode::RGB10 << mode::FORMAT_SHIFT | 6 << mode::A_SHIFT | 6 << mode::B_SHIFT;
+    s.regs().set_dispmode(0, packed | ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT);
+    bind_read_drawable(&mut s, 0x8016_a800);
+    assert_eq!(dma_read(&mut s, &ram, (30, 40, 1), read_word4(2, 8), 4)[..4], READ_PIXEL.to_be_bytes());
 }
 
 /// A GL image write by DMA to the draw drawable: the table at `TABLE` names
@@ -678,7 +775,7 @@ fn a_copy_from_a_10_10_10_2_window_into_a_texture_converts_the_colour() {
     // The pixel belongs to window id 21, whose display mode (the value a
     // TyrQuake session had) says 10:10:10:2 with A at byte 12, B at 4.
     s.regs().set_dispmode(21, 0x0096_53a6);
-    set_aux(&mut s, 0, y * ODSY_WIDTH + x, 21 << crate::consts::ODSY_DID_MAIN_SHIFT);
+    set_aux(&mut s, 0, y * ODSY_BOOT_WIDTH + x, 21 << crate::consts::ODSY_DID_MAIN_SHIFT);
     // The texture the copy lands in, selected first as the library does.
     s.pixel_mode = [0x39_de80, 0x10, 0x0800_24d0, 0];
     copy_block(&mut s, [0x3000_0019, y << 16 | x, 0x8010_0050, 1 << 16 | 1, 0x1263_3002, 0x39_de80, 0, 0xf801_210b]);
@@ -705,7 +802,7 @@ fn overlay_copy(s: &mut Board, (sx, sy): (u32, u32), (w, h): (u32, u32), (dx, dy
 }
 
 fn overlay_at(s: &Board, x: u32, y: u32) -> u8 {
-    aux_at(s, 1, y * ODSY_WIDTH + x)
+    aux_at(s, 1, y * ODSY_BOOT_WIDTH + x)
 }
 
 /// A menu's pattern fill replicates a seed by copying the id-plane base onto
@@ -719,7 +816,7 @@ fn a_copy_at_the_id_plane_base_moves_overlay_bytes_not_colour() {
     let (mut s, _) = window();
     select_overlay_destination(&mut s);
     for x in 0..4u32 {
-        set_aux(&mut s, 1, 40 * ODSY_WIDTH + 30 + x, 0x11 * (x as u8 + 1));
+        set_aux(&mut s, 1, 40 * ODSY_BOOT_WIDTH + 30 + x, 0x11 * (x as u8 + 1));
         pixel_write(&mut s, 30 + x as i32, 40, 0xaa00_00ff | x << 8);
     }
     let colour: Vec<u32> = (30..70).map(|x| pixel(&s, 0, x, 40)).collect();
@@ -741,7 +838,7 @@ fn an_overlay_copy_onto_itself_reads_the_source_as_it_was() {
     let (mut s, _) = window();
     select_overlay_destination(&mut s);
     for x in 0..4u32 {
-        set_aux(&mut s, 1, 40 * ODSY_WIDTH + 30 + x, x as u8 + 1);
+        set_aux(&mut s, 1, 40 * ODSY_BOOT_WIDTH + 30 + x, x as u8 + 1);
     }
     overlay_copy(&mut s, (30, 40), (4, 1), (32, 40));
     let row: Vec<u8> = (30..36).map(|x| overlay_at(&s, x, 40)).collect();
@@ -752,7 +849,7 @@ fn an_overlay_copy_onto_itself_reads_the_source_as_it_was() {
     assert_eq!(row, [1, 2, 3, 4, 3, 4], "a copy to the left");
 
     for y in 0..4u32 {
-        set_aux(&mut s, 1, (50 + y) * ODSY_WIDTH + 70, y as u8 + 1);
+        set_aux(&mut s, 1, (50 + y) * ODSY_BOOT_WIDTH + 70, y as u8 + 1);
     }
     overlay_copy(&mut s, (70, 50), (1, 4), (70, 52));
     let column: Vec<u8> = (50..56).map(|y| overlay_at(&s, 70, y)).collect();
@@ -766,8 +863,8 @@ fn an_overlay_copy_changes_only_the_bits_of_the_plane_mask() {
     let (mut s, _) = window();
     select_overlay_destination(&mut s);
     s.plane_write_mask = 0x0f << ODSY_PLANE_MASK_SHIFT;
-    set_aux(&mut s, 1, 40 * ODSY_WIDTH + 30, 0xa5);
-    set_aux(&mut s, 1, 40 * ODSY_WIDTH + 60, 0xf0);
+    set_aux(&mut s, 1, 40 * ODSY_BOOT_WIDTH + 30, 0xa5);
+    set_aux(&mut s, 1, 40 * ODSY_BOOT_WIDTH + 60, 0xf0);
     overlay_copy(&mut s, (30, 40), (1, 1), (60, 40));
     assert_eq!(overlay_at(&s, 60, 40), 0xf5);
 }
@@ -775,13 +872,13 @@ fn an_overlay_copy_changes_only_the_bits_of_the_plane_mask() {
 /// Seed the overlay, the id byte and colour buffer 0 at (30, 40) with three
 /// distinct values, so a copy to (60, 41) shows which plane it moved.
 fn seed_three_planes(s: &mut Board) {
-    set_aux(s, 1, 40 * ODSY_WIDTH + 30, 0x77);
-    set_aux(s, 0, 40 * ODSY_WIDTH + 30, 0x55);
+    set_aux(s, 1, 40 * ODSY_BOOT_WIDTH + 30, 0x77);
+    set_aux(s, 0, 40 * ODSY_BOOT_WIDTH + 30, 0x55);
     pixel_write(s, 30, 40, 0xaa00_00ff);
 }
 
 fn planes_at(s: &Board, x: u32, y: u32) -> (u8, u8, u32) {
-    (overlay_at(s, x, y), aux_at(s, 0, y * ODSY_WIDTH + x), pixel(s, 0, x as i32, y as i32))
+    (overlay_at(s, x, y), aux_at(s, 0, y * ODSY_BOOT_WIDTH + x), pixel(s, 0, x as i32, y as i32))
 }
 
 /// The drawing mask names the byte a copy moves, and the other byte stays.
@@ -804,7 +901,7 @@ fn an_overlay_copy_up_onto_itself_reads_the_source_as_it_was() {
     let (mut s, _) = window();
     select_overlay_destination(&mut s);
     for y in 0..4u32 {
-        set_aux(&mut s, 1, (50 + y) * ODSY_WIDTH + 70, y as u8 + 1);
+        set_aux(&mut s, 1, (50 + y) * ODSY_BOOT_WIDTH + 70, y as u8 + 1);
     }
     overlay_copy(&mut s, (70, 52), (1, 4), (70, 50));
     let column: Vec<u8> = (50..56).map(|y| overlay_at(&s, 70, y)).collect();
@@ -816,8 +913,8 @@ fn an_overlay_copy_up_onto_itself_reads_the_source_as_it_was() {
 /// does), past the right edge or the bottom.
 #[test]
 fn an_overlay_copy_is_clipped_to_the_plane_at_both_ends() {
-    let w = ODSY_WIDTH;
-    let h = ODSY_HEIGHT;
+    let w = ODSY_BOOT_WIDTH;
+    let h = ODSY_BOOT_HEIGHT;
     let (mut s, _) = window();
     select_overlay_destination(&mut s);
     for x in 0..8u32 {
@@ -1604,4 +1701,129 @@ fn a_shape_0_pattern_quad_paints_the_glyph_anchored_at_the_plane() {
         assert_eq!(&got, row, "row {r}");
     }
     assert_eq!(pixel(&s, 0, 88, 117 + 2), 0xff00_00ff);
+}
+
+/// A guest header can place a 4-byte field at byte 6 of a word.
+#[test]
+fn a_field_that_straddles_two_words_reads_zero_and_drops_its_stores() {
+    let (mut s, ram) = read_window();
+    // Colour at unit 6, 4-byte fields at unit 3 (byte 6), for the A and B fields.
+    let word4 = with_fields(read_word4(2, 2), 3, 3);
+    let got = dma_read(&mut s, &ram, (30, 40, 1), word4, 4);
+    assert_eq!(got[..5], [0, 0, 0, 0, 0xa5], "a field across two words reads 0");
+
+    // The board memory itself: a field across two words reads 0 and a store to it changes nothing.
+    let mem = s.vram_ptr();
+    mem.store(0x1000, 8, 0x1122_3344_5566_7788);
+    mem.store(0x1006, 4, 0xdead_beef);
+    assert_eq!((mem.load(0x1006, 4), mem.load(0x1000, 8)), (0, 0x1122_3344_5566_7788));
+}
+
+/// The GPU unit's kernels read 0 and drop the store for a field across two words, as the CPU does.
+#[test]
+fn a_copy_of_a_field_across_two_words_leaves_the_same_memory_on_both_units() {
+    #[cfg(feature = "wgpu")]
+    {
+        if iris_display::wgpu::test_gpu::gpu().is_none() {
+            return;
+        }
+        // Destination, then source, at byte 6 of the pixel with 4-byte fields.
+        for (strides, word4) in [(0x0050_3050, 0x1263_3042), (0x0050_2050, 0x1363_3042)] {
+            let run = |unit: bool| {
+                let (mut s, _) = window();
+                if unit {
+                    s.enable_gpu(&iris_display::wgpu::test_gpu::options()).expect("the GPU unit");
+                }
+                pixel_write(&mut s, 60, 40, 0x1122_3344);
+                pixel_write(&mut s, 61, 40, 0x5566_7788);
+                copy_block(&mut s, [0x3000_0019, 40 << 16 | 60, strides, 1 << 16 | 2, word4, 0x3000_0010, 70 << 16 | 60, 0x3863_204b]);
+                s.gpu_sync();
+                (0..0x40_0000u64).step_by(8).map(|a| s.vram_ptr().load(a, 8)).collect::<Vec<_>>()
+            };
+            let (cpu, unit) = (run(false), run(true));
+            let first = cpu.iter().zip(&unit).position(|(a, b)| a != b);
+            assert_eq!(first.map(|i| i * 8), None, "strides {strides:#x} word 4 {word4:#x}");
+        }
+    }
+}
+
+/// Code 7 names 256 bytes, which wrapped to 0 in a byte and shifted out of range.
+#[test]
+fn a_field_size_code_of_seven_is_the_largest_field_not_zero() {
+    use crate::copy::field_bytes;
+    assert_eq!([0, 1, 2, 3, 4, 7].map(field_bytes), [2, 4, 8, 16, 32, 128]);
+    assert_eq!(field_bytes(15), 128, "only the low three bits are the code");
+    // In a debug build the copy panicked.
+    let (mut s, _) = window();
+    pixel_write(&mut s, 30, 40, 0x1100_00ff);
+    s.draw_mask = 4;
+    copy_block(&mut s, [0x3000_0019, 40 << 16 | 30, 0x0050_2050, 1 << 16 | 1, 0x9263_e042, 0x3000_0010, 70 << 16 | 60, 0x3863_e04b]);
+}
+
+/// A copy larger than the GPU unit's scratch goes to the CPU, after the draws already queued for the
+/// unit, and leaves the unit working.
+#[test]
+fn a_large_copy_on_a_gpu_board_runs_after_the_queued_draws() {
+    #[cfg(feature = "wgpu")]
+    {
+        if iris_display::wgpu::test_gpu::gpu().is_none() {
+            return;
+        }
+        let (mut s, _) = window();
+        s.enable_gpu(&iris_display::wgpu::test_gpu::options()).expect("the GPU unit");
+        // The source is memory the GPU has not written, so the copy's readbacks submit nothing.
+        let src = 0x50_0000;
+        let field = Field { at: 12, codec: Codec::Texel { bytes: 4, field: 5 } };
+        Rows::new(s.vram_ptr(), View::colour(&Surface::new(src, 0x50, 4), field, MAX_DIM)).store_word(300, 600, 0x5566_7788);
+        // A queued draw of the 2x2 texture at `base`, as `zoom_2x2_sized` draws it.
+        let base = 0x16b000;
+        for (x, y, t) in [(0, 0, 0x1100_00ffu32), (1, 0, 0x2200_00ff), (0, 1, 0x3300_00ff), (1, 1, 0x4400_00ff)] {
+            scratch8(&s, base).store_word(x, y, t);
+        }
+        s.tex_mut().path = tex::MODE_2D;
+        s.tex_mut().level0 = 60;
+        s.tex_mut().levels[180..183].copy_from_slice(&[base, 0x8210_0020, 0]);
+        s.tex_mut().sampler = [(9 << 10) | (6 << 5), 512, 64, 0, 0x0364_0000, 0, 0];
+        s.tex_mut().env = [1, 0, 0, 0, 0];
+        cmd(&mut s, select(reg::GL_BEGIN));
+        cmd(&mut s, gl_cmd::QUADS);
+        cmd(&mut s, gl_cmd::TEX_RECT);
+        for f in [0.0f32, 0.0, 0.0, 1.0, 20.0, 10.0, 0.0, 24.0, 12.0, 0.0, 0.0, 0.0, 2.0 / 512.0, 1.0 / 64.0] {
+            cmd(&mut s, f.to_bits());
+        }
+        cmd(&mut s, select(reg::GL_END));
+        // 1024 x 2100 pixels, blank but for one, onto the texture.
+        copy_block(&mut s, [src, 100 << 16, 0x8040_0050, 2100 << 16 | 1024, 0x9263_3042, base, 0, 0x3802_204b]);
+        s.gpu_sync_result(crate::gpu_unit::Observation::Validation).expect("the unit has not faulted");
+        assert_eq!(pixel(&s, 0, 20, 10), 0x1100_00ff, "the draw sampled the texture from before the copy");
+        let moved = scratch(&s, base, 0x40, 3, Codec::Texel { bytes: 4, field: 5 }).load_word(300, 500);
+        assert_eq!(moved, Some(0x5566_7788), "the copy moved the pixel");
+    }
+}
+
+/// A copy one row past this goes to the CPU.
+#[test]
+fn the_gpu_scratch_holds_2048_by_1024_pixels() {
+    use crate::gpu_unit::copy_fits;
+    assert!(copy_fits(2048, 1024));
+    assert!(!copy_fits(2048, 1025));
+    assert!(!copy_fits(MAX_DIM, MAX_DIM));
+}
+
+/// ignore/odsy devices/buzz/raster.md, "Colour as stored": floor(256 c) limited to 255.
+#[test]
+fn a_float_colour_channel_is_stored_as_floor_of_256_times_it() {
+    use crate::dma::float_channel;
+    for (bits, want) in [(0x3f40_0000u32, 0xc0), (0x3e80_0000, 0x40), (0x3f00_0000, 0x80), (0x3dcc_cccd, 0x19), (0x3f80_0000, 0xff), (0, 0)] {
+        assert_eq!(float_channel(bits), want, "{bits:#x}");
+    }
+}
+
+/// Source code 0x68 carries an alpha like the other luminance-alpha codes.
+#[test]
+fn a_16_bit_luminance_alpha_burst_stores_its_alpha() {
+    let (mut s, _) = window();
+    burst_image(&mut s, (40, 61, 42, 60), 0x0f00_1068, image::FMT_CI, &[0x1122_5566, 0xd3d3_7a7a]);
+    assert_eq!(pixel(&s, 0, 40, 60), 0x1111_1155);
+    assert_eq!(pixel(&s, 0, 41, 60), 0xd3d3_d37a);
 }

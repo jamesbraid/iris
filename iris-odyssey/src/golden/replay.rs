@@ -17,7 +17,7 @@
 //! back-end threads; `IRIS_VPRO_REPLAY_GPU=1` draws on the GPU raster unit
 //! (with the `wgpu` feature).
 
-use crate::board::{Board, ODSY_HEIGHT, ODSY_WIDTH};
+use crate::board::{Board, ODSY_BOOT_HEIGHT, ODSY_BOOT_WIDTH};
 use crate::consts::{cmd, gl_cmd, image, reg, ODSY_BUZZ_1};
 use crate::clip::ClipRect;
 use crate::pixel_dma::{read_guest, GuestMemory};
@@ -86,6 +86,13 @@ impl BusDevice for ReplayMem {
             let _ = writeln!(l.lock(), "{addr:#x} b {val:02x}");
         }
         BUS_OK
+    }
+    /// Hashed as the bytes it replaces, so a recording's digest does not depend on the width.
+    fn write16(&self, addr: u64, val: u16) -> u32 {
+        val.to_be_bytes().iter().enumerate().map(|(i, b)| self.write8(addr + i as u64, *b)).find(|s| *s != BUS_OK).unwrap_or(BUS_OK)
+    }
+    fn write32(&self, addr: u64, val: u32) -> u32 {
+        val.to_be_bytes().iter().enumerate().map(|(i, b)| self.write8(addr + i as u64, *b)).find(|s| *s != BUS_OK).unwrap_or(BUS_OK)
     }
     fn read_block(&self, addr: u64, buf: &mut [u64]) -> u32 {
         match self.take() {
@@ -585,7 +592,7 @@ fn window(b: &mut Board) {
     // The screen a replay without its own scan-out set-up runs on.
     b.test_screen();
     b.win.clip_kept = 1;
-    b.win.clip_rect[0] = ClipRect { x0: 0, y0: 0, x1: ODSY_WIDTH as i32 - 1, y1: ODSY_HEIGHT as i32 - 1 };
+    b.win.clip_rect[0] = ClipRect { x0: 0, y0: 0, x1: ODSY_BOOT_WIDTH as i32 - 1, y1: ODSY_BOOT_HEIGHT as i32 - 1 };
 }
 
 /// A glDrawPixels of two pixels by pixel burst, as a store sequence: the same

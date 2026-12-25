@@ -263,6 +263,26 @@ pub(super) struct VramPtr {
     marks: *const iris_display::display::Marks,
 }
 
+/// Whether n bytes at byte address a run past their 8-byte word. No shipped layout does, but a
+/// guest header can; such a field reads 0 and its stores are dropped (our choice, logged once).
+#[inline(always)]
+pub(super) fn straddles(a: u64, n: u32) -> bool {
+    let bad = (a & 7) as u32 + n > 8;
+    if bad {
+        straddle_reported(a, n);
+    }
+    bad
+}
+
+#[cold]
+#[inline(never)]
+fn straddle_reported(a: u64, n: u32) {
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if !SEEN.swap(true, Ordering::Relaxed) {
+        crate::dlog!(crate::devlog::LogModule::Odyssey, "sgi-odyssey: a {n}-byte field at byte {:#x} runs past its 8-byte word; it reads 0 and its stores are dropped", a);
+    }
+}
+
 /// Where a null view's stores, which never happen, would mark.
 static NOWHERE: AtomicBool = AtomicBool::new(false);
 
@@ -296,6 +316,9 @@ impl VramPtr {
     /// one word: the bits of it they are, the lowest address highest.
     #[inline(always)]
     pub fn load(&self, a: u64, n: u32) -> u64 {
+        if straddles(a, n) {
+            return 0;
+        }
         // SAFETY: the word is in the memory; readers and writers race as
         // the board's units do (see the type).
         let w = unsafe { *self.word(a) };
@@ -315,6 +338,9 @@ impl VramPtr {
     /// once after its last store, so the loop stays free of an atomic.
     #[inline(always)]
     pub fn store_quiet(&self, a: u64, n: u32, v: u64) {
+        if straddles(a, n) {
+            return;
+        }
         let p = self.word(a);
         // SAFETY: as load().
         unsafe {
