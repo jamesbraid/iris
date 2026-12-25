@@ -206,9 +206,11 @@ Monitor commands:
 A compressed CHD gets the same protection automatically: writes go to a
 `.diff.chd` sidecar. `iris-ci chd-sync` (or `iris-ci quit --sync-chd`, or the
 GUI's "Commit changes to disk") folds the diff back into the base. An
-uncompressed CHD is written in place unless `overlay = true`, which puts its
-writes in a diff too; that diff is kept apart until `cow commit`, and the
-folds above leave it alone.
+uncompressed CHD is written in place and takes no diff: a CHD records no
+checksum for one, and a diff cannot be opened without it, so `overlay = true`
+on such a disk is refused. Compress it (`chdman copy`) to keep the base
+untouched. With `overlay = true` a disk's diff is kept apart until
+`cow commit`, and the folds above leave it alone.
 
 While a fold runs, the guest must be stopped and each disk being folded
 answers as a drive with its tray empty. When the fold ends every disk is
