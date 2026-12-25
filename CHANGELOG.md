@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- The registers of a Kona pipe's graphics-to-video option read back what was written to them, which SGI's `irsaudit -gvo` diagnostic tests.
 - A Kona pipe's display-generator registers read back what was written to them, which SGI's InfiniteReality diagnostics test.
 - Programs that ask a Kona pipe for the histogram or min/max set-up they made (`glGetHistogramParameterivEXT`, `glGetMinmaxParameterivEXT`) get it back instead of nothing. The results are still not computed.
 - A Kona pipe can carry the graphics-to-video option board: `display = "dg5-2-gvo"` on the `kona` entry.

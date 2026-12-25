@@ -303,7 +303,7 @@ impl KonaBackend {
             dac_cursor_loads: 0,
             dac_cursor_refused: 0,
             channels: display::channels::Channels::new(cfg.rm_count).with_count(cfg.display().channels as usize).with_memory(cfg.spec().frame_memory).with_option(cfg.display().option_board),
-            bus: Bus::new(cfg.display().channels),
+            bus: Bus::new(cfg.display()),
             tex_counts: Default::default(),
             pix_counts: Default::default(),
             query_counts: Default::default(),
@@ -384,14 +384,14 @@ impl KonaBackend {
         self.outputs.iter().map(|(display, _)| display.clone())
     }
 
-    /// Parse the small state of a board with this many video channels over throwaway objects, to see that
+    /// Parse the small state of a board with this display generator over throwaway objects, to see that
     /// it parses, changing nothing.
-    pub fn check_small<S: stream::Stream>(s: &mut S, channels: u32) -> (u32, u32) {
+    pub(crate) fn check_small<S: stream::Stream>(s: &mut S, display: &crate::ident::Display) -> (u32, u32) {
         Tables::default().visit(s);
         Textport::default().visit(s);
         Contexts::default().visit(s);
         display::channels::Channels::new(0).visit(s);
-        Bus::new(channels).visit(s);
+        Bus::new(display).visit(s);
         let mut area = (0, 0);
         s.u32(&mut area.0);
         s.u32(&mut area.1);
@@ -1538,6 +1538,9 @@ impl KonaBackend {
                 port.post_return(VIDEO_REPLY_OFFSET, &display::channels::framed(BUS_READ_REPLY, &[self.bus_read(address)]));
             }
             Job::Video { command, data } => {
+                if command == VIDEO_LOAD_XILINX && self.channels.takes_logic(data) {
+                    display::bus::logic_writes(data).into_iter().for_each(|(address, value)| self.bus_write(address, value));
+                }
                 self.channels.set(command, data);
                 self.sync_video();
                 // A Get's reply: the id, the data and their sum from byte 8, then the ready word.

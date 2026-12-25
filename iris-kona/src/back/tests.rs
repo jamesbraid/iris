@@ -2707,6 +2707,60 @@ fn a_bus_word_of_a_channel_the_board_lacks_refuses_the_whole_load() {
     assert_eq!(two.save_chunks(&cs).unwrap(), before, "a refused load changed the board");
 }
 
+/// The registers the diagnostics' GVO tests write and compare read back: the reset, controls, converter, look-up
+/// table and both video chips, which 0xe800 writes together. Its status is healthy and read-only. What is not
+/// storage or not known reads 0, and so does all of it on a plain DG5-2.
+#[test]
+fn a_gvos_registers_read_back() {
+    use crate::ident::DisplayBoard::{self, Dg5_2, Dg5_2Gvo};
+    const KEPT: [u32; 17] = [0x8400, 0xc000, 0xc001, 0xc003, 0xc006, 0xc007, 0xc100, 0xc104, 0xc200, 0xc216, 0xc801, 0xc831, 0xc832, 0xc931, 0xc932, 0xf000, 0xf3ff];
+    const OTHER: [u32; 13] = [0x8000, 0xc002, 0xc008, 0xc105, 0xc217, 0xc2ff, 0xc400, 0xc401, 0xc600, 0xc800, 0xc973, 0xca31, 0xf400];
+    let on = |display: DisplayBoard| KonaBackend::new(KonaConfig { display: Some(display), ..KonaConfig::default() });
+    let (mut gvo, mut plain) = (on(Dg5_2Gvo), on(Dg5_2));
+    for b in [&mut gvo, &mut plain] {
+        KEPT.iter().chain(&OTHER).for_each(|&address| b.bus_write(address, address ^ 0x5a5a_a5a5));
+        b.bus_write(0xcf00, 0xff);
+    }
+    assert_eq!(KEPT.map(|address| gvo.bus_read(address)), KEPT.map(|address| address ^ 0x5a5a_a5a5));
+    assert_eq!(OTHER.map(|address| gvo.bus_read(address)), [0; 13]);
+    assert_eq!(KEPT.map(|address| plain.bus_read(address)), [0; 17]);
+    assert_eq!((gvo.bus_read(0xcf00), plain.bus_read(0xcf00)), (0xc, 0));
+    gvo.bus_write(0xe831, 0x1234_5678);
+    assert_eq!([0xc831, 0xc931, 0xe831].map(|address| gvo.bus_read(address)), [0x1234_5678, 0x1234_5678, 0]);
+}
+
+/// The logic download, by display request 82 and by bus writes: each byte taken sets bit 7 of the data address and
+/// the clear drops it. A snapshot keeps both words, and a board without the option refuses it.
+#[test]
+fn a_gvos_logic_download_shows_in_its_registers() {
+    use crate::ident::DisplayBoard::{Dg5_2, Dg5_2Gvo};
+    use crate::stream::{Reader, Writer};
+    let on = |display| KonaBackend::new(KonaConfig { display: Some(display), ..KonaConfig::default() });
+    let (mut b, mut r) = (on(Dg5_2Gvo), Rig::new());
+    let mut load = |b: &mut KonaBackend, data: [u32; 6]| {
+        r.send(b, Job::Video { command: VIDEO_LOAD_XILINX, data: &data });
+        let status = r.ram.word(RETURN_PAGE + VIDEO_REPLY_OFFSET as u64 + 4);
+        (status, b.bus_read(0x8900), b.bus_read(0x8a02))
+    };
+    assert_eq!(load(&mut b, [0, 17, 0, 0, 0, 0]), (0, 0, 0));
+    assert_eq!(load(&mut b, [0, u32::MAX, 0, 0, 0, 0]), (1, 1, 0));
+    assert_eq!(load(&mut b, [0, 0, 0, 0, 0, 0]), (1, 1, 0), "no byte, none taken");
+    assert_eq!(load(&mut b, [0, 5, 0x0102_0304, 0x0500_0000, 0, 0]), (1, 1, 0x80));
+    let mut w = Writer::default();
+    b.visit_small(&mut w).unwrap();
+    let mut other = on(Dg5_2Gvo);
+    other.visit_small(&mut Reader::new(&w.out)).unwrap();
+    assert_eq!((other.bus_read(0x8900), other.bus_read(0x8a02)), (1, 0x80));
+    let mut refused = Reader::new(&w.out);
+    KonaBackend::check_small(&mut refused, on(Dg5_2).cfg.display());
+    assert!(refused.finish().unwrap_err().contains("display-bus word"));
+    assert_eq!(load(&mut b, [0, u32::MAX, 0, 0, 0, 0]), (1, 1, 0));
+    b.bus_write(0x8a02, 0x05);
+    assert_eq!(b.bus_read(0x8a02), 0x80);
+    b.bus_write(0x8900, 1);
+    assert_eq!(b.bus_read(0x8a02), 0);
+}
+
 /// The set-ups are saved with each context.
 #[test]
 fn the_histogram_set_ups_are_saved() {
