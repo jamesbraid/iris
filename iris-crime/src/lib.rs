@@ -21,6 +21,7 @@ pub mod ust;
 pub mod gbe;
 pub mod gfx;
 pub mod mem;
+pub mod ram;
 pub mod re;
 pub mod trace;
 

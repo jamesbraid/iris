@@ -3,7 +3,7 @@
 
 use super::re_reg::*;
 use super::tiles::{entry_index, RegFile};
-use crate::mem::RamWindow;
+use crate::ram::{Mem, RamView};
 
 /// A texture as the rendering engine samples it: its base level's size, how
 /// it wraps, and where its texels are. Worked out from perfly, whose hubcap
@@ -158,7 +158,7 @@ impl Texture {
 
     /// The texel at integer (u, v) of mip level `level` (0 = the base),
     /// wrapped or clamped, as R, G, B, A.
-    pub(super) fn texel<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, level: u32, u: i64, v: i64) -> [u32; 4] {
+    pub(super) fn texel<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, level: u32, u: i64, v: i64) -> [u32; 4] {
         let (w, h) = ((self.w >> level).max(1), (self.h >> level).max(1));
         // A repeating axis wraps by its power-of-two mask, not a division.
         let wrap = |c: i64, n: u32, rep: bool| if rep { (c & (n as i64 - 1)) as u32 } else { c.clamp(0, n as i64 - 1) as u32 };
@@ -220,7 +220,7 @@ impl Texture {
     /// Nearest takes the texel the coordinate falls in. Bilinear weighs the
     /// four around the sample point (half a texel back) by its fraction kept
     /// to `TEX_WEIGHT_BITS` bits.
-    pub(super) fn sample_level<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, level: u32, linear: bool, s: i64, t: i64) -> [u32; 4] {
+    pub(super) fn sample_level<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, level: u32, linear: bool, s: i64, t: i64) -> [u32; 4] {
         let (w, h) = ((self.w >> level).max(1) as i64, (self.h >> level).max(1) as i64);
         // In texels with 16 fraction bits.
         let (u, v) = (((s - (16384 << 16)) * w) >> 14, ((t - (16384 << 16)) * h) >> 14);
@@ -250,12 +250,12 @@ impl Texture {
     /// at half a level, (lod + 8) / 16; MIPMAP_LINEAR blends the two levels
     /// either side in the lod's sixteenths (255, 247, 239, ... from a 255
     /// level towards a 127 one).
-    pub(super) fn sample<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, s: i64, t: i64, lod: i64) -> [u32; 4] {
+    pub(super) fn sample<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, s: i64, t: i64, lod: i64) -> [u32; 4] {
         let c = self.sample_filtered(r, mem, s, t, lod);
         if self.trunc != 0 { c.map(|v| v & !0xff) } else { c }
     }
 
-    fn sample_filtered<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, s: i64, t: i64, lod: i64) -> [u32; 4] {
+    fn sample_filtered<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, s: i64, t: i64, lod: i64) -> [u32; 4] {
         if lod <= 0 || !self.mipmapped() {
             let linear = if lod <= 0 { self.linear } else { self.min_filter == 1 };
             return self.sample_level(r, mem, 0, linear, s, t);

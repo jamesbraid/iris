@@ -3,6 +3,7 @@
 
 use super::super::*;
 use super::{Compiled, Key};
+use crate::mem::RamWindow;
 
 /// xorshift64.
 struct Rng(u64);
@@ -181,7 +182,7 @@ fn random_regs(rng: &mut Rng, textured: bool) -> Vec<u32> {
 struct Bench {
     ram: Arc<O2Memory>,
     re: CrimeRe,
-    win: RamWindow,
+    win: Mem<RamWindow>,
     cbase: usize,
     zbase: usize,
     rng: Rng,
@@ -197,13 +198,13 @@ impl Bench {
         ram.set_ctrl(0, 0x100);
         ram.set_ctrl(2, 0x100 | 4);
         let re = CrimeRe::new(ram.clone());
-        let mut win = ram.window();
+        let mut win = Mem::new(ram.window());
         win.begin();
-        let cbase = win.dma_offset(COLOUR_TILE << 16).unwrap();
-        let zbase = win.dma_offset(DEPTH_TILE << 16).unwrap();
+        let cbase = win.dma_offset(COLOUR_TILE << 16, 0x10000).unwrap();
+        let zbase = win.dma_offset(DEPTH_TILE << 16, 0x10000).unwrap();
         let mut rng = Rng(seed);
         for t in 0..16 {
-            let o = win.dma_offset((TEX_TILE0 + t) << 16).expect("texture tile mapped");
+            let o = win.dma_offset((TEX_TILE0 + t) << 16, 0x10000).expect("texture tile mapped");
             let fill: Vec<u8> = (0..0x10000).map(|_| rng.next() as u8).collect();
             win.write(o, &fill);
         }
@@ -212,15 +213,15 @@ impl Bench {
 
     /// Draw block `b` through the interpreter (`interp`) and the kernel `j`
     /// from the same random memory, and compare.
-    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut RamWindow)) {
+    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut Mem<RamWindow>)) {
         let rows = |t: usize| t + b.y as usize * 512;
         let fill: Vec<u8> = (0..2 * 8 * 512).map(|_| self.rng.next() as u8).collect();
         let (cb, zb) = (self.cbase, self.zbase);
-        let put = |win: &mut RamWindow| {
+        let put = |win: &mut Mem<RamWindow>| {
             win.write(rows(cb), &fill[..4096]);
             win.write(rows(zb), &fill[4096..]);
         };
-        let take = |win: &RamWindow| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
+        let take = |win: &Mem<RamWindow>| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
         put(&mut self.win);
         interp(&mut self.win);
         let want = take(&self.win);
@@ -504,8 +505,8 @@ fn kernel_speed() {
         let j = Compiled::sync(key, sctx, ctx).unwrap();
         let blocks: Vec<Block8> = (0..256u32).map(|n| Block8 { x: 8 * (n % 16), y: 8 * (n / 16), mask: !0, fg: !0 }).collect();
         let reps = if tmode != 0 { 40 } else { 200 };
-        let time = |run: &mut dyn FnMut(&mut RamWindow, &Block8)| {
-            let mut win = t.ram.window();
+        let time = |run: &mut dyn FnMut(&mut Mem<RamWindow>, &Block8)| {
+            let mut win = Mem::new(t.ram.window());
             win.begin();
             let mut best = f64::MAX;
             for _ in 0..3 {

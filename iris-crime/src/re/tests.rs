@@ -277,7 +277,7 @@ fn replay_a_recorded_trace() {
     }
     re.wait_idle();
     let r = re.regs.lock().unwrap().clone();
-    let mut mem = ram.window();
+    let mut mem = Mem::new(ram.window());
     mem.begin();
     let (w, h) = (1280u32, 1024u32);
     let mut rgba = vec![0u8; (w * h * 4) as usize];

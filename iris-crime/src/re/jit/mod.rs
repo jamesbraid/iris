@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-use crate::mem::RamWindow;
+use crate::ram::{Mem, Ram, RamView};
 
 /// The kernel ABI: state and primitive contexts, memory base, colour and depth block offsets,
 /// block origin, mask, and the FG mask or coverage array (`Compiled::run`).
@@ -369,7 +369,7 @@ impl Default for SCtx {
 
 /// Fill a version's state context from registers `r` (whose render-state
 /// words are the version's) and the engine's tile tables.
-pub(in crate::re) fn fill_sctx(re: &super::CrimeRe, r: &super::tiles::PipeRegs, s: &mut SCtx) {
+pub(in crate::re) fn fill_sctx<M: Ram>(re: &super::Engine<M>, r: &super::tiles::PipeRegs, s: &mut SCtx) {
     use super::re_reg::*;
     let g = |off: u32| r[(off / 4) as usize];
     let bytes = |v: u32| [v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
@@ -448,7 +448,7 @@ pub(in crate::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: supe
 /// `jit_parts`), the render state's at `sat` (filled once per version),
 /// counted; None where no kernel covers it or it is still compiling, or
 /// there is nowhere to build a context.
-pub(in crate::re) fn compile_for(re: &super::CrimeRe, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
+pub(in crate::re) fn compile_for<M: Ram>(re: &super::Engine<M>, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
     if at.is_null() || sat.is_null() {
         return None;
     }
@@ -561,7 +561,7 @@ impl Compiled {
     /// `extra` is the FG mask of a register-colour kernel, the coverage
     /// array of a line kernel.
     #[inline]
-    pub fn run(&self, mem: &mut RamWindow, co: usize, zo: usize, bx: u32, by: u32, mask: u64, extra: u64) {
+    pub fn run<V: RamView>(&self, mem: &mut Mem<V>, co: usize, zo: usize, bx: u32, by: u32, mask: u64, extra: u64) {
         // SAFETY: a block lies inside one 64 KB tile of each buffer, and
         // `block_base` gave tiles that are all in mapped memory; the kernel
         // writes only the block's pixels (rows 512 bytes apart) and reads

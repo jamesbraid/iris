@@ -6,7 +6,7 @@
 //! master on the memory controller and does not see the CPU's caches. It
 //! runs on its own host thread (`CRIME-RE`): the CPU's register writes are
 //! queued for it in order, and each primitive or MTE transfer runs to
-//! completion there, writing RAM through [`RamWindow::write`] so jitv2's page
+//! completion there, writing RAM through [`Mem`] so jitv2's page
 //! generations see it. With more than one thread (`[graphics] threads`) the
 //! engine's thread sets primitives up and walks them, and a pool of workers
 //! draws their blocks (`bins`). A status read waits a bounded time for
@@ -17,7 +17,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::mem::{Draw, O2Memory, RamWindow};
+use crate::mem::O2Memory;
+use crate::ram::{Draw, Mem, Ram, RamView};
 use crate::trace::{self as trc, Block, O2Trace};
 use crate::state_toml::{get_field, load_u32_slice, u32_slice_to_toml};
 use crate::traits::{BusDevice, BusRead32, BusRead64, Saveable, BUS_BUSY, BUS_OK};
@@ -236,7 +237,11 @@ const WIDE: u32 = 1 << 31;
 /// Why a snapshot is refused while [`CrimeRe::stuck`].
 pub const STUCK: &str = "the O2's rendering engine has stopped drawing with writes still queued";
 
-pub struct CrimeRe {
+/// The rendering engine over the O2's memory.
+pub type CrimeRe = Engine<O2Memory>;
+
+/// The rendering engine, drawing into `M`.
+pub struct Engine<M: Ram> {
     /// On a cache line of its own: the engine locks it for every entry,
     /// and the CPU's side writes the fields around it on every store.
     regs: crossbeam_utils::CachePadded<Mutex<Vec<u32>>>,
@@ -248,12 +253,12 @@ pub struct CrimeRe {
     /// Versions started, for `re status`.
     state_versions: std::sync::atomic::AtomicU64,
     state_dirty: std::sync::atomic::AtomicBool,
-    /// Memory, through the ppmem window: the engine draws without the
+    /// Memory, through a view of its own: the engine draws without the
     /// memory's lock, as the CPU reads and writes it. Only the engine's
     /// thread takes this.
-    win: RasterCell<RamWindow>,
-    /// Memory, for the workers' own windows.
-    ram: Arc<O2Memory>,
+    win: RasterCell<Mem<M::View>>,
+    /// Memory, for the workers' own views.
+    ram: Arc<M>,
     /// Threads the engine draws on in all, and the bin size (`[graphics]
     /// threads` and `tile`), taken when it starts.
     threads: std::sync::atomic::AtomicU32,
@@ -318,8 +323,8 @@ pub struct CrimeRe {
     pf_level: crate::PfValue,
 }
 
-impl CrimeRe {
-    pub fn new(ram: Arc<O2Memory>) -> Self {
+impl<M: Ram> Engine<M> {
+    pub fn new(ram: Arc<M>) -> Self {
         Self {
             regs: crossbeam_utils::CachePadded::new(Mutex::new(Self::reset_regs())),
             tiles: TileTable::new(),
@@ -345,7 +350,7 @@ impl CrimeRe {
             pf_busy: crate::PfLevel::new(),
             pf_full: crate::PfLevel::new(),
             pf_level: crate::PfValue::new(),
-            win: RasterCell::new(ram.window()),
+            win: RasterCell::new(Mem::new(ram.view())),
             ram,
             threads: std::sync::atomic::AtomicU32::new(DEFAULT_THREADS),
             bin: std::sync::atomic::AtomicU32::new(DEFAULT_BIN),
@@ -383,14 +388,14 @@ impl CrimeRe {
 
     /// Start the engine's thread. `owner` keeps this engine alive for the
     /// thread, which reaches it through `get`. Nothing is drawn before.
-    pub fn start<O: Send + Sync + 'static>(&self, owner: Arc<O>, get: fn(&O) -> &CrimeRe) {
+    pub fn start<O: Send + Sync + 'static>(&self, owner: Arc<O>, get: fn(&O) -> &Engine<M>) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.started.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
         let threads = self.threads.load(Relaxed) as usize;
         if threads > 1 {
-            let _ = self.pool.set(Pool::start(&self.ram, threads - 1, self.bin.load(Relaxed)));
+            let _ = self.pool.set(Pool::start(&*self.ram, threads - 1, self.bin.load(Relaxed)));
         }
         let worker = std::thread::Builder::new()
             .name("CRIME-RE".into())
@@ -834,7 +839,7 @@ impl CrimeRe {
 
 }
 
-impl BusDevice for CrimeRe {
+impl<M: Ram> BusDevice for Engine<M> {
     fn read32(&self, addr: u64) -> BusRead32 {
         self.read_reg((addr as u32) & 0x7ffc).map_or(BusRead32::busy(), BusRead32::ok)
     }
@@ -856,7 +861,7 @@ impl BusDevice for CrimeRe {
     }
 }
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     /// Both halves land before a start acts, so a 64-bit write to a start
     /// address (vertices 0 and 1 at once) draws with both.
     fn apply64(&self, a: u32, val: u64) {
@@ -886,7 +891,7 @@ impl CrimeRe {
 }
 
 /// The engine's thread keeps running, so what was queued is drawn first.
-impl crate::traits::Resettable for CrimeRe {
+impl<M: Ram> crate::traits::Resettable for Engine<M> {
     fn power_on(&self) {
         if !self.finish() {
             // Its thread may hold the registers' lock for good.
@@ -901,7 +906,7 @@ impl crate::traits::Resettable for CrimeRe {
 
 /// The engine's registers, once what is queued has been drawn: the interface
 /// buffer is empty in every snapshot, so a load only sets registers.
-impl Saveable for CrimeRe {
+impl<M: Ram> Saveable for Engine<M> {
     fn save_state(&self) -> toml::Value {
         if !self.finish() {
             eprintln!("crime-re: saving with {} writes still queued; they are lost", self.ib.len());
@@ -924,7 +929,7 @@ impl Saveable for CrimeRe {
     }
 }
 
-impl crate::traits::Device for CrimeRe {
+impl<M: Ram> crate::traits::Device for Engine<M> {
     fn step(&self, _cycles: u64) {}
     fn stop(&self) {}
     fn start(&self) {}

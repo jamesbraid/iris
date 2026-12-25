@@ -11,7 +11,7 @@
 //!
 //! Guest memory is the window at `base`: an aligned word of guest offset
 //! `p` is the host u32 at `base + p`, a halfword the host u16 at `p ^ 2`
-//! and a byte at `p ^ 3` (`RamWindow::get_be`).
+//! and a byte at `p ^ 3` (`Mem::get_be`).
 
 use std::mem::offset_of;
 
@@ -284,13 +284,13 @@ impl<'a> E<'a> {
         }
     }
 
-    /// `RamWindow::get_be`.
+    /// `Mem::get_be`.
     pub fn load_px(&mut self, p: Value, n: u32) -> Value {
         let a = self.addr(p, n);
         self.load_host(a, n)
     }
 
-    /// `RamWindow::put_be`: the low `n` bytes of `v`.
+    /// `Mem::put_be`: the low `n` bytes of `v`.
     pub fn store_px(&mut self, p: Value, n: u32, v: Value) {
         let a = self.addr(p, n);
         match n {
