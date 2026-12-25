@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::packet::{self, Ether, Ipv4Route, MacAddr, TcpFlags, TcpHeader, TCP_MSS};
+use super::nat_udp::{note_peer, MAX_PEERS};
 use super::{GatewayConfig, NatControl, NatEngine};
 use crate::config::{ForwardBind, ForwardProto, PortForwardConfig};
 
@@ -1357,6 +1358,27 @@ fn udp_reply_from_another_port_keeps_its_source() {
     assert_eq!((src, sport, got.as_slice()), (gw, new_port, &b"rrq"[..]));
 }
 
+#[test]
+fn udp_from_an_address_the_guest_never_sent_to_is_dropped() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut net = TestNet::default();
+    let id = net.next_id();
+    let gw = net.gw_ip;
+    let f = net.route_to(gw).udp(id, 40000, host.local_addr().unwrap().port(), b"hi");
+    net.send(f);
+    let (_, mapped) = host.recv_from(&mut [0; 8]).unwrap();
+    let to = (Ipv4Addr::LOCALHOST, mapped.port());
+    // macOS has only 127.0.0.1 on loopback: nothing to send from there.
+    let Ok(stranger) = UdpSocket::bind("127.0.0.3:0") else {
+        eprintln!("skipped: no 127.0.0.3 to send from");
+        return;
+    };
+    stranger.send_to(b"stranger", to).unwrap();
+    host.send_to(b"answer", to).unwrap();
+    assert_eq!(net.wait_udp(40000).2, b"answer");
+}
+
 /// One guest port, two peers: one host socket, each reply from its own peer.
 #[test]
 fn udp_one_guest_port_two_peers() {
@@ -1639,4 +1661,18 @@ fn rsh_refuses_a_malformed_request() {
     assert_eq!(c.received, b"\x01rshd: protocol failure in circuit setup\n");
     c.close(&mut net);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_port_scan_keeps_only_the_addresses_sent_to_last() {
+    let mut peers = VecDeque::new();
+    let ip = |i: usize| Ipv4Addr::from(0x0a00_0000 + i as u32);
+    for i in 0..MAX_PEERS {
+        note_peer(&mut peers, ip(i));
+    }
+    note_peer(&mut peers, ip(0));
+    note_peer(&mut peers, ip(MAX_PEERS));
+    assert_eq!(peers.len(), MAX_PEERS);
+    assert!(peers.contains(&ip(0)), "sent to again, so kept");
+    assert!(!peers.contains(&ip(1)));
 }
