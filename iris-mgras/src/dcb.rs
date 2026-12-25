@@ -301,7 +301,8 @@ impl Xmap {
                 let v = self.config >> (8 * (4 - self.index - n));
                 if n == 4 { v } else { v & ((1 << (8 * n)) - 1) }
             }
-            xmap::CONFIG if self.index == XMAP_REV_INDEX => 1,
+            // PP1 rev A, as `gfxinfo` prints for every board modelled here.
+            xmap::CONFIG if self.index == XMAP_REV_INDEX => 0,
             // Polled nonzero before every display-mode write (room for a mode
             // update); IRIX's diagnostic requires 1 in the low nibble.
             xmap::CONFIG if self.index == XMAP_MODE_ROOM_INDEX => 1,
