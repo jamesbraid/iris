@@ -2574,6 +2574,29 @@ fn ddx_dma_read_pixels_streams_gedma_and_sets_fin2() {
     assert_eq!(r32(g, 0x6a040) & 2, 2, "FIN2 after the transfer");
 }
 
+/// The driver queues the read before it starts the DMA, and a paused CPU can stop in between.
+#[test]
+fn a_large_pixel_read_waits_for_a_reader_that_starts_late() {
+    use super::hq2::*;
+    let g = &live_gr2(Gr2Variant::Xz);
+    tp_init(g);
+    cmd(g, PUC_COLOR, 5);
+    cmd(g, PUC_RECTI2D, 0);
+    for v in [0, 1279, 1023] { data(g, v); }
+    cmd(g, HQ2_2D_BEGIN, 0);
+    cmd(g, HQ2_2D_MODE, 0x1009);
+    cmd(g, HQ2_2D_ROP, 0);
+    for v in [0xff, 3, 0] { data(g, v); }
+    cmd(g, HQ2_2D_BUF_SELECT, 2);
+    data(g, 0);
+    // 40,960 words: more than the X server's largest read of 32,768.
+    cmd(g, HQ2_2D_DMA_READ_PIXELS, 0);
+    for v in [0, 1280, 128, 320, 0, 0] { cmd(g, 0, v); }
+    g.wait_idle(); // what stopping the machine does before anything reads the port
+    let words: Vec<u32> = (0..320 * 128).map(|_| r32(g, 0x6a068)).collect();
+    assert_eq!(words.iter().position(|&w| w != 0x0505_0505), None);
+}
+
 /// A GEDMA read with nothing produced and the HQ2 idle is an overrun: 0,
 /// not a hang. (With the HQ2 busy it waits instead; see the save test.)
 #[test]
@@ -3639,7 +3662,7 @@ fn a_pixel_dma_read_given_up_leaves_nothing_in_the_port() {
         pixels_to_read(g);
         w32(g, 0x6a04c, 0);
         cmd(g, super::hq2::HQ2_2D_DMA_READ_PIXELS, 50);
-        for v in [6, 8, 5, 4096, 0, 0] { cmd(g, 0, v); }
+        for v in [6, 8, GEDMA_OUT_WORDS as u32 / 4096 + 1, 4096, 0, 0] { cmd(g, 0, v); }
         assert_eq!(raised(g, 2), 2, "FIN2");
         g.wait_idle();
         assert_eq!(r32(g, 0x6a068), 0, "an empty port");
