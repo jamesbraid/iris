@@ -263,7 +263,6 @@ hashes are given where a change is easiest to understand by reading the commit.
 - GR2 under IRIX 6.2: setting the OpenGL raster position no longer swallows the command that follows it.
 - GR2 (XZ/Elan/Extreme): scrolling text no longer keeps most of a host core busy waiting for the next word. Indy and
   Indigo2.
-- Opening the GPU more than about 26 times in one process no longer fails on NVIDIA (Linux, Vulkan).
 - VPro displays 1920x1200 formats whole; they were cut to 1280x1024. Older snapshots still load.
 - VPro: two-field video formats raise one retrace per frame, so video-sync timed playback runs at the right speed.
 - VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
