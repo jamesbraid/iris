@@ -64,6 +64,8 @@ pub const T_FOG: u32 = 0x028;
 /// Scales libglcore applies to the EXP and EXP2 fog densities.
 const FOG_EXP_SCALE: f32 = 0.180_464_26;
 const FOG_EXP2_SCALE: f32 = 0.424_810_85;
+/// The step of the GE7's fog table, exp(-FOG_STEP * i).
+const FOG_STEP: f32 = 0.086_582_24;
 
 
 /// Where the GE's lighting loads are going: the selected light (0x080 5),
@@ -90,12 +92,25 @@ fn refold(lt: &mut Lighting) {
     lt.ambient_folded = (!per_light) as u32;
 }
 
+/// EXP and EXP2 fog read a table, not exp(): linear between entries and 0 from index 63.
+fn table_factor(x: f32) -> f32 {
+    let i = (x / FOG_STEP).max(0.0).min(63.0);
+    let at = |n: u32| if n >= 63 { 0.0 } else { (-FOG_STEP * n as f32).exp() };
+    let n = i as u32;
+    at(n) + (i - n as f32) * (at(n + 1) - at(n))
+}
+
 /// Fog a vertex colour. The GE7 takes -eye z, with no divide or abs (inferred), unlike the shared core.
 pub fn fog_color(lt: &Lighting, eye: [f32; 4], c: [f32; 4]) -> [f32; 4] {
     if lt.fog_on == 0 {
         return c;
     }
-    let f = lt.fog_factor(-eye[2]);
+    let d = lt.fog_a * -eye[2];
+    let f = match lt.fog_mode {
+        0 => lt.fog_factor(-eye[2]),
+        1 => table_factor(d),
+        _ => table_factor(d * d),
+    };
     let fc = lt.fog_color;
     [f * c[0] + (1.0 - f) * fc[0], f * c[1] + (1.0 - f) * fc[1], f * c[2] + (1.0 - f) * fc[2], c[3]]
 }
@@ -315,7 +330,21 @@ mod tests {
         ld.init(&mut lt);
         ld.port(&mut lt, T_FOG, &[2, fw(0.5 * 0.424_810_85), 0, 0, 0, 0]);
         for z in [0.5f32, 1.0, 2.0] {
-            assert!((lt.fog_factor(z) - (-(0.5 * z).powi(2)).exp()).abs() < 1e-5, "z {z}");
+            lt.fog_on = 1;
+            let red = fog_color(&lt, [0.0, 0.0, -z, 1.0], [1.0; 4])[0];
+            assert!((red - (-(0.5 * z).powi(2)).exp()).abs() < 2e-3, "z {z}");
         }
+    }
+
+    #[test]
+    fn exp_fog_reads_the_ge7_table() {
+        let mut lt: Lighting = unsafe { std::mem::zeroed() };
+        lt.init();
+        (lt.fog_on, lt.fog_mode, lt.fog_a, lt.fog_color) = (1, 1, 1.0, [0.0; 3]);
+        let red = |i: f32| fog_color(&lt, [0.0, 0.0, -i * FOG_STEP, 1.0], [1.0; 4])[0];
+        let entry = |i: f32| (-i * FOG_STEP).exp();
+        assert!((red(3.5) - (entry(3.0) + entry(4.0)) / 2.0).abs() < 1e-6);
+        assert!((red(62.5) - entry(62.0) / 2.0).abs() < 1e-6);
+        assert_eq!(red(1000.0), 0.0);
     }
 }
