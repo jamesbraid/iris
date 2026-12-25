@@ -805,6 +805,8 @@ impl Gbe {
             } else {
                 (0, u32::MAX >> (32 - 8 * bpp))
             };
+            // RGB4 is in the top 12 bits of its 16.
+            let (shift, mask) = if typ == 3 { (shift + 4, mask >> 4) } else { (shift, mask) };
             // The bits of the value the type reads.
             let bits = match typ { 0 | 2 => 8, 1 | 3 => 12, _ => 15 };
             let mask = mask & ((1u32 << bits) - 1);
@@ -1118,7 +1120,7 @@ impl Gbe {
                         let (r3, g3, b2) = ((p >> 5) & 7, (p >> 2) & 7, p & 3);
                         ((r3 << 5) | (r3 << 2) | (r3 >> 1), (g3 << 5) | (g3 << 2) | (g3 >> 1), b2 * 0x55)
                     }
-                    3 => (((p >> 8) & 0xf) * 0x11, ((p >> 4) & 0xf) * 0x11, (p & 0xf) * 0x11),
+                    3 => (((p >> 12) & 0xf) * 0x11, ((p >> 8) & 0xf) * 0x11, ((p >> 4) & 0xf) * 0x11),
                     4 => {
                         let e = |v: u32| (v << 3) | (v >> 2);
                         (e((p >> 10) & 0x1f), e((p >> 5) & 0x1f), e(p & 0x1f))

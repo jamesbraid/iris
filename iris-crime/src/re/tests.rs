@@ -1690,6 +1690,18 @@ fn a_16_bit_pixel_shown_whole_keeps_its_top_byte() {
     assert_eq!(first_pixels(&ram, &g, 4, 0x011, 2)[0], 0x00ff00);
 }
 
+/// RGB4 is R in bits 15:12, G in 11:8 and B in 7:4 (GBE spec 2.1), in a
+/// 16-bit frame buffer and in either half of a 32-bit one.
+#[test]
+fn an_rgb4_pixel_is_in_the_top_12_bits() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let g = gbe();
+    ram.write(0x0010_0000, &[0x12, 0x3f, 0xab, 0xc0]);
+    assert_eq!(first_pixels(&ram, &g, 2, 0x00f, 2), [0x112233, 0xaabbcc]);
+    assert_eq!(first_pixels(&ram, &g, 4, 0x00e, 1), [0x112233]);
+    assert_eq!(first_pixels(&ram, &g, 4, 0x00d, 1), [0xaabbcc]);
+}
+
 /// A scan that remembers the last frame leaves what a scan of the whole
 /// frame leaves, whatever changed in between: pixels, a tile of the
 /// list, the overlay, the window-ID tables, the cursor's place and
