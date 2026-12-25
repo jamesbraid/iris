@@ -1074,10 +1074,10 @@ fn the_display_raises_its_retrace_at_the_first_field_only() {
     h.raster.stop();
 }
 
-/// With nobody to see its frames the display composes only the first and one of a new size; a window, a
+/// With nobody to see its frames the display composes only the first; a window, a
 /// capturing client, a frame request and a screenshot each get the board's memory as it is then.
 #[test]
-fn a_display_nobody_watches_composes_only_a_new_size() {
+fn a_display_nobody_watches_composes_only_its_first_frame() {
     // The stores below go around the GPU unit.
     if super::gpu_unit_tests() {
         return;
@@ -1126,6 +1126,7 @@ fn a_display_nobody_watches_composes_only_a_new_size() {
     let mode = ScanoutMode { width: 1024, height: 768, frame_clocks: 1344 * 806, clock_hz: 65_000_000, line_clocks: 1344, blank_lines: 38, fields: 1 };
     h.test_board().display_fifo.lock().scanout.set_mode(&mode);
     scan.vblank_start(0, 0);
+    display.head.request_frame();
     display.head.frame_now();
     let screen = display.screen().lock();
     assert_eq!((screen.width, screen.height), (1024, 768), "a new mode's size");

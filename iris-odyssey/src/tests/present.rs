@@ -22,27 +22,6 @@ fn observed(v: &Odyssey) -> Vec<(&'static str, u64, u64)> {
     })
 }
 
-/// The test screen, its windows RGB through a gamma ramp but for id 1, an index one.
-fn rgb_screen(v: &Odyssey) {
-    use crate::consts::{dispmode, ODSY_GAMMA_BASE, ODSY_GAMMA_GROUP};
-    v.state.with_stopped_board(|board| {
-        board.test_screen();
-        for i in 0..0x600u32 {
-            let v = i * 0x3ff / 0x5ff;
-            board.regs().set_lut((ODSY_GAMMA_BASE + i) as usize, v << 20 | v << 10 | v);
-        }
-        for id in 0..dispmode::COUNT {
-            let group = if id == 1 { 0 } else { ODSY_GAMMA_GROUP };
-            board.regs().set_dispmode(id as usize, 0x0096_4000 | 0xa << 9 | group << dispmode::GROUP_SHIFT);
-        }
-    });
-}
-
-/// The end of a run of stores, as the raster thread tells the unit.
-fn tick(v: &Odyssey) {
-    v.state.with_stopped_board(|board| board.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the GPU unit").tick(true, 0)));
-}
-
 #[test]
 fn direct_frames_read_nothing_back() {
     let Some(v) = gpu_board("v12") else { return };
