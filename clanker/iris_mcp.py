@@ -306,8 +306,8 @@ async def screenshot(x: int = 0, y: int = 0, width: int = 0, height: int = 0, ma
 
 @mcp.tool()
 async def screen_info(screen: int = 0) -> str:
-    """Screen size, hardware cursor and pointer position, whether the guest
-    has enabled the mouse, and buttons held."""
+    """Screen size, refresh rate, hardware cursor and pointer position, whether
+    the guest has enabled the mouse, and buttons held."""
     return await client.send_command(f"screen {screen} info" if screen else "screen info")
 
 @mcp.tool()
