@@ -22,6 +22,8 @@ pub mod gbe;
 pub mod gfx;
 pub mod mem;
 pub mod ram;
+#[cfg(test)]
+mod heap_ram;
 pub mod re;
 pub mod trace;
 

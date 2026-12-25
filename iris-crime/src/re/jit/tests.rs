@@ -3,7 +3,7 @@
 
 use super::super::*;
 use super::{Compiled, Key};
-use crate::mem::RamWindow;
+use crate::heap_ram::HeapRam;
 
 /// xorshift64.
 struct Rng(u64);
@@ -180,9 +180,9 @@ fn random_regs(rng: &mut Rng, textured: bool) -> Vec<u32> {
 /// The memory both runs share: colour and depth tiles, and the texture
 /// tiles filled with random texels.
 struct Bench {
-    ram: Arc<O2Memory>,
-    re: CrimeRe,
-    win: Mem<RamWindow>,
+    ram: Arc<HeapRam>,
+    re: Engine<HeapRam>,
+    win: Mem<HeapRam>,
     cbase: usize,
     zbase: usize,
     rng: Rng,
@@ -194,34 +194,29 @@ struct Bench {
 
 impl Bench {
     fn new(seed: u64) -> Bench {
-        let ram = Arc::new(O2Memory::from_kits(&[128, 128]).unwrap());
-        ram.set_ctrl(0, 0x100);
-        ram.set_ctrl(2, 0x100 | 4);
-        let re = CrimeRe::new(ram.clone());
-        let mut win = Mem::new(ram.window());
-        win.begin();
-        let cbase = win.dma_offset(COLOUR_TILE << 16, 0x10000).unwrap();
-        let zbase = win.dma_offset(DEPTH_TILE << 16, 0x10000).unwrap();
+        let ram = Arc::new(HeapRam::new(256 << 20));
+        let re = Engine::new(ram.clone());
+        let win = Mem::new(ram.view());
+        let (cbase, zbase) = ((COLOUR_TILE << 16) as usize, (DEPTH_TILE << 16) as usize);
         let mut rng = Rng(seed);
         for t in 0..16 {
-            let o = win.dma_offset((TEX_TILE0 + t) << 16, 0x10000).expect("texture tile mapped");
             let fill: Vec<u8> = (0..0x10000).map(|_| rng.next() as u8).collect();
-            win.write(o, &fill);
+            win.write(((TEX_TILE0 + t) << 16) as usize, &fill);
         }
         Bench { ram, re, win, cbase, zbase, rng, compared: 0, changed: (0, 0), keys: Default::default() }
     }
 
     /// Draw block `b` through the interpreter (`interp`) and the kernel `j`
     /// from the same random memory, and compare.
-    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut Mem<RamWindow>)) {
+    fn compare(&mut self, what: &str, j: &Compiled, b: &Block8, co: usize, zo: usize, extra: u64, interp: &mut dyn FnMut(&mut Mem<HeapRam>)) {
         let rows = |t: usize| t + b.y as usize * 512;
         let fill: Vec<u8> = (0..2 * 8 * 512).map(|_| self.rng.next() as u8).collect();
         let (cb, zb) = (self.cbase, self.zbase);
-        let put = |win: &mut Mem<RamWindow>| {
+        let put = |win: &mut Mem<HeapRam>| {
             win.write(rows(cb), &fill[..4096]);
             win.write(rows(zb), &fill[4096..]);
         };
-        let take = |win: &Mem<RamWindow>| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
+        let take = |win: &Mem<HeapRam>| (win.bytes(rows(cb), 4096), win.bytes(rows(zb), 4096));
         put(&mut self.win);
         interp(&mut self.win);
         let want = take(&self.win);
@@ -505,9 +500,8 @@ fn kernel_speed() {
         let j = Compiled::sync(key, sctx, ctx).unwrap();
         let blocks: Vec<Block8> = (0..256u32).map(|n| Block8 { x: 8 * (n % 16), y: 8 * (n / 16), mask: !0, fg: !0 }).collect();
         let reps = if tmode != 0 { 40 } else { 200 };
-        let time = |run: &mut dyn FnMut(&mut Mem<RamWindow>, &Block8)| {
-            let mut win = Mem::new(t.ram.window());
-            win.begin();
+        let time = |run: &mut dyn FnMut(&mut Mem<HeapRam>, &Block8)| {
+            let mut win = Mem::new(t.ram.view());
             let mut best = f64::MAX;
             for _ in 0..3 {
                 let t0 = std::time::Instant::now();
