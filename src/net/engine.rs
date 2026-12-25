@@ -36,6 +36,20 @@ const SNAPSHOT_EVERY: Duration = Duration::from_millis(200);
 /// expiry, TFTP retransmission, reassembly, half-closed TCP) run at this rate.
 const HOUSEKEEPING: Duration = Duration::from_millis(100);
 
+// Our limits per network card, against a guest using up our file descriptors:
+// each flow holds a host socket, and Apple's default limit is 256 in all.
+pub(super) const MAX_UDP_FLOWS: usize = if cfg!(target_vendor = "apple") { 64 } else { 256 };
+pub(super) const MAX_TCP_FLOWS: usize = MAX_UDP_FLOWS;
+pub(super) const MAX_ICMP_FLOWS: usize = 16;
+
+/// Drop the flows used longest ago until one more fits under `max`.
+pub(super) fn make_room<K: Copy + std::hash::Hash + Eq, V>(flows: &mut HashMap<K, V>, max: usize, used: impl Fn(&V) -> Instant) {
+    while flows.len() >= max {
+        let Some(oldest) = flows.iter().min_by_key(|(_, v)| used(v)).map(|(&k, _)| k) else { return };
+        flows.remove(&oldest);
+    }
+}
+
 pub struct NatEngine {
     pub(super) config: GatewayConfig,
     pub(super) host_dns: Option<(SocketAddr, Instant)>, // host DNS server and when it was read
