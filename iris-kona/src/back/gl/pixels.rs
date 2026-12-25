@@ -65,6 +65,8 @@ use crate::defs::*;
 use crate::stream::Stream;
 use std::collections::BTreeMap;
 
+mod plain;
+
 /// Most values a pixel map keeps. The pipe's and the client's table sizes are unknown (model cap).
 pub const MAP_LIMIT: u32 = 1 << 16;
 
@@ -701,6 +703,22 @@ fn image_size(h: &Header, len: usize) -> Option<(usize, usize)> {
     (ht <= len && w as u64 * ht as u64 <= MAX_IMAGE_PIXELS).then_some((w, ht))
 }
 
+/// Where each of `ht` rows starts in the draw's bytes.
+fn row_starts(g: &Geometry, row_mode: u32, ht: usize) -> Vec<usize> {
+    let mut row_at = Vec::with_capacity(ht);
+    let mut block = 0usize;
+    for j in 0..ht {
+        if row_mode == 0 {
+            row_at.push(g.start % 4 + j * g.stride);
+        } else {
+            let o = g.start.wrapping_add(j * g.stride) % 4;
+            row_at.push(block + o);
+            block += (o + g.row).div_ceil(4) * 4;
+        }
+    }
+    row_at
+}
+
 /// Decode a draw's image from its stream words.
 pub fn unpack(h: &Header, rec: &Record, bytes: &[u8]) -> Option<Image> {
     if matches!(h.format, FORMAT_CMYK | FORMAT_CMYKA) {
@@ -712,18 +730,7 @@ pub fn unpack(h: &Header, rec: &Record, bytes: &[u8]) -> Option<Image> {
     let packed = element_bytes(h.ty).is_some_and(|e| e.1);
     let esize = element_bytes(h.ty).map_or(0, |e| e.0);
     let n = components(h.format)?;
-    // Where row `j` starts in `bytes`.
-    let mut row_at = Vec::with_capacity(ht);
-    let mut block = 0usize;
-    for j in 0..ht {
-        if h.row_mode == 0 {
-            row_at.push(g.start % 4 + j * g.stride);
-        } else {
-            let o = g.start.wrapping_add(j * g.stride) % 4;
-            row_at.push(block + o);
-            block += (o + g.row).div_ceil(4) * 4;
-        }
-    }
+    let row_at = row_starts(&g, h.row_mode, ht);
     let swap = rec.swap_bytes;
     let int_plane = matches!(h.format, FORMAT_COLOUR_INDEX | FORMAT_STENCIL);
     let mut colour = Vec::new();
@@ -1075,6 +1082,10 @@ fn emit(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, img: &Image) {
             }
         }
     }
+    note_unapplied_stages(p, c);
+}
+
+fn note_unapplied_stages(p: &Pixels, c: &mut Counts) {
     if p.post[..4] != [1.0; 4] || p.post[4..8] != [0.0; 4] || p.post[8..12] != [1.0; 4] || p.post[12..] != [0.0; 4] {
         c.post_stages_ignored += 1;
     }
@@ -1307,7 +1318,18 @@ pub fn plane_command(gl: &mut Gl, c: &mut Counts, env: &Env<'_>, selector: u32, 
 pub fn draw(gl: &mut Gl, c: &mut Counts, env: &Env<'_>, hdr: &[u32; 8], bytes: &[u8]) {
     c.draws += 1;
     let Some(h) = Header::parse(hdr) else { return };
-    let Some(img) = unpack(&h, &gl.pix.unpack_in_force(), bytes) else {
+    let rec = gl.pix.unpack_in_force();
+    match plain::draw(gl, env, &h, &rec, bytes) {
+        Some(landed) => {
+            c.fragments += landed;
+            note_unapplied_stages(&gl.pix, c);
+        }
+        None => draw_general(gl, c, env, &h, &rec, bytes),
+    }
+}
+
+fn draw_general(gl: &mut Gl, c: &mut Counts, env: &Env<'_>, h: &Header, rec: &Record, bytes: &[u8]) {
+    let Some(img) = unpack(h, rec, bytes) else {
         c.refused += 1;
         return;
     };
