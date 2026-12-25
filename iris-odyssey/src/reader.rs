@@ -483,6 +483,8 @@ pub(super) struct DisplayShared {
     /// (`GpuRaster::tick`); the CPU unit leaves it at the maximum, so flips
     /// latch at once as before.
     pub covered: Arc<AtomicU64>,
+    /// Moves after each write to the GPU unit's memory (`GpuRaster::note_written`); the CPU unit leaves it.
+    pub gpu_written: Arc<AtomicU64>,
     pub front: Arc<Mutex<HostInterface>>,
     /// Swaps latched at a retrace.
     pub swaps: AtomicU64,
@@ -497,6 +499,7 @@ impl DisplayShared {
             gpu_scanout: OnceLock::new(),
             gpu_fault: crate::gpu_fault::GpuFault::new("VPro GPU raster"),
             covered: Arc::new(AtomicU64::new(u64::MAX)),
+            gpu_written: Arc::default(),
             front,
             swaps: AtomicU64::new(0),
         }
@@ -560,9 +563,11 @@ pub(super) struct ScanoutReader {
     /// The registers of the frame in progress.
     snap: DisplayRegs,
     snap_gen: u64,
-    /// What `frame` was composed from: the mode, the registers and the
-    /// displayed-buffer bits. None before the first.
-    composed: Option<(u64, u64, u32)>,
+    /// What the last frame was composed from: the mode, the registers, the
+    /// displayed-buffer bits and the GPU's memory. None before the first.
+    composed: Option<(u64, u64, u32, u64)>,
+    /// The last frame stayed on the GPU: `frame` and the target hold an older one.
+    on_gpu: bool,
     /// The last frame was composed for a store to board memory. The store's
     /// mark is not ordered against its data, so the frame may have missed
     /// the data; one more is composed to catch it.
@@ -646,26 +651,36 @@ impl ScanoutReader {
 
     /// As `update`, on the GPU scan-out with no readback: the frame stays
     /// in the scan-out's buffer, returned with its size, for a renderer on
-    /// the same device. None when there is no GPU scan-out, no frame, or it
-    /// fails (the caller then takes the `update` path).
+    /// the same device; `Some(None)` when that frame is as it was. None when
+    /// there is no GPU scan-out, no frame, or it fails (the caller then
+    /// takes the `update` path).
     #[cfg(feature = "wgpu")]
-    pub fn update_on_gpu(&mut self) -> Option<(wgpu::Buffer, u32, u32)> {
+    pub fn update_on_gpu(&mut self) -> Option<Option<(wgpu::Buffer, u32, u32)>> {
         let shared = self.shared();
         let scanout = shared.gpu_scanout.get()?;
         if shared.gpu_fault.is_set() {
             return None;
         }
+        // Before anything is read: a write that lands from here on is the next frame's.
+        let written = shared.gpu_written.load(Acquire);
         self.sync(&shared);
         if self.frame.is_empty() {
             return None;
         }
         let displayed = shared.front.lock().displayed_buffer;
         self.snap_gen = shared.regs.snapshot(&mut self.snap, self.snap_gen);
+        let now = Some((self.mode_gen, self.snap_gen, displayed, written));
+        if self.on_gpu && self.composed == now {
+            return Some(None);
+        }
         let frame = Frame::snapshot(&self.snap, displayed)?;
         let (w, h) = (frame.width.min(self.frame_width), frame.height.min(self.frame_height));
         let composed = scanout.lock().compose(&frame, &self.snap, w, h);
         match composed {
-            Ok(buffer) => Some((buffer, w, h)),
+            Ok(buffer) => {
+                (self.composed, self.on_gpu) = (now, true);
+                Some(Some((buffer, w, h)))
+            }
             Err(e) => {
                 fail_gpu(&shared.gpu_fault, "GPU scanout", e);
                 None
@@ -685,8 +700,8 @@ impl ScanoutReader {
     /// A frame composed for a store is followed by one more, since a store's
     /// mark can be seen before its data.
     ///
-    /// The scan-out on the GPU draws into memory with no store the CPU
-    /// sees, so there every frame is composed.
+    /// The GPU unit draws into memory with no store the CPU sees: there
+    /// `DisplayShared::gpu_written` says that it did.
     #[cfg(test)]
     pub fn update(&mut self) -> bool {
         !matches!(self.update_to(None), Composed::No)
@@ -707,6 +722,7 @@ impl ScanoutReader {
         // their stores instead: taken with the mark above.
         let mut stored = shared.vram.get().is_none_or(|mem| mem.take_written());
         stored |= shared.vram.get().and_then(|mem| mem.marks()).is_some_and(|m| m.take(&mut self.marks));
+        let written = shared.gpu_written.load(Acquire);
 
         self.sync(&shared);
         if self.frame.is_empty() {
@@ -714,9 +730,9 @@ impl ScanoutReader {
         }
         let displayed = shared.front.lock().displayed_buffer;
         self.snap_gen = shared.regs.snapshot(&mut self.snap, self.snap_gen);
-        let now = Some((self.mode_gen, self.snap_gen, displayed));
+        let now = Some((self.mode_gen, self.snap_gen, displayed, written));
         // Nothing the scan-out reads moved, but for what the marks name.
-        let quiet = !stored && !self.settling && self.composed == now && shared.gpu_scanout.get().is_none();
+        let quiet = !stored && !self.settling && self.composed == now && !self.on_gpu;
         self.skipped = false;
         if quiet && self.marks.is_empty() && !self.force {
             return Composed::No;
@@ -736,7 +752,7 @@ impl ScanoutReader {
                 self.skipped = true;
             }
         }
-        self.composed = now;
+        (self.composed, self.on_gpu) = (now, false);
         self.settling = stored;
         let gpu = shared.gpu_scanout.get();
         let (w, h) = (self.frame_width as usize, self.frame_height as usize);

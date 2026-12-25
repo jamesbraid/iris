@@ -812,6 +812,8 @@ pub(crate) struct GpuRaster {
     /// to it is submitted (`DisplayShared::covered`).
     stream_now: u64,
     stream: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Moved after each write to `vram` (`DisplayShared::gpu_written`).
+    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The CPU's mirror of the memory (`Vram` with its dirty map): what
     /// the front end's own paths read and write. Its dirty blocks go up
     /// before each batch; the blocks the batches wrote come back on
@@ -948,6 +950,7 @@ impl GpuRaster {
             opened: None,
             stream_now: 0,
             stream: None,
+            written: Default::default(),
             mirror: VramPtr::null(),
             fault: crate::gpu_fault::GpuFault::new("VPro GPU raster"),
             gpu_dirty: vec![0; blocks.div_ceil(64)],
@@ -1136,6 +1139,7 @@ impl GpuRaster {
             self.uploaded += hi - lo;
             self.uploaded_tiles += hi - lo;
         }
+        self.note_written();
     }
 
     /// The end of a run of the board's stores. The mirror's dirty blocks go
@@ -1166,10 +1170,18 @@ impl GpuRaster {
     }
 
     /// Publish the stream position the submitted work covers through `at`
-    /// (`DisplayShared::covered`), from now on.
-    pub fn publish_stream(&mut self, at: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    /// (`DisplayShared::covered`), and that memory was written through
+    /// `written`, from now on.
+    pub fn publish_stream(&mut self, at: std::sync::Arc<std::sync::atomic::AtomicU64>, written: std::sync::Arc<std::sync::atomic::AtomicU64>) {
         at.store(self.stream_now, std::sync::atomic::Ordering::Release);
         self.stream = Some(at);
+        self.written = written;
+    }
+
+    /// Say that `vram` was written, after what writes it is submitted or
+    /// queued: a frame composed from here on has it.
+    fn note_written(&self) {
+        self.written.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     fn publish_covered(&self) {
@@ -1230,6 +1242,7 @@ impl GpuRaster {
             self.vram.write(off, bytemuck::cast_slice(self.mirror.words_at(off, len)));
             self.uploaded += len;
             self.uploaded_blocks += len;
+            self.note_written();
         }
     }
 
@@ -1366,6 +1379,7 @@ impl GpuRaster {
             pass.dispatch_workgroups((w * h).div_ceil(64), 1, 1);
         }
         self.pending = Some(self.gpu.submit(enc));
+        self.note_written();
         let mut s = Slot::zeroed();
         s.views[0] = u.dst;
         let (x, y) = op.dst_xy;
@@ -1698,6 +1712,7 @@ impl GpuRaster {
         }
         if let Some(sub) = self.batch.flush(&self.pipelines, &[&self.sets[k].group]) {
             self.pending = Some(sub);
+            self.note_written();
         }
         self.last = None;
         self.opened = None;
@@ -1747,12 +1762,14 @@ impl GpuRaster {
         self.flush();
         self.vram.write(offset, bytemuck::cast_slice(words));
         self.uploaded += 8 * words.len() as u64;
+        self.note_written();
     }
 
     /// Zero all of board memory (the mirror has been zeroed by the caller).
     pub fn clear_all(&mut self) {
         self.flush();
         self.vram.clear(0, self.vram.size());
+        self.note_written();
         for w in self.gpu_dirty.iter_mut() {
             *w = 0;
         }
@@ -1775,6 +1792,7 @@ impl GpuRaster {
         self.gpu_dirty_any = false;
         self.mirror.clear_dirty();
         self.uploaded += self.mirror.size();
+        self.note_written();
         Ok(())
     }
 
