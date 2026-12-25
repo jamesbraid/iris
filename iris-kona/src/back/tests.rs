@@ -2,7 +2,7 @@
 //! drawing, scheduling and display they reach.
 
 use super::super::tests::{test_cfg, TestHost};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use super::super::Kona;
 use super::*;
 use std::sync::Arc;
@@ -349,8 +349,13 @@ fn a_poisoned_tile_scheduler_makes_the_board_dead() {
         let _ = b.tiles().submit(RasterJob::Clear(ClearJob { req, state }));
         b.drain();
     });
+    // The board's thread marks the board dead when it sees that.
+    kona.shared.dead.store(true, SeqCst);
     let why = kona.failure().expect("poisoned");
     assert!(why.contains("tile worker"), "{why}");
+    let out = Capture::default();
+    crate::traits::Device::execute_command(&*kona, "kona", &["status"], Box::new(out.clone())).unwrap();
+    assert!(out.text().contains(&why), "{}", out.text());
 }
 
 /// The placement's word 9 and the enable in word 10 become the draw state's
