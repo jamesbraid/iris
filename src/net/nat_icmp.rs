@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use super::engine::NatEngine;
+use super::engine::{make_room, NatEngine, MAX_ICMP_FLOWS};
 use super::packet::{self, Icmp, MacAddr};
 use super::wake::Watched;
 use crate::devlog::LogModule;
@@ -64,6 +64,9 @@ impl NatEngine {
             if self.icmp_nat.contains_key(&key) { "" } else { " [new]" });
         if self.icmp_unavailable {
             return;
+        }
+        if !self.icmp_nat.contains_key(&key) {
+            make_room(&mut self.icmp_nat, MAX_ICMP_FLOWS, |e| e.last_use);
         }
         let wake = &self.tx_wake;
         let entry = self.icmp_nat.entry(key).or_insert_with(|| {

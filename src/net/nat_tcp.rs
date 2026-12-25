@@ -6,7 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 
-use super::engine::{FlowKey, NatEngine};
+use super::engine::{FlowKey, NatEngine, MAX_TCP_FLOWS};
 use super::packet::{MacAddr, Tcp, TcpFlags, TcpHeader};
 use super::portmap::PORTMAP_PORT;
 use super::rsh::{RshSession, RSH_PORT};
@@ -72,6 +72,14 @@ impl NatEngine {
                 self.tcp_nat.remove(&key);
             }
             if !self.tcp_nat.contains_key(&key) {
+                // Finished connections linger; they go before a new one is refused.
+                if self.tcp_nat.len() >= MAX_TCP_FLOWS {
+                    self.tcp_nat.retain(|_, c| c.state != State::Closed);
+                }
+                if self.tcp_nat.len() >= MAX_TCP_FLOWS {
+                    self.tcp_reset(client_mac, src_ip, dst_ip, tcp);
+                    return;
+                }
                 self.tcp_open(client_mac, src_ip, dst_ip, tcp, key);
                 return;
             }
