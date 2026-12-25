@@ -9,8 +9,8 @@
 //! generator of eight channels. The InfiniteReality2E, 3 and 4
 //! change the boards, the board set and the texture size. A configuration may
 //! fit the two-channel DG5-2 instead of the DG5-8. The one-wire chain
-//! holds the geometry board's record, and in an Onyx 3000 the Ktown2's: the
-//! deskside has no link board. Part numbers, names and revisions are those of the ported model of
+//! holds the geometry board's record and, for a graphics module's first pipe,
+//! that of the link board: a Ktown in an Onyx2 rack, a Ktown2 in an Onyx 3000. Part numbers, names and revisions are those of the ported model of
 //! that pipe, or the capture a product's row names; ROM serials and barcodes
 //! are synthetic and marked so (the serial's top 32 bits are the marker
 //! 0x51454d55 and the barcode starts "EMU"; both follow the ported
@@ -502,10 +502,13 @@ fn barcode(letter: char, n: u32) -> String {
     format!("EMU{letter}{n:0w$}", w = width - 4)
 }
 
-/// The Ktown2 of a graphics module, which carries the pipe's link to its host.
+/// The Ktown of an Onyx2 rack, which carries the pipe's link to its host.
+const KTOWN: BoardRecord<'static> = BoardRecord { barcode: "EMUK00", part: "030-1067-001", revision: "F", name: "KTOWN" };
+
+/// The Ktown2 of an Onyx 3000's graphics module, which does the same.
 const KTOWN2: BoardRecord<'static> = BoardRecord { barcode: "EMUK00", part: "030-1593-001", revision: "H", name: "KTOWN2" };
 
-/// The identity bus: the geometry board's record on a DS2502, and the Ktown2's on an Onyx 3000's first pipe.
+/// The identity bus: the geometry board's record on a DS2502, and the link board's on a graphics module's first pipe.
 pub(super) struct Identity {
     pub bus: Bus,
 }
@@ -526,8 +529,13 @@ impl Identity {
         let mut bus = Bus::new();
         bus.add(Box::new(Ds2502::new(ONEWIRE_FAMILY, synthetic_serial(b'G', n), &record.image())));
         // The two pipes of a graphics module share one, which only the first shows.
-        if cfg.host == Host::Onyx3000 && cfg.identity_index == 0 {
-            bus.add(Box::new(Ds2502::new(ONEWIRE_FAMILY, synthetic_serial(b'K', n), &KTOWN2.image())));
+        let link = match (cfg.host, cfg.identity_index) {
+            (Host::Onyx2Rack, 0) => Some(KTOWN),
+            (Host::Onyx3000, 0) => Some(KTOWN2),
+            _ => None,
+        };
+        if let Some(link) = link {
+            bus.add(Box::new(Ds2502::new(ONEWIRE_FAMILY, synthetic_serial(b'K', n), &link.image())));
         }
         Identity { bus }
     }
