@@ -200,13 +200,13 @@ jobs:
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     - name: Build
-      run: cargo test -p iris -p iris-display -p iris-mgras -p iris-odyssey --lib --features wgpu --no-run
+      run: cargo test -p iris -p iris-display -p iris-gr2 -p iris-mgras -p iris-odyssey --lib --features wgpu --no-run
     # The unit tests: each unit against the CPU engine, word for word.
     - name: Run the GPU unit tests
       continue-on-error: ${{ !matrix.gates }}
       shell: bash
       run: |
-        cargo test -p iris -p iris-display -p iris-mgras -p iris-odyssey --lib --features wgpu -- --nocapture wgpu:: 2>&1 | tee units.log; exit ${PIPESTATUS[0]}
+        cargo test -p iris -p iris-display -p iris-gr2 -p iris-mgras -p iris-odyssey --lib --features wgpu -- --nocapture wgpu:: 2>&1 | tee units.log; exit ${PIPESTATUS[0]}
     # The boards on their GPU raster: faults, snapshots, direct presentation.
     - name: Run the GPU board tests
       if: ${{ !cancelled() && matrix.boards }}

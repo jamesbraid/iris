@@ -11,6 +11,7 @@
 //!   bt457.rs   Bt457 RAMDACs (inert)
 //!   gr2disp.rs display thread: retrace + composition + present
 //!   gr2comp.rs software compositor
+//!   wgpu/      the same compose on the window's GPU (wgpu feature)
 //!
 //! Data path: CPU FIFO writes go to `hq_fifo`, and the HQ2 thread turns them
 //! into RE3 register writes on `re3_fifo`. CPU writes to the RE3 register
@@ -19,6 +20,9 @@
 //! tolerated, as with REX3).
 //!
 //! The hardware reference for every value here is `ignore/gr2/*.h`.
+
+// wgpu's types nest too deep for the default limit when a test's window is checked for Send.
+#![recursion_limit = "256"]
 
 // The modules here were written as part of `iris` and name the layers
 // below through `crate::`; these keep those paths.
@@ -44,6 +48,8 @@ pub mod re3;
 pub mod re3_jit;
 mod snapshot;
 pub mod vc1;
+#[cfg(feature = "wgpu")]
+mod wgpu;
 pub mod xmap5;
 
 #[cfg(test)]
@@ -254,6 +260,9 @@ pub struct Gr2 {
     /// The display channel: screen, renderer slot and frame requests, run
     /// by the machine's refresh thread (`crate::display`).
     head: Arc<crate::display::HeadHandle>,
+    /// The window's device and the scan-out on it, None once it failed there.
+    #[cfg(feature = "wgpu")]
+    gpu_scanout: Mutex<Option<(Arc<iris_display::wgpu::Gpu>, Option<wgpu::Gr2Scanout>)>>,
     retrace_cb: Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
     status: Arc<crate::status::MachineStatus>,
     /// Annotated FIFO capture (`gr2 trace`); `trace_mask` gates the hot path.
@@ -362,6 +371,8 @@ impl Gr2 {
             #[cfg(test)]
             addr_of_mut!((*p).engines_alive).write(Arc::new(()));
             addr_of_mut!((*p).head).write(status.refresh().head(status.clone()));
+            #[cfg(feature = "wgpu")]
+            addr_of_mut!((*p).gpu_scanout).write(Mutex::new(None));
             addr_of_mut!((*p).retrace_cb).write(Mutex::new(None));
             addr_of_mut!((*p).status).write(status);
             addr_of_mut!((*p).trace).write(Mutex::new(debug::Gr2Trace::new(["hq", "re3", "cpu"], 2)));

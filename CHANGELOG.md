@@ -204,6 +204,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   behind the viewer unfogged.
 - GR2: OpenGL EXP2 fog is no longer 2.4 times too dense.
 - GR2: EXP and EXP2 fog follow the board's table: the farthest vertices take exactly the fog colour.
+- GR2: in a wgpu window the host's GPU composes the picture, so a changed frame takes under 1 ms of CPU time
+  instead of about 7. Not on software drivers such as lavapipe, where the CPU is faster.
 - GR2 (XZ/Elan/Extreme): an enabled OpenGL logic op now replaces blending instead of running after it.
 - GR2: the stencil buffer is 4 bits wide, as on the board, not 8.
 - GR2 (XZ/Elan/Extreme): points, bitmaps, characters and IRIS GL boxes are now depth-tested, stencilled and

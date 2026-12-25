@@ -149,6 +149,11 @@ chosen by the XMAP5 mode word, then blackout. The Bt457 read mask and gamma ramp
 are applied last. The code comments say several of these details are not checked
 against the hardware.
 
+When a wgpu window shows the board, the same rules run as a kernel on the window's
+GPU (`iris-gr2/src/wgpu`), which gets the frame buffer and the display tables for
+each new frame. Screenshots and VNC still get the CPU's frame, and so does the
+window if the GPU fails or is a software driver.
+
 ## Display and presentation
 
 The display refresh thread runs the board at the rate the guest programs: the

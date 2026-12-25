@@ -826,10 +826,12 @@ same device (`Want::gpu_is`). Newport composes its planes, XMAP modes,
 colour maps and cursor in software (`iris-ng1/src/compositor.rs`, a row at a
 time in runs of one window ID) or, under a wgpu window, with the same rules
 as a kernel on the window's device (`iris-ng1/src/wgpu`), uploading the
-planes only when the guest drew. The display state it composes from (VC2
-tables, DID runs, XMAP and CMAP snapshots) lives in `Ng1Screen`
-(`iris-ng1/src/screen.rs`) behind the board's `display` lock; the refresh
-thread takes the head's screen lock first, then that one.
+planes only when the guest drew. GR2 does the same (`gr2comp.rs` and
+`iris-gr2/src/wgpu`), except on a software driver, where the CPU is faster.
+The display state Newport composes from (VC2 tables, DID runs, XMAP and CMAP
+snapshots) lives in `Ng1Screen` (`iris-ng1/src/screen.rs`) behind the board's
+`display` lock; the refresh thread takes the head's screen lock first, then
+that one.
 
 A head's overlay is a layer of its own. For each presented frame the
 refresh thread asks `Head::overlay` to draw into `Screen::overlay` (0xAABBGGRR
@@ -1361,7 +1363,8 @@ reads the frame back as before. Newport's GPU raster (`raster = "wgpu"`)
 does the same in its direct mode, and its CPU raster composes on the
 window's device too, with `iris-ng1/src/wgpu` (the software compositor's
 rules as a kernel on the common scan-out driver, checked pixel for pixel
-against `SwCompositor`). The other boards' frames are uploaded from
+against `SwCompositor`), and so does GR2 (`iris-gr2/src/wgpu`, checked
+against `gr2comp`). The other boards' frames are uploaded from
 `Screen::fb_rgb`.
 
 The kernels are held to the CPU model word for word by parity tests
@@ -1417,8 +1420,8 @@ board it is. A board returns its `HeadHandle` from `GfxDisplay::head`, and the
 trait answers for the screen, the renderer slot and the frame requests from it.
 The refresh thread leaves the composed guest frame in
 `screen().rgba` (stride 2048, `0xAABBGGRR`, no status bar) and bumps
-`screen().frame_seq` each time it rewrites it. GR2, the O2 and InfiniteReality
-compose on the CPU and do this every frame, as do IMPACT and VPro unless the
+`screen().frame_seq` each time it rewrites it. The O2 and InfiniteReality
+compose on the CPU and do this every frame, as do GR2, IMPACT and VPro unless the
 window's renderer takes GPU frames (above). Newport composes inside the window's
 renderer, so it fills `rgba` only when asked: `request_frame` for one frame,
 `set_capture(true)` for every frame while a consumer (VNC) watches. In CPU-raster Newport operation, continuous capture switches the GL window to
