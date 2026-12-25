@@ -14,6 +14,8 @@ struct TestHead {
     composes: AtomicUsize,
     size: (usize, usize),
     pixel: AtomicU32,
+    /// What `changed` answers, once.
+    marked: AtomicBool,
 }
 
 impl TestHead {
@@ -25,6 +27,7 @@ impl TestHead {
             composes: AtomicUsize::new(0),
             size: (4, 2),
             pixel: AtomicU32::new(0xff00_0001),
+            marked: AtomicBool::new(false),
         })
     }
 
@@ -50,6 +53,9 @@ impl Head for TestHead {
         }
         self.say("capture");
         true
+    }
+    fn changed(&self) -> bool {
+        self.marked.swap(false, Ordering::SeqCst)
     }
     fn compose(&self, screen: &mut Screen, _want: Want) -> Composed {
         self.say("compose");
@@ -267,6 +273,46 @@ fn an_unchanged_picture_is_not_composed_again() {
     assert_eq!(rig.count("a present"), 1);
 }
 
+/// With no window and no reader only the first frame is composed, whichever way the board says it drew.
+#[test]
+fn a_head_nobody_watches_composes_only_its_first_frame() {
+    let rig = Rig::new();
+    let (head, handle) = rig.head("a");
+    *handle.renderer_slot().lock() = None;
+    handle.start();
+    for _ in 0..10 {
+        rig.run(20 * MS);
+        handle.damage();
+        head.marked.store(true, Ordering::SeqCst);
+    }
+    assert_eq!(head.composes.load(Ordering::SeqCst), 1);
+}
+
+/// Every kind of viewer gets what was drawn before it came, at the next retrace.
+#[test]
+fn a_viewer_gets_what_was_drawn_while_nobody_watched() {
+    let window = |h: &HeadHandle| *h.renderer_slot().lock() = Some(Box::new(TestRenderer { name: "a", log: Log::default() }));
+    let viewers: [&dyn Fn(&HeadHandle); 4] = [&window, &|h| h.request_frame(), &|h| h.request_screenshot(), &|h| h.set_capture(true)];
+    for (n, viewer) in viewers.into_iter().enumerate() {
+        for damaged in [true, false] {
+            let rig = Rig::new();
+            let (head, handle) = rig.head("a");
+            handle.set_screenshot_files(false);
+            *handle.renderer_slot().lock() = None;
+            handle.start();
+            rig.run(20 * MS);
+            head.pixel.store(0xff00_0002, Ordering::SeqCst);
+            if damaged { handle.damage() } else { head.marked.store(true, Ordering::SeqCst) }
+            rig.run(100 * MS);
+            assert_eq!(handle.screen().lock().fb_rgb[0], 0xff00_0001, "viewer {n}: composed for nobody");
+            viewer(&handle);
+            rig.run(HZ60_NS);
+            assert_eq!(handle.screen().lock().fb_rgb[0], 0xff00_0002, "viewer {n}, damaged {damaged}");
+            assert_eq!(head.composes.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
 /// Newport's fence: a head that is not ready keeps the old frame on screen
 /// and is asked again every retrace until it is.
 #[test]
@@ -338,6 +384,7 @@ fn a_slow_compose_sets_the_rate() {
     let head = Arc::new(Slow { clock: rig.clock.clone(), frames: AtomicUsize::new(0), starts: Mutex::new(Vec::new()) });
     let weak: Weak<dyn Head> = Arc::downgrade(&(head.clone() as Arc<dyn Head>));
     let handle = rig.refresh.add_head(weak, MachineStatus::detached());
+    *handle.renderer_slot().lock() = Some(Box::new(TestRenderer { name: "a", log: rig.log.clone() }));
     handle.start();
     rig.run(1_000 * MS);
     let frames = head.frames.load(Ordering::SeqCst) as u64;
@@ -499,6 +546,49 @@ fn stop_ends_the_blank_and_releases_the_renderer() {
     handle.start();
     rig.run(20 * MS);
     assert_eq!(rig.take(), ["a start0", "a end0", "a capture", "a compose", "a resize 4x2", "a present"]);
+}
+
+#[cfg(feature = "wgpu")]
+mod on_wgpu {
+    use super::*;
+
+    /// A board may answer `Unchanged` after a stop and a start: the frame it left on the GPU is shown.
+    #[test]
+    fn a_restart_shows_the_frame_held_on_the_gpu() {
+        let Some(gpu) = crate::wgpu::test_gpu::gpu() else { return };
+        struct Still(::wgpu::Buffer, AtomicBool);
+        impl Head for Still {
+            fn compose(&self, _: &mut Screen, _: Want) -> Composed {
+                if self.1.swap(true, Ordering::SeqCst) {
+                    return Composed::Unchanged;
+                }
+                Composed::Gpu { frame: self.0.clone(), width: 4, height: 2 }
+            }
+        }
+        struct Window(Arc<AtomicUsize>);
+        impl Renderer for Window {
+            fn present(&mut self, _: &Screen, _: &[u32]) {}
+            fn present_gpu_frame(&mut self, _: &::wgpu::Buffer, _: u32, _: u32, _: Option<&[u32]>, _: &[u32]) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let frame = gpu.device.create_buffer(&::wgpu::BufferDescriptor {
+            label: None, size: 32, usage: ::wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+        });
+        let rig = Rig::new();
+        let head = Arc::new(Still(frame, AtomicBool::new(false)));
+        let weak: Weak<dyn Head> = Arc::downgrade(&(head.clone() as Arc<dyn Head>));
+        let handle = rig.refresh.add_head(weak, MachineStatus::detached());
+        let shown = Arc::new(AtomicUsize::new(0));
+        *handle.renderer_slot().lock() = Some(Box::new(Window(shown.clone())));
+        handle.start();
+        rig.run(20 * MS);
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
+        handle.stop();
+        handle.start();
+        rig.run(200 * MS);
+        assert!(shown.load(Ordering::SeqCst) > 1, "the window stays empty");
+    }
 }
 
 /// A head stopped before the thread has run it once (a start and a stop
