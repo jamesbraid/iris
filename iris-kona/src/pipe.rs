@@ -1339,7 +1339,8 @@ impl Core {
     /// the full length into the buffer, a swap-in reads the buffer and
     /// discards it, and both complete at once.
     fn swap_bytes(a: &[u32]) -> u64 {
-        a[2] as u64 * a[3] as u64 * a[4] as u64
+        // Three words of the guest's: a product past 64 bits must stay past SWAP_MAX_BYTES.
+        (a[2] as u64 * a[3] as u64).saturating_mul(a[4] as u64)
     }
 
     fn mem_swap_out(&mut self, h: &Host, a: &[u32]) {
