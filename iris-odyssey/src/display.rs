@@ -13,7 +13,6 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 
 use crate::traits::CyclesPtr;
-use iris_display::display::Renderer;
 use crate::disp::{Screen, FB_STRIDE};
 use iris_display::display::{Composed, Head, HeadHandle, Want};
 
@@ -50,7 +49,7 @@ impl Display {
     }
 
     #[cfg(test)]
-    pub(super) fn renderer(&self) -> &Mutex<Option<Box<dyn Renderer>>> {
+    pub(super) fn renderer(&self) -> &Mutex<Option<Box<dyn iris_display::display::Renderer>>> {
         self.head.renderer_slot()
     }
 
@@ -291,15 +290,8 @@ impl ResolveCtx {
 }
 
 impl crate::gfx_display::GfxDisplay for Display {
-    fn display_stop(&self) -> &crate::gfx_display::DisplayStop { self.head.display_stop() }
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head.renderer_slot() }
-    fn screen(&self) -> &Mutex<Screen> { self.head.screen() }
-    fn request_screenshot(&self) { self.head.request_screenshot(); }
-    fn screenshot_pending(&self) -> bool { self.head.screenshot_pending() }
+    fn head(&self) -> &Arc<HeadHandle> { &self.head }
     fn cycles(&self) -> CyclesPtr { self.status.cycles() }
-    fn request_frame(&self) { self.head.request_frame(); }
-    fn frame_pending(&self) -> bool { self.head.frame_pending() }
-    fn set_capture(&self, on: bool) { self.head.set_capture(on); }
     fn hw_cursor(&self) -> Option<crate::gfx_display::HwCursor> {
         // A racy read of the registers, as the display thread's frame does.
         self.shared.get()?.regs.hw_cursor()

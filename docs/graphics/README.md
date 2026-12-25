@@ -154,5 +154,6 @@ The newer boards follow this pattern. It is not a rule.
    the hardware has a register interface there, typed jobs if it does not.
 5. Keep board memory behind one accessor.
 6. Compose on a display thread that reads memory without locking.
-7. Implement `GfxDisplay`.
+7. Implement `GfxDisplay`: `head` and `cycles`, `hw_cursor` if the board has one,
+   and `gpu` if it draws or composes on the host GPU.
 8. Add a recorded-stream replay test.
