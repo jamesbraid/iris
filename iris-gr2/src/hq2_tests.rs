@@ -1243,6 +1243,30 @@ fn gl_quad3(g: &Gr2, c: [f32; 3], v: [[f32; 3]; 4]) {
     cmd(g, 0x465, 0);
 }
 
+/// Points take the same per-vertex fog as polygons: linear fog to white over 0..1 turns black
+/// at eye z -0.5 mid grey.
+#[test]
+fn gl_point_is_fogged_like_a_polygon() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x027, 1);
+    cmd(g, 0x028, 0);
+    for v in [1.0f32; 5] { cmd(g, 0x028, fl(v)); }
+    cmd(g, 0x11d, 0);
+    cmd(g, 0x523, 0);
+    for x in [0.0, 0.0, 0.0] { cmd(g, 0x1982, fl(x)); }
+    for x in [100.5, 100.5, -0.5] { cmd(g, 0xa63, fl(x)); }
+    cmd(g, 0x168, 0);
+    cmd(g, 0x465, 0);
+    gl_quad3(g, [0., 0., 0.], [[200., 100., -0.5], [260., 100., -0.5], [260., 160., -0.5], [200., 160., -0.5]]);
+    g.wait_idle();
+    for (what, p) in [("point", gl_px(g, 100, 100)), ("polygon", gl_px(g, 230, 130))] {
+        let c = [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+        assert!(c.iter().all(|&v| v.abs_diff(128) <= 1), "{what}: {c:?}");
+    }
+}
+
 /// glprim --scene depth (6.5.22 trace values): 24-bit Z visual (23-bit
 /// range), GL_LESS, CZClear to depth 0x7FFFFF; red triangle at z = 0, blue
 /// band from z -0.5 (far) on the left to +0.5 (near) on the right.
