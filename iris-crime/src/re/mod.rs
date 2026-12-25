@@ -233,6 +233,9 @@ type IntfBuf = crate::gfifo::GFifo<IB_DEPTH>;
 /// Marks a 64-bit write in the interface buffer (offsets are below 0x8000).
 const WIDE: u32 = 1 << 31;
 
+/// Why a snapshot is refused while [`CrimeRe::stuck`].
+pub const STUCK: &str = "the O2's rendering engine has stopped drawing with writes still queued";
+
 pub struct CrimeRe {
     /// On a cache line of its own: the engine locks it for every entry,
     /// and the CPU's side writes the fields around it on every store.
@@ -277,6 +280,9 @@ pub struct CrimeRe {
     /// It opens the window of the race a status read guards against (see
     /// `read_reg_now`) on any host; zero, the default, waits not at all.
     transfer_lag: std::time::Duration,
+    /// How long one command may take before [`Self::stuck`] gives up on it.
+    /// An allowance, not a measurement.
+    stall_limit: std::time::Duration,
     /// The engine runs on its own thread ([`Self::start`]), working
     /// through the writes the CPU leaves in `ib`, as the real one works
     /// through its interface buffer while the CPU runs on. A write that
@@ -354,6 +360,7 @@ impl CrimeRe {
             next_ctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             next_sctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             drawn: std::sync::atomic::AtomicU64::new(0),
+            stall_limit: std::time::Duration::from_secs(10),
             transfer_lag: std::time::Duration::from_micros(
                 iris_env::CRIME_RE_LAG_US.or(0),
 
@@ -524,10 +531,37 @@ impl CrimeRe {
         self.ib.is_empty() && !self.busy.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Wait up to `limit` for the engine to finish what is queued: a
-    /// snapshot of its registers means nothing with writes still in the
-    /// interface buffer.
-    pub fn drain(&self, limit: std::time::Duration) -> bool {
+    /// Wait until the engine has carried out everything queued, however long
+    /// that takes. False if it is stuck.
+    pub fn finish(&self) -> bool {
+        while !self.idle() {
+            if self.stuck() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the engine has work and gets nowhere with it: its thread has
+    /// ended, or nothing was drawn for `stall_limit`.
+    pub fn stuck(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let drawn = || (self.drawn.load(Relaxed), self.transfers_done.load(Relaxed), self.pool.get().map_or(0, |p| p.retired()));
+        let (before, since) = (drawn(), std::time::Instant::now());
+        let mut spins = 0u32;
+        while !self.idle() && drawn() == before {
+            let ended = self.worker.lock().unwrap().as_ref().map_or(true, |w| w.is_finished());
+            if ended || since.elapsed() >= self.stall_limit {
+                return !self.idle();
+            }
+            spins = spins.saturating_add(1);
+            iris_base::sync::worker_wait_step(spins);
+        }
+        false
+    }
+
+    /// Wait up to `limit` for the engine to finish what is queued.
+    fn drain(&self, limit: std::time::Duration) -> bool {
         let until = std::time::Instant::now() + limit;
         let backoff = crossbeam_utils::Backoff::new();
         while !self.idle() {
@@ -851,7 +885,7 @@ impl CrimeRe {
 /// buffer is empty in every snapshot, so a load only sets registers.
 impl Saveable for CrimeRe {
     fn save_state(&self) -> toml::Value {
-        if !self.drain(std::time::Duration::from_secs(2)) {
+        if !self.finish() {
             eprintln!("crime-re: saving with {} writes still queued; they are lost", self.ib.len());
         }
         let mut t = toml::map::Map::new();
@@ -860,8 +894,8 @@ impl Saveable for CrimeRe {
     }
 
     fn load_state(&self, v: &toml::Value) -> Result<(), String> {
-        if !self.drain(std::time::Duration::from_secs(2)) {
-            return Err("crime-re: the engine is still busy".into());
+        if !self.finish() {
+            return Err(STUCK.into());
         }
         if let Some(r) = get_field(v, "regs") {
             load_u32_slice(r, &mut self.regs.lock().unwrap());

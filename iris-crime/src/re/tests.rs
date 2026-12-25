@@ -354,6 +354,61 @@ fn an_8bit_pixmap_copies_out_of_linear_b_into_the_root_window() {
     assert_eq!(&m.bytes(0x0100_0000 + 40, (0x0100_0000 + 44) - (0x0100_0000 + 40)), &[0, 0, 0, 0x21]);
 }
 
+/// An engine whose MTE transfers each take `lag`, and which counts as stuck
+/// after `limit` without one done.
+fn slow_engine(lag: u64, limit: u64) -> Arc<CrimeRe> {
+    let mut re = CrimeRe::new(Arc::new(O2Memory::single(32 << 20)));
+    re.transfer_lag = std::time::Duration::from_millis(lag);
+    re.stall_limit = std::time::Duration::from_millis(limit);
+    let re = Arc::new(re);
+    re.start(re.clone(), |r| r);
+    re
+}
+
+/// Queue `n` MTE transfers, then a write of FG.
+fn queue_transfers(re: &CrimeRe, n: usize, fg: u32) {
+    for (off, val) in std::iter::repeat((MTE_MODE | 0x800, 0x11)).take(n).chain([(FG, fg)]) {
+        assert_eq!(re.write32((0x1500_0000 + off) as u64, val), BUS_OK);
+    }
+}
+
+/// A slow engine is waited for past the stall limit as long as it gets on:
+/// a snapshot holds every write queued before it, and one loads.
+#[test]
+fn a_snapshot_waits_for_an_engine_that_is_slow() {
+    use crate::traits::Saveable;
+    let re = slow_engine(500, 2000);
+    let fg = || re.regs.lock().unwrap()[(FG / 4) as usize];
+    queue_transfers(&re, 6, 0x1234);
+    let state = re.save_state();
+    queue_transfers(&re, 6, 0x5678);
+    let loaded = re.load_state(&state);
+    re.stop();
+    assert_eq!(loaded, Ok(()));
+    assert_eq!(fg(), 0x1234, "the snapshot lost a queued write");
+}
+
+/// An engine that gets nowhere is given up on, whether its thread is held
+/// up or gone, and a load then changes nothing.
+#[test]
+fn a_snapshot_gives_up_on_an_engine_that_is_stuck() {
+    use crate::traits::Saveable;
+    let re = slow_engine(3000, 100);
+    let state = re.save_state();
+    let since = std::time::Instant::now();
+    queue_transfers(&re, 1, 0x1234);
+    assert!(re.stuck());
+    assert!(!re.finish());
+    assert!(re.load_state(&state).is_err());
+    assert!(since.elapsed() < re.transfer_lag, "it waited for the engine");
+    re.stop();
+    assert!(!re.stuck() && re.finish(), "nothing is queued");
+    queue_transfers(&re, 1, 0x5678);
+    assert!(re.stuck());
+    assert!(re.load_state(&state).is_err());
+    assert_eq!(re.regs.lock().unwrap()[(FG / 4) as usize], 0x1234);
+}
+
 /// NetBSD's Render text: an 8-bit glyph mask in linear B blended onto a
 /// 32-bit RGBA window with ZERO, ONE_MINUS_SRC_ALPHA (black text), and
 /// a 32-bit coloured one with SRC_ALPHA, ONE_MINUS_SRC_ALPHA, with the
