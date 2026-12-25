@@ -55,6 +55,10 @@ impl NatEngine {
             return;
         }
 
+        if self.config.isolate_host && super::nat_udp::is_this_host(dst_ip) {
+            return;
+        }
+
         let key = (u32::from(dst_ip), ident);
         dlog_dev!(LogModule::Net, "NAT ICMP {} → {} ident={} seq={} ttl={}{}", src_ip, dst_ip, ident, seq, ttl,
             if self.icmp_nat.contains_key(&key) { "" } else { " [new]" });

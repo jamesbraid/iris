@@ -40,6 +40,20 @@ pub(super) fn allow_large_datagrams(sock: &UdpSocket) {
     let _ = socket2::SockRef::from(sock).set_send_buffer_size(65_535);
 }
 
+/// Whether a host socket sending to `ip` would reach this machine.
+pub(super) fn is_this_host(ip: Ipv4Addr) -> bool {
+    // 0/8 connects to loopback, a group has local listeners and 169.254/16
+    // holds cloud metadata services. Otherwise only an address of ours binds.
+    ip.is_loopback() || ip.octets()[0] == 0 || ip.is_multicast() || ip.is_broadcast()
+        || ip.is_link_local() || may_be_ours(UdpSocket::bind((ip, 0)))
+}
+
+/// Only "address not available" says an address is not ours. Any other failure
+/// (no descriptors left, which a guest can cause) must not let the guest through.
+pub(super) fn may_be_ours<T>(bound: std::io::Result<T>) -> bool {
+    !matches!(bound, Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// Guest UDP endpoint: (guest IP, guest port).
 pub(super) type UdpKey = (u32, u16);
 
@@ -93,7 +107,7 @@ impl NatEngine {
                               if to_gw { "relayed to the host's port 69: tftp_dir is not set" }
                               else { "relayed to that address: it is not the gateway" });
                 }
-                let (ip, port) = self.gateway_to_host(dst_ip, dport);
+                let Some((ip, port)) = self.gateway_to_host(dst_ip, dport) else { return };
                 self.udp_relay(src_mac, src_ip, sport, visible, SocketAddrV4::new(ip, port), payload);
             }
         }
@@ -168,18 +182,19 @@ impl NatEngine {
         }
     }
 
-    /// The host address a guest packet to `dst_ip:dport` really goes to. The
-    /// gateway is virtual: traffic to it goes to host loopback on the same port
-    /// (the guest reaches any host service on 127.0.0.1), except an XDMCP
-    /// session's X11 port, which goes to the real X server the ALG recorded.
-    pub(super) fn gateway_to_host(&self, dst_ip: Ipv4Addr, dport: u16) -> (Ipv4Addr, u16) {
+    /// The host address a guest packet to `dst_ip:dport` really goes to, or
+    /// None if `nat_isolate_host` keeps the guest from it. The gateway is
+    /// virtual: traffic to it goes to host loopback on the same port, except an
+    /// XDMCP session's X11 port, which goes to the real X server the ALG recorded.
+    pub(super) fn gateway_to_host(&self, dst_ip: Ipv4Addr, dport: u16) -> Option<(Ipv4Addr, u16)> {
+        let isolate = self.config.isolate_host;
         if dst_ip != self.config.gateway_ip {
-            return (dst_ip, dport);
+            return (!(isolate && is_this_host(dst_ip))).then_some((dst_ip, dport));
         }
         if let Some(&xserver) = self.xdmcp_sessions.get(&dport) {
-            return (xserver, dport);
+            return Some((xserver, dport));
         }
-        (Ipv4Addr::LOCALHOST, dport)
+        (!isolate).then_some((Ipv4Addr::LOCALHOST, dport))
     }
 
     /// The reverse of `gateway_to_host`: what the guest should see as the source.

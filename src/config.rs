@@ -382,6 +382,8 @@ pub struct NetworkConfig {
     pub nat_subnet:   Option<NatSubnet>,
     /// Where NAT sends guest DNS queries; None follows the host's DNS server.
     pub dns_upstream: Option<std::net::SocketAddr>,
+    /// Refuse guest traffic that NAT would relay to this machine.
+    pub isolate_host: bool,
     /// Backend selection: NAT (default), PCAP, stream segment or disconnected.
     pub mode:         NetMode,
     /// Host interface name to bridge onto when `mode == Pcap`. None = auto-pick
@@ -413,6 +415,7 @@ impl Default for NetworkConfig {
             port_forward: Vec::new(),
             nat_subnet: None,
             dns_upstream: None,
+            isolate_host: false,
             mode: NetMode::default(),
             pcap_interface: None,
             nfs_pcap_ip: None,
@@ -2318,6 +2321,10 @@ pub struct MachineConfig {
     /// The DNS server NAT sends guest queries to, as `IP:PORT`, instead of the host's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nat_dns: Option<std::net::SocketAddrV4>,
+    /// Keep the guest from reaching this machine through NAT: no loopback and
+    /// no address of the host's own. NAT only. See NETWORKING.md.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nat_isolate_host: bool,
 
     /// CI mode: opens a control socket for automation, applies speed-favoring
     /// fidelity shortcuts. Hides the host window unless ci_display is set;
@@ -2712,6 +2719,7 @@ impl Default for MachineConfig {
             cheritest_dump_hook: false,
             nat_subnet: None,
             nat_dns: None,
+            nat_isolate_host: false,
             ci: false,
             ci_socket: default_ci_socket(),
             ci_display: false,
@@ -3584,6 +3592,10 @@ impl MachineConfig {
                 return Err(format!("nat_subnet \"{}\": {}", s, e));
             }
         }
+        // A bridged guest or a stream peer gets no NAT for this to restrict.
+        if self.nat_isolate_host && matches!(self.net_end().end()?.0, NetMode::Pcap | NetMode::Stream) {
+            return Err("nat_isolate_host applies only to the NAT: the net entry's backend is not nat".into());
+        }
         let emu_id = self.machine.emu_id;
         if emu_id > crate::identity::EMU_ID_MAX {
             return Err(format!("machine identity: emu_id must be 0 to {}, not {emu_id}", crate::identity::EMU_ID_MAX));
@@ -3728,6 +3740,7 @@ impl MachineConfig {
             port_forward: self.port_forward.clone(),
             nat_subnet,
             dns_upstream: self.nat_dns.map(Into::into),
+            isolate_host: self.nat_isolate_host,
             mode,
             pcap_interface: arg.filter(|_| mode == NetMode::Pcap).map(String::from),
             nfs_pcap_ip:  self.network.nfs_pcap_ip,
@@ -5102,6 +5115,15 @@ newport_mode = \"readback\"
         cfg.machine.cpu = Some("r10000".into());
         cfg.set_disk(3, ScsiDeviceConfig { kind_field: ScsiKind::Daynaport, ..Default::default() });
         assert!(cfg.validate().unwrap_err().contains("daynaport"));
+    }
+
+    #[test]
+    fn nat_isolate_host_reaches_the_gateway_and_needs_the_nat() {
+        let mut cfg = MachineConfig::from_toml_str("nat_isolate_host = true").unwrap();
+        cfg.validate().unwrap();
+        assert!(crate::net::GatewayConfig::from_network(&cfg.network()).isolate_host);
+        cfg.set_net(NetMode::Stream, Some("tcp:127.0.0.1:7000"));
+        assert!(cfg.validate().unwrap_err().contains("nat_isolate_host"));
     }
 
     /// A `stream:` backend needs a parseable peer, on every machine.
