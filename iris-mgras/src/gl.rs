@@ -2178,11 +2178,20 @@ impl Gl {
             _ => 0xFFFF_FFFF,
         };
         let wpr_out = (w * bpp).div_ceil(4);
+        let pack = |v: f64, out: &mut Vec<u8>| {
+            let v = if index { (v.round() as i64 & wrap) as f64 } else { v };
+            super::rss::pack_comp(ty, v, out);
+        };
+        let bytes_only = esize == 1 && !matches!(ty, 1 | 3 | 5 | 7);
+        let table = (bytes_only && w * h >= super::pixpipe::TABLE_MIN_PIXELS)
+            .then(|| self.pix.byte_table(lut, comps, out_comps, pack))
+            .flatten();
         let mut out = Vec::with_capacity(wpr_out * 4 * h);
         for r in 0..h {
-            for v in self.pix.run_row(lut, &bytes[r * stride..r * stride + row_in], w, out_comps) {
-                let v = if index { (v.round() as i64 & wrap) as f64 } else { v };
-                super::rss::pack_comp(ty, v, &mut out);
+            let row = &bytes[r * stride..r * stride + row_in];
+            match &table {
+                Some(table) => table.row(row, &mut out),
+                None => self.pix.run_row(lut, row, w, out_comps).into_iter().for_each(|v| pack(v, &mut out)),
             }
             out.resize(wpr_out * 4 * (r + 1), 0);
         }

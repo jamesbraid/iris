@@ -162,6 +162,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - IMPACT textured drawing is faster in both the raster JIT and the interpreter: the JIT steps its colour and
   texture planes instead of multiplying per pixel, fills take the row-run path even with the JIT on, and the
   interpreter fetches whole texture cells at once. IMPACT machines.
+- IMPACT draws images from the host (`glDrawPixels`) with far less host CPU: a full 1280x1024 RGBA image takes about 15 ms
+  instead of about 210. IMPACT machines.
 - O2 textured drawing is faster in the interpreter (the path taken with the JIT off) and the raster thread no
   longer spins for cores its workers need: texture wrapping, fetching and coordinate division do less per texel.
   O2.
