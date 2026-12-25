@@ -248,6 +248,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Storage
 
+- Fuel and Tezro: Fibre Channel disks are flushed at power-off and exit like the other disks.
 - A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.

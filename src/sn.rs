@@ -846,6 +846,15 @@ impl BoardIo {
         }
         self.devices.extend(cards.devices());
         self.monitor.extend(cards.devices());
+        // After the board's buses: a snapshot pairs those with its slots and adds the cards' itself.
+        let (disks, on_cards) = (std::mem::replace(&mut self.disks, Box::new(|_| {})), cards.clone());
+        self.disks = Box::new(move |f| {
+            disks(&mut |board| {
+                let mut all = board.to_vec();
+                all.extend(on_cards.disk_buses().into_iter().map(|d| d.bus));
+                f(&all)
+            })
+        });
         let (reset, cards) = (std::mem::replace(&mut self.reset, Box::new(|| {})), cards.clone());
         self.reset = Box::new(move || {
             cards.power_on();
