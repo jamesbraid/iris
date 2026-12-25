@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
-use super::engine::NatEngine;
+use super::engine::{make_room, NatEngine, MAX_UDP_FLOWS};
 use super::packet::{MacAddr, Udp};
 use super::services::{BOOTP_SERVER_PORT, DNS_PORT};
 use super::wake::Watched;
@@ -119,6 +119,7 @@ impl NatEngine {
                  visible: SocketAddrV4, real: SocketAddrV4, payload: &[u8]) {
         let key: UdpKey = (u32::from(src_ip), sport);
         if !self.udp_nat.contains_key(&key) {
+            make_room(&mut self.udp_nat, MAX_UDP_FLOWS, |e| e.last_use);
             let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
                 dlog_dev!(LogModule::Net, "NAT UDP: no host socket for guest :{}", sport);
                 return;

@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::packet::{self, Ether, Ipv4Route, MacAddr, TcpFlags, TcpHeader, TCP_MSS};
+use super::engine::{make_room, MAX_TCP_FLOWS, MAX_UDP_FLOWS};
 use super::nat_udp::{note_peer, MAX_PEERS};
 use super::{GatewayConfig, NatControl, NatEngine};
 use crate::config::{ForwardBind, ForwardProto, PortForwardConfig};
@@ -1783,4 +1784,60 @@ fn a_failed_bind_proves_nothing_unless_the_address_is_not_ours() {
     assert!(super::nat_udp::may_be_ours::<()>(Err(no_descriptors)));
     assert!(super::nat_udp::may_be_ours(Ok(())));
     assert!(!super::nat_udp::may_be_ours::<()>(Err(Error::from(ErrorKind::AddrNotAvailable))));
+}
+
+/// Each flow holds a host socket, so their number is bounded.
+#[test]
+fn udp_flows_give_way_to_newer_ones() {
+    let (port, h) = udp_echo_host();
+    let (resolver, dns) = dns_responder();
+    let mut net = TestNet::new(GatewayConfig { dns_upstream: Some(resolver), ..Default::default() });
+    let gw = net.gw_ip;
+    for i in 0..MAX_UDP_FLOWS as u16 + 8 {
+        let id = net.next_id();
+        let f = net.route_to(gw).udp(id, 40000 + i, port, b"hi");
+        net.send(f);
+        assert_eq!(net.wait_udp(40000 + i).2, b"hi");
+    }
+    assert_eq!(net.e.udp_nat.len(), MAX_UDP_FLOWS);
+    // A full table still takes a DNS query.
+    let id = net.next_id();
+    let f = net.route_to(gw).udp(id, 30001, 53, b"query");
+    net.send(f);
+    net.wait_udp(30001);
+    dns.join().unwrap();
+    let id = net.next_id();
+    let f = net.route_to(gw).udp(id, 30000, port, b"quit");
+    net.send(f);
+    h.join().unwrap();
+}
+
+#[test]
+fn a_tcp_connection_past_the_limit_is_refused() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (mut net, forwarded) = forward_net(ForwardProto::Tcp, 23);
+    let gw = net.gw_ip;
+    let mut held = Vec::new();
+    for i in 0..MAX_TCP_FLOWS as u16 {
+        let (_, flags) = GuestTcp::connect(&mut net, gw, port, 40000 + i);
+        assert!(!flags.rst(), "connection {i}");
+        held.push(listener.accept().unwrap());
+    }
+    assert!(GuestTcp::connect(&mut net, gw, port, 30000).1.rst());
+    // A port forward into the guest is not refused.
+    let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, forwarded)).unwrap();
+    net.wait_for("the forward's SYN", |f| {
+        Ether::parse(f).and_then(|e| e.ipv4()).and_then(|i| i.tcp()).is_some_and(|t| t.dport() == 23 && t.flags().syn())
+    });
+}
+
+#[test]
+fn make_room_drops_the_flow_used_longest_ago() {
+    let now = Instant::now();
+    let mut flows: HashMap<u8, Instant> = (0..3).map(|i| (i, now + Duration::from_secs(u64::from(i)))).collect();
+    make_room(&mut flows, 3, |t| *t);
+    let mut left: Vec<u8> = flows.into_keys().collect();
+    left.sort();
+    assert_eq!(left, [1, 2]);
 }
