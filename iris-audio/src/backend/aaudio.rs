@@ -16,7 +16,7 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,11 +36,15 @@ const RETRY: Duration = Duration::from_millis(500);
 const CHECK: Duration = Duration::from_millis(1000);
 /// How often frames are discarded while there is no stream.
 const NULL_PERIOD: Duration = Duration::from_millis(5);
+/// How long `open_output` waits for the first open, which has no timeout of
+/// its own and can hold the machine's start.
+const OPEN_WAIT: Duration = Duration::from_secs(2);
 /// Bursts kept in the device's buffer: the emulator keeps every core busy,
 /// and one burst of slack is not enough for a callback scheduled late.
 const BURSTS: i32 = 3;
 
 /// The part of AAudio the backend uses, as the NDK's headers declare it.
+#[cfg(target_os = "android")]
 #[allow(non_snake_case, non_camel_case_types)]
 mod sys {
     use std::ffi::c_void;
@@ -86,6 +90,10 @@ mod sys {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+#[path = "aaudio_fake.rs"]
+mod sys;
+
 use sys::AAudioStream;
 
 #[derive(Default)]
@@ -110,6 +118,8 @@ struct Control {
     lost: AtomicBool,
     /// Underruns of streams already closed, so the count never goes back.
     underruns: AtomicU64,
+    /// An open has not returned.
+    opening: AtomicBool,
     /// Whether a stream is playing. Its lock is the one the thread sleeps under.
     playing: Mutex<bool>,
     wake: Condvar,
@@ -268,6 +278,21 @@ unsafe fn idle(feed: *mut Feed, pacer: &mut Option<Pacer>, control: &Control, un
     }
 }
 
+/// [`open`], marked so that a drop does not wait for it. `None` once told to stop.
+unsafe fn attempt(request: &OutputRequest, feed: *mut Feed, control: &Arc<Control>) -> Option<Result<Session, String>> {
+    {
+        // The lock `Drop` sets `stop` under: no open begins after it has looked.
+        let _held = control.playing();
+        if control.stop.load(Relaxed) {
+            return None;
+        }
+        control.opening.store(true, Relaxed);
+    }
+    let opened = unsafe { open(request, feed, control) };
+    control.opening.store(false, Relaxed);
+    Some(opened)
+}
+
 /// The stream's thread.
 unsafe fn run(control: &Arc<Control>, request: &OutputRequest, render: Box<dyn Render>, ready: SyncSender<Result<(), Error>>) {
     unsafe {
@@ -277,7 +302,8 @@ unsafe fn run(control: &Arc<Control>, request: &OutputRequest, render: Box<dyn R
 
         // The caller waits for the first open, so that its failure is the
         // caller's to handle, unless it asked for a stream regardless.
-        let mut session = match open(request, feed, control) {
+        let Some(first) = attempt(request, feed, control) else { return };
+        let mut session = match first {
             Ok(s) => Some(s),
             Err(_) if request.null_fallback => {
                 if (*feed).format.is_none() {
@@ -291,9 +317,8 @@ unsafe fn run(control: &Arc<Control>, request: &OutputRequest, render: Box<dyn R
             }
         };
         *control.playing() = session.is_some();
-        if ready.send(Ok(())).is_err() {
-            return;
-        }
+        // A caller that stopped waiting has dropped the other end.
+        let _ = ready.send(Ok(()));
         drop(ready);
 
         let mut pacer = None;
@@ -305,7 +330,8 @@ unsafe fn run(control: &Arc<Control>, request: &OutputRequest, render: Box<dyn R
                 continue;
             }
             let began = Instant::now();
-            match open(request, feed, control) {
+            let Some(opened) = attempt(request, feed, control) else { break };
+            match opened {
                 Ok(s) => {
                     session = Some(s);
                     *control.playing() = true;
@@ -332,7 +358,10 @@ impl StreamHandle for AAudioOutput {
 impl Drop for AAudioOutput {
     fn drop(&mut self) {
         self.control.wake_for(&self.control.stop);
-        if let Some(t) = self.thread.take() {
+        // A thread still inside an open is left to close what it gets.
+        if let Some(t) = self.thread.take()
+            && !self.control.opening.load(Relaxed)
+        {
             let _ = t.join();
         }
     }
@@ -346,15 +375,26 @@ impl Backend for AAudioBackend {
             stop: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
+            // Until the thread gets there, so that a drop does not wait for it.
+            opening: AtomicBool::new(true),
             playing: Mutex::new(false),
             wake: Condvar::new(),
         });
         let (ready, opened) = sync_channel(1);
         let (control_t, request) = (control.clone(), request.clone());
+        let null_fallback = request.null_fallback;
         let thread = std::thread::Builder::new()
             .name("iris-audio aaudio".into())
             .spawn(move || unsafe { run(&control_t, &request, render, ready) })?;
-        match opened.recv() {
+        match opened.recv_timeout(OPEN_WAIT) {
+            Err(RecvTimeoutError::Timeout) => {
+                if null_fallback {
+                    Ok(Box::new(AAudioOutput { control, thread: Some(thread) }))
+                } else {
+                    control.wake_for(&control.stop);
+                    Err(fail("opening the output did not finish"))
+                }
+            }
             Ok(Ok(())) => Ok(Box::new(AAudioOutput { control, thread: Some(thread) })),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -365,5 +405,68 @@ impl Backend for AAudioBackend {
                 Err(fail("the stream's thread ended before it opened the output"))
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    struct Silence;
+    impl Render for Silence {
+        fn configure(&mut self, _: DeviceFormat) {}
+        fn render(&mut self, out: &mut [f32], _: &RenderInfo) {
+            out.fill(0.0);
+        }
+    }
+
+    fn open(null_fallback: bool) -> Result<Box<dyn StreamHandle>, Error> {
+        let request = OutputRequest { name: "test".into(), channels: 2, rate: 48000, latency: None, null_fallback };
+        let (done, opened) = channel();
+        std::thread::spawn(move || done.send(AAudioBackend.open_output(&request, Box::new(Silence))));
+        opened.recv_timeout(Duration::from_secs(10)).expect("open_output did not return")
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The fake device is process-wide.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_device_that_does_not_open_does_not_hold_the_caller() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        sys::hold(true);
+        let output = open(true).expect("an optional output");
+        assert_eq!(output.device(), "");
+        assert!(open(false).is_err(), "a required output has no device");
+
+        sys::hold(false);
+        until("the late open is used", || !output.device().is_empty());
+        drop(output);
+    }
+
+    #[test]
+    fn a_drop_does_not_wait_for_a_reopen() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        sys::refuse(true);
+        let output = open(true).expect("an optional output");
+        sys::hold(true);
+        until("the retry is inside the open", || sys::held() > 0);
+        let (done, dropped) = channel();
+        std::thread::spawn(move || {
+            drop(output);
+            done.send(())
+        });
+        let returned = dropped.recv_timeout(Duration::from_secs(10));
+        sys::hold(false);
+        sys::refuse(false);
+        returned.expect("the drop did not return");
     }
 }
