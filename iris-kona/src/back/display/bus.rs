@@ -8,6 +8,7 @@
 //! A graphics-to-video option adds its own registers (kona devices/dg/gvo-option.md, section 3).
 
 use crate::defs::OPTION_GVO;
+use crate::devlog::{devlog_is_active, notice_due, LogModule};
 use crate::ident::Display;
 use crate::stream::Stream;
 use std::collections::BTreeMap;
@@ -23,6 +24,8 @@ const LOGIC_TAKEN: u32 = 0x80;
 /// The GVO's status, read-only: both serializers locked and timing codes on the links.
 const GVO_STATUS: u32 = 0xcf00;
 const GVO_HEALTHY: u32 = 0xc;
+/// Write-only: the diagnostics write 0 here to pass time.
+const GVO_DELAY: u32 = 0xc008;
 
 /// Whether a video output chip keeps a write to `register`: not its status word, its sequencer's indexed
 /// ports, or its clock's read-back and data.
@@ -86,6 +89,18 @@ impl Bus {
         plain(address, self.channels) || self.gvo && gvo_plain(address)
     }
 
+    /// Log an access to an option board's address that nothing answers. The limit is by page, so a guest that walks
+    /// the bus cannot flood the log.
+    fn unanswered(&self, what: &str, address: u32) {
+        let known = self.keeps(address) || self.gvo && matches!(address, GVO_DELAY | GVO_STATUS);
+        if address < END || known || !devlog_is_active(LogModule::Kona) {
+            return;
+        }
+        if let Some(n) = notice_due((file!(), line!()), (what, (address >> 8).min(0x100))) {
+            crate::dlog!(LogModule::Kona, "kona: display-bus {what} at {address:#x}, which nothing answers (#{n} in its page)");
+        }
+    }
+
     pub fn clear(&mut self) {
         self.words.clear();
     }
@@ -94,7 +109,7 @@ impl Bus {
         match address {
             // The GVO's broadcast address, which writes both of its video output chips.
             0xe800..=0xe8ff if self.gvo => [0xc800, 0xc900].into_iter().for_each(|chip| self.write(chip | address & 0xff, value)),
-            _ if !self.keeps(address) => {}
+            _ if !self.keeps(address) => self.unanswered("write", address),
             LOGIC_DATA => _ = self.words.insert(address, LOGIC_TAKEN),
             _ => {
                 if address == LOGIC_CONTROL && value & 1 != 0 {
@@ -108,7 +123,10 @@ impl Bus {
     pub fn read(&self, address: u32) -> u32 {
         match address {
             GVO_STATUS if self.gvo => GVO_HEALTHY,
-            _ => self.words.get(&address).copied().unwrap_or(0),
+            _ => self.words.get(&address).copied().unwrap_or_else(|| {
+                self.unanswered("read", address);
+                0
+            }),
         }
     }
 
@@ -138,5 +156,31 @@ mod tests {
         assert_eq!(logic_writes(&[0, 16, 0x0102_0304, 0x0506_0708, 0x090a_0b0c, 0x0d0e_0f10]), data(1..=16));
         assert_eq!(logic_writes(&[0, 0, 0x0102_0304, 0, 0, 0]), []);
         assert_eq!(logic_writes(&[0, u32::MAX, 0x0102_0304, 0, 0, 0]), [(0x8900, 1)]);
+    }
+
+    /// An access nothing answers is logged, a repeated one less and less often. One the board answers is not.
+    #[test]
+    fn an_unanswered_option_access_is_logged_without_flooding() {
+        use crate::devlog::DEVLOG;
+        let out = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let sink: crate::devlog::DevLogWriter = out.clone();
+        DEVLOG.add_sink(sink.clone());
+        DEVLOG.select("kona", true).unwrap();
+        let config = crate::ident::KonaConfig { display: Some(crate::ident::DisplayBoard::Dg5_2Gvo), ..Default::default() };
+        let mut bus = Bus::new(config.display());
+        for i in 0..100 {
+            bus.write(0xa500 + i, 1);
+            bus.read(0xa500 + i);
+            bus.write(0xc3f0, 1);
+            bus.write(0xc104, 1);
+            bus.read(0xc103);
+        }
+        DEVLOG.select("kona", false).unwrap();
+        DEVLOG.remove_sink(&sink);
+        let text = String::from_utf8(out.lock().clone()).unwrap();
+        let count = |what: &str| text.matches(what).count();
+        // The first four, then 8, 16, 32 and 64.
+        assert_eq!((count("write at 0xa5"), count("read at 0xa5"), count("write at 0xc3f0")), (8, 8, 8), "{text}");
+        assert_eq!(count("at 0xc10"), 0);
     }
 }
