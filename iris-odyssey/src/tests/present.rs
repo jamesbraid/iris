@@ -21,6 +21,27 @@ fn observed(v: &Odyssey) -> Vec<(&'static str, u64, u64)> {
     })
 }
 
+/// The test screen, its windows RGB through a gamma ramp but for id 1, an index one.
+fn rgb_screen(v: &Odyssey) {
+    use crate::consts::{dispmode, ODSY_GAMMA_BASE, ODSY_GAMMA_GROUP};
+    v.state.with_stopped_board(|board| {
+        board.test_screen();
+        for i in 0..0x600u32 {
+            let v = i * 0x3ff / 0x5ff;
+            board.regs().set_lut((ODSY_GAMMA_BASE + i) as usize, v << 20 | v << 10 | v);
+        }
+        for id in 0..dispmode::COUNT {
+            let group = if id == 1 { 0 } else { ODSY_GAMMA_GROUP };
+            board.regs().set_dispmode(id as usize, 0x0096_4000 | 0xa << 9 | group << dispmode::GROUP_SHIFT);
+        }
+    });
+}
+
+/// The end of a run of stores, as the raster thread tells the unit.
+fn tick(v: &Odyssey) {
+    v.state.with_stopped_board(|board| board.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the GPU unit").tick(true, 0)));
+}
+
 #[test]
 fn direct_frames_read_nothing_back() {
     let Some(v) = gpu_board("v12") else { return };
@@ -45,4 +66,25 @@ fn direct_frames_read_nothing_back() {
     assert!(observed(&v).iter().any(|(_, _, bytes)| *bytes != 0), "the observation is counted");
     let scanout = v.state.shared.gpu_scanout.get().expect("the GPU scan-out").lock().counts();
     assert_eq!(scanout.1, 0, "an observation is not a frame readback");
+}
+
+#[test]
+fn a_board_nobody_watches_reads_back_only_the_frames_asked_for() {
+    let Some(v) = gpu_board("v12") else { return };
+    rgb_screen(&v);
+    let frames = |n: usize| {
+        for _ in 0..n {
+            v.display.head.frame_now();
+        }
+        v.state.shared.gpu_scanout.get().expect("the GPU scan-out").lock().counts().0
+    };
+    assert_eq!(frames(10), 1, "the first frame, then none");
+    let shown = || v.display.screen().lock().fb_rgb[55 * crate::disp::FB_STRIDE + 45] & 0xff_ffff;
+    let before = shown();
+    v.state.with_stopped_board(|board| rgb_fill(board, 250, 250, 250, 40, 50, 60, 60));
+    tick(&v);
+    assert_eq!((frames(10), shown()), (1, before), "nobody sees the fill");
+    v.display.head.request_frame();
+    assert_eq!(frames(10), 2, "the frame asked for");
+    assert_ne!(shown(), before, "it shows the fill");
 }

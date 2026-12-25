@@ -144,7 +144,12 @@ impl Head for Scan {
         reader.attach(&self.state.shared);
         // The board raises its retrace once a frame, at the first field.
         if field == 0 {
+            let size = (reader.frame_width, reader.frame_height);
             reader.retrace();
+            // The screen's size is read (`screen info`, `ptr`) with no reader of its frames.
+            if size != (reader.frame_width, reader.frame_height) {
+                self.display.head.damage();
+            }
         }
         // The retrace runs at the rate of the mode the guest loaded (its
         // frame and line tables at its clock part's frequency).
@@ -154,9 +159,10 @@ impl Head for Scan {
     }
 
     /// What the scan-out reads changes without a mark the display could
-    /// test for less than `compose` does.
+    /// test for less than `compose` does, so every frame is looked at, but
+    /// only while someone sees it.
     fn changed(&self) -> bool {
-        true
+        self.display.head.watched()
     }
 
     fn compose(&self, screen: &mut Screen, want: Want) -> Composed {
