@@ -320,11 +320,8 @@ pub struct CrimeRe {
 
 impl CrimeRe {
     pub fn new(ram: Arc<O2Memory>) -> Self {
-        // byteMask resets to all ones: NetBSD's MTE clears never write it.
-        let mut regs = vec![0; RE_WORDS];
-        regs[(MTE_BYTEMASK / 4) as usize] = 0xffff_ffff;
         Self {
-            regs: crossbeam_utils::CachePadded::new(Mutex::new(regs)),
+            regs: crossbeam_utils::CachePadded::new(Mutex::new(Self::reset_regs())),
             tiles: TileTable::new(),
             states: RasterCell::new(state::StateRing::new()),
             state_versions: std::sync::atomic::AtomicU64::new(0),
@@ -366,6 +363,13 @@ impl CrimeRe {
 
             ),
         }
+    }
+
+    fn reset_regs() -> Vec<u32> {
+        // byteMask resets to all ones: NetBSD's MTE clears never write it.
+        let mut regs = vec![0; RE_WORDS];
+        regs[(MTE_BYTEMASK / 4) as usize] = 0xffff_ffff;
+        regs
     }
 
     /// Draw on `threads` threads in all (at least 1: the engine's own
@@ -878,6 +882,20 @@ impl CrimeRe {
                 self.transfer();
             }
         }
+    }
+}
+
+/// The engine's thread keeps running, so what was queued is drawn first.
+impl crate::traits::Resettable for CrimeRe {
+    fn power_on(&self) {
+        if !self.finish() {
+            // Its thread may hold the registers' lock for good.
+            eprintln!("crime-re: registers not reset: {STUCK}");
+            return;
+        }
+        *self.regs.lock().unwrap() = Self::reset_regs();
+        self.tiles.invalidate();
+        self.state_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

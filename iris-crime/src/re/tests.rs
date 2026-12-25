@@ -409,6 +409,21 @@ fn a_snapshot_gives_up_on_an_engine_that_is_stuck() {
     assert_eq!(re.regs.lock().unwrap()[(FG / 4) as usize], 0x1234);
 }
 
+/// A reset gives up on a stuck engine too, and leaves its registers alone.
+#[test]
+fn a_reset_gives_up_on_an_engine_that_is_stuck() {
+    use crate::traits::Resettable;
+    let re = slow_engine(3000, 100);
+    assert_eq!(re.write32((0x1500_0000 + MTE_BYTEMASK) as u64, 0x1111_1111), BUS_OK);
+    re.wait_idle();
+    let since = std::time::Instant::now();
+    queue_transfers(&re, 1, 0x1234);
+    re.power_on();
+    assert!(since.elapsed() < re.transfer_lag, "it waited for the engine");
+    re.stop();
+    assert_eq!(re.regs.lock().unwrap()[(MTE_BYTEMASK / 4) as usize], 0x1111_1111);
+}
+
 /// NetBSD's Render text: an 8-bit glyph mask in linear B blended onto a
 /// 32-bit RGBA window with ZERO, ONE_MINUS_SRC_ALPHA (black text), and
 /// a 32-bit coloured one with SRC_ALPHA, ONE_MINUS_SRC_ALPHA, with the

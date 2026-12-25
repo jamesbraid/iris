@@ -1078,3 +1078,24 @@ fn the_rtc_survives_a_relaunch_in_its_file() {
     std::fs::remove_file(&path).ok();
     std::fs::remove_file(&clock).ok();
 }
+
+/// A cold reset puts the rendering engine's registers back: IRIX's X server
+/// sets an MTE byte mask of one byte in four, and NetBSD, which never sets
+/// one, would draw with it.
+#[test]
+fn a_cold_reset_restores_the_rendering_engine_s_byte_mask() {
+    use crate::dev::o2gfx::re_reg::*;
+    let bus = Ip32Bus::new(32 << 20, vec![0u8; PROM_SIZE as usize]);
+    bus.crime.re.start(bus.clone(), |b: &Ip32Bus| &b.crime.re);
+    let write = |off: u32, val: u32| assert_eq!(bus.crime.re.write32((CRIME_RE_BASE + off) as u64, val), BUS_OK);
+    let page = 0x0020_0000u32;
+    write(MTE_BYTEMASK, 0x1111_1111);
+    bus.power_on();
+    bus.ram.write(page as usize, &[0x55; 64]);
+    assert_eq!(bus.crime.re.write64((CRIME_RE_BASE + TLB_LINEAR_A) as u64, (1u64 << 31 | (page >> 12) as u64) << 32), BUS_OK);
+    for (off, val) in [(MTE_FG, 0), (MTE_DST0, page), (MTE_DST1, page + 63), (MTE_MODE | 0x800, 0x11)] {
+        write(off, val);
+    }
+    bus.crime.re.stop();
+    assert_eq!(bus.ram.bytes(page as usize, 64), [0; 64]);
+}

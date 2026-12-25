@@ -171,6 +171,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   small host). Octane, Fuel, Tezro and the other VPro machines.
 - O2 snapshots taken while the rendering engine is more than 2 seconds behind no longer lose drawing, and load without
   "the engine is still busy". If the engine is stuck, a save or a load says so and the machine runs on.
+- A reset clears the O2 rendering engine's registers, so an operating system booted after IRIX does not start with what
+  IRIX left in them.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
