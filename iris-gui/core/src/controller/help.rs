@@ -134,7 +134,7 @@ impl AppController {
                     Text(t!(
                         "help-network-serial",
                         serial = console_port(cfg).map_or("-".into(), |p| p.to_string()),
-                        monitor = monitor_port(cfg).to_string()
+                        monitor = monitor_port(cfg).map_or("-".into(), |p| p.to_string())
                     )),
                     Strong(t!("help-privacy")),
                     Text(t!("help-network-privacy")),

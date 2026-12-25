@@ -13,6 +13,11 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ## December 2026
 
+### Settings
+
+- `no_monitor` serves no monitor console.
+- `nat_dns` names the server NAT sends the guest's UDP DNS queries to.
+
 ### Machines
 
 - An Onyx2 or Onyx 3000 with an InfiniteReality pipe saves and restores snapshots; both were refused before. Not yet

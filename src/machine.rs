@@ -122,7 +122,7 @@ pub struct Machine {
     hpc3: Hpc3,
     monitor: Arc<Monitor>,
     /// TCP port the monitor serves on 127.0.0.1 (`cfg.monitor_port`).
-    monitor_port: u16,
+    monitor_port: Option<u16>,
     /// Sender for async machine events (HardReset, PowerOff) from devices.
     pub event_tx: MachineEvents,
     event_rx: Option<MachineEventQueue>,
@@ -253,7 +253,7 @@ impl Machine {
         let display_resolution = [board.as_ref(), resolved.heads().next()].map(|b| b.map_or_else(Default::default, |b| b.resolution));
         let board = board.map(|b| b.model);
         let newport_active = board == Some(GraphicsBoard::Newport);
-        let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
+        let monitor_port = cfg.monitor_listen_port();
         let cfg_cpu_model = cfg.cpu_part().expect("validate() accepted the cpu");
 
         let guinness = cfg.machine.profile.guinness();
@@ -953,7 +953,9 @@ impl Machine {
         // otherwise) — always start, even in CI mode, so debug helpers
         // (status/regs/bt/dis) stay reachable while iris-ci drives the serial
         // console.
-        self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
+        if let Some(port) = self.monitor_port {
+            self.monitor.clone().start_server(format!("127.0.0.1:{port}"));
+        }
 
         // CI mode: the harness drives startup via `restore` / `start`. Don't
         // autostart the CPU so the first command finds a quiet machine.
@@ -1782,6 +1784,28 @@ mod controller_lifetime_tests {
             .unwrap()
             .expect_err("a bad DaynaPort table must not build");
         assert!(error.contains("hpc3/c0/t2") && error.contains("IP/PREFIX"), "{error}");
+    }
+
+    #[test]
+    fn no_monitor_binds_no_port() {
+        let nv = TempPath::dir("indy-no-monitor");
+        let nv_dir = nv.to_path_buf();
+        let bound = |no_monitor: bool| {
+            let nv = nv_dir.clone();
+            crate::display_stop_tests::big_stack(move || {
+                let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+                nvram_in(&mut cfg, &nv);
+                cfg.monitor_port = Some(0);
+                cfg.no_monitor = no_monitor;
+                let mut machine = Box::new(Machine::new(cfg));
+                machine.start();
+                let bound = machine.monitor().bound_addr().is_some();
+                machine.stop();
+                bound
+            })
+        };
+        assert!(bound(false), "the control: a port is served");
+        assert!(!bound(true));
     }
 
     /// A reset, or a restore of a live checkpoint, replaces the machine that

@@ -145,6 +145,7 @@ impl GatewayConfig {
             gateway_ip: subnet.gateway_ip,
             client_ip: subnet.client_ip,
             netmask: subnet.netmask,
+            dns_upstream: net.dns_upstream,
             nfs: net.nfs.clone(),
             port_forwards: net.port_forward.clone(),
             mode: net.mode,
