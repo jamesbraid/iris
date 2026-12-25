@@ -310,6 +310,13 @@ fn a_bridge_interrupt_aimed_at_the_other_nodes_number_reaches_that_node() {
     });
 }
 const WIDGET_PIPE: u8 = 8;
+fn impact_at(dir: &Path, nodes: u8, at: &str) -> MachineConfig {
+    let mut cfg = config(ORIGIN_2000_PROFILE, dir, nodes);
+    let board = crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact);
+    cfg.devices.push(crate::devices::ConfiguredDevice::new(at, crate::devices::DeviceModel::Board(board)));
+    cfg
+}
+
 fn onyx2_with(dir: &Path, nodes: u8, board: crate::devices::BoardConfig) -> MachineConfig {
     let mut cfg = config(ONYX2_PROFILE, dir, nodes);
     cfg.set_graphics(Some(board));
@@ -632,6 +639,60 @@ fn pipe_dma_rate() {
             best = best.max(loads as f64 * 2.0 * 64.0 / 1024.0 / start.elapsed().as_secs_f64());
         }
         println!("pipe DMA through the Hub: {best:.1} MiB/s");
+    });
+}
+
+/// An SI Viz Console in an XIO slot of either node board answers its widget identity to both
+/// nodes' processors and gives the machine a display.
+#[test]
+fn an_origin_2000_carries_a_solid_impact_in_an_xio_slot() {
+    big_stack(|| {
+        for (at, widget) in [("io3", 15u8), ("node1/xio14", 14)] {
+            let dir = TempPath::dir("ip27-impact");
+            let m = test_support::machine(&impact_at(&dir, 2, at)).unwrap();
+            assert!(crate::workstation::Workstation::get_display(&m).is_some(), "{at}");
+            for node in &m.nodes {
+                let id = node.chip.cpu_view(crate::sn::UncachedSpace::Io).read32((u64::from(widget) << 24) + 4);
+                assert_eq!((id.status, id.data & 0x0fff_ffff), (BUS_OK, 0x0c00_3555), "{at}");
+            }
+        }
+    });
+}
+
+/// The board's interrupt reaches its node's Hub, at the address the guest gave.
+#[test]
+fn an_origin_2000_impact_interrupts_its_hub() {
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-impact-interrupt");
+        let m = test_support::machine(&impact_at(&dir, 1, "io3")).unwrap();
+        let (io, hub) = (m.nodes[0].chip.cpu_view(crate::sn::UncachedSpace::Io), &m.nodes[0].chip);
+        // Widget 9 at PI_INT_PEND_MOD; the low-water source on vector 20, raised by its enable.
+        for (off, val) in [(0x011060u64, 0x2900_8000u32), (0x011068, 0x0180_0090), (0x011070, 20), (0x011050, 0x10)] {
+            assert_eq!(io.write32((15 << 24) + off, val), BUS_OK, "write {off:#x}");
+        }
+        assert_eq!(hub.read64(hub_regs::PI_INT_PEND0::OFFSET).data & 1 << 20, 1 << 20);
+    });
+}
+
+#[test]
+fn an_origin_2000_takes_only_a_solid_impact_in_a_fitted_slot() {
+    use crate::config::GraphicsBoard;
+    let dir = TempPath::dir("ip27-impact-refused");
+    let e = impact_at(&dir, 1, "node1/xio14").validate().unwrap_err();
+    assert!(e.contains("nodes = 2"), "{e}");
+    let mut cfg = impact_at(&dir, 1, "io3");
+    cfg.validate().unwrap();
+    cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::HighImpact)));
+    cfg.validate().unwrap_err();
+}
+
+#[test]
+fn a_restored_origin_2000_with_an_impact_continues_from_the_saved_state() {
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-snapshot-impact");
+        let mut cfg = impact_at(&dir, 1, "io3");
+        crate::dev::serial_host::tests::free_ports(&mut cfg);
+        crate::sn::tests::a_restored_machine_continues(cfg, &dir, test_support::machine, |_| {});
     });
 }
 

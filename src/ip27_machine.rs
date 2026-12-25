@@ -46,6 +46,7 @@ use crate::dev::hub::{Hub, HubConfig};
 use crate::dev::hub::SlotSignals;
 use crate::dev::ioc3::{ByteBus, Ioc3};
 use crate::dev::kona::{Kona, KonaConfig};
+use crate::dev::mgras::hq4::ImpactXio;
 use crate::dev::rad1::Rad1;
 use crate::dev::node_flash::FlashValues;
 use crate::dev::o2000_module::{ModuleConfig, Origin2000Module};
@@ -54,7 +55,7 @@ use crate::dev::w1;
 use crate::dev::w1::sgi::{board_record_part, BoardRecord};
 use crate::dev::xbow::{widget_id, Xbow};
 use crate::pci::DevFn;
-use crate::ip27::{attach_controller, load_io_prom, pci_devices, ModuleController, NodeSpec};
+use crate::ip27::{attach_controller, load_io_prom, on_second_node, pci_devices, ModuleController, NodeSpec};
 use crate::sn::BoardIo;
 use crate::traits::MachineEvents;
 use crate::irq::InterruptController;
@@ -364,6 +365,16 @@ pub(crate) fn build_io(
     Ok(io)
 }
 
+/// The IMPACT board a configuration puts in an XIO slot: its node, widget and kind.
+fn xio_graphics(cfg: &MachineConfig) -> Result<Option<(usize, u8, crate::config::GraphicsBoard)>, String> {
+    let placement = crate::topology::DevicePlacement::new(cfg)?;
+    let found = placement.boards(false).find(|(b, _)| b.model.is_impact());
+    Ok(found.map(|(b, at)| {
+        let node = usize::from(on_second_node(at));
+        (node, at.last_number().expect("an XIO slot"), b.model)
+    }))
+}
+
 /// The Origin 2000: each node board hosts a Crossbow of its own, and the first carries the BaseIO
 /// at widget 8.
 fn origin2000(
@@ -376,9 +387,14 @@ fn origin2000(
     const ORIGIN2000_BASEIO_WIDGET: u8 = 8;
     const XBOWS: [&str; 2] = ["xbow", "xbow1"];
     let (mut bridge, mut flash, mut xbows) = (None, None, Vec::new());
-    for ((node, hub_widget), name) in nodes.iter().zip([9, 10]).zip(XBOWS) {
+    let graphics = xio_graphics(cfg)?;
+    let status = crate::status::MachineStatus::without_ticks(heartbeat.clone());
+    let mut impact = None;
+    for (n, ((node, hub_widget), name)) in nodes.iter().zip([9, 10]).zip(XBOWS).enumerate() {
         let first = bridge.is_none();
-        let xbow = build_crossbow(&[(node, hub_widget)], if first { 1 << ORIGIN2000_BASEIO_WIDGET } else { 0 });
+        let card = graphics.filter(|&(node, ..)| node == n);
+        let baseio = if first { 1 << ORIGIN2000_BASEIO_WIDGET } else { 0 };
+        let xbow = build_crossbow(&[(node, hub_widget)], baseio | card.map_or(0, |(_, w, _)| 1 << w));
         node.chip.io.connect_widget(0, xbow.clone());
         node.chip.io.connect_widget(hub_widget, xbow.attach_widget(hub_widget, node.chip.widget_port()));
         if first {
@@ -387,11 +403,35 @@ fn origin2000(
             node.chip.io.connect_widget(ORIGIN2000_BASEIO_WIDGET, xbow.attach_widget(ORIGIN2000_BASEIO_WIDGET, b.clone()));
             (bridge, flash) = (Some(b), f);
         }
+        if let Some((_, widget, kind)) = card {
+            let (irq, mem) = (node.chip.interrupt_target(), node.chip.inbound());
+            let gpu = cfg.open_raster_gpu()?;
+            let board = ImpactXio::new_widget_relative(widget, hub_widget, kind, irq, mem, status.clone(), gpu)?;
+            board.register_locks();
+            node.chip.io.connect_widget(widget, xbow.attach_widget(widget, board.clone()));
+            impact = Some(board);
+        }
         xbows.push((name.into(), xbow as Arc<dyn Saveable + Send + Sync>));
     }
     let bridge = bridge.ok_or("a deskside has at least one node")?;
     let mut io = pci_devices(timers, cfg, bridge, &crate::dev::ioc3::BASEIO, controller, heartbeat)?;
     add_snapshot_parts(&mut io, flash_part(flash), xbows);
+    if let Some(board) = impact {
+        status.set_scsi_wide(true);
+        io.status = Some(status);
+        io.displays.push(board.display());
+        io.gpu_faults.extend(board.gpu_fault());
+        io.monitor.push(board.mgras().clone());
+        io.devices.push(board.clone());
+        if let Some(s) = io.snapshot.as_mut() {
+            s.boards.push(("impact".into(), crate::snapshot::BoardList::Impact, board.clone()));
+        }
+        let reset = std::mem::replace(&mut io.reset, Box::new(|| {}));
+        io.reset = Box::new(move || {
+            reset();
+            board.power_on();
+        });
+    }
     Ok(io)
 }
 

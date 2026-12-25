@@ -1,4 +1,4 @@
-//! IMPACT (MGRAS) graphics on the Octane: the board's HQ4 host interface on
+//! IMPACT (MGRAS) graphics on the Octane and Origin 2000: the board's HQ4 host interface on
 //! an XIO widget, in front of the raster pipeline the parent module models
 //! for the Indigo2.
 //!
@@ -789,12 +789,27 @@ impl ImpactXio {
         status: Arc<crate::status::MachineStatus>,
         gpu: Option<Arc<crate::gfx_display::Gpu>>,
     ) -> Result<Arc<Self>, String> {
-        Self::build(widget, WIDGET_HEART, kind, irq, mem, status, gpu)
+        Self::build(widget_small_base(widget), widget, WIDGET_HEART, kind, irq, mem, status, gpu)
     }
 
-    /// `irq` takes the board's packets for `host_widget`.
+    /// A board on a machine that hands it widget-relative addresses, as an Origin's Hub does.
+    /// `irq` takes its packets for `host_widget`.
+    #[allow(clippy::too_many_arguments, reason = "the board's wiring")]
+    pub fn new_widget_relative(
+        widget: u8,
+        host_widget: u8,
+        kind: GraphicsBoard,
+        irq: Arc<dyn InterruptController>,
+        mem: Arc<dyn BusDevice>,
+        status: Arc<crate::status::MachineStatus>,
+        gpu: Option<Arc<crate::gfx_display::Gpu>>,
+    ) -> Result<Arc<Self>, String> {
+        Self::build(0, widget, host_widget, kind, irq, mem, status, gpu)
+    }
+
     #[allow(clippy::too_many_arguments, reason = "the board's wiring")]
     fn build(
+        base: u64,
         widget: u8,
         host_widget: u8,
         kind: GraphicsBoard,
@@ -838,7 +853,7 @@ impl ImpactXio {
         // IP30 kernel's idle waits are shorter than the model's long lists.
         mgras.set_board(Box::new(Hq4Quirks));
         mgras.bound_busy_status();
-        let me = Arc::new(Self { base: widget_small_base(widget), board, shared, mgras });
+        let me = Arc::new(Self { base, board, shared, mgras });
         // The swap reaching the HQ is the one HQ3 flag the general line
         // carries.
         me.board_write(32, hq3::INTERRUPT_ENABLE_SET, hq3::FLAG_CP0 as u64);
@@ -853,6 +868,11 @@ impl ImpactXio {
 
     pub fn display(&self) -> Arc<dyn crate::gfx_display::GfxDisplay> {
         self.mgras.clone()
+    }
+
+    /// The GPU raster's fault, for the machine to hear of it.
+    pub fn gpu_fault(&self) -> Option<Arc<crate::gpu_fault::GpuFault>> {
+        self.mgras.gpu_fault()
     }
 }
 
@@ -2008,7 +2028,7 @@ mod tests {
         for (widget, sent) in [(9u32, true), (8, false)] {
             let hub = Arc::new(Hub::default());
             let ram = Arc::new(Ram(Mutex::new(vec![0; 1 << 12])));
-            let b = ImpactXio::build(11, 9, GraphicsBoard::SolidImpact, hub.clone(), ram, crate::status::MachineStatus::detached(), None).unwrap();
+            let b = ImpactXio::build(SH, 11, 9, GraphicsBoard::SolidImpact, hub.clone(), ram, crate::status::MachineStatus::detached(), None).unwrap();
             for (off, val) in [(0x011060u32, 0x2000_8000 | widget << 24), (0x011068, 0x0180_0090), (0x011070, 18 << 8), (0x011040, 0x80000), (0x011000, 0), (0x130500, 0x4FC)] {
                 assert_eq!(b.write(SH + u64::from(off), 32, u64::from(val)), BUS_OK);
             }
