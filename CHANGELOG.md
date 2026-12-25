@@ -249,6 +249,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The last drawing of a burst no longer stays off a Newport screen until the guest draws again. Indy and Indigo2.
 - Newport no longer decodes the video timings on every refresh, and with `raster = "wgpu"` a mouse move no longer
   rebuilds the window-ID table. Indy and Indigo2.
+- A screenshot or IMPACT frame dump that fails to write (a full disk) now reports the error and leaves the earlier
+  file alone, instead of replacing it with a truncated PNG.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
