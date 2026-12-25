@@ -602,14 +602,17 @@ impl Kona {
     }
 
     /// Why the pipe stopped taking commands, if it did.
-    #[cfg(test)]
     pub fn failure(&self) -> Option<String> {
-        if self.shared.dead.load(Relaxed) {
-            return Some("kona: the back end panicked on the Host Interface Processor thread; the board is dead".into());
-        }
-        let pipe = self.shared.pipe.lock();
+        self.failure_of(&self.shared.pipe.lock())
+    }
+
+    fn failure_of(&self, pipe: &Pipe) -> Option<String> {
+        // A worker's panic also marks the board dead, so it is looked for first.
         if pipe.backend.is_poisoned() {
             return Some("kona: a tile worker panicked; the board is dead".into());
+        }
+        if self.shared.dead.load(Relaxed) {
+            return Some("kona: the back end panicked on the Host Interface Processor thread; the board is dead".into());
         }
         pipe.core.failed.clone()
     }
@@ -881,6 +884,9 @@ impl Device for Kona {
         let Some(mut guard) = self.shared.pipe.try_lock_for(self.shared.monitor_wait()) else {
             return Err("kona: board busy".into());
         };
+        if let (["status"], Some(why)) = (args, self.failure_of(&guard)) {
+            writeln!(w, "stopped           {why}").map_err(|e| e.to_string())?;
+        }
         match guard.backend.monitor(args, &mut *w) {
             Ok(true) => Ok(()),
             Ok(false) => Err("kona: status|counters|hash|pix X Y|shot FILE.png".into()),

@@ -196,7 +196,7 @@ card. Its firmware, storage and graphics-console setup are described in the
 
 ## Monitor commands and tests
 
-`kona status` shows the configuration, the X state the last job ran under, the video channels, and the counts of what was taken and refused. `kona counters` counts jobs by kind, and `kona gl` shows what the GL path did: commands, primitives, clipping, and what reached set-up. `kona gl clear` zeroes those counts. `kona hash` shows the pixel store's hash, `kona pix X Y` a pixel's words, and `kona shot FILE.png` writes the frame the display would show. A command that reads state waits up to half a second for the command stream and otherwise says the board is busy. The commands are in `back/mod.rs` and `back/display/mod.rs`.
+`kona status` shows why the pipe stopped taking commands, if it did, the configuration, the X state the last job ran under, the video channels, and the counts of what was taken and refused. `kona counters` counts jobs by kind, and `kona gl` shows what the GL path did: commands, primitives, clipping, and what reached set-up. `kona gl clear` zeroes those counts. `kona hash` shows the pixel store's hash, `kona pix X Y` a pixel's words, and `kona shot FILE.png` writes the frame the display would show. A command that reads state waits up to half a second for the command stream and otherwise says the board is busy. The commands are in `back/mod.rs` and `back/display/mod.rs`.
 
 The board is its own crate; its tests run with `cargo test -p iris-kona` (or `cargo test --workspace`):
 
