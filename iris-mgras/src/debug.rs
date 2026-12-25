@@ -582,7 +582,7 @@ fn help(w: &mut dyn Write) -> std::io::Result<()> {
         "mgras fbdump [dir]                planes and the screen as PNG + raw files",
         "mgras shot <file.png> | dump <file>",
         "mgras trace <file> [hq,rss,cpu,tex|all] | trace flush | trace off",
-        "mgras rec <file> | rec mark | rec off   replayable recording (see record.rs)",
+        "mgras rec <file> | rec mark | rec off   replayable recording (see record.rs); DMA past 4 GB or through 8-byte page tables does not replay",
         "rss [regs] | rss pix <x> <y> [w] [h]",
     ] {
         writeln!(w, "{l}")?;

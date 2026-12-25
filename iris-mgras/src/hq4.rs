@@ -57,6 +57,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use super::hq3::DmaFormat;
 use super::{Gl, Hq3Board, Mgras, MGRAS_SLOT_GFX_BASE};
 use crate::chunk_store::{pack_bytes, unpack_bytes};
 use crate::gfx_display::GraphicsBoard;
@@ -278,6 +279,8 @@ mod hq4 {
     pub const VECTOR_DEST_UPPER: u32 = 0x011060;
     pub const VECTOR_DEST_LOWER: u32 = 0x011068;
     pub const VECTORS: u32 = 0x011070;
+    pub const TLB_MODE: u32 = 0x040918;
+    pub const DMA_MODE_A: u32 = 0x040920;
     pub const NIC: u32 = 0x011098;
     pub const STATUS: u32 = 0x020000;
     pub const FIFOSTATUS: u32 = 0x020008;
@@ -317,7 +320,7 @@ fn is_plain(off: u32) -> bool {
         && matches!(off,
             0x011008 | 0x011030 | 0x011038 | 0x011088
             | 0x040000..=0x040033 | 0x040068 | 0x040070 | 0x040078 | 0x040088
-            | 0x040918 | 0x040920 | 0x040928
+            | hq4::TLB_MODE | hq4::DMA_MODE_A | 0x040928
             | 0x060008 | 0x061000..=0x0610FF)
 }
 
@@ -427,6 +430,18 @@ impl Hq3Board for Hq4Quirks {
     fn pixel_state_address(&self, addr: u32) -> u32 {
         const SHIFT: u32 = 0x8C;
         if addr >= super::pixpipe::ERAM_BASE + SHIFT { addr - SHIFT } else { addr }
+    }
+}
+
+/// The DMA set-up the two mode words give, as far as the guest has written
+/// them. Each names the DMA's widget in bits 19:16. That bit 22 of the TLB mode
+/// word selects 4-byte entries is inferred from what the IRIX kernels write.
+fn dma_format(host_widget: u8, tlb_mode: Option<u32>, mode_a: Option<u32>) -> DmaFormat {
+    let unreachable = |w: Option<u32>| w.is_some_and(|w| (w >> 16 & 0xF) as u8 != host_widget);
+    DmaFormat {
+        wide: tlb_mode.is_some_and(|w| w & 1 << 22 == 0),
+        long: tlb_mode.is_some(),
+        refused: unreachable(tlb_mode) || unreachable(mode_a),
     }
 }
 
@@ -874,6 +889,12 @@ impl ImpactXio {
     pub fn gpu_fault(&self) -> Option<Arc<crate::gpu_fault::GpuFault>> {
         self.mgras.gpu_fault()
     }
+
+    fn apply_dma_format(&self) {
+        let s = self.shared.hq4.lock();
+        let word = |at| s.plain.get(&at).copied();
+        self.mgras.set_dma_format(dma_format(self.shared.host_widget, word(hq4::TLB_MODE), word(hq4::DMA_MODE_A)));
+    }
 }
 
 impl SaveableBoard for ImpactXio {
@@ -1045,6 +1066,7 @@ impl SaveableBoard for ImpactXio {
         self.shared.commands.store(state.commands, Ordering::Release);
         *self.shared.nic.lock() = nic.take();
         self.shared.noted.lock().clear();
+        self.apply_dma_format();
         for (vector, set) in old_lines {
             if set && old_dest != [0, 0] && !new_lines.contains(&(vector, true)) {
                 self.shared.deliver(Packet { vector, set: false, dest: old_dest });
@@ -1085,6 +1107,7 @@ impl ImpactXio {
         *s = Hq4::default();
         self.shared.commands.store(false, Ordering::Release);
         drop(s);
+        self.apply_dma_format();
         *self.shared.nic.lock() = None;
     }
 
@@ -1365,6 +1388,9 @@ impl ImpactXio {
             let pc = crate::smp::LAST_PC[crate::smp::current_cpu()].load(Ordering::Relaxed);
             self.shared.note(format!("write of {v:#x} to {off:#08x} at pc {pc:#x}"));
             return BUS_OK;
+        }
+        if matches!(off, hq4::TLB_MODE | hq4::DMA_MODE_A) {
+            self.apply_dma_format();
         }
         for (o, v) in board {
             // The RE_STATUS forward goes through the command FIFO, so a full
@@ -2010,6 +2036,119 @@ mod tests {
         r.b.mgras().state_hash();
         assert_eq!(r.peek(0x2001_0FFE, 2), [1, 2]);
         assert_eq!(r.peek(0x2001_1000, 2), [3, 4]);
+    }
+
+    /// Two memories 8 GB apart, so an address cut to 32 bits reads the wrong one.
+    struct Above(Arc<Ram>, Arc<Ram>);
+    const ABOVE: u64 = 0x2_0000_0000;
+
+    impl Above {
+        fn at(&self, addr: u64) -> (&Ram, u64) {
+            if addr >= ABOVE { (&self.1, addr - ABOVE) } else { (&self.0, addr) }
+        }
+    }
+
+    impl BusDevice for Above {
+        fn read8(&self, addr: u64) -> BusRead8 { let (m, a) = self.at(addr); m.read8(a) }
+        fn read32(&self, addr: u64) -> BusRead32 { let (m, a) = self.at(addr); m.read32(a) }
+        fn write8(&self, addr: u64, val: u8) -> u32 { let (m, a) = self.at(addr); m.write8(a, val) }
+        fn write32(&self, addr: u64, val: u32) -> u32 { let (m, a) = self.at(addr); m.write32(a, val) }
+    }
+
+    /// With the words the Octane kernel writes, its 4-byte entries reach a
+    /// page below 4 GB and one above it.
+    #[test]
+    fn dma_with_the_octane_mode_words_reaches_pages_on_both_sides_of_4_gb() {
+        let ram = Arc::new(Ram(Mutex::new(vec![0; 1 << 20])));
+        let high = Arc::new(Ram(Mutex::new(vec![0; 1 << 20])));
+        let b = ImpactXio::build(SH, 11, 8, GraphicsBoard::SolidImpact, Arc::new(Heart::default()), Arc::new(Above(ram.clone(), high.clone())), crate::status::MachineStatus::detached(), None).unwrap();
+        b.mgras().start_engines();
+        let r = Rig { b, heart: Arc::new(Heart::default()), ram };
+        r.poke(0x2000_800C, &0x20010u32.to_be_bytes());
+        r.poke(0x2000_8010, &0x22_0011u32.to_be_bytes());
+        r.poke(0x2001_0FFE, &[1, 2]);
+        assert!(high.write(0x2001_1000, &[3, 4]));
+        r.w32(0x040918, 0x0068_0000);
+        r.w32(0x040920, 0x8028_0000);
+        r.enter_context();
+        r.w32(MAPPING, 0x0048_2008);
+        r.w64(MAPPING, 0x2000_800C);
+        r.w64(MAPPING, 0x0048_3004_0000_0002);
+        r.x_server();
+        r.rss(0x110, 5 << 22, false);
+        r.rss(0x159, 0, false);
+        r.rss(0x153, 1 << 16 | 4, false);
+        r.block(10, 10, 13, 10);
+        for (reg, val) in [(4, 4), (5, 2), (6, 0xFFC), (7, 1), (8, 4), (11, 0xB1)] {
+            r.descriptor(reg, val);
+        }
+        let got: Vec<u32> = (10..14).map(|x| r.b.mgras().fb_pixel(x, 10)).collect();
+        assert_eq!(got, [1, 2, 3, 4]);
+    }
+
+    /// Once an Origin guest writes its mode words, the DMA reads 8-byte entries
+    /// from a table and pages above 4 GB, on a restored board too; a widget
+    /// that is not the host gets no DMA.
+    #[test]
+    fn dma_reads_the_page_tables_the_mode_words_describe() {
+        for (mode_a, moves) in [(0x8029_0000u32, true), (0x8028_0000, false)] {
+            let ram = Arc::new(Ram(Mutex::new(vec![0; 1 << 20])));
+            let board = || {
+                let b = ImpactXio::build(SH, 11, 9, GraphicsBoard::SolidImpact, Arc::new(Heart::default()), Arc::new(Above(Arc::new(Ram(Mutex::new(vec![0; 1 << 20]))), ram.clone())), crate::status::MachineStatus::detached(), None).unwrap();
+                b.mgras().start_engines();
+                Rig { b, heart: Arc::new(Heart::default()), ram: ram.clone() }
+            };
+            let r = board();
+            // Two 8-byte entries: pages at ABOVE + 0x20010000 and the next.
+            for (i, pfn) in [0x22_0010u64, 0x22_0011].into_iter().enumerate() {
+                r.poke(0x2000_8008 + 8 * i as u64, &pfn.to_be_bytes());
+            }
+            r.poke(0x2001_0FFE, &[1, 2]);
+            r.poke(0x2001_1000, &[3, 4]);
+            r.w32(0x040918, 0x0029_0000);
+            r.w32(0x040920, mode_a);
+            r.enter_context();
+            r.w32(MAPPING, 0x0048_2008);
+            r.w64(MAPPING, ABOVE + 0x2000_8008);
+            r.w64(MAPPING, 0x0048_3004_0000_0002);
+            r.x_server();
+            r.rss(0x110, 5 << 22, false);
+            r.rss(0x159, 0, false);
+            r.rss(0x153, 1 << 16 | 4, false);
+            r.block(10, 10, 13, 10);
+            for (reg, val) in [(4, 4), (5, 2), (6, 0xFFC), (7, 1), (8, 4), (11, 0xB1)] {
+                r.descriptor(reg, val);
+            }
+            let got: Vec<u32> = (10..14).map(|x| r.b.mgras().fb_pixel(x, 10)).collect();
+            assert_eq!(got, if moves { [1, 2, 3, 4] } else { [0; 4] }, "mode A {mode_a:#x}");
+            if !moves {
+                continue;
+            }
+            r.b.mgras().stop_engines();
+            let (metadata, parts) = r.b.snapshot_parts().unwrap();
+            let restored = board();
+            restored.b.mgras().stop_engines();
+            restored.b.restore_snapshot_parts(&metadata, &parts).unwrap();
+            restored.b.mgras().start_engines();
+            r.poke(0x2001_0FFE, &[0xA5; 2]);
+            r.poke(0x2001_1000, &[0xA5; 2]);
+            restored.rss(0x102, 8, false);
+            restored.rss(0x110, 4 << 22, false);
+            restored.block(10, 10, 13, 10);
+            restored.descriptor(11, 0xB9);
+            restored.b.mgras().state_hash();
+            assert_eq!(restored.peek(0x2001_0FFE, 2), [1, 2]);
+            assert_eq!(restored.peek(0x2001_1000, 2), [3, 4]);
+            // The restored board still draws: the same pixels, a row up.
+            restored.rss(0x102, 0, false);
+            restored.rss(0x110, 5 << 22, false);
+            restored.block(10, 11, 13, 11);
+            for (reg, val) in [(4, 4), (5, 2), (6, 0xFFC), (7, 1), (8, 4), (11, 0xB1)] {
+                restored.descriptor(reg, val);
+            }
+            let got: Vec<u32> = (10..14).map(|x| restored.b.mgras().fb_pixel(x, 11)).collect();
+            assert_eq!(got, [1, 2, 3, 4], "restored");
+        }
     }
 
     /// A host that is not HEART (an Origin's Hub) gets the packet at the
