@@ -153,17 +153,17 @@ impl RegionCounts {
     /// Count a kernel command if it is a region command. A swap's size is its
     /// size in granules times the granule times the copy count.
     fn note(&mut self, selector: u32, args: &[u32]) {
-        let bytes = |a: &[u32]| a.get(2..5).map_or(0, |s| s.iter().map(|&w| w as u64).product());
+        let bytes = |a: &[u32]| a.get(2..5).map_or(0, |s| s.iter().fold(1u64, |n, &w| n.saturating_mul(w as u64)));
         match selector {
             PIPE_MEMORY_RESERVE => self.placed += 1,
             PIPE_MEMORY_COPY_DOWN => self.copy_downs += 1,
             PIPE_MEMORY_SWAP_OUT => {
                 self.swapped_out += 1;
-                self.bytes_out += bytes(args);
+                self.bytes_out = self.bytes_out.saturating_add(bytes(args));
             }
             PIPE_MEMORY_SWAP_IN => {
                 self.swapped_in += 1;
-                self.bytes_in += bytes(args);
+                self.bytes_in = self.bytes_in.saturating_add(bytes(args));
             }
             _ => {}
         }
