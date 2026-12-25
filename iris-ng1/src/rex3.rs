@@ -4375,6 +4375,11 @@ impl Device for Rex3 {
             return Err(format!("Usage: {} status", cmd));
         }
 
+        // With nobody watching, the decoded display state is an old frame's.
+        if matches!((cmd, args[0]), ("rex", "fbdump") | ("disp", "status")) {
+            crate::gfx_display::wait_fresh_frame(self, std::time::Duration::from_millis(250));
+        }
+
         #[cfg(feature = "wgpu")]
         let _resident_monitor = self.resident_monitor_guard()?;
 
@@ -5644,13 +5649,10 @@ struct Rex3Head(&'static Rex3);
 impl crate::display::Head for Rex3Head {
     fn vblank_start(&self, _field: u32, _t_ns: u64) { self.0.head_vblank_start() }
     fn changed(&self) -> bool {
-        // On the GPU raster nothing marks the planes changed: compose every
-        // retrace while there is a window to show it or a reader waiting.
+        // On the GPU raster nothing marks the planes changed.
         #[cfg(feature = "wgpu")]
         if self.0.resident_frame.is_active() {
-            let h = &self.0.head;
-            return h.frame_pending() || h.screenshot_pending() || h.capturing()
-                || h.renderer_slot().lock().is_some();
+            return true;
         }
         self.0.head_changed()
     }
