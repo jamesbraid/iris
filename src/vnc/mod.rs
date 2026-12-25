@@ -29,6 +29,8 @@ use parking_lot::{Condvar, Mutex};
 use crate::gfx_display::GfxDisplay;
 use crate::hostinput::{HostInput, MoveResult};
 
+/// In place of x in the pointer queue: release every button, without moving.
+const RELEASE: i32 = i32::MIN;
 /// Tile side for damage tracking.
 pub const TILE: usize = 64;
 /// Viewers served at once.
@@ -311,6 +313,12 @@ impl PointerDriver {
         self.ready.notify_one();
     }
 
+    /// A viewer left holding buttons: release them after the presses it has queued.
+    fn release(&self) {
+        self.queue.lock().push_back((RELEASE, 0, 0));
+        self.ready.notify_one();
+    }
+
     fn run(&self, input: &HostInput, stop: &AtomicBool) {
         // Where the viewer last put the pointer: for moving by difference
         // when there is no cursor to steer by.
@@ -326,6 +334,10 @@ impl PointerDriver {
                     None => continue,
                 }
             };
+            if x == RELEASE {
+                input.set_buttons(0);
+                continue;
+            }
             let held = input.buttons();
             // Take newer moves with the same buttons as the new target; not
             // while a press or release waits for this move to arrive.
@@ -333,7 +345,7 @@ impl PointerDriver {
             let mut retarget = || {
                 let mut q = self.queue.lock();
                 match q.front() {
-                    Some(&(nx, ny, b)) if b == buttons && buttons == held => {
+                    Some(&(nx, ny, b)) if b == buttons && buttons == held && nx != RELEASE => {
                         q.pop_front();
                         target = (nx, ny);
                         Some((nx, ny))
@@ -369,6 +381,7 @@ impl PointerDriver {
 mod tests {
     use super::*;
     use crate::hostinput::{BUTTON_LEFT, BUTTON_RIGHT};
+    use std::io::{Read, Write};
 
     #[test]
     fn a_click_on_a_screen_without_the_cursor_presses_nothing() {
@@ -409,5 +422,29 @@ mod tests {
         assert_eq!(listen_for_screen("[::1]:5900", 1).unwrap(), "[::1]:5901");
         assert_eq!(listen_for_screen("127.0.0.1:0", 1).unwrap(), "127.0.0.1:0", "port 0 takes any free port");
         assert!(listen_for_screen("127.0.0.1:65535", 1).is_err());
+    }
+
+    #[test]
+    fn a_viewer_that_leaves_during_a_press_does_not_leave_the_button_down() {
+        let display = Arc::new(crate::gfx_display::testing::FakeDisplay::new(4, 2, false));
+        let ps2 = Arc::new(crate::dev::ps2::Ps2Controller::new(None));
+        let input = Arc::new(HostInput::new(Some(display), ps2));
+        let server = VncServer::start(input.clone(), "127.0.0.1:0", None, "t").unwrap();
+        let mut viewer = std::net::TcpStream::connect(server.addr()).unwrap();
+        viewer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut read = [0u8; 25]; // version, security types, result, ServerInit and the name
+        viewer.read_exact(&mut read[..12]).unwrap();
+        viewer.write_all(b"RFB 003.008\n").unwrap();
+        viewer.read_exact(&mut read[..2]).unwrap();
+        viewer.write_all(&[1]).unwrap();
+        viewer.read_exact(&mut read[..4]).unwrap();
+        viewer.write_all(&[1]).unwrap();
+        viewer.read_exact(&mut read).unwrap();
+        // Press at 1,1 and leave while the press still waits for its move.
+        viewer.write_all(&[5, 1, 0, 1, 0, 1]).unwrap();
+        drop(viewer);
+        // With no cursor, each queued event takes under half a second.
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(input.buttons(), 0);
     }
 }
