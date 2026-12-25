@@ -473,6 +473,16 @@ pub fn answer(gl: &mut Gl, c: &mut Counts, selector: u32, a: &[u32]) -> Vec<u32>
         },
         (QUERY_TEXTURE_GENERATION_FLOAT, &[coord, name]) => texgen(gl, coord, name),
         (QUERY_LINE_MODE_LIMIT_TABLE, _) => (0..8).flat_map(|_| [0x2000, 0x2000, 0, 0]).collect(),
+        // One word from the set-up. A bad target or name gets an empty reply and the invalid-enumerant error (established).
+        (QUERY_HISTOGRAM_PARAMETERS | QUERY_MIN_MAX_PARAMETERS, _) => match gl.tally.parameter(selector, a) {
+            Some(word) => vec![word],
+            None => {
+                if gl.error == 0 {
+                    gl.error = gl::INVALID_ENUM;
+                }
+                Vec::new()
+            }
+        },
         // Anything else the table lists: nothing the model keeps answers it.
         (QUERY_STATE_FLOAT | QUERY_STATE_INTEGER | QUERY_LIGHT_INTEGER | QUERY_MATERIAL_INTEGER | QUERY_TEXTURE_ENVIRONMENT_INTEGER, _) => {
             c.unsent += 1;
