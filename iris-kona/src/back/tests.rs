@@ -455,7 +455,7 @@ fn x_takes_pixels_that_gl_drew_with_alpha() {
     use crate::defs::pixel::*;
     use x::fill::X_BOX;
     const DRAWN: [u32; 2] = [0xff11_2233, 0xff44_5566];
-    let gc = |mask: u32, logic: u32| [0xf_ff7f, 0xfbff_c000, 0, 0, mask, 0xff_ffff, 0x2804, 0x60001, 1, 2 * logic, 8, 0, 0];
+    let gc = |mask: u32, logic: u32| [0xf_ff7f, 0xfbff_dffe, 0, 0, mask, 0xff_ffff, 0x2804, 0x60001, 1, 2 * logic, 8, 0, 0];
     let (mut b, mut r) = (pixel_window(), Rig::new());
     command(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[FRONT]);
     at(&mut b, 4, 4);
@@ -473,7 +473,7 @@ fn x_takes_pixels_that_gl_drew_with_alpha() {
     // An exclusive-or box, once and again, and an image.
     r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc(0xff_ffff, 6));
     r.x(&mut b, X_BOX, &[4 << 16 | 1019, 6 << 16 | 1020]);
-    let once = pair(&b, 4).map(|w| w & 0xff_ffff);
+    let once = pair(&b, 4);
     r.x(&mut b, X_BOX, &[4 << 16 | 1019, 6 << 16 | 1020]);
     let twice = pair(&b, 4);
     r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[0, 2, 2, 8, 2, 1, 0]);
@@ -492,10 +492,9 @@ fn x_takes_pixels_that_gl_drew_with_alpha() {
     r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[2, 2, 2, -8i32 as u32, 2, 1, 0]);
     r.x(&mut b, WINDOW_SYSTEM_PIXEL_READ, &[4, 1019]);
     let read = r.ram.bytes(RETURN_PAGE + 8, 8);
-    let masked = pair(&b, 20).map(|w| w & 0xff_ffff);
     assert_eq!(
-        (masked, pair(&b, 30), once, twice, read),
-        ([0xff_2233, 0x44_5566], [0xffee_ddcc, DRAWN[1]], [0xee_ddcc, 0xbb_aa99], DRAWN, vec![0, 0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66])
+        (pair(&b, 20), pair(&b, 30), once, twice, read),
+        ([0xffff_2233, 0xff44_5566], [0xffee_ddcc, DRAWN[1]], [0x00ee_ddcc, 0x00bb_aa99], DRAWN, vec![0, 0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66])
     );
 }
 
