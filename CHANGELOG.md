@@ -293,8 +293,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - `nat_isolate_host = true` keeps the guest from reaching the host through NAT: loopback and the host's own
   addresses. The internet and LAN stay reachable.
 - NAT passes the guest UDP only from addresses it has sent to.
-- A guest can no longer use up the emulator's file descriptors through NAT: flows are limited (256 UDP, 256 TCP,
-  16 ping; 64, 64 and 16 on macOS and iPad).
+- NAT limits the guest's flows and TFTP transfers on each network card (256 UDP, 256 TCP, 16 ping, 16 TFTP; 64 UDP
+  and TCP on macOS and iPad), so one card can no longer use up the emulator's file descriptors.
 - Live subnet, port-forward and capture-interface changes survive network-backend restarts, including
   guest resets. All machines using the shared network link.
 - IRIX 5.3 no longer freezes during NFS writes or other heavy transmit traffic. A packet could go out before
