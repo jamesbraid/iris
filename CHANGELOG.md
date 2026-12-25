@@ -199,6 +199,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   program or exhaust host memory. GR2, VPro with the CPU raster unit, and InfiniteReality (Onyx2, Onyx 3000).
 - `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
   they killed the graphics pipe. InfiniteReality (Onyx2, Onyx 3000).
+- GR2: OpenGL fog now uses the signed eye z, as the board's microcode appears to: linear and EXP fog leave a vertex
+  behind the viewer unfogged.
+- GR2: OpenGL EXP2 fog is no longer 2.4 times too dense.
+- GR2: EXP and EXP2 fog follow the board's table: the farthest vertices take exactly the fog colour.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
