@@ -3336,3 +3336,36 @@ fn irix_405_tokens_map_down_by_one() {
         assert_eq!(remap_405(t), t);
     }
 }
+
+/// The reports of unsupported work print in every build. The log is shared with other tests, so each line looked
+/// for here carries a value of this test's own.
+#[test]
+fn unsupported_work_is_logged_in_every_build() {
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    let g = &live_gr2(Gr2Variant::Xz);
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: crate::devlog::DevLogWriter = buf.clone();
+    crate::devlog::DEVLOG.add_sink(sink.clone());
+    crate::devlog::DEVLOG.select("gr2", true).unwrap();
+    cmd(g, 4000, 0x6c6f_6731);
+    cmd(g, 354, 0x6c6f_6732);
+    // A 68-word glyph cut off after 37.
+    cmd(g, hq2::HQ2_2D_GLYPH_64, 0);
+    (1..37).for_each(|_| data(g, 0));
+    cmd(g, hq2::HQ2_2D_END_PRIMITIVE, 0);
+    g.wait_idle();
+    (0..4099).for_each(|w| assert!(g.gedma_push(w)));
+    g.gedma_begin();
+    crate::devlog::DEVLOG.select("gr2", false).unwrap();
+    crate::devlog::DEVLOG.remove_sink(&sink);
+    let log = String::from_utf8(buf.lock().clone()).unwrap();
+    for want in [
+        "HQ2: unimplemented command 4000 (0xfa0) data 0x6c6f6731",
+        "HQ2: unimplemented command 354 (0x162) data 0x6c6f6732",
+        "HQ2: command 326 dropped after 37/68 words",
+        "GR2: GEDMA: 4099 words of the previous transfer never read, dropped",
+    ] {
+        assert!(log.contains(want), "{want:?} not in {log:?}");
+    }
+}
