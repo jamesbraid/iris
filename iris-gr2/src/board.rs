@@ -1344,7 +1344,7 @@ impl Gr2 {
                 // The size is the guest's: the image is built in memory before it goes out, and `pack`
                 // walks every row even when a row has no words.
                 if req.rows as u64 * req.words_per_row.max(1) as u64 > READ_IMAGE_WORDS_MAX {
-                    crate::dlog_dev!(crate::devlog::LogModule::Gr2, "GR2: pixel read of {} rows of {} words refused", req.rows, req.words_per_row);
+                    crate::dlog!(crate::devlog::LogModule::Gr2, "GR2: pixel read of {} rows of {} words refused", req.rows, req.words_per_row);
                     return;
                 }
                 if !self.drain_re3() {

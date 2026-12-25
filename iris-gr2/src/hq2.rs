@@ -1109,7 +1109,7 @@ impl Hq2Engine {
     fn fast_line_segment(&mut self, done: &mut Option<&mut dyn FnMut(String)>) {
         let a = self.args;
         if self.first_report(CMD_X_FAST_LINE) {
-            crate::dlog_dev!(crate::devlog::LogModule::Gr2,
+            crate::dlog!(crate::devlog::LogModule::Gr2,
                 "HQ2: slot 354 (X_FAST_LINE) pixel output is unimplemented: its segments are consumed and nothing is drawn");
         }
         if let Some(f) = done.as_mut() {
