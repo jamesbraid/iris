@@ -112,6 +112,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 ### Front ends
 
 - Rolling back or committing a disk's changes is refused while another iris has the disk open.
+- iris-gui: converting a CHD disk is refused while another iris has it open.
 - A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
   Resume); it used to start cold, with its disks as after a power cut. The guest is kept still from the save to the stop:
   it could run on for a moment and write to a disk the saved state then no longer matched. A resumed state is deleted,

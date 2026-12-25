@@ -148,6 +148,8 @@ pub fn convert(
     cancel: &dyn Fn() -> bool,
 ) -> io::Result<u64> {
     let name = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path is not UTF-8"))?;
+    // Before the base is opened: another iris may be folding its diff into it.
+    let _lock = iris::cow_disk::lock_overlay(diff_path)?;
     let base = Chd::open(name, false, None).map_err(other)?;
     let info = base.info().map_err(other)?;
     if !info.is_hd {
@@ -300,6 +302,24 @@ mod tests {
         assert!(convert(&src, &iris::chd_disk::diff_path_for(&src), ChdFormat::Uncompressed, &mut |_| {}, &|| true).is_err());
         assert_eq!(std::fs::read(&src).unwrap(), before);
         assert!(!with_suffix(&src, ".convert.chd").exists());
+    }
+
+    #[test]
+    fn a_disk_another_iris_has_open_is_not_converted() {
+        let root = crate::model::machines::testing::TempRoot::new("chd-held");
+        let src = make(&root.0, "d.chd", 1 << 20, [libchdman_rs::CHD_CODEC_LZMA, 0, 0, 0]);
+        let before = std::fs::read(&src).unwrap();
+        let diff = iris::chd_disk::diff_path_for(&src);
+        // A lock belongs to an open file, so this one is as good as another process's.
+        let held = std::fs::File::create(with_suffix(&diff, ".lock")).unwrap();
+        held.try_lock().unwrap();
+        let e = convert(&src, &diff, ChdFormat::Zlib, &mut |_| {}, &|| false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+        // The base is not even read: it may be replaced while the lock is held.
+        std::fs::write(&src, b"not a CHD yet").unwrap();
+        let e = convert(&src, &diff, ChdFormat::Zlib, &mut |_| {}, &|| false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
     }
 
     #[test]
