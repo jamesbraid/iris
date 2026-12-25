@@ -26,5 +26,10 @@ Found profiling the Quake 3 timedemo (`demo four`) on High IMPACT with macOS
   any board; layout follows DRBsize, not n. A first-row skip must be
   `(engine - fy) * ysign & mask`: the XOR form agrees with it only for n = 2.
 - Measured and not worth keeping: padding `dirty`/`trace_mask`, reading
-  `general` before the swap, a doubleword copy in `read_host`, keeping the HQ
-  up 200 us before parking, word-wise ERAM packing, one fence per `wake_rss`.
+  `general` before the swap, keeping the HQ up 200 us before parking, one fence
+  per `wake_rss`.
+- glDrawPixels by DMA: the float pixel pipeline cost three quarters of an 8-bit
+  image, so `PixMem::byte_table` runs it once over all bytes. Word-wise
+  `read_host` and ERAM packing are lost in the noise on their own, but halve
+  what is left after that. A copy loop for RGB to RGBA would save another 7 M
+  instructions of a 720x486 GL_RGB frame (412 M before all this); not kept.
