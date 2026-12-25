@@ -542,6 +542,8 @@ to learn the cursor's hotspot exactly.
 | `screen hash` | blake3 of the composed screen on any machine with a display: its width and height as little-endian 32-bit numbers, then each pixel's red, green and blue bytes. Equal screens hash equal, so two runs can be compared without a PNG |
 | `screen wait [quiet_ms] [timeout_ms]` | Wait until the screen has not changed for `quiet_ms` (default 500, at most 10000 ms) |
 | `screen cursor` | The cursor glyph as text, with its hotspot |
+| `screen list` | The machine's screens and their sizes, one `N: WxH` line each |
+| `screen <N> <verb>` | Any `screen` command on screen N (0 is the first, and what a command without N means). `ptr` steers on the first screen only |
 | `ptr pos` | Where the pointer is |
 | `ptr move <x> <y>` | Put the pointer on a pixel |
 | `ptr click <x> <y> [left\|middle\|right] [count]` | Move, then click (`count` 2 for a double click) |

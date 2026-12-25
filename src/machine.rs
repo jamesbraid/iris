@@ -2493,6 +2493,8 @@ mod virtio_tests {
                     let m = Machine::new(cfg);
                     let heads: Vec<_> = (0..3).map(|n| m.display(n)).collect();
                     assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none(), "{board}");
+                    let m: &dyn crate::workstation::Workstation = &m;
+                    assert_eq!(crate::hostinput::HostInput::attach(m).screen_count(), 2, "{board}");
                 }
                 let mut cfg = MachineConfig::default();
                 cfg.machine.profile = MachineProfile::IndyIp24;
