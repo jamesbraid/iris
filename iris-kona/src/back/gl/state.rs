@@ -247,6 +247,7 @@ pub struct Gl {
     pub feed: super::query::Feed,
     /// How many attribute-stack entries a push has made and a pop has not taken back.
     pub attrib_depth: u32,
+    pub tally: super::tally::Tally,
     /// The draw state built from the above, kept until a state command changes it.
     ds: Option<DrawState>,
 }
@@ -299,6 +300,7 @@ impl Default for Gl {
             pix: Default::default(),
             feed: Default::default(),
             attrib_depth: 0,
+            tally: Default::default(),
             ds: None,
         };
         g.light.init();
@@ -416,7 +418,7 @@ impl Gl {
     /// is made again (`dirty`) on a load.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { mode: _, mv: _, proj: _, tex: _, light: _, normal_stale: _, color: _, index: _, clear_index: _, ci: _, normal: _, texcoord: _, edge_flag: _, user_plane: _, user_on: _, texgen: _, raster: _, in_begin: _, prim: _, error: _, light_bits: _, dirty: _, layout: _, double: _, origin: _, clip: _, placed: _, window_id: _, id_test: _, display_id: _, shown: _, draw: _, clear_colour: _, clear_depth: _, clear_stencil: _, texture: _, pix: _, feed: _, attrib_depth: _, ds: _ } = self;
+        let Self { mode: _, mv: _, proj: _, tex: _, light: _, normal_stale: _, color: _, index: _, clear_index: _, ci: _, normal: _, texcoord: _, edge_flag: _, user_plane: _, user_on: _, texgen: _, raster: _, in_begin: _, prim: _, error: _, light_bits: _, dirty: _, layout: _, double: _, origin: _, clip: _, placed: _, window_id: _, id_test: _, display_id: _, shown: _, draw: _, clear_colour: _, clear_depth: _, clear_stencil: _, texture: _, pix: _, feed: _, attrib_depth: _, tally: _, ds: _ } = self;
         s.u32(&mut self.mode);
         visit_stack(s, &mut self.mv);
         visit_stack(s, &mut self.proj);
@@ -474,6 +476,7 @@ impl Gl {
         self.pix.visit(s);
         self.feed.visit(s);
         s.u32(&mut self.attrib_depth);
+        self.tally.visit(s);
         if s.loading() {
             self.in_begin = false;
             self.dirty = true;
@@ -784,6 +787,15 @@ impl Gl {
             (SET_LIGHT_PARAMETER_FLOAT_FORM, 6) | (SET_LIGHT_PARAMETER_INTEGER_FORM, 6) => return self.light(selector == SET_LIGHT_PARAMETER_INTEGER_FORM, a),
             (SET_LIGHTING_MODEL_PARAMETER_FLOAT_FORM, 5) | (SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM, 5) => return self.light_model(selector == SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM, a),
             (SET_MATERIAL_PARAMETER_FLOAT_FORM, 6) => return self.material(a),
+            // Kept for the parameter queries, and counted as unmodelled: nothing tallies the pixels.
+            (SET_UP_HISTOGRAM, 5) => {
+                self.tally.set_up_histogram(a.try_into().expect("five words"));
+                return Taken::Unmodelled;
+            }
+            (SET_UP_MIN_MAX_TRACKING, 2) => {
+                self.tally.set_up_min_max(a[0], a[1]);
+                return Taken::Unmodelled;
+            }
             _ => return Taken::Unmodelled,
         }
         self.dirty = true;

@@ -2617,6 +2617,54 @@ fn queries_are_answered_from_the_contexts_state() {
     assert!(text.contains("3 answered") && text.contains("0x9999 x 1") && text.contains("0x104 x 1"), "{text}");
 }
 
+/// A program that asks what histogram it set up reads its width, format and sink back, for the proxy too, and
+/// the min/max set-up likewise. Before a set-up they read the power-on values; a wrong name is an error.
+#[test]
+fn the_histogram_and_min_max_set_ups_read_back() {
+    const RGB: u32 = 0x1907;
+    let mut b = gl_window();
+    let ask = |b: &mut KonaBackend, selector, a: &[u32]| {
+        let c = b.contexts.select(None);
+        gl::query::answer(&mut c.gl, &mut b.query_counts, selector, a)
+    };
+    let histogram = |b: &mut KonaBackend, target| (0x8026..=0x802d).map(|name| ask(b, QUERY_HISTOGRAM_PARAMETERS, &[target, name])).collect::<Vec<_>>();
+    let reads = |width: u32, format: u32, sink: Vec<u32>| [vec![vec![width], vec![format]], vec![vec![32]; 5], vec![sink]].concat();
+    assert_eq!(histogram(&mut b, 0x8024), reads(0, 0x1908, vec![0]));
+    assert_eq!(ask(&mut b, QUERY_MIN_MAX_PARAMETERS, &[0x802f]), [0x1908]);
+    command(&mut b, Grammar::Gl, SET_UP_HISTOGRAM, &[0x8024, 256, 255f32.to_bits(), RGB, 1]);
+    command(&mut b, Grammar::Gl, SET_UP_HISTOGRAM, &[0x8025, 4096, 4095f32.to_bits(), RGB, 0]);
+    command(&mut b, Grammar::Gl, SET_UP_MIN_MAX_TRACKING, &[RGB, 1]);
+    assert_eq!(histogram(&mut b, 0x8024), reads(256, RGB, vec![1]));
+    assert_eq!(b.contexts.select(None).gl.error, 0);
+    assert_eq!(histogram(&mut b, 0x8025), reads(4096, RGB, vec![]), "the proxy has no sink");
+    assert_eq!(ask(&mut b, QUERY_PENDING_ERROR, &[]), [crate::defs::gl::INVALID_ENUM]);
+    assert_eq!([0x802f, 0x8030].map(|name| ask(&mut b, QUERY_MIN_MAX_PARAMETERS, &[name])), [[RGB], [1]]);
+    assert!(ask(&mut b, QUERY_MIN_MAX_PARAMETERS, &[0x802e]).is_empty());
+    assert_eq!(ask(&mut b, QUERY_PENDING_ERROR, &[]), [crate::defs::gl::INVALID_ENUM]);
+}
+
+/// The set-ups are saved with each context.
+#[test]
+fn the_histogram_set_ups_are_saved() {
+    use crate::stream::{Reader, Writer};
+    let width = |b: &mut KonaBackend, slot| {
+        let c = b.contexts.select(slot);
+        gl::query::answer(&mut c.gl, &mut b.query_counts, QUERY_HISTOGRAM_PARAMETERS, &[0x8024, 0x8026])
+    };
+    let set = |b: &mut KonaBackend, slot, n: u32| {
+        b.contexts.select(slot).gl.state(SET_UP_HISTOGRAM, &[0x8024, n, 0, 0x1908, 0]);
+    };
+    let (mut b, mut other) = (backend(), backend());
+    set(&mut b, None, 256);
+    set(&mut b, Some(2), 1024);
+    let mut w = Writer::default();
+    b.visit_small(&mut w).unwrap();
+    let mut r = Reader::new(&w.out);
+    other.visit_small(&mut r).unwrap();
+    r.finish().unwrap();
+    assert_eq!([width(&mut other, None), width(&mut other, Some(2))], [[256], [1024]]);
+}
+
 
 // ---- Multisample ----
 
