@@ -6,7 +6,7 @@ use crate::field::{Codec, Field};
 use crate::view::{Rows, View, MAX_DIM};
 use crate::vram::Surface;
 use crate::board::Board;
-use crate::consts::{ctx, dma, host, reg, ODSY_USER_CMD_FIFO};
+use crate::consts::{ctx, dma, gl_cmd, host, reg, ODSY_USER_CMD_FIFO};
 use crate::tests::{
     board_with_ram, cmd, cmd64, pixel, pixel_write, reg_write, route_to_heart, select, DMA_VECTOR,
     FLAG_VECTOR, Ram, SOFTSYNC_VECTOR,
@@ -909,5 +909,57 @@ fn a_drawn_image_lands_as_its_pixels_painted_one_by_one() {
             }
             same_memory(&s, &one, &format!("{unit}, case {case}: form {code:#x}, {w}x{h} at {x},{y}, mode {mode:#x}, mask {mask}, clip {clip:?}, origin {origin:?}, id {id:#x}"));
         }
+    }
+}
+
+/// The library's near-plane fallback reads bit 11 of the saved pipe state to
+/// replay a strip's held vertices in order: set when the next triangle is odd.
+#[test]
+fn an_open_strips_saved_state_flags_an_odd_next_triangle() {
+    for n in 2..=5u32 {
+        let (mut s, _, ram) = board_with_ram();
+        reg_write(&mut s, ctx::SHADOW_ADDR_UPPER, 0);
+        reg_write(&mut s, ctx::SHADOW_ADDR_LOWER, FENCE_BASE as u32);
+        let mut words = vec![select(reg::GL_BEGIN), gl_cmd::TRIANGLE_STRIP];
+        for i in 0..n {
+            words.extend([gl_cmd::VERTEX_2F, if i & 1 != 0 { 0x3f00_0000 } else { 0xbf00_0000 }, i << 22]);
+        }
+        for w in words {
+            s.mmio_write(ODSY_USER_CMD_FIFO, w as u64, 4);
+        }
+        s.mmio_write(ctx::SWITCH_PORT, 7 << 40 | 1, 8);
+
+        let state = u32::from_be_bytes(ram.get(FENCE_BASE + 0x80, 4).try_into().unwrap());
+        assert_eq!(state & 0xf, 5, "{n} vertices: the strip");
+        assert_eq!(state & (1 << 11) != 0, n & 1 != 0, "{n} vertices: state {state:#x}");
+    }
+}
+
+/// The kernel pages a texture out and back in with these headers, and software
+/// only sees the bytes again through a page-in, so every texel must return.
+#[test]
+fn a_level_paged_out_and_back_in_keeps_its_texels() {
+    let (mut s, _, ram) = board_with_ram();
+    // (descriptor word 1, header word 4, word 7 size code, bytes, texels as the format keeps them)
+    let cases = [
+        (0x00c0_0001, 0x1001, 0, 4, [0xff00_00ff, 0x00ff_8888]),
+        (0x4110_0001, 0x1_3002, 1, 8, [0xff00_00ff, 0x00ff_8080]),
+        (0x8210_0001, 0x2_5004, 2, 16, [0xff00_00ff, 0x00ff_8080]),
+    ];
+    for (i, (word1, word4, size, bytes, texels)) in cases.into_iter().enumerate() {
+        let (from, to) = (0x10_0000 + 0x1000 * i as u32, 0x10_8000 + 0x1000 * i as u32);
+        let rows = |s: &Board, base| {
+            s.gpu_sync();
+            let (surface, field) = crate::field::level_surface(base, word1).unwrap();
+            Rows::new(s.vram_ptr(), View::colour(&surface, field, MAX_DIM))
+        };
+        for (x, &t) in texels.iter().enumerate() {
+            rows(&s, from).store_word(x as i32, 0, t);
+        }
+        for (base, way) in [(from, 0x3300_0000u32), (to, 0x3200_0000)] {
+            put_table(&ram, TABLE, [base, 0, 1, 1 << 16 | 2, word4, 0, bytes, way | size << 16], &[pte(PAGE_A, bytes)]);
+            descriptor(&mut s, TABLE);
+        }
+        assert_eq!([0, 1].map(|x| rows(&s, to).load_word(x, 0).unwrap()), texels, "word 4 {word4:#x}");
     }
 }

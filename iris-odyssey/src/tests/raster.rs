@@ -1132,3 +1132,33 @@ fn a_display_nobody_watches_composes_only_a_new_size() {
     drop(screen);
     h.raster.stop();
 }
+
+/// GL lights a vertex at its eye coordinates, the model-view times the object's.
+#[test]
+fn lighting_takes_the_eye_position_from_the_model_view() {
+    let (mut s, _) = board("v12");
+    let identity: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+    let translate: [f32; 16] = [1., 0., 0., 1., 0., 1., 0., 1., 0., 0., 1., 2., 0., 0., 0., 1.];
+    let (light_at, diffuse) = ([1.0f32, 2.0, 3.0], [1.0f32, 0.5, 0.25]);
+    s.geom.normal_matrix = identity.map(f32::to_bits);
+    s.geom.normal = [0.0f32, 0.0, 1.0].map(f32::to_bits);
+    for k in 0..3 {
+        s.geom.light_colour[4 + k] = diffuse[k].to_bits();
+        s.geom.light_vec[light::POS + k] = light_at[k].to_bits();
+    }
+    s.geom.light_vec[light::ATTEN] = 1.0f32.to_bits();
+    s.geom.light_vec[light::SPOT_COS] = 1.0f32.to_bits();
+    for k in 0..16 {
+        s.geom.material[k] = (if (4..8).contains(&k) { 1.0f32 } else { 0.0 }).to_bits();
+    }
+    for (modelview, eye) in [(identity, [0.0f32; 3]), (translate, [1.0, 1.0, 2.0])] {
+        s.geom.modelview = modelview.map(f32::to_bits);
+        let (front, _) = s.gl_light(&[0.0, 0.0, 0.0, 1.0]);
+        // n . L over |L|, with n = +z.
+        let l: [f32; 3] = std::array::from_fn(|k| light_at[k] - eye[k]);
+        let ndotl = l[2] / l.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for k in 0..3 {
+            assert!((front[k] - ndotl * diffuse[k]).abs() < 1e-4, "eye {eye:?} channel {k}: {front:?}");
+        }
+    }
+}
