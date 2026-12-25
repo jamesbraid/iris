@@ -4547,3 +4547,20 @@ fn xmap_index_4_reads_pp1_revision_a() {
     m.write8(base + 0x61c88, 8);
     assert_eq!(m.read32(base + 0x61d00).data, 1);
 }
+
+#[test]
+fn set_identity_answers_a_later_boards_pp1_revision() {
+    use crate::gfx_display::GraphicsBoard;
+    use crate::traits::Resettable;
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let m = Mgras::new(GraphicsBoard::SolidImpact, lines, crate::status::MachineStatus::detached());
+    let base = crate::MGRAS_SLOT_GFX_BASE as u64;
+    let revision = || {
+        m.write8(base + 0x61c88, 4);
+        m.read32(base + 0x61d00).data
+    };
+    m.set_identity([0, 0], [0, 0], 2, 7);
+    assert_eq!(revision(), 7);
+    m.power_on();
+    assert_eq!(revision(), 7, "power-on");
+}

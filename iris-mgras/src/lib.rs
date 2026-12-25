@@ -177,6 +177,8 @@ struct Front {
     /// The GE revision a started engine reports; 0 for the Indigo2
     /// boards' 1.
     ge_revision: u32,
+    /// XMAP index 4. Last, in what was padding, so older snapshots load and read 0.
+    pp1_revision: u32,
 }
 
 /// `Front` borrowed under its lock.
@@ -222,7 +224,9 @@ impl Front {
             host::UCODE..=0x45FFF => self.hq.ucode[((off - host::UCODE) / 4) as usize] as u64,
             0x60000..=0x67FFF => {
                 let t = dcb::Txn::decode(off);
+                let revision = self.dcb.xmap.at_revision(&t);
                 let d = self.dcb.read(t);
+                let d = if revision { self.pp1_revision } else { d };
                 t.load_value(bits, d)
             }
             0x68000..=0x6803F => {
@@ -1377,10 +1381,11 @@ impl Mgras {
     /// the two board-version bytes, the colormaps' revision registers and
     /// the GE revision, which the readback registers hold from now until
     /// the first state query or engine start replaces it.
-    pub fn set_identity(&self, bdvers: [u32; 2], cmap_rev: [u32; 2], ge_revision: u32) {
+    pub fn set_identity(&self, bdvers: [u32; 2], cmap_rev: [u32; 2], ge_revision: u32, pp1_revision: u32) {
         let mut f = self.front();
         f.dcb.init(bdvers, cmap_rev);
         f.ge_revision = ge_revision;
+        f.pp1_revision = pp1_revision;
         f.hq.ge_readback = [0, ge_revision];
     }
 
@@ -2144,19 +2149,19 @@ impl crate::traits::Resettable for Mgras {
     fn power_on(&self) {
         debug_assert!(!self.engines.load(Ordering::Acquire));
         let _submit = self.submit.lock();
-        let (bdvers, cmap_rev, ge_revision) = {
+        let (bdvers, cmap_rev, ge_revision, pp1_revision) = {
             let _front = self.front_lock.lock();
             // SAFETY: Front is plain data; cleared in place so a reset cannot overflow the stack.
             unsafe {
                 let f = self.front.get();
                 let (bdvers, cmap_rev) = (*f).dcb.identity();
-                let ge_revision = (*f).ge_revision;
+                let (ge_revision, pp1_revision) = ((*f).ge_revision, (*f).pp1_revision);
                 std::ptr::write_bytes(f, 0, 1);
                 (*f).init(self.kind);
-                (bdvers, cmap_rev, ge_revision)
+                (bdvers, cmap_rev, ge_revision, pp1_revision)
             }
         };
-        self.set_identity(bdvers, cmap_rev, ge_revision);
+        self.set_identity(bdvers, cmap_rev, ge_revision, pp1_revision);
         // SAFETY: the engine threads are stopped and submit excludes producers. Planes is valid zeroed.
         unsafe {
             (*self.eng.get()).power_on(if self.kind == GraphicsBoard::MaxImpact { 2 } else { 1 });
@@ -2266,5 +2271,25 @@ impl iris_hostcall::Display for ImpactScreen {
 
     fn present_index_at(&self, _window: u32, x: i32, y: i32, bgra: &[u8], stride: usize, width: usize, height: usize, overlay: bool) -> bool {
         self.0.composite_index(x, y, bgra, stride, width, height, overlay)
+    }
+}
+
+#[cfg(test)]
+mod front_layout {
+    use super::*;
+
+    /// `Front` as snapshots saved it before the PP1 revision.
+    #[repr(C)]
+    struct Before {
+        hq: Hq3Regs,
+        ge: Ge11,
+        dcb: dcb::Dcb,
+        ge_revision: u32,
+    }
+
+    #[test]
+    fn the_pp1_revision_keeps_the_saved_layout() {
+        assert_eq!(std::mem::size_of::<Front>(), std::mem::size_of::<Before>());
+        assert_eq!(std::mem::offset_of!(Front, ge_revision), std::mem::offset_of!(Before, ge_revision));
     }
 }
