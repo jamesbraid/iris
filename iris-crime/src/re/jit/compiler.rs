@@ -21,8 +21,8 @@ use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module};
+use cranelift_jit::{JITBuilder, JITMemoryProvider, JITModule};
+use cranelift_module::{Linkage, Module, ModuleError};
 
 use super::{CtxPlane, Key, KernelFn, Nar, OutKey, DITHER_NIBBLES};
 
@@ -46,20 +46,36 @@ pub struct Compiler {
     ctx: Context,
     fctx: FunctionBuilderContext,
     n: u32,
+    /// The host gave no memory for code: later keys are refused unasked.
+    refused: bool,
 }
 
 impl Compiler {
     pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let memory = super::map_jit::MapJit::new();
+        #[cfg(not(target_os = "macos"))]
+        let memory = cranelift_jit::SystemMemoryProvider::new();
+        Self::with_memory(Box::new(memory))
+    }
+
+    /// A compiler that puts its code in `memory`.
+    pub(super) fn with_memory(memory: Box<dyn JITMemoryProvider + Send>) -> Self {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").unwrap();
         flags.set("is_pic", "false").unwrap();
         let isa = crate::host_simd::jit_isa(flags);
-        let module = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
-        Compiler { ctx: module.make_context(), module, fctx: FunctionBuilderContext::new(), n: 0 }
+        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        builder.memory_provider(memory);
+        let module = JITModule::new(builder);
+        Compiler { ctx: module.make_context(), module, fctx: FunctionBuilderContext::new(), n: 0, refused: false }
     }
 
     /// Compile the kernel for a key: its entry and code size.
     pub fn compile(&mut self, key: &Key) -> Option<(KernelFn, u32)> {
+        if self.refused {
+            return None;
+        }
         let ptr = self.module.target_config().pointer_type();
         let name = format!("crm_tri_{}", self.n);
         self.n += 1;
@@ -86,7 +102,14 @@ impl Compiler {
         }
         let disasm = iris_env::CRIME_JIT_DISASM.on();
         self.ctx.set_disasm(disasm);
-        if let Err(err) = self.module.define_function(id, &mut self.ctx) {
+        let defined = self.module.define_function(id, &mut self.ctx);
+        if let Err(ModuleError::Allocation { err }) = &defined {
+            eprintln!("CRIME JIT: no memory for compiled code ({err}); drawing without it");
+            self.refused = true;
+            self.module.clear_context(&mut self.ctx);
+            return None;
+        }
+        if let Err(err) = defined {
             eprintln!("CRIME JIT: define_function failed for {key:?}: {err}");
             eprintln!("--- Cranelift IR ---\n{}", self.ctx.func.display());
             self.module.clear_context(&mut self.ctx);
