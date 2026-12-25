@@ -14,6 +14,7 @@ use crate::back::raster::fog::Fog;
 use crate::back::raster::ops::{BlendEq, BlendFactor, Compare, Equation, LogicOp, Ownership, StencilOp};
 use crate::back::raster::texel::{EnvMode, TexDesc};
 use crate::back::raster::{AlphaTest, BlendState, DrawState, Rect, Smooth, StencilState};
+use crate::back::store::DEEP_PLANES;
 use crate::defs::{gl, *};
 use crate::stream::Stream;
 use crate::gl::light::{Lighting, MAX_LIGHTS};
@@ -38,6 +39,8 @@ pub fn f(bits: u32) -> f32 {
 pub struct Target {
     pub colour: [u32; 2],
     pub colours: u8,
+    /// Where each buffer keeps what its colours have past eight bits a component, 0 for nowhere.
+    pub low: [u32; 2],
     /// The depth word and the bits of depth in it; 0 bits: no depth plane.
     pub depth_word: u32,
     pub depth_bits: u32,
@@ -444,13 +447,14 @@ impl Gl {
         let mut has_layout = self.layout.is_some();
         s.bool(&mut has_layout);
         if s.loading() {
-            self.layout = has_layout.then(|| crate::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, last: 0, aux: 0 });
+            self.layout = has_layout.then(|| crate::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, deep: false, last: 0, aux: 0 });
         }
         if let Some(l) = &mut self.layout {
             for r in [&mut l.colour, &mut l.depth, &mut l.stencil, &mut l.multisample, &mut l.accumulation] {
                 s.u32(&mut r.start);
                 s.u32(&mut r.end);
             }
+            s.bool(&mut l.deep);
             s.u32(&mut l.last);
             s.u32(&mut l.aux);
         }
@@ -1078,6 +1082,13 @@ impl Gl {
         self.dirty = true;
     }
 
+    /// Where the buffer of colour word `word` keeps the rest of its twelve bits, in a window that has them. A
+    /// multisampled window keeps eight bits, as its samples do: a limit of the model.
+    pub fn low_word(&self, word: u32) -> Option<u32> {
+        let l = self.layout.as_ref().filter(|l| l.deep && l.multisample.is_empty() && self.ci.is_none())?;
+        Some(DEEP_PLANES as u32 + word - l.colour.start)
+    }
+
     /// The target, from the layout, window and draw buffer, into the raster group.
     pub fn retarget(&mut self) {
         let mut t = Target::default();
@@ -1089,6 +1100,7 @@ impl Gl {
             for (bit, word) in [(1u32, l.colour.start + shown), (2, l.colour.start + 1 - shown)] {
                 if mask & bit != 0 && word < l.colour.end && (bit == 1 || self.double) {
                     t.colour[t.colours as usize] = word;
+                    t.low[t.colours as usize] = self.low_word(word).unwrap_or(0);
                     t.colours += 1;
                 }
             }
@@ -1142,6 +1154,7 @@ impl Gl {
                 viewport,
                 colour: t.colour,
                 colours: t.colours,
+                low: t.low,
                 depth_word: t.depth_word,
                 depth_bits: t.depth_bits,
                 depth_test: r.depth_test,

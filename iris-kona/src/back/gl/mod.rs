@@ -62,7 +62,7 @@ pub mod vertex;
 use crate::gl::math;
 use crate::defs::{gl, *};
 use crate::gl::vertex::{Clip, MAX_POLY};
-use super::raster::{ClearReq, Prims, Rect, SmoothPoint, SmoothPoly, WVertex};
+use super::raster::{deep, ClearReq, Prims, Rect, SmoothPoint, SmoothPoly, WVertex};
 use state::{f, Gl, Taken};
 use std::collections::BTreeMap;
 use vertex::{colour13, colour_word, depth32, grid, project, KVertex, KonaGeometry};
@@ -348,9 +348,17 @@ impl GlPath {
     fn clear(&mut self, gl: &mut Gl, mask: u32, prims: &mut Prims) {
         self.counts.clears += 1;
         let ds = gl.draw_state(self.screen);
+        let (word, low) = match gl.ci {
+            Some(_) => (gl.index_word(gl.clear_index), 0),
+            None => {
+                let word = colour_word(gl.clear_colour);
+                (word, deep::rest(word, gl.clear_colour.map(deep::from_unit)))
+            }
+        };
         prims.clears.push(ClearReq {
             rect: ds.clip,
-            colour: (mask & gl::COLOR_BUFFER_BIT != 0).then(|| if gl.ci.is_some() { gl.index_word(gl.clear_index) } else { colour_word(gl.clear_colour) }),
+            colour: (mask & gl::COLOR_BUFFER_BIT != 0).then_some(word),
+            low,
             depth: (mask & gl::DEPTH_BUFFER_BIT != 0).then(|| depth32(gl.clear_depth)),
             stencil: (mask & gl::STENCIL_BUFFER_BIT != 0).then_some(gl.clear_stencil as u8),
             colour_mask: ds.colour_mask,

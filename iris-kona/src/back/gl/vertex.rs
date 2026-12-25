@@ -136,9 +136,8 @@ pub fn fog_coordinate(e: &[f32; 4]) -> f32 {
     (if e[3] != 0.0 { e[2] / e[3] } else { e[2] }).abs()
 }
 
-/// A colour as the word the planes hold: `0xAARRGGBB`, eight bits a component
-/// (the model holds a window's colour at eight bits a component, one word a
-/// buffer, whatever depth the visual names).
+/// A colour as the word the planes hold: `0xAARRGGBB`, eight bits a component.
+/// A 12-bit window keeps the rest beside it (`raster::deep`).
 pub fn colour_word(c: [f32; 4]) -> u32 {
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
     b(c[3]) << 24 | b(c[0]) << 16 | b(c[1]) << 8 | b(c[2])

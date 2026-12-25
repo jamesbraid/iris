@@ -58,7 +58,7 @@ use super::vertex::{colour13, depth32};
 use crate::gl::math;
 use crate::back::raster::ops::ownership_plane;
 use crate::back::raster::pixel::Planes;
-use crate::back::raster::DrawState;
+use crate::back::raster::{deep, DrawState};
 use crate::back::store::{PixelStore, WordArray, DID_PLANE};
 use crate::defs::pixel::*;
 use crate::defs::*;
@@ -972,13 +972,36 @@ fn components8(w: u32) -> [f32; 4] {
     [w >> 16 & 0xff, w >> 8 & 0xff, w & 0xff, w >> 24 & 0xff].map(|v| v as f32 / 255.0)
 }
 
+/// The colour buffer a read or accumulation takes its pixels from.
+struct ReadBuffer<'a> {
+    colour: WordArray<'a>,
+    low: Option<WordArray<'a>>,
+}
+
+impl ReadBuffer<'_> {
+    /// Red, green, blue and alpha in 0 to 1, at the window's own bits.
+    ///
+    /// # Safety
+    /// `index` is a pixel inside the screen.
+    unsafe fn load(&self, index: usize) -> [f32; 4] {
+        // SAFETY: the caller's promise.
+        let (word, low) = unsafe { (self.colour.load(index), self.low.as_ref().map(|l| l.load(index))) };
+        low.map_or_else(|| components8(word), |low| deep::join(word, low).map(deep::to_unit))
+    }
+}
+
+fn read_buffer<'a>(gl: &Gl, store: &'a PixelStore) -> Option<ReadBuffer<'a>> {
+    let word = read_word(gl)?;
+    let low = gl.low_word(word as u32).and_then(|w| store.array(w as usize));
+    Some(ReadBuffer { colour: store.array(word)?, low })
+}
+
 /// The colour word a read or accumulation takes its pixels from.
-fn read_word(gl: &Gl, ds: &DrawState) -> Option<usize> {
+fn read_word(gl: &Gl) -> Option<usize> {
     let l = gl.layout.as_ref()?;
     let mask = gl.pix.read.unwrap_or(if gl.double { 2 } else { 1 });
     let shown = if gl.double { gl.shown as u32 } else { 0 };
     let word = if mask & 1 != 0 { l.colour.start + shown } else { l.colour.start + 1 - shown };
-    let _ = ds;
     (word < l.colour.end).then_some(word as usize)
 }
 
@@ -1100,7 +1123,7 @@ fn capture(gl: &Gl, canvas: &Canvas<'_>, x: i32, y: i32, w: usize, h: usize, kin
     // An empty rectangle has no rows, whatever its other side says.
     let (w, h) = if w == 0 || h == 0 { (0, 0) } else { (w, h) };
     let ds = &canvas.ds;
-    let colour = (kind == COPY_COLOUR).then(|| read_word(gl, ds).and_then(|word| canvas.store.array(word))).flatten();
+    let colour = (kind == COPY_COLOUR).then(|| read_buffer(gl, canvas.store)).flatten();
     let plain = ds.samples.is_none();
     let depth = (kind == COPY_DEPTH && ds.depth_bits != 0 && plain).then(|| canvas.store.array(ds.depth_word as usize)).flatten();
     let stencil = (kind == COPY_STENCIL && ds.stencil_bits != 0 && plain).then(|| canvas.store.array(ds.stencil_word as usize)).flatten();
@@ -1114,7 +1137,7 @@ fn capture(gl: &Gl, canvas: &Canvas<'_>, x: i32, y: i32, w: usize, h: usize, kin
             match kind {
                 COPY_COLOUR => col.push(match (at, &colour) {
                     // SAFETY: `a` is inside the clip rectangle, inside the screen.
-                    (Some(a), Some(arr)) => components8(unsafe { arr.load(a) }),
+                    (Some(a), Some(b)) => unsafe { b.load(a) },
                     _ => [0.0; 4],
                 }),
                 COPY_DEPTH => zs.push(match (at, &depth) {
@@ -1387,7 +1410,7 @@ fn accumulate(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, op: u32, v: f32) {
     }
     let passes = accumulation_passes(op, v);
     let words: Vec<WordArray<'_>> = l.accumulation.clone().filter_map(|w| canvas.store.array(w as usize)).collect();
-    let colour = read_word(gl, &canvas.ds).and_then(|w| canvas.store.array(w));
+    let colour = read_buffer(gl, canvas.store);
     let ds = &canvas.ds;
     let r = ds.clip;
     for y in r.y0..r.y1 {
@@ -1402,7 +1425,7 @@ fn accumulate(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, op: u32, v: f32) {
                 }
             };
             // SAFETY: as above.
-            let src = colour.map_or([0.0; 4], |a| components8(unsafe { a.load(index) }));
+            let src = colour.as_ref().map_or([0.0; 4], |b| unsafe { b.load(index) });
             for &(op, v) in &passes {
                 match op {
                     ACCUM | ACCUM_LOAD => (0..words.len().min(4)).for_each(|k| put(k, if op == ACCUM { get(k) } else { 0.0 } + v * src[k])),
@@ -1411,13 +1434,16 @@ fn accumulate(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, op: u32, v: f32) {
                     _ => {
                         // Return: the accumulated colour times the value, to the draw buffers under the colour mask.
                         let out = [0, 1, 2, 3].map(|k| (get(k) * v).clamp(0.0, 1.0));
-                        for &w in &ds.colour[..ds.colours as usize] {
+                        let word = out.map(|v| (v * 255.0 + 0.5) as u32);
+                        let new = word[3] << 24 | word[0] << 16 | word[1] << 8 | word[2];
+                        let new = (new, deep::rest(new, out.map(deep::from_unit)));
+                        let colours = ds.colours as usize;
+                        let low = ds.low[..colours].iter().filter(|&&w| w != 0).map(|&w| (w, new.1));
+                        for (w, new) in ds.colour[..colours].iter().map(|&w| (w, new.0)).chain(low) {
                             if let Some(a) = canvas.store.array(w as usize) {
                                 // SAFETY: as above.
                                 let old = unsafe { a.load(index) };
                                 let keep = (!ds.colour_mask[0] as u32 * 0xff) << 16 | (!ds.colour_mask[1] as u32 * 0xff) << 8 | (!ds.colour_mask[2] as u32 * 0xff) | (!ds.colour_mask[3] as u32 * 0xff) << 24;
-                                let word = out.map(|v| (v * 255.0 + 0.5) as u32);
-                                let new = word[3] << 24 | word[0] << 16 | word[1] << 8 | word[2];
                                 // SAFETY: as above.
                                 unsafe { a.store(index, (new & !keep) | (old & keep)) };
                             }

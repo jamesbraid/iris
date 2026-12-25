@@ -85,8 +85,8 @@ use crate::defs::*;
 use super::gc::{Gc, Target};
 use crate::back::raster::ops::LogicOp;
 use super::state::XState;
-use crate::back::raster::Surface;
-use crate::back::store::{WordArray, DID_PLANE, OVERLAY0_PLANE, OVERLAY1_PLANE, POPUP_PLANE};
+use crate::back::raster::{deep, Surface};
+use crate::back::store::{WordArray, DEEP_PLANES, DID_PLANE, OVERLAY0_PLANE, OVERLAY1_PLANE, POPUP_PLANE};
 
 /// The two-word data token (tests).
 #[cfg(test)]
@@ -184,6 +184,9 @@ pub(super) struct Plan<'a> {
     pub(super) needs: bool,
     /// The second colour buffer's words, when the context paints both buffers at once.
     back: Option<WordArray<'a>>,
+    /// What each buffer keeps past eight bits a component, where a 12-bit window has made one (`raster::deep`):
+    /// for the words `array` names, and for the second buffer's.
+    pub(super) low: [Option<WordArray<'a>>; 2],
 }
 
 impl<'a> Plan<'a> {
@@ -237,15 +240,17 @@ impl<'a> Plan<'a> {
         };
         // The word after the colour word is the second buffer's.
         let back = two_buffers.then(|| surface.sibling(crate::back::textport::COLOUR_WORD + 1).array());
+        // An index has no more bits than its word.
+        let low = [0, 1].map(|k| if gc.target == Target::MainRgb8 { surface.sibling_array(DEEP_PLANES + k) } else { None });
         let needs = gc.needs_destination();
         let clips = if x.clip_rects().len() > 1 { x.clip_rects() } else { &[] };
-        Ok(Some(Plan { gc, pitch: array.pitch(), array, height: height as i64, bounds: x.bounds(width, height), clips, stipple, needs, back }))
+        Ok(Some(Plan { gc, pitch: array.pitch(), array, height: height as i64, bounds: x.bounds(width, height), clips, stipple, needs, back, low }))
     }
 
     /// The same plan on the second buffer's words, if the context paints both.
     fn second(&self) -> Option<Plan<'a>> {
         let array = self.back?;
-        Some(Plan { gc: self.gc.clone(), array, pitch: array.pitch(), height: self.height, bounds: self.bounds, clips: self.clips, stipple: self.stipple, needs: self.needs, back: None })
+        Some(Plan { gc: self.gc.clone(), array, pitch: array.pitch(), height: self.height, bounds: self.bounds, clips: self.clips, stipple: self.stipple, needs: self.needs, back: None, low: [self.low[1], None] })
     }
 
     /// The plan for `gc` over the whole managed area: the clip list and the scissor do not limit it.
@@ -257,6 +262,22 @@ impl<'a> Plan<'a> {
             p.clips = &[];
         }
         Ok(plan)
+    }
+
+    /// Write `source` at index `i` of a buffer that keeps twelve bits a component, over what is there.
+    ///
+    /// # Safety
+    /// `i` is inside the managed area.
+    #[inline(never)]
+    pub(super) unsafe fn write_deep<const GX: u32>(&self, low: &WordArray<'a>, i: usize, source: (u32, u32)) {
+        // SAFETY: the caller's promise.
+        let old = unsafe { (self.array.load(i), low.load(i)) };
+        let (word, rest) = deep::x_write(LogicOp::from_index(GX), self.gc.mask, source, old);
+        // SAFETY: as above.
+        unsafe {
+            self.array.store(i, word);
+            low.store(i, rest);
+        }
     }
 
     /// `b` clipped to the bounds; None if nothing is left.
@@ -357,6 +378,10 @@ fn rows<const GX: u32, const NEEDS: bool, const STIP: bool>(p: &Plan<'_>, b: Box
                     // SAFETY: the box is inside the bounds, which are inside the managed area.
                     unsafe { p.array.store(base + x as usize, fg) };
                 }
+                if let Some(low) = &p.low[0] {
+                    // SAFETY: as above.
+                    (a..c).for_each(|x| unsafe { low.store(base + x as usize, 0) });
+                }
                 continue;
             }
             let (mut bits, mut width, mut col) = (0, 1, 0);
@@ -375,6 +400,15 @@ fn rows<const GX: u32, const NEEDS: bool, const STIP: bool>(p: &Plan<'_>, b: Box
                     continue;
                 }
                 let i = base + x as usize;
+                if let Some(low) = &p.low[0] {
+                    if NEEDS {
+                        // SAFETY: as above.
+                        unsafe { p.write_deep::<GX>(low, i, (if set { fg } else { bg }, 0)) };
+                        continue;
+                    }
+                    // SAFETY: as above.
+                    unsafe { low.store(i, 0) };
+                }
                 let value = if NEEDS {
                     // SAFETY: as above.
                     let old = unsafe { p.array.load(i) };

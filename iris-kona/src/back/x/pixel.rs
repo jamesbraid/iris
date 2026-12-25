@@ -64,7 +64,7 @@ use crate::defs::*;
 use super::gc::{Gc, Status, Target};
 use super::state::XState;
 use super::fill::{apply, Plan, Refused};
-use crate::back::raster::Surface;
+use crate::back::raster::{deep, Surface};
 
 pub const X_PIXEL_SETUP: u32 = WINDOW_SYSTEM_PIXEL_PATH_SET_UP;
 pub const X_PIXEL_COPY: u32 = WINDOW_SYSTEM_PIXEL_COPY;
@@ -511,6 +511,14 @@ fn walk_kind(p: &Plan<'_>, kind: u8, c: &Conv, g: &Geo, words: &[u32], spans: &m
 fn draw_image<const GX: u32, const NEEDS: bool>(p: &Plan<'_>, kind: u8, c: &Conv, g: &Geo, words: &[u32], spans: &mut Vec<(i64, i64)>, pad: &mut Vec<u32>) {
     let gc = &p.gc;
     walk_kind(p, kind, c, g, words, spans, pad, |i, src| {
+        if let Some(low) = &p.low[0] {
+            if NEEDS {
+                // SAFETY: the walk clips to the bounds, which are inside the managed area.
+                return unsafe { p.write_deep::<GX>(low, i, (src, 0)) };
+            }
+            // SAFETY: as above.
+            unsafe { low.store(i, 0) };
+        }
         let old = if NEEDS {
             // SAFETY: the walk clips to the bounds, which are inside the managed area.
             unsafe { p.array.load(i) }
@@ -544,9 +552,27 @@ fn draw_by_op(p: &Plan<'_>, kind: u8, c: &Conv, g: &Geo, words: &[u32], spans: &
 
 /// Store one row of source words under the logic operation, a constant of the
 /// loop: `row[0]` lands at column `x0`, the spans are the columns the clip lets
-/// through, `dbase` the destination row's first index.
+/// through, `dbase` the destination row's first index. Behind the words of a
+/// buffer that keeps twelve bits come its second words.
 fn copy_row<const GX: u32>(plan: &Plan<'_>, row: &[u32], spans: &[(i64, i64)], dbase: usize, x0: i64) {
     for &(a, c) in spans {
+        if let Some(low) = &plan.low[0] {
+            let (words, rest) = row.split_at(row.len() / 2);
+            let from = (a - x0) as usize..(c - x0) as usize;
+            for (i, (&word, &rest)) in words[from.clone()].iter().zip(&rest[from]).enumerate() {
+                let d = dbase + a as usize + i;
+                // SAFETY: the spans are inside the bounds, which are inside the managed area.
+                unsafe {
+                    if GX == 3 && !plan.needs {
+                        plan.array.store(d, word);
+                        low.store(d, deep::known(rest));
+                    } else {
+                        plan.write_deep::<GX>(low, d, (word, rest));
+                    }
+                }
+            }
+            continue;
+        }
         for x in a..c {
             let d = dbase + x as usize;
             // SAFETY: the spans are inside the bounds, which are inside the managed area.
@@ -612,7 +638,9 @@ fn copy_rows(plan: &Plan<'_>, s: &Setup, [sx, sy, dx, dy]: [i64; 4], spans: &mut
         let (sbase, dbase) = ((top - (sy + j)) as usize * pitch, (top - (dy + j)) as usize * pitch);
         row.clear();
         // SAFETY: as above.
-        row.extend((i0..i1).map(|i| unsafe { array.load(sbase + (sx + i) as usize) }));
+        for a in [Some(array), plan.low[0]].iter().flatten() {
+            row.extend((i0..i1).map(|i| unsafe { a.load(sbase + (sx + i) as usize) }));
+        }
         plan.row_spans(dy + j, dx + i0, dx + i1, spans);
         copy_by_op(plan, row, spans, dbase, dx + i0);
     }
@@ -1014,6 +1042,9 @@ impl XState {
                     Some(array) => {
                         plan.pitch = array.pitch();
                         plan.array = array;
+                        if back {
+                            plan.low = [plan.low[1], None];
+                        }
                         copy_rows(&plan, s, rect, &mut spans, &mut row)
                     }
                     None => Verdict::Done,

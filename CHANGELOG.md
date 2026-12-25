@@ -159,6 +159,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- `glReadPixels` and `glCopyPixels` in a 12-bit window of a Kona pipe keep all twelve bits of a colour, not eight. The screen still shows eight. Multisampled windows and the 10-bit visuals still keep eight.
 - Moving or copying an X window that GL drew in moves its picture, and a screenshot shows it, on a Kona pipe; the place stayed as it was and the screenshot came back black.
 - `glDrawPixels` of byte images blended by their alpha is about one and a half times faster on a Kona pipe.
 - `glDrawPixels` of RGB and RGBA bytes at zoom 1 is 25 to 50 times faster on a Kona pipe.

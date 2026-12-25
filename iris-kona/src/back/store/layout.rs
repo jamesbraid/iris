@@ -167,6 +167,8 @@ pub struct Layout {
     pub stencil: Range<u32>,
     pub multisample: Range<u32>,
     pub accumulation: Range<u32>,
+    /// The colour buffers have twelve bits a component.
+    pub deep: bool,
     /// The last word the window uses.
     pub last: u32,
     /// Auxiliary buffers the visual has; the model keeps no planes for them.
@@ -265,7 +267,7 @@ impl Layout {
         let accumulation = multisample.end..multisample.end + accum_words;
 
         let last = accumulation.end - 1;
-        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, last, aux: cfg.aux };
+        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, deep: wide, last, aux: cfg.aux };
         if layout.words() > bound {
             return Err(Refusal::OverBudget);
         }

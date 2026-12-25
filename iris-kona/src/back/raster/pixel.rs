@@ -28,7 +28,7 @@
 use super::setup::{Tri, TriJob};
 use crate::back::tiles::RasterJob;
 use super::texel::{environment, sample, sample3, sample_enhanced, TexDesc};
-use super::{DrawState, Rect};
+use super::{deep, DrawState, Rect};
 use crate::back::store::texture::TextureStore;
 use crate::back::store::{PixelStore, WordArray, DID_PLANE};
 
@@ -73,6 +73,8 @@ pub struct Planes<'a> {
     depth: Option<WordArray<'a>>,
     stencil: Option<WordArray<'a>>,
     colour: [Option<WordArray<'a>>; 2],
+    /// What each colour buffer of a 12-bit window keeps past eight bits; both or neither buffer has it.
+    low: [Option<WordArray<'a>>; 2],
     /// A multisampled window's sample storage; its depth and stencil are here, not above.
     samples: Option<SampleArrays<'a>>,
 }
@@ -122,6 +124,7 @@ impl<'a> Planes<'a> {
             depth: (plain && ds.depth_bits != 0).then(|| store.array(ds.depth_word as usize).expect("allocated by set-up")),
             stencil: (plain && ds.stencil_bits != 0 && ds.stencil.enabled).then(|| store.array(ds.stencil_word as usize).expect("allocated by set-up")),
             colour: [colours.first().map(|&w| store.array(w as usize).expect("allocated")), colours.get(1).map(|&w| store.array(w as usize).expect("allocated"))],
+            low: [0, 1].map(|k| (k < colours.len() && ds.low[k] != 0).then(|| store.array(ds.low[k] as usize).expect("allocated"))),
             samples,
         }
     }
@@ -177,11 +180,29 @@ impl<'a> Planes<'a> {
             // SAFETY: as above.
             unsafe { d.store(index, z) };
         }
+        if self.low[0].is_some() {
+            return self.store_deep::<ADD>(ds, index, src, reads_dst);
+        }
         for a in arrays.iter().flatten() {
             // SAFETY: as above.
             let old = if reads_dst { unsafe { a.load(index) } } else { 0 };
             // SAFETY: as above.
             unsafe { a.store(index, colour_out::<ADD>(ds, src, old)) };
+        }
+    }
+
+    /// The colour of a fragment that passed its tests, into the buffers of a 12-bit window.
+    #[inline(always)]
+    fn store_deep<const ADD: bool>(&self, ds: &DrawState, index: usize, src: [u32; 4], reads_dst: bool) {
+        for (a, l) in self.colour.iter().flatten().zip(self.low.iter().flatten()) {
+            // SAFETY: the pixel is inside the screen, which both arrays cover.
+            let old = if reads_dst { unsafe { (a.load(index), l.load(index)) } } else { (0, 0) };
+            let (word, low) = deep_out::<ADD>(ds, src, old);
+            // SAFETY: as above.
+            unsafe {
+                a.store(index, word);
+                l.store(index, low);
+            }
         }
     }
 
@@ -323,6 +344,27 @@ fn colour_out<const ADD: bool>(ds: &DrawState, src: [u32; 4], old: u32) -> u32 {
     word
 }
 
+/// `colour_out` in a 12-bit buffer: both words, over the `old` pair. The logic operation
+/// works on the twelve bits (inferred: the board's operand is not known).
+#[inline(always)]
+fn deep_out<const ADD: bool>(ds: &DrawState, src: [u32; 4], old: (u32, u32)) -> (u32, u32) {
+    let mut c = src;
+    if ds.blend.enabled {
+        let (sf, df, k) = (ds.blend.src, ds.blend.dst, ds.blend.constant);
+        let dst = deep::each(deep::join(old.0, old.1), deep::to13);
+        c = if ADD { blend_add(src, dst, sf, df, k) } else { blend(src, dst, sf, df, ds.blend.eq, k) };
+    }
+    let (mut word, mut low) = deep::split13(c);
+    if let Some(op) = ds.logic {
+        let dst = deep::join(old.0, old.1);
+        (word, low) = deep::split(deep::each([0, 1, 2, 3], |k: usize| op.apply(deep::from13(c[k]), dst[k]) & 0xfff));
+    }
+    if ds.colour_mask != [true; 4] {
+        return (masked(old.0, word, ds.colour_mask), masked(old.1, low, ds.colour_mask));
+    }
+    (word, low)
+}
+
 /// The samples of pixel (`x`, `y`) inside the triangle, as bits: each at its offset in eighths from the
 /// pixel's corner, on the edges' own grid.
 #[inline(always)]
@@ -360,7 +402,8 @@ pub fn run(store: &PixelStore, job: &RasterJob, ds: &DrawState, clip: Rect) {
         RasterJob::Clear(c) => {
             let q = &c.req;
             if let (Some(word), true) = (q.colour, !colours.is_empty()) {
-                for &w in colours {
+                let low = ds.low[..colours.len()].iter().filter(|&&w| w != 0).map(|&w| (w, q.low));
+                for (w, word) in colours.iter().map(|&w| (w, word)).chain(low) {
                     let a = store.array(w as usize).expect("allocated by set-up");
                     for y in r.y0..r.y1 {
                         for x in r.x0..r.x1 {

@@ -52,8 +52,10 @@ pub const DID_PLANE: usize = MAX_WORDS;
 pub const OVERLAY0_PLANE: usize = MAX_WORDS + 1;
 pub const OVERLAY1_PLANE: usize = MAX_WORDS + 2;
 pub const POPUP_PLANE: usize = MAX_WORDS + 3;
+/// What the two buffers of a 12-bit window keep past eight bits a component (see `raster::deep`).
+pub const DEEP_PLANES: usize = MAX_WORDS + 4;
 /// Word positions in all: the record's and the planes beside it.
-pub const POSITIONS: usize = MAX_WORDS + 4;
+pub const POSITIONS: usize = MAX_WORDS + 6;
 
 /// One word position's array as a draw resolves it: its base, its length and
 /// the pitch of a row. It borrows the store, so it cannot outlive it, and the

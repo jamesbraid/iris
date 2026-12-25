@@ -884,7 +884,8 @@ impl KonaBackend {
 
     /// Allocate the arrays a job writes, before a worker can see it.
     fn arrays(&self, ds: &raster::DrawState) {
-        ds.colour[..ds.colours as usize].iter().for_each(|&w| self.store.ensure(w as usize));
+        let colours = ds.colours as usize;
+        ds.colour[..colours].iter().chain(ds.low[..colours].iter().filter(|&&w| w != 0)).for_each(|&w| self.store.ensure(w as usize));
         if ds.depth_bits != 0 {
             self.store.ensure(ds.depth_word as usize);
         }
@@ -1146,8 +1147,9 @@ impl KonaBackend {
         let screen = self.gl.screen();
         let c = self.contexts.select(port.context());
         let ds = c.gl.draw_state(screen);
-        if let Some(l) = c.gl.layout.clone() {
-            l.colour.chain(l.accumulation).for_each(|w| self.store.ensure(w as usize));
+        if let Some(l) = &c.gl.layout {
+            let low = (0..2).filter_map(|b| c.gl.low_word(l.colour.start + b));
+            l.colour.clone().chain(l.accumulation.clone()).chain(low).for_each(|w| self.store.ensure(w as usize));
         }
         self.arrays(&ds);
         ds

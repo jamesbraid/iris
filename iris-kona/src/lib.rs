@@ -303,7 +303,7 @@ impl Drop for DeadOnPanic<'_> {
 }
 
 /// The version of the saved state. A snapshot loads only into a build of the same version.
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 /// The InfiniteReality pipe's host interface.
 pub struct Kona {

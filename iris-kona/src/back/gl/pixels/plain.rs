@@ -11,6 +11,8 @@ struct Tables {
     /// A source byte as a fragment's 13-bit component, and as the byte stored for it.
     source: [u32; 256],
     stored: [u32; 256],
+    /// What a 12-bit window keeps for it beside that byte.
+    low: [u32; 256],
     /// A stored byte as the 13-bit component a blend reads.
     read: [u32; 256],
     /// A 13-bit component as the byte stored for it.
@@ -21,7 +23,7 @@ fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
         let source = std::array::from_fn(|b| colour13(b as f32 / 255.0) as u32);
-        Tables { source, stored: source.map(to8), read: std::array::from_fn(|b| unpack_colour(b as u32)[2]), narrow: std::array::from_fn(|c| to8(c as u32) as u8) }
+        Tables { source, stored: source.map(to8), low: source.map(|c| deep::split13([0, 0, c, 0]).1), read: std::array::from_fn(|b| unpack_colour(b as u32)[2]), narrow: std::array::from_fn(|c| to8(c as u32) as u8) }
     })
 }
 
@@ -35,7 +37,8 @@ struct Plan<'a> {
     /// The window pixels inside the clip rectangle.
     x: Range<i64>,
     y: Range<i64>,
-    colour: Vec<WordArray<'a>>,
+    /// Each buffer's colour word, and what a 12-bit window keeps beside it.
+    colour: Vec<(WordArray<'a>, Option<WordArray<'a>>)>,
     /// Blend over the stored pixels by source alpha.
     over: bool,
 }
@@ -80,7 +83,8 @@ fn plan<'a>(gl: &Gl, env: &Env<'a>, h: &Header, rec: &Record, bytes: &[u8]) -> O
     }
     let (rx, ry) = (px.floor() as i64, py.floor() as i64);
     let ([ox, oy], c) = (ds.origin.map(i64::from), &ds.clip);
-    let colour = ds.colour[..ds.colours as usize].iter().map(|&w| env.store.array(w as usize)).collect::<Option<_>>()?;
+    let buffer = |(&w, &low): (&u32, &u32)| Some((env.store.array(w as usize)?, if low == 0 { None } else { Some(env.store.array(low as usize)?) }));
+    let colour = ds.colour[..ds.colours as usize].iter().zip(&ds.low).map(buffer).collect::<Option<_>>()?;
     let x = rx.max(c.x0 as i64 - ox)..(rx + w as i64).min(c.x1 as i64 - ox);
     let y = ry.max(c.y0 as i64 - oy)..(ry + ht as i64).min(c.y1 as i64 - oy);
     Some(Plan { pixel, rows, origin: (rx, ry), x, y, colour, over })
@@ -96,20 +100,25 @@ fn store(p: &Plan<'_>, env: &Env<'_>, bytes: &[u8]) -> u64 {
         let from = p.rows[(y - p.origin.1) as usize] + (p.x.start - p.origin.0) as usize * p.pixel;
         let src = &bytes[from..from + n * p.pixel];
         let at = (oy + y) as usize * env.store.width() as usize + (ox + p.x.start) as usize;
-        for a in &p.colour {
-            match (p.pixel, p.over) {
-                (4, false) => row::<4>(a, at, src),
-                (4, true) => row_over::<4>(a, at, src),
-                (_, false) => row::<3>(a, at, src),
-                (_, true) => row_over::<3>(a, at, src),
+        let t = tables();
+        for (a, low) in &p.colour {
+            match (p.pixel, p.over, low) {
+                (4, true, None) => row_over::<4>(a, at, src),
+                (_, true, None) => row_over::<3>(a, at, src),
+                (4, true, Some(l)) => row_over_deep::<4>(a, l, at, src),
+                (_, true, Some(l)) => row_over_deep::<3>(a, l, at, src),
+                (n, false, _) => {
+                    for (a, t) in [(a, &t.stored)].into_iter().chain(low.iter().map(|l| (l, &t.low))) {
+                        if n == 4 { row::<4>(a, t, at, src) } else { row::<3>(a, t, at, src) }
+                    }
+                }
             }
         }
     }
     n as u64 * (p.y.end - p.y.start) as u64
 }
 
-fn row<const N: usize>(a: &WordArray<'_>, at: usize, src: &[u8]) {
-    let t = &tables().stored;
+fn row<const N: usize>(a: &WordArray<'_>, t: &[u32; 256], at: usize, src: &[u8]) {
     for (k, q) in src.as_chunks::<N>().0.iter().enumerate() {
         let alpha = if N == 4 { t[q[3] as usize] } else { t[255] };
         let word = alpha << 24 | t[q[0] as usize] << 16 | t[q[1] as usize] << 8 | t[q[2] as usize];
@@ -131,12 +140,30 @@ fn row_over<const N: usize>(a: &WordArray<'_>, at: usize, src: &[u8]) {
     }
 }
 
+/// `row_over` in a 12-bit window.
+fn row_over_deep<const N: usize>(a: &WordArray<'_>, low: &WordArray<'_>, at: usize, src: &[u8]) {
+    let t = tables();
+    for (k, q) in src.as_chunks::<N>().0.iter().enumerate() {
+        let s = [q[0], q[1], q[2], if N == 4 { q[3] } else { 255 }].map(|b| t.source[b as usize]);
+        // SAFETY: the pixel is inside the clip rectangle, which is inside the screen.
+        let d = deep::each(unsafe { deep::join(a.load(at + k), low.load(at + k)) }, deep::to13);
+        let out = blend_add(s, d, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, [0; 4]);
+        let (word, rest) = deep::split13(out);
+        // SAFETY: as above.
+        unsafe {
+            a.store(at + k, word);
+            low.store(at + k, rest);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::back::raster::multisample::Samples;
     use crate::back::raster::ops::{Compare, LogicOp, Ownership};
     use crate::back::raster::{BlendState, Rect};
+    use crate::back::store::DEEP_PLANES;
 
     /// The benchmark's images: format, type, and whether they blend by source alpha.
     const SCENES: [(&str, u32, u32, bool); 4] = [
@@ -162,7 +189,7 @@ mod tests {
     fn run(general: bool, gl: &Gl, ds: DrawState, h: &Header, bytes: &[u8], seed: u32) -> (u64, String) {
         let store = PixelStore::new(W, H);
         let mut rnd = random(seed);
-        for w in (2..=8).chain([DID_PLANE]) {
+        for w in (2..=8).chain([DID_PLANE, DEEP_PLANES, DEEP_PLANES + 1]) {
             store.ensure(w);
             (0..W * H).for_each(|i| assert!(store.write(i % W, i / W, w, rnd(1 << 24) << 8 | rnd(256))));
         }
@@ -179,7 +206,7 @@ mod tests {
 
     fn taken(gl: &Gl, ds: DrawState, h: &Header, bytes: &[u8]) -> bool {
         let store = PixelStore::new(W, H);
-        (2..=3).for_each(|w| store.ensure(w));
+        [2, 3, DEEP_PLANES, DEEP_PLANES + 1].into_iter().for_each(|w| store.ensure(w));
         plan(gl, &Env { store: &store, ds }, h, &gl.pix.unpack_in_force(), bytes).is_some()
     }
 
@@ -194,6 +221,9 @@ mod tests {
             let (x0, y0) = (rnd(40) as i32, rnd(30) as i32);
             let clip = Rect { x0, y0, x1: (x0 + 1 + rnd(40) as i32).min(W as i32), y1: (y0 + 1 + rnd(30) as i32).min(H as i32) };
             let mut ds = DrawState { origin: [rnd(12) as i32, rnd(12) as i32], clip, colour: [2, 3], colours: rnd(3) as u8, ..DrawState::default() };
+            if rnd(2) == 0 {
+                ds.low = [DEEP_PLANES as u32, DEEP_PLANES as u32 + 1];
+            }
             let op = rnd(16);
             match op {
                 1 => (ds.alpha.enabled, ds.alpha.func, ds.alpha.reference) = (true, Compare::Less, 4000),
@@ -269,12 +299,13 @@ mod tests {
     #[test]
     #[ignore = "a benchmark"]
     fn draw_rate() {
-        for (name, format, ty, over) in SCENES {
+        for ((name, format, ty, over), low) in SCENES.into_iter().flat_map(|s| [(s, 0), (s, DEEP_PLANES)]) {
             for (w, h) in [(16, 16), (720, 486), (1920, 1080)] {
                 let store = PixelStore::new(1920, 1080);
-                (2..=3).for_each(|k| store.ensure(k));
+                [2, 3, DEEP_PLANES].into_iter().for_each(|k| store.ensure(k));
                 let mut ds = DrawState { clip: Rect { x0: 0, y0: 0, x1: 1920, y1: 1080 }, colour: [2, 3], colours: 1, ..DrawState::default() };
                 ds.blend = BlendState { enabled: over, ..OVER };
+                ds.low[0] = low as u32;
                 let (env, mut c, mut gl, rec) = (Env { store: &store, ds }, Counts::default(), Gl::default(), Record::default());
                 let hdr = Header { w, h, format, ty, offset: 0, dma: false, row_mode: 0, column: 0 };
                 let mut rnd = random(1);
@@ -297,7 +328,7 @@ mod tests {
                     (key(&pairs[0]), key(&pairs[10]), key(&pairs[20]))
                 };
                 let (a, b, r) = (middle(|p| p.0), middle(|p| p.1), middle(|p| p.1 / p.0));
-                println!("{name:<12} {w:>4}x{h:<4} general {:.4} ({:.4}-{:.4}) ms, draw {:.4} ({:.4}-{:.4}) ms, ratio {:.3} ({:.3}-{:.3})", a.1, a.0, a.2, b.1, b.0, b.2, r.1, r.0, r.2);
+                println!("{name:<12} {:>2} bits {w:>4}x{h:<4} general {:.4} ({:.4}-{:.4}) ms, draw {:.4} ({:.4}-{:.4}) ms, ratio {:.3} ({:.3}-{:.3})", if low == 0 { 8 } else { 12 }, a.1, a.0, a.2, b.1, b.0, b.2, r.1, r.0, r.2);
             }
         }
     }

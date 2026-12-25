@@ -2661,6 +2661,196 @@ fn a_small_bitmap_draws_and_advances() {
     assert!(run(&mut b, &["gl"]).1.contains("3 bitmaps"), "{}", run(&mut b, &["gl"]).1);
 }
 
+/// The colours of a row of `w` pixels as the client reads them in shorts, at twelve bits a component.
+fn read12(b: &mut KonaBackend, x: u32, y: u32, w: u32) -> Vec<[u32; 4]> {
+    use crate::defs::pixel::*;
+    let (host, mut core) = crate::tests::bare(&TestHost::new(), test_cfg());
+    let ds = b.pixel_state(&BackPort { core: &mut core, host: &host });
+    let c = b.contexts.select(None);
+    let env = gl::pixels::Env { store: &b.store, ds };
+    let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[x, y, w, 1, FORMAT_RGBA, TYPE_UNSIGNED_SHORT, 0]);
+    let gl::pixels::Out::Reply(bytes) = out else { panic!("{out:?}") };
+    let shorts: Vec<u32> = bytes.chunks(2).map(|s| (u16::from_be_bytes([s[0], s[1]]) as u32 * 4095 + 32767) / 65535).collect();
+    shorts.chunks_exact(4).map(|p| p.try_into().unwrap()).collect()
+}
+
+fn draw12(b: &mut KonaBackend, x: i32, y: i32, row: &[[u32; 4]]) {
+    use crate::defs::pixel::*;
+    let short = |v: u32| (v * 65535 + 2047) / 4095;
+    let image: Vec<u32> = row.iter().flat_map(|&[r, g, b, a]| [short(r) << 16 | short(g), short(b) << 16 | short(a)]).collect();
+    at(b, x, y);
+    draw_pixels(b, row.len() as u32, 1, FORMAT_RGBA, TYPE_UNSIGNED_SHORT, &image);
+}
+
+/// `pixel_window` with twelve bits a colour component and an accumulation buffer.
+fn deep_window() -> KonaBackend {
+    let mut b = pixel_window();
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, 12, 0, 1, 0, 0, 24, 0, 25, 0]);
+    b
+}
+
+const ROW12: [[u32; 4]; 4] = [[0x123, 0x456, 0x789, 0xabc], [1, 2, 4094, 4095], [0x7ff, 0x800, 0x801, 0], [0xff8, 8, 0x018, 0x555]];
+
+/// A 12-bit window gives back all twelve bits of what was drawn, copied, cleared and accumulated, and its colour
+/// word, which the screen shows, is that rounded to eight. An 8-bit window gives back its bytes.
+#[test]
+fn a_twelve_bit_window_reads_back_twelve_bits() {
+    use crate::defs::gl::*;
+    let byte = |v: u32| (v * 255 + 2047) / 4095;
+    let word = |[r, g, b, a]: [u32; 4]| byte(a) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b);
+    let mut b = deep_window();
+    draw12(&mut b, 4, 4, &ROW12);
+    assert_eq!(read12(&mut b, 4, 4, 4), ROW12);
+    assert_eq!([4, 5, 6, 7].map(|x| colour_at(&mut b, x, 4)), ROW12.map(word));
+    at(&mut b, 20, 9);
+    command(&mut b, Grammar::Gl, COPY_PIXEL_RECTANGLE_WITHIN_FRAME_BUFFER, &[4, 4, 4, 1, 0, crate::defs::pixel::COPY_COLOUR, 0]);
+    assert_eq!(read12(&mut b, 20, 9, 4), ROW12);
+    // Accumulated whole and returned over a clear of 0.2, which is 819 of 4095.
+    command(&mut b, Grammar::Gl, ACCUMULATION_BUFFER_OPERATION, &[crate::defs::pixel::ACCUM_LOAD, 1f32.to_bits()]);
+    command(&mut b, Grammar::Gl, SET_COLOUR_CLEAR_VALUE, &[0.2f32.to_bits(); 4]);
+    command(&mut b, Grammar::Gl, CLEAR_SELECTED_BUFFERS, &[COLOR_BUFFER_BIT]);
+    command(&mut b, Grammar::Kernel, WINDOW_SYSTEM_PIXEL_PATH_FINISH, &[0]);
+    assert_eq!(read12(&mut b, 4, 4, 1), [[819; 4]]);
+    command(&mut b, Grammar::Gl, ACCUMULATION_BUFFER_OPERATION, &[crate::defs::pixel::ACCUM_RETURN, 1f32.to_bits()]);
+    assert_eq!(read12(&mut b, 4, 4, 4), ROW12);
+    // The other buffer has bits of its own, and a swap makes this one the front.
+    b.contexts.swapped(13, 1);
+    draw12(&mut b, 4, 4, &[[0x222; 4]]);
+    assert_eq!(read12(&mut b, 4, 4, 1), [[0x222; 4]]);
+    command(&mut b, Grammar::Gl, SELECT_READ_BUFFER, &[FRONT]);
+    assert_eq!(read12(&mut b, 4, 4, 4), ROW12);
+
+    let mut eight = pixel_window();
+    draw12(&mut eight, 4, 4, &ROW12);
+    let wide = |v: u32| (byte(v) * 4095 + 127) / 255;
+    assert_eq!(read12(&mut eight, 4, 4, 4), ROW12.map(|p| p.map(wide)));
+}
+
+/// The fragment operations work on all twelve bits: a blend, a logic operation done twice, which undoes itself,
+/// and the colour mask.
+#[test]
+fn a_twelve_bit_window_blends_and_masks_twelve_bits() {
+    use crate::defs::gl::*;
+    let mut b = deep_window();
+    draw12(&mut b, 4, 4, &ROW12);
+    command(&mut b, Grammar::Gl, SET_LOGIC_OPERATION, &[LOGIC_OP_CLEAR + 6]);
+    command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[COLOR_LOGIC_OP]);
+    draw12(&mut b, 4, 4, &[[0x5a5; 4]; 4]);
+    assert_eq!(read12(&mut b, 4, 4, 4), ROW12.map(|p| p.map(|v| v ^ 0x5a5)));
+    draw12(&mut b, 4, 4, &[[0x5a5; 4]; 4]);
+    assert_eq!(read12(&mut b, 4, 4, 4), ROW12);
+    command(&mut b, Grammar::Gl, DISABLE_CAPABILITY, &[COLOR_LOGIC_OP]);
+    command(&mut b, Grammar::Gl, SET_COLOUR_WRITE_MASK, &[1, 0, 0, 1]);
+    draw12(&mut b, 4, 4, &[[0x234; 4]]);
+    assert_eq!(read12(&mut b, 4, 4, 1), [[0x234, 0x456, 0x789, 0x234]]);
+    command(&mut b, Grammar::Gl, SET_COLOUR_WRITE_MASK, &[1, 1, 1, 1]);
+    // 1001 and 2003 at an alpha of a quarter: eight bits cannot hold the sum.
+    draw12(&mut b, 4, 4, &[[1001, 0, 4095, 4095]]);
+    command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[BLEND]);
+    command(&mut b, Grammar::Gl, SET_BLEND_FACTORS, &[SRC_ALPHA, ONE_MINUS_SRC_ALPHA]);
+    draw12(&mut b, 4, 4, &[[2003, 4095, 0, 1024]]);
+    let blended = read12(&mut b, 4, 4, 1)[0];
+    let near = |v: u32, want: f64| (v as f64 - want).abs() <= 1.0;
+    let q = 1024.0 / 4095.0;
+    assert!(near(blended[0], 2003.0 * q + 1001.0 * (1.0 - q)) && near(blended[1], 1024.0) && near(blended[2], 3071.0), "{blended:?}");
+}
+
+/// A snapshot keeps the window's depth of colour with its layout.
+#[test]
+fn a_snapshot_keeps_a_twelve_bit_window() {
+    let mut b = deep_window();
+    draw12(&mut b, 4, 4, &ROW12);
+    let parts = b.save_parts();
+    let mut other = restored(&mut b);
+    other.load_parts(&parts).unwrap();
+    assert_eq!(read12(&mut other, 4, 4, 4), ROW12);
+    draw12(&mut other, 9, 9, &ROW12);
+    assert_eq!(read12(&mut other, 9, 9, 4), ROW12);
+}
+
+/// The X server writes all twelve bits of the 24-bit planes: a byte with its top four bits repeated for a fill, a
+/// stipple or an image, the twelve bits of both sides for a logic operation or a copy.
+#[test]
+fn x_drawing_in_a_twelve_bit_window_writes_twelve_bits() {
+    use crate::defs::gl::{BACK, FRONT};
+    use x::fill::X_BOX;
+    const GREY: [u32; 4] = [0x7ff, 0x800, 0x801, 0xabc];
+    let wide = |c: u32| c << 4 | c >> 4;
+    let gc = |rgb: u32, cfg: u32, op: u32, logic: u32, pack: u32| {
+        let [_, r, g, b] = rgb.to_be_bytes().map(|c| wide(c as u32));
+        [r << 8 | g >> 5, b << 14 | (g & 0x1f) << 27 | 0x1ffe, 0, 0x1ffe, 0xff_ffff, 0xff_ffff, cfg, op, 1, 2 * logic, pack, 0, 0]
+    };
+    let fill = |rgb: u32, logic: u32| gc(rgb, 0x2804, 0x60001, logic, 8);
+    let (mut b, mut r) = (deep_window(), Rig::new());
+    // The pixel of the window's row 4 at `x`, as the X server counts rows.
+    let pixel = |x: u32| [x << 16 | 1019, (x + 1) << 16 | 1020];
+    for buffer in [FRONT, BACK] {
+        command(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[buffer]);
+        let odd = [0x123, 0x456, 0x789, 0xabc];
+        draw12(&mut b, 4, 4, &[odd, odd, GREY, odd, GREY, [0, 0x456, 0x789, 0], odd, GREY]);
+    }
+    command(&mut b, Grammar::Gl, SELECT_READ_BUFFER, &[FRONT]);
+    for (x, rgb) in [(4, 0), (5, 0xff_ffff)] {
+        r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &fill(rgb, 3));
+        r.x(&mut b, X_BOX, &pixel(x));
+    }
+    assert_eq!(read12(&mut b, 4, 4, 2), [[0, 0, 0, 4095], [4095; 4]]);
+    // Exclusive or, twice.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &fill(0xff_ffff, 6));
+    r.x(&mut b, X_BOX, &pixel(6));
+    assert_eq!(read12(&mut b, 6, 4, 1), [[0x800, 0x7ff, 0x7fe, 0x543]]);
+    r.x(&mut b, X_BOX, &pixel(6));
+    assert_eq!(read12(&mut b, 6, 4, 1), [GREY]);
+    // An image of one pixel.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &fill(0, 3));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[0, 2, 2, 8, 1, 1, 0]);
+    assert_eq!(r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[7, 1019]), Reply::Data(1));
+    r.send(&mut b, Job::Data { grammar: Grammar::Kernel, selector: WINDOW_SYSTEM_PIXEL_WRITE, args: &[7, 1019], words: &[0x0012_ab80] });
+    assert_eq!(read12(&mut b, 7, 4, 1), [[0x121, 0xaba, 0x808, 0]]);
+    // A copy inside the front buffer, then a window copy of the back.
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[1, 2, 2, 0, 1, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[8, 1019, 20, 1019]);
+    assert_eq!(read12(&mut b, 20, 4, 1), [GREY]);
+    // An 8-bit window leaves another window's second word under its pixel. A copy drops what cannot be the pixel's.
+    b.store.write(22, 4, store::DEEP_PLANES, 0x0a09_f7f6);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[22, 1019, 23, 1019]);
+    assert_eq!(b.store.read(23, 4, store::DEEP_PLANES), 0x0009_f700);
+    // A copy that combines uses the twelve bits of both.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &fill(0, 6));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[8, 1019, 20, 1019]);
+    assert_eq!(read12(&mut b, 20, 4, 1), [[0; 4]]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[1, 3, 3, 0, 1, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &[0, 0, 0, 0, 0xff_ffff, 0xff_ffff, 0x3804, 0xbc002, 1, 6, 17, 0, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[8, 1019, 30, 1019]);
+    assert_eq!(read12(&mut b, 30, 4, 1), [[0; 4]], "the front buffer keeps its own");
+    command(&mut b, Grammar::Gl, SELECT_READ_BUFFER, &[BACK]);
+    assert_eq!(read12(&mut b, 30, 4, 1), [GREY]);
+    command(&mut b, Grammar::Gl, SELECT_READ_BUFFER, &[FRONT]);
+    // The red planes alone, then a fill through a stipple whose one bit is set.
+    let mut red = fill(0xff_ffff, 3);
+    red[4..6].copy_from_slice(&[0xfff, 0xff_f000]);
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &red);
+    r.x(&mut b, X_BOX, &pixel(11));
+    assert_eq!(read12(&mut b, 11, 4, 1), [[4095, 0x800, 0x801, 4095]]);
+    assert_eq!(r.x(&mut b, STORE_WINDOW_SYSTEM_STIPPLE, &[4, 1, 1]), Reply::Data(1));
+    r.send(&mut b, Job::Data { grammar: Grammar::Kernel, selector: STORE_WINDOW_SYSTEM_STIPPLE, args: &[4, 1, 1], words: &[0x8000_0000] });
+    r.x(&mut b, LOAD_WINDOW_SYSTEM_STIPPLE, &[4]);
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &fill(0x12_ab80, 3));
+    r.x(&mut b, X_BOX, &pixel(10));
+    assert_eq!(read12(&mut b, 10, 4, 1), [[0x121, 0xaba, 0x808, 4095]]);
+    // An index has no more bits than its word, and leaves the other alone.
+    let mut index = INDEX_GC;
+    let rest = [8, 9].map(|x| b.store.read(x, 4, store::DEEP_PLANES));
+    assert!(rest.iter().all(|&w| w != 0));
+    for x in [8, 9] {
+        r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &index);
+        r.x(&mut b, X_BOX, &pixel(x));
+        index[9] = 12;
+    }
+    assert_eq!((b.store.read(8, 4, 1), b.store.read(9, 4, 1)), (0x5a00, 0x4578 ^ 0x5a00));
+    assert_eq!([8, 9].map(|x| b.store.read(x, 4, store::DEEP_PLANES)), rest);
+}
+
 /// A copy takes the read buffer's rectangle to the raster position; a read packs it for the host;
 /// depth and stencil copies and reads carry their planes.
 #[test]
