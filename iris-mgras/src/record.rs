@@ -304,12 +304,7 @@ pub(super) mod tests {
 
     /// A board of kind `kind` with its engine threads running (no display).
     pub fn live_board_of(kind: GraphicsBoard) -> Arc<Mgras> {
-        live_board_raster(kind, crate::gfx_display::RasterUnit::Cpu)
-    }
-
-    /// A board of kind `kind` whose raster engines are where `raster` says.
-    pub fn live_board_raster(kind: GraphicsBoard, raster: crate::gfx_display::RasterUnit) -> Arc<Mgras> {
-        live_board_with(kind, raster, false)
+        live_board_with(kind, None, false)
     }
 
     /// A live board on the GPU raster, or None after
@@ -320,17 +315,16 @@ pub(super) mod tests {
             kind,
             std::array::from_fn(|_| crate::irq::IrqLine::unconnected()),
             crate::status::MachineStatus::detached(),
-            crate::gfx_display::RasterUnit::Wgpu,
-            "auto",
+            Some(iris_display::wgpu::test_gpu::gpu()?),
         );
         let m = iris_display::wgpu::test_gpu::or_skip(m)?;
         m.start_engines();
         Some(m)
     }
 
-    /// As `live_board_raster`, set up as the Octane's board where `octane`.
-    pub fn live_board_with(kind: GraphicsBoard, raster: crate::gfx_display::RasterUnit, octane: bool) -> Arc<Mgras> {
-        let m = Mgras::with_raster(kind, std::array::from_fn(|_| crate::irq::IrqLine::unconnected()), crate::status::MachineStatus::detached(), raster, "auto")
+    /// As `live_board_of`, the raster engines on `gpu` when given, set up as the Octane's board where `octane`.
+    pub fn live_board_with(kind: GraphicsBoard, gpu: Option<Arc<crate::gfx_display::Gpu>>, octane: bool) -> Arc<Mgras> {
+        let m = Mgras::with_raster(kind, std::array::from_fn(|_| crate::irq::IrqLine::unconnected()), crate::status::MachineStatus::detached(), gpu)
             .unwrap_or_else(|e| panic!("{e}"));
         if octane {
             crate::hq4::octane_board(&m, kind);
@@ -473,7 +467,10 @@ pub(super) mod tests {
             _ => GraphicsBoard::HighImpact,
         };
         // IRIS_MGRAS_REPLAY_GPU=1: the raster engine on the GPU unit (`wgpu`).
-        let raster = if iris_env::MGRAS_REPLAY_GPU.on() { crate::gfx_display::RasterUnit::Wgpu } else { crate::gfx_display::RasterUnit::Cpu };
+        #[cfg(feature = "wgpu")]
+        let gpu = iris_env::MGRAS_REPLAY_GPU.on().then(|| iris_display::wgpu::Gpu::new(&Default::default())).transpose()?;
+        #[cfg(not(feature = "wgpu"))]
+        let gpu = None;
         // IRIS_MGRAS_REPLAY_OCTANE=1: the board as the Octane sets it up (a
         // recording made there).
         let octane = iris_env::MGRAS_REPLAY_OCTANE.on();
@@ -481,13 +478,13 @@ pub(super) mod tests {
         // its own, so the raster JIT's shaders (kept per process) are
         // compiled before the timed replay.
         if iris_env::MGRAS_REPLAY_WARM.on() {
-            let w = live_board_with(kind, raster, octane);
+            let w = live_board_with(kind, gpu.clone(), octane);
             let t = std::time::Instant::now();
             replay_recs(&w, &recs, false)?;
             w.stop_engines();
             eprintln!("{path}: warm-up replay {:.3} s", t.elapsed().as_secs_f64());
         }
-        let m = live_board_with(kind, raster, octane);
+        let m = live_board_with(kind, gpu, octane);
         // IRIS_MGRAS_REPLAY_INIT=<reg>=<val>,...: raster registers to write
         // before the stream (hex), for a recording that starts mid-session
         // after the X server set up registers it never writes again

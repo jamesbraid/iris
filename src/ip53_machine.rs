@@ -370,11 +370,12 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     let mut resolved = crate::topology::DevicePlacement::new(cfg)?;
     let mut at_ports: Vec<_> = resolved.boards(false).map(|(_, at)| at.clone()).collect();
     at_ports.sort_by_key(|at| at.last_number());
+    let gpu = cfg.open_raster_gpu()?;
     let vpro = at_ports
         .into_iter()
         .map(|at| {
             let widget = at.xio_port().map_or(VPRO_WIDGET, |p| p.1);
-            let board = attach_vpro(cfg, bedrock, widget, bedrock.interrupt_sender(widget, Some(INBOUND_DEVICE)), &status, |vpro| {
+            let board = attach_vpro(cfg, bedrock, widget, bedrock.interrupt_sender(widget, Some(INBOUND_DEVICE)), &status, gpu.clone(), |vpro| {
                 pxbow.attach_widget(widget, vpro).map_err(|e| format!("Tezro V12: {e:?}"))?;
                 Ok(pxbow.route(widget))
             })?;

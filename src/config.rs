@@ -3219,6 +3219,25 @@ impl MachineConfig {
         Ok(())
     }
 
+    /// Open the one GPU the machine's boards draw on: `None` when `[graphics]
+    /// raster` leaves them on the CPU.
+    pub(crate) fn open_raster_gpu(&self) -> Result<Option<std::sync::Arc<crate::gfx_display::Gpu>>, String> {
+        if self.graphics.raster != RasterUnit::Wgpu || self.gpu_raster_boards().is_empty() {
+            return Ok(None);
+        }
+        #[cfg(feature = "wgpu")]
+        {
+            let gpu = crate::wgpu::Gpu::new(&crate::wgpu::GpuOptions { backend: self.graphics.gpu_backend.clone(), ..Default::default() })
+                .map_err(|e| format!("open the graphics boards' GPU: {e}"))?;
+            eprintln!("iris: graphics boards draw on the GPU: {}", gpu.caps);
+            Ok(Some(gpu))
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            Err("graphics.raster = \"wgpu\" needs a build with the wgpu feature".into())
+        }
+    }
+
     fn raster_board_name(board: GraphicsBoard) -> &'static str {
         if board == GraphicsBoard::Newport { "Newport" } else if board.is_impact() { "IMPACT" } else { "VPro" }
     }

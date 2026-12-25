@@ -16,6 +16,13 @@ use crate::disp::Screen;
 use crate::traits::CyclesPtr;
 use crate::display::Renderer;
 
+/// The host GPU a board is given to draw on, `None` for its CPU raster.
+#[cfg(feature = "wgpu")]
+pub use crate::wgpu::Gpu;
+/// A build without the `wgpu` feature has no device to give a board.
+#[cfg(not(feature = "wgpu"))]
+pub enum Gpu {}
+
 pub trait GfxDisplay: Send + Sync {
     /// The board's [`DisplayStop`], which its stop and its display thread use.
     fn display_stop(&self) -> &DisplayStop;

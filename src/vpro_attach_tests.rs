@@ -25,7 +25,7 @@ fn the_crossbow_carries_the_graphics_link_only_when_attached() {
 fn a_routed_interrupt_sets_and_clears_its_heart_vector() {
     let heart = Arc::new(Heart::new(HeartConfig::octane([128 << 20, 0, 0, 0]), crate::clock::Clock::new()));
     let ram = Arc::new(HeartRam::try_new([128, 0, 0, 0]).expect("ram"));
-    let v = Odyssey::new(WIDGET, "v12", heart.clone(), ram.dma_view(), crate::status::MachineStatus::detached(), (2, 32), (crate::config::RasterUnit::Cpu, "auto")).expect("board");
+    let v = Odyssey::new(WIDGET, "v12", heart.clone(), ram.dma_view(), crate::status::MachineStatus::detached(), (2, 32), None).expect("board");
     let pending = || heart.read64(PIU_BASE + 0x10030).data;
     let b = widget_small_base(WIDGET);
     v.write32(b + 0x1044, 8 << 25);

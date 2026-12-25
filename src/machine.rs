@@ -410,20 +410,9 @@ impl Machine {
             .collect();
         let nvram_provenance = cfg.nvram.clone();
 
-        #[cfg(feature = "wgpu")]
-        let resident_gpu = if newport_active
-            && cfg.graphics.raster == crate::config::RasterUnit::Wgpu
-        {
-            let options = crate::wgpu::GpuOptions {
-                backend: cfg.graphics.gpu_backend.clone(),
-                ..Default::default()
-            };
-            let gpu = crate::wgpu::gate::open_raster_gpu(crate::wgpu::gate::RasterBoard::Newport, &options)?;
-            eprintln!("iris: Newport resident GPU enabled without CPU fallback: {}", gpu.caps);
-            Some(gpu)
-        } else {
-            None
-        };
+        // A Newport behind another board keeps the CPU raster, and needs no device by itself.
+        let has_impact = [board, head].iter().flatten().any(|b| b.is_impact());
+        let gpu = if newport_active || has_impact { cfg.open_raster_gpu()? } else { None };
 
         #[cfg(feature = "wgpu")]
         let resident_mode = match cfg.graphics.wgpu_present() {
@@ -441,7 +430,7 @@ impl Machine {
             #[cfg(feature = "wgpu")]
             let r = {
                 let mut r = r;
-                if let Some(gpu) = &resident_gpu {
+                if let Some(gpu) = &gpu {
                     r.activate_resident_gpu_for_runtime(Arc::clone(gpu), resident_mode)
                         .map_err(|error| format!("activate primary Newport resident GPU: {error}"))?;
                 }
@@ -462,7 +451,7 @@ impl Machine {
             #[cfg(feature = "wgpu")]
             let r = {
                 let mut r = r;
-                if let Some(gpu) = &resident_gpu {
+                if let Some(gpu) = gpu.as_ref().filter(|_| newport_active) {
                     r.activate_resident_gpu_for_runtime(Arc::clone(gpu), resident_mode)
                         .map_err(|error| format!("activate secondary Newport resident GPU: {error}"))?;
                 }
@@ -524,7 +513,7 @@ impl Machine {
         // IMPACT graphics in the GIO graphics slot, and a second in expansion slot 0 on the same three GIO lines
         // through that slot's pending bits.
         let impact = |kind, base, irqs| -> Result<Arc<crate::dev::mgras::Mgras>, String> {
-            let m = crate::dev::mgras::Mgras::with_raster_at(kind, base, irqs, status.clone(), cfg.graphics.raster, &cfg.graphics.gpu_backend)
+            let m = crate::dev::mgras::Mgras::with_raster_at(kind, base, irqs, status.clone(), gpu.clone())
                 .map_err(|e| format!("mgras: {e}"))?;
             m.set_fatal_sender(fatal_tx.clone());
             Ok(m)
@@ -2077,6 +2066,34 @@ mod production_newport_wgpu_tests {
                 machine.stop();
             })
             .expect("spawn production Newport test")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// Such a Newport draws on the CPU, and a GR2 needs no device: that machine starts on a host without one.
+    #[test]
+    fn a_newport_behind_another_board_leaves_the_shared_gpu_alone() {
+        use crate::wgpu::{gate::RasterBoard, test_gpu};
+        let nv = TempPath::dir("indigo2-newport-head");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let machine = |first| {
+                    let mut cfg = production_config(&nv_dir);
+                    cfg.machine.profile = MachineProfile::Indigo2Ip22;
+                    cfg.graphics.gpu_backend = "auto".into();
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(first)));
+                    cfg.set_dual_head(true);
+                    Machine::try_new(cfg).unwrap()
+                };
+                let gpus = |m: &Machine| [0, 1].map(|n| m.display(n).unwrap().gpu().is_some());
+                assert_eq!(gpus(&machine(GraphicsBoard::Extreme)), [false, false]);
+                if test_gpu::for_boards(&[RasterBoard::Impact]).is_some() {
+                    assert_eq!(gpus(&machine(GraphicsBoard::SolidImpact)), [true, false]);
+                }
+            })
+            .unwrap()
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }

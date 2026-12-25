@@ -66,6 +66,11 @@ impl View {
         View::of(s, f.at, kind, height)
     }
 
+    /// The field's first byte inside the pixel.
+    pub fn at(&self) -> u8 {
+        self.at
+    }
+
     /// The same field holding its word as codec `c`.
     pub fn with_codec(self, c: Codec) -> View {
         let kind = match c {

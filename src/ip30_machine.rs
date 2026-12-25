@@ -498,10 +498,11 @@ impl OctaneMachine {
         let fasttick = Arc::new(AtomicU64::new(0));
         let status = crate::status::MachineStatus::new(heartbeat.clone(), fasttick.clone());
         status.set_scsi_wide(true);
+        let gpu = cfg.open_raster_gpu()?;
         let gfx = impacts
             .iter()
             .map(|&&(kind, ref at, widget)| {
-                let board = ImpactXio::with_raster(widget, kind, heart.clone(), mem.clone(), status.clone(), (cfg.graphics.raster, cfg.graphics.gpu_backend.as_str()))?;
+                let board = ImpactXio::with_raster(widget, kind, heart.clone(), mem.clone(), status.clone(), gpu.clone())?;
                 board.mgras().set_fatal_sender(fatal_tx.clone());
                 Ok((at.clone(), board))
             })
@@ -509,7 +510,7 @@ impl OctaneMachine {
         let vpro = vpros
             .iter()
             .map(|&&(kind, ref at, widget)| {
-                let board = Odyssey::new(widget, kind.as_str(), heart.clone(), mem.clone(), status.clone(), (cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile), (cfg.graphics.raster, cfg.graphics.gpu_backend.as_str()))?;
+                let board = Odyssey::new(widget, kind.as_str(), heart.clone(), mem.clone(), status.clone(), (cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile), gpu.clone())?;
                 board.set_fatal_sender(fatal_tx.clone());
                 Ok((at.clone(), board))
             })
@@ -2532,6 +2533,30 @@ mod snapshot_tests {
             m.start_cpus();
             assert!(!Workstation::cpu_is_running(&m));
             m.stop();
+        }).unwrap().join().unwrap();
+    }
+
+    /// An IMPACT and a VPro in one Octane draw on the one device the machine opened.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn the_octanes_boards_draw_on_one_shared_gpu() {
+        use crate::wgpu::{gate::RasterBoard, test_gpu};
+        if test_gpu::for_boards(&[RasterBoard::Impact, RasterBoard::Vpro]).is_none() {
+            return;
+        }
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("shared-gpu");
+            let m = machine_with(&empty_prom(&dir), &dir, |cfg| {
+                let boards = MachineConfig::from_toml_str(
+                    "[machine]\nprofile = \"octane_ip30\"\n\
+                     [[devices]]\ntype = \"impact\"\nmodel = \"solid\"\nat = \"slot_a\"\n\
+                     [[devices]]\ntype = \"vpro\"\nmodel = \"v12\"\nat = \"slot_ab\"\n",
+                ).unwrap();
+                cfg.devices.extend(boards.devices.into_iter().filter(|d| matches!(d.device, crate::devices::DeviceModel::Board(_))));
+                cfg.graphics.raster = crate::config::RasterUnit::Wgpu;
+            });
+            let (impact, vpro) = (m.gfx[0].1.display(), m.vpro[0].1.display());
+            assert!(Arc::ptr_eq(&impact.gpu().unwrap(), &vpro.gpu().unwrap()));
         }).unwrap().join().unwrap();
     }
 

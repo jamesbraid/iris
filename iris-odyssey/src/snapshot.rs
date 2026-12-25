@@ -241,7 +241,7 @@ mod tests {
     use std::sync::Arc;
 
     fn board(product: &str) -> Arc<Odyssey> {
-        crate::tests::octane_board(11, product, crate::gfx_display::RasterUnit::Cpu).expect("VPro board")
+        crate::tests::octane_board(11, product, None).expect("VPro board")
     }
 
     #[test]
@@ -461,8 +461,7 @@ mod tests {
     #[cfg(feature = "wgpu")]
     #[test]
     fn gpu_restore_reseeds_authoritative_memory() {
-        let vpro = crate::tests::octane_board(11, "v6", crate::gfx_display::RasterUnit::Wgpu);
-        let Some(vpro) = iris_display::wgpu::test_gpu::or_skip(vpro) else { return };
+        let Some(vpro) = crate::tests::gpu_board("v6") else { return };
         let marker = 0x51c2_93a4_b5d6_e7f8;
         vpro.state.with_stopped_board(|board| {
             board.vram.ptr_shared().store(0, 8, marker);
