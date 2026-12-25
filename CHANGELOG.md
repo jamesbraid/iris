@@ -167,6 +167,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   O2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
+- O2 snapshots taken while the rendering engine is more than 2 seconds behind no longer lose drawing, and load without
+  "the engine is still busy". If the engine is stuck, a save or a load says so and the machine runs on.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
