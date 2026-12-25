@@ -560,13 +560,17 @@ impl Board {
     /// on the way, as for a copy (the V10 passes the case). A colour index
     /// passes as it is.
     pub fn image_transfer(&self, word: u32, is_index: bool) -> u32 {
-        let sb = &self.tex_regs().scale_bias;
-        if is_index || (0..4).all(|c| sb[c * 2] == tex::SCALE_BIAS_ONE && sb[c * 2 + 1] == 0) {
-            return word;
-        }
         let mut w = [word];
-        self.copy_post_filter(&mut w, false);
+        self.image_transfer_row(&mut w, is_index);
         w[0]
+    }
+
+    /// `image_transfer` on a row of pixels.
+    pub fn image_transfer_row(&self, words: &mut [u32], is_index: bool) {
+        let sb = &self.tex_regs().scale_bias;
+        if !is_index && !(0..4).all(|c| sb[c * 2] == tex::SCALE_BIAS_ONE && sb[c * 2 + 1] == 0) {
+            self.copy_post_filter(words, false);
+        }
     }
 
     pub fn copy_post_filter(&self, words: &mut [u32], signed: bool) {
