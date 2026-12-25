@@ -230,6 +230,13 @@ pub struct Xmap {
     regs: RegMap<1024>,
 }
 
+impl Xmap {
+    /// A read of the PP1 revision, which the board's identity answers.
+    pub fn at_revision(&self, t: &Txn) -> bool {
+        t.dev == DEV_XMAP && t.crs == xmap::CONFIG && self.index == XMAP_REV_INDEX
+    }
+}
+
 /// An XMAP register file key: the select in the top byte, the index below.
 fn key(crs: u32, index: u32) -> u32 {
     crs << 24 | (index & 0xFF_FFFF)

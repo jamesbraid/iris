@@ -374,6 +374,7 @@ pub(super) fn octane_board(m: &Mgras, kind: GraphicsBoard) {
         [board.version0 as u32, board.version1 as u32],
         [(MONITOR_ID as u32) << 4 | cmap, 0x80 | ((board.ra_revision & 7) as u32) << 4 | cmap],
         board.ge_revision as u32,
+        0,
     );
     m.start_reads_at_kick();
     m.set_board(Box::new(Hq4Quirks));
@@ -859,6 +860,7 @@ impl ImpactXio {
             [board.version0 as u32, board.version1 as u32],
             [(MONITOR_ID as u32) << 4 | cmap, 0x80 | ((board.ra_revision & 7) as u32) << 4 | cmap],
             board.ge_revision as u32,
+            0,
         );
         mgras.set_phys(mem);
         // The Octane X server arms a pixel read with XFRCONTROL 8, kicks the
