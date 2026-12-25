@@ -144,6 +144,24 @@ impl VncServer {
         Ok(VncServer { shared, addr, _port: crate::ports::register("tcp", addr, "VNC") })
     }
 
+    /// One server per screen: screen N listens N ports above `listen`. Only the
+    /// first is required; a later screen whose port is taken is skipped with a warning.
+    pub fn start_screens(
+        input: &Arc<HostInput>, listen: &str, max_fps: Option<u32>, name: &str, password: Option<auth::Password>,
+    ) -> Result<Vec<VncServer>, String> {
+        let mut servers = vec![Self::start_with_password(input.clone(), listen, max_fps, name, password.clone())?];
+        for n in 1..input.screen_count() {
+            let server = listen_for_screen(listen, n).and_then(|listen| {
+                Self::start_with_password(Arc::new(input.for_screen(n)?), &listen, max_fps, &format!("{name} screen {n}"), password.clone())
+            });
+            match server {
+                Ok(s) => servers.push(s),
+                Err(e) => eprintln!("iris: screen {n} has no VNC server: {e}"),
+            }
+        }
+        Ok(servers)
+    }
+
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -151,6 +169,18 @@ impl VncServer {
     pub fn clients(&self) -> usize {
         self.shared.clients.load(Ordering::Relaxed)
     }
+}
+
+/// `listen` (a port, or `host:port`) with `n` added to its port. Port 0 stays 0.
+fn listen_for_screen(listen: &str, n: usize) -> Result<String, String> {
+    let (host, port) = listen.rsplit_once(':').map_or((None, listen), |(h, p)| (Some(h), p));
+    let base: u16 = port.parse().map_err(|_| format!("VNC: bad port in '{listen}'"))?;
+    let port = match base {
+        0 => 0,
+        b => u16::try_from(n).ok().and_then(|n| b.checked_add(n))
+            .ok_or_else(|| format!("VNC: port {b} + screen {n} is past 65535"))?,
+    };
+    Ok(host.map_or_else(|| port.to_string(), |h| format!("{h}:{port}")))
 }
 
 impl Drop for VncServer {
@@ -324,9 +354,60 @@ impl PointerDriver {
                 }
             }
             last = Some(target);
-            if buttons != held {
-                input.set_buttons(buttons);
+            // Again: the move may have waited long for another screen's, and buttons may have been released since.
+            let held = input.buttons();
+            // On a further screen a failed move leaves the pointer on another one: release, but do not press there.
+            let send = if steered.is_err() && input.is_further_screen() { buttons & held } else { buttons };
+            if send != held {
+                input.set_buttons(send);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hostinput::{BUTTON_LEFT, BUTTON_RIGHT};
+
+    #[test]
+    fn a_click_on_a_screen_without_the_cursor_presses_nothing() {
+        let fake = || Arc::new(crate::gfx_display::testing::FakeDisplay::new(4, 2, false)) as Arc<dyn GfxDisplay>;
+        let ps2 = Arc::new(crate::dev::ps2::Ps2Controller::new(None));
+        let input = HostInput::with_displays(vec![fake(), fake()], ps2).for_screen(1).unwrap();
+        let viewer_sends = |buttons| {
+            let (driver, stop) = (PointerDriver::new(), AtomicBool::new(false));
+            driver.push(1, 1, buttons);
+            std::thread::scope(|s| {
+                s.spawn(|| driver.run(&input, &stop));
+                while !driver.queue.lock().is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+        };
+        viewer_sends(BUTTON_LEFT);
+        assert_eq!(input.buttons(), 0, "pressed on the other screen");
+        // Everything released while the move waits for its cursor: nothing comes back.
+        input.set_buttons(BUTTON_LEFT | BUTTON_RIGHT);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                input.set_buttons(0);
+            });
+            viewer_sends(BUTTON_LEFT);
+        });
+        assert_eq!(input.buttons(), 0, "a button released during the move was pressed again");
+        input.set_buttons(BUTTON_LEFT);
+        viewer_sends(0);
+        assert_eq!(input.buttons(), 0, "a release must still go through");
+    }
+
+    #[test]
+    fn screen_n_listens_n_ports_above_the_first() {
+        assert_eq!(listen_for_screen("5900", 1).unwrap(), "5901");
+        assert_eq!(listen_for_screen("[::1]:5900", 1).unwrap(), "[::1]:5901");
+        assert_eq!(listen_for_screen("127.0.0.1:0", 1).unwrap(), "127.0.0.1:0", "port 0 takes any free port");
+        assert!(listen_for_screen("127.0.0.1:65535", 1).is_err());
     }
 }

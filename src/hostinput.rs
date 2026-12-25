@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,19 +46,24 @@ const STALL_LIMIT: Duration = Duration::from_millis(3000);
 const EXACT_STEP: i32 = 3;
 
 pub struct HostInput {
-    display: Option<Arc<dyn GfxDisplay>>,
+    /// The machine's screens in head order; empty when headless.
+    displays: Vec<Arc<dyn GfxDisplay>>,
+    /// The one this input shows and steers on.
+    screen: usize,
     ps2: Arc<Ps2Controller>,
-    /// Buttons held now (PS/2 bits), sent with every move.
-    buttons: AtomicU8,
+    /// Buttons held now (PS/2 bits), sent with every move. One mouse, so every screen's input shares it.
+    buttons: Arc<AtomicU8>,
     /// Hotspots seen exactly, by glyph shape.
-    hotspots: Mutex<HashMap<u64, (i32, i32)>>,
+    hotspots: Arc<Mutex<HashMap<u64, (i32, i32)>>>,
     /// Hotspot minus tip of the last shape learnt: the guess for a new one.
-    bias: Mutex<(i32, i32)>,
+    bias: Arc<Mutex<(i32, i32)>>,
     /// Pixels the pointer moves per mickey on a large move (X's
     /// acceleration), learnt as moves are made.
     gain: Mutex<f32>,
     /// One steering loop at a time: two would fight over the pointer.
-    seek: Mutex<()>,
+    seek: Arc<Mutex<()>>,
+    /// The corner calibration has succeeded. The hotspot map alone does not say: further screens fill it too.
+    calibrated: AtomicBool,
 }
 
 /// Where a move ended.
@@ -72,26 +77,58 @@ pub enum MoveResult {
 
 impl HostInput {
     pub fn new(display: Option<Arc<dyn GfxDisplay>>, ps2: Arc<Ps2Controller>) -> Self {
+        Self::with_displays(display.into_iter().collect(), ps2)
+    }
+
+    pub(crate) fn with_displays(displays: Vec<Arc<dyn GfxDisplay>>, ps2: Arc<Ps2Controller>) -> Self {
         Self {
-            display,
+            displays,
+            screen: 0,
             ps2,
-            buttons: AtomicU8::new(0),
-            hotspots: Mutex::new(HashMap::new()),
-            bias: Mutex::new((0, 0)),
+            buttons: Default::default(),
+            hotspots: Default::default(),
+            bias: Default::default(),
             gain: Mutex::new(1.0),
-            seek: Mutex::new(()),
+            seek: Default::default(),
+            calibrated: AtomicBool::new(false),
         }
     }
 
     /// Build one for a machine and add its commands to the machine's monitor.
     pub fn attach(machine: &dyn crate::workstation::Workstation) -> Arc<Self> {
-        let hi = Arc::new(Self::new(machine.get_display(), machine.get_ps2()));
+        let displays = (0..).map_while(|n| machine.display(n)).collect();
+        let hi = Arc::new(Self::with_displays(displays, machine.get_ps2()));
         machine.register_monitor_device(hi.clone());
         hi
     }
 
     pub fn display(&self) -> Option<&Arc<dyn GfxDisplay>> {
-        self.display.as_ref()
+        self.displays.get(self.screen)
+    }
+
+    /// How many screens the machine has.
+    pub fn screen_count(&self) -> usize {
+        self.displays.len()
+    }
+
+    /// An input for screen `n`: the same keyboard and mouse, steering by that screen's cursor.
+    pub fn for_screen(&self, n: usize) -> Result<HostInput, String> {
+        if n >= self.displays.len() {
+            return Err(format!("no screen {n}: this machine has {} (screen list)", self.displays.len()));
+        }
+        Ok(Self {
+            screen: n,
+            buttons: self.buttons.clone(),
+            hotspots: self.hotspots.clone(),
+            bias: self.bias.clone(),
+            seek: self.seek.clone(),
+            ..Self::with_displays(self.displays.clone(), self.ps2.clone())
+        })
+    }
+
+    /// Whether this input steers on a screen after the first, where the pointer may not be.
+    pub(crate) fn is_further_screen(&self) -> bool {
+        self.screen != 0
     }
 
     pub fn ps2(&self) -> &Arc<Ps2Controller> {
@@ -100,14 +137,14 @@ impl HostInput {
 
     /// The display's visible size, (0, 0) before it has a mode.
     pub fn screen_size(&self) -> (usize, usize) {
-        self.display.as_ref().map(|d| {
+        self.display().map(|d| {
             let s = d.screen().lock();
             (s.width, s.height)
         }).unwrap_or((0, 0))
     }
 
     fn cursor(&self) -> Option<HwCursor> {
-        self.display.as_ref()?.hw_cursor()
+        self.display()?.hw_cursor()
     }
 
     /// The cursor, waiting out a short gap: X servers turn the hardware
@@ -160,7 +197,8 @@ impl HostInput {
     pub fn move_to(&self, x: i32, y: i32, timeout: Duration,
                    retarget: &mut dyn FnMut() -> Option<(i32, i32)>) -> Result<MoveResult, String> {
         let _one = self.seek.lock();
-        if self.hotspots.lock().is_empty() {
+        // Not on a further screen: pushing for its corner could take the pointer to the screen beside it.
+        if !self.is_further_screen() && !self.calibrated.load(Ordering::Relaxed) {
             // Once: pin the pointer in the corner to know a hotspot exactly.
             self.calibrate_locked()?;
         }
@@ -348,6 +386,7 @@ impl HostInput {
                             return Err(format!("the cursor stopped at {},{}, not in the corner", c.x, c.y));
                         }
                         self.learn(&c, hot);
+                        self.calibrated.store(true, Ordering::Relaxed);
                         return Ok(hot);
                     }
                 }
@@ -448,7 +487,7 @@ impl HostInput {
     /// board did not compose a new one within 250 ms, so it is the last one
     /// it did.
     pub fn frame(&self) -> Result<(usize, usize, Vec<u32>, bool), String> {
-        let d = self.display.as_ref().ok_or("no display (no graphics board)")?;
+        let d = self.display().ok_or("no display (no graphics board)")?;
         let fresh = crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
         let mut px = Vec::new();
         let (w, h, _) = crate::gfx_display::copy_frame(&**d, &mut px).ok_or("the display has no video mode yet")?;
@@ -518,7 +557,7 @@ fn num<T: std::str::FromStr>(args: &[&str], i: usize, what: &str) -> Result<T, S
     args.get(i).ok_or(format!("missing {what}"))?.parse().map_err(|_| format!("bad {what} '{}'", args[i]))
 }
 
-const SCREEN_HELP: &str = "screen info | screen cursor | screen shot <file.png> [x y w h] | screen pix <x> <y> | screen hash | screen wait [quiet_ms] [timeout_ms]";
+const SCREEN_HELP: &str = "screen info | screen cursor | screen shot <file.png> [x y w h] | screen pix <x> <y> | screen hash | screen wait [quiet_ms] [timeout_ms] | screen list | screen <N> <verb>";
 const PTR_HELP: &str = "ptr pos | ptr move <x> <y> | ptr click <x> <y> [left|middle|right] [count] | ptr down|up [button] | ptr drag <x1> <y1> <x2> <y2> [button] | ptr rel <dx> <dy> | ptr calibrate";
 const KEY_HELP: &str = "key <name>[+<name>...] [down|up] | key type <text> | key names";
 
@@ -540,9 +579,27 @@ impl crate::traits::Device for HostInput {
         let sub = args.first().copied().unwrap_or("");
         let out = |w: &mut Box<dyn Write + Send>, s: String| { let _ = writeln!(w, "{s}"); };
         match (cmd, sub) {
+            ("screen", n) if n.parse::<usize>().is_ok() => {
+                let n = n.parse().unwrap_or_default();
+                if n == self.screen && self.display().is_some() {
+                    self.execute_command(cmd, &args[1..], w)
+                } else {
+                    self.for_screen(n)?.execute_command(cmd, &args[1..], w)
+                }
+            }
+            ("screen", "list") => {
+                for (n, d) in self.displays.iter().enumerate() {
+                    let (sw, sh) = { let s = d.screen().lock(); (s.width, s.height) };
+                    out(&mut w, format!("{n}: {sw}x{sh}"));
+                }
+                if self.displays.is_empty() {
+                    out(&mut w, "no screens (headless)".into());
+                }
+                Ok(())
+            }
             ("screen", "info") | ("screen", "") => {
                 let (sw, sh) = self.screen_size();
-                let seq = self.display.as_ref().map(|d| d.screen().lock().frame_seq).unwrap_or(0);
+                let seq = self.display().map(|d| d.screen().lock().frame_seq).unwrap_or(0);
                 out(&mut w, format!("screen {sw}x{sh} frame {seq}"));
                 match self.cursor() {
                     Some(c) => {
@@ -790,6 +847,64 @@ mod tests {
             assert_ne!(hash(), first, "one changed pixel changes it");
             assert_ne!(frame_hash(4, 2, &[0; 8]), frame_hash(2, 4, &[0; 8]), "the size is part of the hash");
         }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn screen_commands_take_a_screen_index() {
+        use crate::traits::Device;
+        #[derive(Clone, Default)]
+        struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Out {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(b); Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let fake = |w, h| Arc::new(crate::gfx_display::testing::FakeDisplay::new(w, h, false)) as Arc<dyn GfxDisplay>;
+        let hi = HostInput::with_displays(vec![fake(4, 2), fake(6, 3)], Arc::new(Ps2Controller::new(None)));
+        let run = |args: &[&str]| {
+            let out = Out::default();
+            hi.execute_command("screen", args, Box::new(out.clone()))
+                .map(|()| String::from_utf8(out.0.lock().unwrap().clone()).unwrap())
+        };
+        assert_eq!(run(&["list"]).unwrap(), "0: 4x2\n1: 6x3\n");
+        assert!(run(&["info"]).unwrap().starts_with("screen 4x2 frame "));
+        assert!(run(&["1", "info"]).unwrap().starts_with("screen 6x3 frame "));
+        assert!(run(&["1", "pix", "5", "2"]).unwrap().starts_with("5,2 = "));
+        assert!(run(&["pix", "5", "2"]).unwrap_err().contains("outside the 4x2 screen"));
+        assert_eq!(run(&["2", "info"]).unwrap_err(), "no screen 2: this machine has 2 (screen list)");
+    }
+
+    #[test]
+    fn a_further_screen_moves_without_pinning_the_pointer() {
+        let fake = || crate::gfx_display::testing::FakeDisplay::new(64, 64, false);
+        let mut second = fake();
+        second.cursor = Some(HwCursor { x: 10, y: 10, size: 32, mask: vec![1; 32] });
+        let hi = HostInput::with_displays(vec![Arc::new(fake()), Arc::new(second)], Arc::new(Ps2Controller::new(None)));
+        hi.for_screen(1).unwrap().move_to_exact(10, 10).unwrap();
+    }
+
+    #[test]
+    fn the_screens_share_one_mouse() {
+        let fake = || Arc::new(crate::gfx_display::testing::FakeDisplay::new(4, 2, false)) as Arc<dyn GfxDisplay>;
+        let first = HostInput::with_displays(vec![fake(), fake()], Arc::new(Ps2Controller::new(None)));
+        let second = first.for_screen(1).unwrap();
+        first.set_buttons(BUTTON_LEFT);
+        assert_eq!(second.buttons(), BUTTON_LEFT);
+        let _steering = first.seek.lock();
+        assert!(second.seek.try_lock().is_none(), "two screens could steer at once");
+    }
+
+    #[test]
+    fn a_hotspot_learnt_on_a_further_screen_does_not_skip_the_first_screen_s_calibration() {
+        let cursor = HwCursor { x: 10, y: 10, size: 32, mask: vec![1; 32] };
+        let fake = || {
+            let mut d = crate::gfx_display::testing::FakeDisplay::new(64, 64, false);
+            d.cursor = Some(cursor.clone());
+            Arc::new(d) as Arc<dyn GfxDisplay>
+        };
+        let first = HostInput::with_displays(vec![fake(), fake()], Arc::new(Ps2Controller::new(None)));
+        first.for_screen(1).unwrap().learn(&cursor, (0, 0));
+        // This cursor never moves, so a calibration that runs ends away from the corner.
+        assert!(first.move_to_exact(10, 10).unwrap_err().contains("not in the corner"));
     }
 
     #[test]
