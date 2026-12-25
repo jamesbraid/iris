@@ -159,6 +159,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- `glDrawPixels` of byte images blended by their alpha is about one and a half times faster on a Kona pipe.
 - `glDrawPixels` of RGB and RGBA bytes at zoom 1 is 25 to 50 times faster on a Kona pipe.
 - The registers of a Kona pipe's graphics-to-video option read back what was written to them, which SGI's `irsaudit -gvo` diagnostic tests.
 - A Kona pipe's display-generator registers read back what was written to them, which SGI's InfiniteReality diagnostics test.

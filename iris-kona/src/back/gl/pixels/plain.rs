@@ -1,18 +1,31 @@
-//! `glDrawPixels` of RGBA or RGB bytes at zoom 1 with nothing to do on the way: each byte goes to the colour words
-//! through a table made by the general path's own conversions. Any other draw is the general path's.
+//! `glDrawPixels` of RGBA or RGB bytes at zoom 1 with nothing to do on the way but a blend by source alpha. The
+//! conversions are tables made by the general path's own functions. Any other draw is the general path's.
 
 use super::*;
-use crate::back::raster::ops::to8;
+use crate::back::raster::ops::{blend_add, to8, unpack_colour, BlendEq, BlendFactor, FULL};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-/// Each byte as the 8-bit colour the general path stores for it.
-fn stored() -> &'static [u32; 256] {
-    static T: OnceLock<[u32; 256]> = OnceLock::new();
-    T.get_or_init(|| std::array::from_fn(|b| to8(colour13(b as f32 / 255.0) as u32)))
+/// The general path's conversions, each entry made by its own functions.
+struct Tables {
+    /// A source byte as a fragment's 13-bit component, and as the byte stored for it.
+    source: [u32; 256],
+    stored: [u32; 256],
+    /// A stored byte as the 13-bit component a blend reads.
+    read: [u32; 256],
+    /// A 13-bit component as the byte stored for it.
+    narrow: [u8; FULL as usize + 1],
 }
 
-/// A draw that needs no fragment operation: where its rows are in the bytes and which window pixels they reach.
+fn tables() -> &'static Tables {
+    static T: OnceLock<Tables> = OnceLock::new();
+    T.get_or_init(|| {
+        let source = std::array::from_fn(|b| colour13(b as f32 / 255.0) as u32);
+        Tables { source, stored: source.map(to8), read: std::array::from_fn(|b| unpack_colour(b as u32)[2]), narrow: std::array::from_fn(|c| to8(c as u32) as u8) }
+    })
+}
+
+/// A draw that needs no fragment operation but the blend: where its rows are in the bytes and which window pixels they reach.
 struct Plan<'a> {
     /// Bytes a pixel, 4 or 3.
     pixel: usize,
@@ -23,6 +36,8 @@ struct Plan<'a> {
     x: Range<i64>,
     y: Range<i64>,
     colour: Vec<WordArray<'a>>,
+    /// Blend over the stored pixels by source alpha.
+    over: bool,
 }
 
 /// Draw `bytes` and return the pixels that landed, or None, with nothing drawn, for a draw the general path must take.
@@ -38,12 +53,14 @@ fn plan<'a>(gl: &Gl, env: &Env<'a>, h: &Header, rec: &Record, bytes: &[u8]) -> O
         (FORMAT_RGB, TYPE_UNSIGNED_BYTE) => 3,
         _ => return None,
     };
+    let b = &ds.blend;
+    let over = b.enabled && (b.src, b.dst, b.eq) == (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendEq::Add);
     let fragment_ops = ds.ownership.is_some()
         || ds.samples.is_some()
         || ds.alpha.enabled
         || (ds.stencil.enabled && ds.stencil_bits != 0)
         || ds.depth_test
-        || ds.blend.enabled
+        || (b.enabled && !over)
         || ds.logic.is_some()
         || ds.colour_mask != [true; 4];
     let transfer = !p.suspended && (p.map_colour || p.scale != [1.0; 4] || p.bias != [0.0; 4]);
@@ -66,7 +83,7 @@ fn plan<'a>(gl: &Gl, env: &Env<'a>, h: &Header, rec: &Record, bytes: &[u8]) -> O
     let colour = ds.colour[..ds.colours as usize].iter().map(|&w| env.store.array(w as usize)).collect::<Option<_>>()?;
     let x = rx.max(c.x0 as i64 - ox)..(rx + w as i64).min(c.x1 as i64 - ox);
     let y = ry.max(c.y0 as i64 - oy)..(ry + ht as i64).min(c.y1 as i64 - oy);
-    Some(Plan { pixel, rows, origin: (rx, ry), x, y, colour })
+    Some(Plan { pixel, rows, origin: (rx, ry), x, y, colour, over })
 }
 
 fn store(p: &Plan<'_>, env: &Env<'_>, bytes: &[u8]) -> u64 {
@@ -80,9 +97,11 @@ fn store(p: &Plan<'_>, env: &Env<'_>, bytes: &[u8]) -> u64 {
         let src = &bytes[from..from + n * p.pixel];
         let at = (oy + y) as usize * env.store.width() as usize + (ox + p.x.start) as usize;
         for a in &p.colour {
-            match p.pixel {
-                4 => row::<4>(a, at, src),
-                _ => row::<3>(a, at, src),
+            match (p.pixel, p.over) {
+                (4, false) => row::<4>(a, at, src),
+                (4, true) => row_over::<4>(a, at, src),
+                (_, false) => row::<3>(a, at, src),
+                (_, true) => row_over::<3>(a, at, src),
             }
         }
     }
@@ -90,7 +109,7 @@ fn store(p: &Plan<'_>, env: &Env<'_>, bytes: &[u8]) -> u64 {
 }
 
 fn row<const N: usize>(a: &WordArray<'_>, at: usize, src: &[u8]) {
-    let t = stored();
+    let t = &tables().stored;
     for (k, q) in src.as_chunks::<N>().0.iter().enumerate() {
         let alpha = if N == 4 { t[q[3] as usize] } else { t[255] };
         let word = alpha << 24 | t[q[0] as usize] << 16 | t[q[1] as usize] << 8 | t[q[2] as usize];
@@ -99,11 +118,24 @@ fn row<const N: usize>(a: &WordArray<'_>, at: usize, src: &[u8]) {
     }
 }
 
+fn row_over<const N: usize>(a: &WordArray<'_>, at: usize, src: &[u8]) {
+    let t = tables();
+    for (k, q) in src.as_chunks::<N>().0.iter().enumerate() {
+        let s = [q[0], q[1], q[2], if N == 4 { q[3] } else { 255 }].map(|b| t.source[b as usize]);
+        // SAFETY: the pixel is inside the clip rectangle, which is inside the screen.
+        let [da, dr, dg, db] = unsafe { a.load(at + k) }.to_be_bytes();
+        let d = [dr, dg, db, da].map(|b| t.read[b as usize]);
+        let [r, g, b, alpha] = blend_add(s, d, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, [0; 4]).map(|c| t.narrow[c as usize]);
+        // SAFETY: as above.
+        unsafe { a.store(at + k, u32::from_be_bytes([alpha, r, g, b])) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::back::raster::multisample::Samples;
-    use crate::back::raster::ops::{BlendFactor, Compare, LogicOp, Ownership};
+    use crate::back::raster::ops::{Compare, LogicOp, Ownership};
     use crate::back::raster::{BlendState, Rect};
 
     /// The benchmark's images: format, type, and whether they blend by source alpha.
@@ -113,6 +145,8 @@ mod tests {
         ("RGBA over", FORMAT_RGBA, TYPE_UNSIGNED_BYTE, true),
         ("RGBA shorts", FORMAT_RGBA, TYPE_UNSIGNED_SHORT, false),
     ];
+
+    const OVER: BlendState = BlendState { enabled: true, src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, eq: BlendEq::Add, constant: [1, 2, 3, 4] };
 
     const W: u32 = 64;
     const H: u32 = 48;
@@ -150,17 +184,17 @@ mod tests {
     }
 
     /// Random draws leave the same planes and counts by either path, and this one takes every whole draw that has
-    /// no operation, transfer stage or zoom, and no other.
+    /// no operation but that blend, no transfer stage and no zoom, and no other.
     #[test]
     fn a_plain_byte_draw_stores_what_the_general_path_stores() {
         let mut rnd = random(0x9e37_79b9);
         let mut seen = [0; 2];
-        for case in 0..600 {
+        for case in 0..900 {
             let (w, h) = (1 + rnd(40), 1 + rnd(24));
             let (x0, y0) = (rnd(40) as i32, rnd(30) as i32);
             let clip = Rect { x0, y0, x1: (x0 + 1 + rnd(40) as i32).min(W as i32), y1: (y0 + 1 + rnd(30) as i32).min(H as i32) };
             let mut ds = DrawState { origin: [rnd(12) as i32, rnd(12) as i32], clip, colour: [2, 3], colours: rnd(3) as u8, ..DrawState::default() };
-            let op = rnd(24);
+            let op = rnd(16);
             match op {
                 1 => (ds.alpha.enabled, ds.alpha.func, ds.alpha.reference) = (true, Compare::Less, 4000),
                 2 => (ds.stencil_bits, ds.stencil_word, ds.stencil.enabled, ds.stencil.func, ds.stencil.reference) = (8, 5, true, Compare::Notequal, 7),
@@ -172,6 +206,7 @@ mod tests {
                 8 => ds.samples = Some(Samples { count: 4, at: [[2, 2]; 8], cover: !0, alpha_to_mask: false, alpha_to_one: false, colour: (6, 3), depth: (0, 0), stencil: (0, 0) }),
                 // Stencil and depth planes with their tests off change nothing.
                 9 => (ds.stencil_bits, ds.stencil_word, ds.depth_bits, ds.depth_word) = (8, 5, 24, 4),
+                10..=12 => ds.blend = OVER,
                 _ => {}
             }
             let mut gl = Gl::default();
@@ -183,7 +218,7 @@ mod tests {
             gl.pix.unpack = Record { swap_bytes: rnd(2) == 0, lsb_first: rnd(2) == 0, alignment: [1, 2, 4, 8][rnd(4) as usize], row_length: [0, 0, w + rnd(5)][rnd(3) as usize], skip_rows: rnd(2), skip_pixels: rnd(3), ..Record::default() };
             let format = [FORMAT_RGBA, FORMAT_RGB][rnd(2) as usize];
             let hdr = Header { w, h, format, ty: TYPE_UNSIGNED_BYTE, offset: rnd(4), dma: false, row_mode: rnd(2), column: [0, 0, 5][rnd(3) as usize] };
-            let mut bytes: Vec<u8> = (0..hdr.image_words(&gl.pix.unpack).unwrap() * 4).map(|_| rnd(256) as u8).collect();
+            let mut bytes: Vec<u8> = (0..hdr.image_words(&gl.pix.unpack).unwrap() * 4).map(|_| [0, 1, 254, 255, rnd(256) as u8, rnd(256) as u8][rnd(6) as usize]).collect();
             if rnd(8) == 0 {
                 bytes.truncate(bytes.len() - 1 - rnd(bytes.len() as u32 / 2) as usize);
             }
@@ -194,6 +229,22 @@ mod tests {
             seen[plain as usize] += 1;
         }
         assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    }
+
+    /// Of every blend, only the one by source alpha is taken.
+    #[test]
+    fn only_a_blend_by_source_alpha_is_plain() {
+        use BlendFactor::*;
+        let factors = [Zero, One, SrcColour, OneMinusSrcColour, SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, DstColour, OneMinusDstColour, SrcAlphaSaturate, ConstantColour, OneMinusConstantColour, ConstantAlpha, OneMinusConstantAlpha];
+        let hdr = Header { w: 4, h: 4, format: FORMAT_RGBA, ty: TYPE_UNSIGNED_BYTE, offset: 0, dma: false, row_mode: 0, column: 0 };
+        let mut gl = Gl::default();
+        gl.pix.pos.valid = true;
+        for (src, dst) in factors.iter().flat_map(|&s| factors.map(|d| (s, d))) {
+            for eq in [BlendEq::Add, BlendEq::Subtract, BlendEq::ReverseSubtract, BlendEq::Min, BlendEq::Max] {
+                let ds = DrawState { blend: BlendState { enabled: true, src, dst, eq, ..OVER }, colour: [2, 3], colours: 1, ..DrawState::default() };
+                assert_eq!(taken(&gl, ds, &hdr, &[0x80; 64]), (src, dst, eq) == (SrcAlpha, OneMinusSrcAlpha, BlendEq::Add), "{src:?} {dst:?} {eq:?}");
+            }
+        }
     }
 
     /// The size limits hold here too: a header larger than its data draws nothing and is counted.
@@ -223,7 +274,7 @@ mod tests {
                 let store = PixelStore::new(1920, 1080);
                 (2..=3).for_each(|k| store.ensure(k));
                 let mut ds = DrawState { clip: Rect { x0: 0, y0: 0, x1: 1920, y1: 1080 }, colour: [2, 3], colours: 1, ..DrawState::default() };
-                ds.blend = BlendState { enabled: over, src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, ..ds.blend };
+                ds.blend = BlendState { enabled: over, ..OVER };
                 let (env, mut c, mut gl, rec) = (Env { store: &store, ds }, Counts::default(), Gl::default(), Record::default());
                 let hdr = Header { w, h, format, ty, offset: 0, dma: false, row_mode: 0, column: 0 };
                 let mut rnd = random(1);
