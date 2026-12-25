@@ -6,7 +6,7 @@ use crate::field::{Codec, Field};
 use crate::view::{Rows, View, MAX_DIM};
 use crate::vram::Surface;
 use crate::board::Board;
-use crate::consts::{ctx, dma, host, reg, ODSY_USER_CMD_FIFO};
+use crate::consts::{ctx, dma, gl_cmd, host, reg, ODSY_USER_CMD_FIFO};
 use crate::tests::{
     board_with_ram, cmd, cmd64, pixel, pixel_write, reg_write, route_to_heart, select, DMA_VECTOR,
     FLAG_VECTOR, Ram, SOFTSYNC_VECTOR,
@@ -701,6 +701,29 @@ fn an_object_upload_takes_the_librarys_format_and_type_pair() {
         object_destination(&mut s);
         descriptor(&mut s, TABLE);
         assert_eq!(object_word(&mut s, i as u32), texel, "format {format:#x} type {ty:#x}, {} bytes", bytes.len());
+    }
+}
+
+/// The library's near-plane fallback reads bit 11 of the saved pipe state to
+/// replay a strip's held vertices in order: set when the next triangle is odd.
+#[test]
+fn an_open_strips_saved_state_flags_an_odd_next_triangle() {
+    for n in 2..=5u32 {
+        let (mut s, _, ram) = board_with_ram();
+        reg_write(&mut s, ctx::SHADOW_ADDR_UPPER, 0);
+        reg_write(&mut s, ctx::SHADOW_ADDR_LOWER, FENCE_BASE as u32);
+        let mut words = vec![select(reg::GL_BEGIN), gl_cmd::TRIANGLE_STRIP];
+        for i in 0..n {
+            words.extend([gl_cmd::VERTEX_2F, if i & 1 != 0 { 0x3f00_0000 } else { 0xbf00_0000 }, i << 22]);
+        }
+        for w in words {
+            s.mmio_write(ODSY_USER_CMD_FIFO, w as u64, 4);
+        }
+        s.mmio_write(ctx::SWITCH_PORT, 7 << 40 | 1, 8);
+
+        let state = u32::from_be_bytes(ram.get(FENCE_BASE + 0x80, 4).try_into().unwrap());
+        assert_eq!(state & 0xf, 5, "{n} vertices: the strip");
+        assert_eq!(state & (1 << 11) != 0, n & 1 != 0, "{n} vertices: state {state:#x}");
     }
 }
 
