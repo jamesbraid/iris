@@ -618,7 +618,7 @@ Per-module logging, printed to every monitor connection or to a file. A trace
 point is `module.event`, as in `l1d.miss`; a module with no events is one point.
 Messages on hot paths are compiled in only in a developer build: that is most
 of the Indy and Indigo2 modules (`net hpc3 seeq hal2 mc rex3 pdma vino dcb cmap
-scc gr2`, much of `ioc` and `mips`) and part of `odyssey`. The other modules log
+scc`, much of `ioc` and `mips`) and part of `odyssey` and `gr2`. The other modules log
 in every build.
 
 | Command | Description |
@@ -668,7 +668,7 @@ Modules (`help` lists them too): `net hpc3 seeq hal2 mc rex3 mips ioc scsi
 pdma vino dcb vc2 cmap xmap bt445 scc ps2 rtc eeprom l1i l1d l2c ultra scsi1
 nveeprom gr2 rad1 odyssey bedrock hub pci bridge heart nvme l1 usb module kona
 ice1724 phys o2audio`. `scsi1` is the Indigo2's second SCSI controller, `nveeprom` its NVRAM
-EEPROM, `ultra` the N64 development board, `gr2` the GR2 board, `rad1` the RAD1
+EEPROM, `ultra` the N64 development board, `gr2` the GR2 board (in every build, the HQ2 commands and GEDMA transfers the model does not support), `rad1` the RAD1
 audio of the Octane and the Onyx2's MediaIO card, `odyssey` the VPro and `kona`
 the InfiniteReality pipe. `hub`
 logs the SN0 Hub's unsupported register accesses and accesses to unfitted

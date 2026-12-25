@@ -109,8 +109,9 @@ catalogue! {
     /// daughtercard chip, `eeprom` command) — the two are separate physical
     /// parts on real hardware, see machine.rs's `eeprom_mc`/`eeprom_hpc3`.
     Nveeprom "nveeprom" &[],
-    /// GR2 (XZ / Extreme) graphics: HQ2, GE7, RE3, VC1, XMAP5, Bt457.
-    Gr2 dev "gr2" &[],
+    /// GR2 (XZ / Extreme) graphics: HQ2, GE7, RE3, VC1, XMAP5, Bt457. Commands and
+    /// transfers the model does not support, in every build.
+    Gr2 "gr2" &[],
     /// The Octane's RAD1 PCI audio: rings, status DMA and register accesses
     /// the model does not support.
     Rad1 "rad1" &[],

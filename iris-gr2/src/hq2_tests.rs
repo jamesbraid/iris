@@ -4081,13 +4081,13 @@ impl hq2::Re3Sink for NullSink {
     fn gedma_out(&mut self, _: &[u32]) {}
 }
 
-fn engine() -> Box<hq2::Hq2Engine> {
+pub(super) fn engine() -> Box<hq2::Hq2Engine> {
     // SAFETY: the interpreter's state is plain data, valid when zeroed.
     unsafe { Box::<hq2::Hq2Engine>::new_zeroed().assume_init() }
 }
 
 /// Push (index, word) pairs and collect what the interpreter reports for each command it completes.
-fn feed(e: &mut hq2::Hq2Engine, words: &[(u32, u32)]) -> Vec<String> {
+pub(super) fn feed(e: &mut hq2::Hq2Engine, words: &[(u32, u32)]) -> Vec<String> {
     let mut log = Vec::new();
     for &(index, val) in words {
         e.push(index, val, &mut NullSink, Some(&mut |s: String| log.push(s)));

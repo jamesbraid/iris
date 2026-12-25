@@ -898,7 +898,7 @@ impl Hq2Engine {
             } else if self.need == OPEN {
                 self.complete(out, &mut done);
             } else if self.need != 0 {
-                crate::dlog_dev!(crate::devlog::LogModule::Gr2,
+                crate::dlog!(crate::devlog::LogModule::Gr2,
                     "HQ2: command {} dropped after {}/{} words", self.cmd, self.nargs, self.need);
             }
             self.restarted = 0;
@@ -1812,7 +1812,7 @@ impl Hq2Engine {
             _ if self.gl_execute(cmd, out) => {}
             _ => {
                 if self.first_report(cmd) {
-                    crate::dlog_dev!(crate::devlog::LogModule::Gr2,
+                    crate::dlog!(crate::devlog::LogModule::Gr2,
                         "HQ2: unimplemented command {} ({:#x}) data {:#010x}", cmd, cmd, a[0]);
                 }
             }

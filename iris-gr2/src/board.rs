@@ -568,7 +568,7 @@ impl Gr2 {
         let head = self.gedma_out_head.load(Ordering::Relaxed);
         let tail = self.gedma_out_tail.load(Ordering::Acquire);
         if head != tail {
-            crate::dlog_dev!(crate::devlog::LogModule::Gr2,
+            crate::dlog!(crate::devlog::LogModule::Gr2,
                 "GR2: GEDMA: {} words of the previous transfer never read, dropped", head.wrapping_sub(tail));
             let _ = self.gedma_out_tail.compare_exchange(tail, head, Ordering::AcqRel, Ordering::Relaxed);
         }
@@ -590,7 +590,7 @@ impl Gr2 {
                 since = now;
                 self.gedma_stall_since.store(since, Ordering::Release);
             } else if now - since > GEDMA_OUT_STALL_LIMIT_NS {
-                crate::dlog_dev!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read port full, no reader: transfer dropped");
+                crate::dlog!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read port full, no reader: transfer dropped");
                 self.gedma_stall_since.store(0, Ordering::Release);
                 return false;
             }
@@ -952,7 +952,7 @@ impl Gr2 {
                     // Not produced yet: the request is queued or running.
                     None if working => return BusRead32::busy(),
                     None => {
-                        crate::dlog_dev!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read overrun (HQ2 idle, nothing to read)");
+                        crate::dlog!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read overrun (HQ2 idle, nothing to read)");
                         0
                     }
                 }
