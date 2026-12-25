@@ -916,7 +916,7 @@ mod tests {
         // The context the server sent for an exposed window's background, a blue-grey.
         let both = [0x56540, 0x42ae_9ffe, 0, 0x1ffe, 0xff_ffff, 0xff_ffff, 4, 3, 1, 6, 0, 0, 0];
         let colour = Gc::decode_for_fill(&both).unwrap().foreground;
-        assert_ne!(colour, 0);
+        assert_eq!(colour >> 24, 0xff, "the server's colours are opaque");
         x.command(0x129, &both);
         x.draw_command(&d, X_BOX, &[pack(2, 3), pack(5, 7)]);
         for (px, py) in (0..32).flat_map(|y| (0..32).map(move |x| (x, y))) {

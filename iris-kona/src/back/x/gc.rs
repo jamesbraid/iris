@@ -99,14 +99,14 @@ fn canonical_component(component: u32, rgb30: bool) -> bool {
 }
 
 /// The model keeps eight bits a component: a 30-bit component's low two bits
-/// are dropped.
+/// are dropped. Alpha is the field below them, all ones or none.
 fn canonical_rgb(colour: u64, rgb30: bool) -> Option<u32> {
     const FIELDS: u64 = 0xfff << 40 | 0xfff << 27 | 0xfff << 14 | 0x1ffe;
     let alpha = (colour >> 1) & 0xfff;
     if colour & !FIELDS != 0 || (alpha != 0 && alpha != 0xfff) {
         return None;
     }
-    let mut out = 0;
+    let mut out = (alpha as u32 >> 4) << 24;
     for k in 1..=3u32 {
         let component = ((colour >> (13 * k + 1)) & 0xfff) as u32;
         if !canonical_component(component, rgb30) {
@@ -471,7 +471,9 @@ mod tests {
             w[GC_WRITE_MASK_FIRST] = (component | component << 12) as u32;
             w[GC_WRITE_MASK_SECOND] = 0xfff000 | component as u32;
             let gc = ok(&w);
-            assert_eq!((gc.foreground, gc.mask), (b as u32 * 0x010101, 0xff00_0000 | b as u32 * 0x010101));
+            assert_eq!((gc.foreground, gc.mask), (0xff00_0000 | b as u32 * 0x010101, 0xff00_0000 | b as u32 * 0x010101));
+            w[GC_FOREGROUND_LOW] &= !0x1ffe;
+            assert_eq!(ok(&w).foreground, b as u32 * 0x010101, "no alpha");
         }
         let mut w = RGB;
         for m in 0..4096u32 {
@@ -578,10 +580,10 @@ mod tests {
         (w[GC_FOREGROUND_HIGH], w[GC_FOREGROUND_LOW]) = words(0x123 << 20 | 0x2c7 << 10 | 0x0a5);
         (w[GC_BACKGROUND_HIGH], w[GC_BACKGROUND_LOW]) = words(0x3ff << 20 | 0x001 << 10 | 0x200);
         let gc = ok(&w);
-        assert_eq!((gc.target, gc.foreground, gc.background, gc.mask), (Target::MainRgb8, 0x48b129, 0xff0080, u32::MAX));
+        assert_eq!((gc.target, gc.foreground, gc.background, gc.mask), (Target::MainRgb8, 0xff48_b129, 0xffff_0080, u32::MAX));
         w[GC_OPERATION] = 1;
         w[GC_PIXEL_PACK_CODE] = 0;
-        assert_eq!(ok(&w).foreground, 0x48b129);
+        assert_eq!(ok(&w).foreground, 0xff48_b129);
         w[GC_FOREGROUND_LOW] ^= 1 << 14;
         assert_eq!(Gc::decode(&w), Err(Status::BadColour));
         w[GC_FOREGROUND_LOW] ^= 1 << 14;
