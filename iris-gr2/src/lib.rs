@@ -122,8 +122,9 @@ pub const TP_PROBE_ID: usize = 0x7fff;
 
 pub const HQ_FIFO_DEPTH: usize = 65536;
 pub const RE3_FIFO_DEPTH: usize = 65536;
-/// Words the HQ2_GEDMA read port holds ahead of its reader (power of two), a size of ours.
-pub const GEDMA_OUT_WORDS: usize = 16384;
+/// Words the HQ2_GEDMA read port holds ahead of its reader (power of two), a size of ours: a whole
+/// screen, so the HQ2 never gives up on a reader that has not started its DMA yet.
+pub const GEDMA_OUT_WORDS: usize = (re3::FB_W * re3::FB_H).next_power_of_two();
 /// How long the HQ2 waits for a reader when the read port is full, a limit of ours.
 const GEDMA_OUT_STALL_LIMIT_NS: u64 = 2_000_000_000;
 
