@@ -42,10 +42,11 @@ pub struct ChdHd {
     /// that already existed (carrying changes from a previous session).
     dirty: bool,
     /// Copy-on-write requested for this disk (the per-disk `overlay`/COW flag).
-    /// When set we ALWAYS overlay (even an uncompressed base gets a diff, so the
-    /// base is never written in-session) and we NEVER auto-fold on exit — the
+    /// When set we ALWAYS overlay (an uncompressed base, which takes no diff, is
+    /// refused) and we NEVER auto-fold on exit — the
     /// user commits or rolls back deliberately via `cow commit` / `cow reset`.
     cow: bool,
+    lock: Option<crate::cow_disk::OverlayLock>,
 }
 
 // The underlying MAME chd_file holds a raw pointer (`*mut ChdFile`), making it
@@ -57,27 +58,51 @@ unsafe impl Send for ChdCd {}
 
 impl ChdHd {
     pub fn open(path: &str, cow: bool) -> io::Result<Self> {
+        Self::open_with_diff(path, cow, None)
+    }
+
+    /// [`ChdHd::open`] with the diff at `diff` instead of [`diff_path_for`].
+    pub fn open_with_diff(path: &str, cow: bool, diff: Option<&Path>) -> io::Result<Self> {
         let p = Path::new(path);
-        let diff = diff_path_for(p);
+        let named = diff.is_some();
+        let diff = diff.map_or_else(|| diff_path_for(p), Path::to_path_buf);
+        // Two writers ruin a diff. Lock only where one is, or is about to be.
+        let mut lock = None;
+        if cow || diff.try_exists()? || fold_marker_for(&diff).try_exists()? {
+            lock = crate::cow_disk::lock_overlay(&diff)?;
+        }
         finish_interrupted_fold(p, &diff);
+        // A wrong or unmounted path otherwise starts the guest on the bare base in silence.
+        let note_new = || {
+            if named {
+                println!("iris: {path}: starting a new diff at {}", diff.display());
+                let old = diff_path_for(p);
+                if old != diff && old.exists() {
+                    println!("iris: {path}: the writes in {} are not read", old.display());
+                }
+            }
+        };
 
         // Cases:
         //  - a diff already exists → reattach to it; it carries changes from a
         //    previous session, so mark dirty so a (non-COW) clean exit folds it.
-        //  - COW on → always overlay, even an uncompressed base, so the base is
-        //    never written in-session (protect + rollback).
+        //  - COW on → always overlay, so the base is never written in-session
+        //    (protect + rollback). An uncompressed base is refused.
         //  - no diff, base opens writable in place (uncompressed, COW off) → no diff.
         //  - no diff, base won't open writable (compressed) → create a fresh diff.
-        let (chd, parent, file, diff_path, dirty) = if diff.exists() {
+        // Not `exists`: an error taken for "no diff" would start over an existing one.
+        let (chd, parent, file, diff_path, dirty) = if diff.try_exists()? {
             let (chd, parent, file) = open_diff(p, &diff)?;
             (chd, Some(parent), file, Some(diff), true)
         } else if cow {
+            note_new();
             let (chd, parent, file) = create_diff(p, &diff)?;
             (chd, Some(parent), file, Some(diff), false)
         } else {
             match open_writable(p, None) {
                 Ok((chd, file)) => (chd, None, file, None, false),
                 Err(_) => {
+                    lock = crate::cow_disk::lock_overlay(&diff)?;
                     let (chd, parent, file) = create_diff(p, &diff)?;
                     (chd, Some(parent), file, Some(diff), false)
                 }
@@ -86,7 +111,12 @@ impl ChdHd {
 
         let sector_size = sector_bytes(&chd)?;
         let total_bytes = chd.logical_bytes() / u64::from(sector_size) * u64::from(sector_size);
-        Ok(Self { chd, parent, file, sector_size, total_bytes, base_path: p.to_path_buf(), diff_path, dirty, cow })
+        Ok(Self { chd, parent, file, sector_size, total_bytes, base_path: p.to_path_buf(), diff_path, dirty, cow, lock })
+    }
+
+    /// The diff's lock, for a caller that closes the disk to work on the diff.
+    pub(crate) fn lock(&self) -> Option<crate::cow_disk::OverlayLock> {
+        self.lock.clone()
     }
 
     /// The file this disk's writes go to, for a thread that makes them
@@ -240,9 +270,15 @@ fn open_writable(path: &Path, parent: Option<&Chd>) -> io::Result<(Chd, Arc<ChdF
     Ok((chd, file))
 }
 
+const NO_DIFF: &str = "an uncompressed CHD takes no diff: compress it (chdman copy), or use a raw image with overlay = true";
+
 /// Open an existing diff and its parent.
 fn open_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
     let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
+    // An earlier version left an empty diff here, which MAME calls only "invalid file".
+    if parent.sha1() == [0; 20] {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{NO_DIFF}. Move {} aside", diff_path.display())));
+    }
     let (chd, file) = open_writable(diff_path, Some(&parent))?;
     Ok((chd, parent, file))
 }
@@ -259,6 +295,10 @@ fn create_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Ar
     };
     let built = (|| {
         let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
+        // MAME opens no diff over a parent with no SHA-1, which is every uncompressed CHD.
+        if parent.sha1() == [0; 20] {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, NO_DIFF));
+        }
         let mut diff = Chd::create_with_parent(
             tmp.to_str().ok_or_else(non_utf8)?,
             parent.logical_bytes(),
@@ -274,7 +314,7 @@ fn create_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Ar
     })();
     let placed = built.and_then(|()| {
         fsync_path(&tmp)?;
-        std::fs::rename(&tmp, diff_path)?;
+        place_new(&tmp, diff_path)?;
         // Best effort, as in flatten_diff: Windows cannot open a directory
         // to sync it.
         let _ = fsync_dir(diff_path.parent());
@@ -285,6 +325,17 @@ fn create_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Ar
         return Err(e);
     }
     open_diff(parent_path, diff_path)
+}
+
+/// Give `tmp` the name `dest`, never replacing what is there.
+fn place_new(tmp: &Path, dest: &Path) -> io::Result<()> {
+    match std::fs::hard_link(tmp, dest) {
+        Ok(()) => std::fs::remove_file(tmp),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        // No hard links on this filesystem.
+        Err(_) if !dest.try_exists()? => std::fs::rename(tmp, dest),
+        Err(e) => Err(e),
+    }
 }
 
 fn non_utf8() -> io::Error {
@@ -1113,5 +1164,15 @@ mod tests {
         assert!(b.exists(), "base intact after cancel");
         assert!(d.exists(), "diff intact after cancel");
         assert!(!temp_sync_path_for(&b).exists(), "no temp left behind");
+    }
+
+    #[test]
+    fn a_new_diff_never_replaces_a_file_that_is_there() {
+        let dir = crate::test_temp::TempPath::dir("chd-place");
+        let (tmp, dest) = (dir.join("new"), dir.join("diff"));
+        std::fs::write(&tmp, b"empty").unwrap();
+        std::fs::write(&dest, b"writes").unwrap();
+        assert_eq!(place_new(&tmp, &dest).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"writes");
     }
 }

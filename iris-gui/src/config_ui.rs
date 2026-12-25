@@ -935,7 +935,7 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                     // size, so it's unambiguous that changes are landing here and that
                     // this is the file folded back into the disk on a clean exit.
                     if dev.path.ends_with(".chd") {
-                        let diff = iris::chd_disk::diff_path_for(Path::new(&dev.path));
+                        let diff = dev.chd_diff();
                         if let Ok(meta) = std::fs::metadata(&diff) {
                             let mb = meta.len() as f64 / (1024.0 * 1024.0);
                             ui.label(t!("config-scsi-overlay"));

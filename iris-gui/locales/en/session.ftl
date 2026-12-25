@@ -61,3 +61,4 @@ session-discard-ok = Discard
 session-restore-changed-title = Restore { $name }?
 session-restore-changed-body = Not saved in this state, and written to since: { $disks }. IRIX would carry on from what it remembers of the disk, which can ruin the filesystem. Copy-on-write disks (.raw or .img) are saved with a state.
 session-restore-anyway = Restore Anyway
+session-named-diff = This disk keeps its changes in its own diff file: the base image is left as it is.
