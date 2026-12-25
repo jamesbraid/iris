@@ -1069,7 +1069,11 @@ impl Slot {
             }
         };
         let waiting = self.waiting;
-        if !new_frame && !self.shown && !self.cpu_frame {
+        #[cfg(feature = "wgpu")]
+        let held = self.cpu_frame || self.gpu_frame.is_some();
+        #[cfg(not(feature = "wgpu"))]
+        let held = self.cpu_frame;
+        if !new_frame && !self.shown && !held {
             // Nothing to show yet.
             return;
         }
