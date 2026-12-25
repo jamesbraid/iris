@@ -703,3 +703,211 @@ fn an_object_upload_takes_the_librarys_format_and_type_pair() {
         assert_eq!(object_word(&mut s, i as u32), texel, "format {format:#x} type {ty:#x}, {} bytes", bytes.len());
     }
 }
+
+/// A `w` by `h` image uploaded as the library does, in tables of twelve entries: to the screen's address (4-byte
+/// XRGB pixels), or drawn into the window through the draw sentinel (3-byte RGB).
+struct Upload {
+    s: Box<Board>,
+    ram: Arc<Ram>,
+    w: u32,
+    h: u32,
+    drawn: bool,
+}
+
+impl Upload {
+    const SOURCE: u64 = 0x100_0000;
+
+    fn new(w: u32, h: u32, drawn: bool) -> Upload {
+        let (mut s, _, ram) = board_with_ram();
+        let pitch = w.div_ceil(16);
+        for v in [select(reg::DEST_SELECT), 0x2000, pitch, 0x0040_6d50, 0] {
+            s.mmio_write(ODSY_USER_CMD_FIFO, v as u64, 4);
+        }
+        s.win.clip_kept = 1;
+        s.win.clip_rect[0] = crate::clip::ClipRect { x0: 0, y0: 0, x1: w as i32 - 1, y1: h as i32 - 1 };
+        s.draw_mask = 1;
+        let mut rng = crate::raster_bench::Lcg(1);
+        ram.put(Self::SOURCE, &(0..4 * w * h).map(|_| rng.next_u32() as u8 | 1).collect::<Vec<_>>());
+        Upload { s, ram, w, h, drawn }
+    }
+
+    fn frame(&mut self) {
+        let (w, h) = (self.w, self.h);
+        let (word0, word4, control, bytes) = if self.drawn { (dma::SENTINEL_DRAW, 0x1000, 1 << 30 | 7 << 16 | 0x49, 3) } else { (0x2000, 0x8263_305a, 0x3201_0000, 4) };
+        let rowbytes = w * bytes;
+        let rows = 12 * 0xffff / rowbytes;
+        for y in (0..h).step_by(rows as usize) {
+            let n = rows.min(h - y);
+            let at = Self::SOURCE + (y * rowbytes) as u64;
+            let entries: Vec<u64> = (0..n * rowbytes).step_by(0xffff).map(|o| pte(at + o as u64, (n * rowbytes - o).min(0xffff))).collect();
+            put_table(&self.ram, TABLE, [word0, y << 16, w.div_ceil(16), n << 16 | w, word4, 0, rowbytes, control], &entries);
+            descriptor(&mut self.s, TABLE);
+        }
+        self.s.raster_wait();
+    }
+}
+
+/// Milliseconds a frame of image uploads (on the GPU unit with IRIS_VPRO_GPU=1):
+///
+///     cargo test --release -p iris-odyssey --lib upload_timings -- --ignored --nocapture
+///
+/// IRIS_TEST_BENCH_SECS is the time each case takes (default one second).
+#[test]
+#[ignore = "benchmark"]
+fn upload_timings() {
+    let secs: f64 = iris_env::TEST_BENCH_SECS.get().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    for (w, h) in [(720, 486), (1920, 1080)] {
+        for drawn in [false, true] {
+            let mut u = Upload::new(w, h, drawn);
+            u.frame();
+            let mut ms = Vec::new();
+            while ms.len() < 3 || ms.iter().sum::<f64>() < secs * 1e3 {
+                let t = std::time::Instant::now();
+                u.frame();
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(f64::total_cmp);
+            let name = if drawn { "drawn, 3-byte" } else { "to the screen, 4-byte" };
+            println!("upload {w}x{h} {name}: {:.2} ms best, {:.2} median, {} frames", ms[0], ms[ms.len() / 2], ms.len());
+        }
+    }
+}
+
+/// The boards an upload is checked on: the CPU unit's and, with an adapter, the GPU unit's.
+fn upload_boards() -> Vec<(&'static str, Box<Board>, Arc<Ram>)> {
+    let (s, _, ram) = board_with_ram();
+    #[allow(unused_mut, reason = "the GPU unit's board joins it with the wgpu feature")]
+    let mut boards = vec![("cpu", s, ram)];
+    #[cfg(feature = "wgpu")]
+    if let Some(gpu) = iris_display::wgpu::test_gpu::for_boards(&[iris_display::wgpu::gate::RasterBoard::Vpro]) {
+        let (mut s, _, ram) = board_with_ram();
+        if !s.gpu_unit() {
+            s.enable_gpu(&gpu).expect("the GPU unit");
+        }
+        boards.push(("gpu", s, ram));
+    }
+    boards
+}
+
+/// Fail unless `s` and `want` hold the same memory.
+fn same_memory(s: &Board, want: &Board, what: &str) {
+    s.gpu_sync();
+    want.gpu_sync();
+    let (a, b) = (s.vram.ptr_shared(), want.vram.ptr_shared());
+    let (a, b) = (a.words_at(0, a.size()), b.words_at(0, b.size()));
+    if let Some(i) = a.iter().zip(b).position(|(p, q)| p != q) {
+        panic!("{what}: word {:#x} is {:#018x}, pixel by pixel {:#018x}", 8 * i, a[i], b[i]);
+    }
+}
+
+/// An image to the screen's address, stored a row at a time, lands as its pixels sent one a descriptor. Sources of
+/// each size, a scaled one, fields of each kind, and rows that leave the plane, up to the widest a header names.
+#[test]
+fn an_image_to_the_screen_lands_as_its_pixels_sent_one_by_one() {
+    let rects = [(200u32, 300u32, 3u32, 2u32), (15, 13, 17, 5), (5, 7, 300, 3), (1270, 10, 20, 3), (0, 4090, 5, 10), (5, 40, 0xffff, 2)];
+    // Word 4: a 16-byte pixel's front and back fields, 4- and 8-byte pixels, then a coded 2-byte field.
+    let fields = [0x8263_305au32, 0x0263_305a, 0x8001_305a, 0x8022_305a, 0x8263_005a];
+    // XRGB, RGBA, ABGR, 3-byte RGB and 1-byte indices.
+    let sources = [(0x3201_0000u32, 4u32), (0x3201_004b, 4), (0x3201_004c, 4), (0x3207_0049, 3), (0x3205_0041, 1)];
+    let mut cases: Vec<_> = sources.iter().map(|&s| (fields[0], s, false)).collect();
+    cases.extend(fields[1..].iter().map(|&f| (f, sources[2], false)));
+    cases.push((fields[0], sources[1], true));
+    let mut rng = crate::raster_bench::Lcg(7);
+    for (unit, mut s, ram) in upload_boards() {
+        let (mut one, _, one_ram) = board_with_ram();
+        for &(word4, (control, bytes), scaled) in &cases {
+            for b in [&mut s, &mut one] {
+                colour_destination(b);
+                b.tex_mut().scale_bias[0] = if scaled { 2048 } else { crate::consts::tex::SCALE_BIAS_ONE };
+            }
+            let mut first = Vec::new();
+            // The GPU unit covers 2048 rows.
+            for (x, y, w, h) in rects.into_iter().filter(|r| unit == "cpu" || r.1 < 2048) {
+                let rowbytes = w * bytes;
+                let src: Vec<u8> = (0..rowbytes * h).map(|_| rng.next_u32() as u8).collect();
+                if first.is_empty() {
+                    first = src[..bytes as usize].to_vec();
+                }
+                let at = 0x40_0ff0u64;
+                ram.put(at, &src);
+                one_ram.put(at, &src);
+                let header = |x, y, w, h| [0x2000, y << 16 | x, 0x50, h << 16 | w, word4, 0, w * bytes, control];
+                let entries: Vec<u64> = (0..rowbytes * h).step_by(0xffff).map(|o| pte(at + o as u64, (rowbytes * h - o).min(0xffff))).collect();
+                put_table(&ram, TABLE, header(x, y, w, h), &entries);
+                s.vram.ptr().take_written();
+                descriptor(&mut s, TABLE);
+                assert!(s.gpu_unit() || s.vram.ptr().take_written(), "the display is told of the store");
+                // One pixel past the plane's edge stands for all the pixels there.
+                for (c, r) in (0..h).flat_map(|r| (0..w.min(1281 - x)).map(move |c| (c, r))) {
+                    put_table(&one_ram, TABLE, header(x + c, y + r, 1, 1), &[pte(at + (r * rowbytes + c * bytes) as u64, bytes)]);
+                    descriptor(&mut one, TABLE);
+                }
+            }
+            if scaled {
+                // Both boards scale in the same code: check one pixel's value.
+                let word = s.decode_pixel(control & crate::consts::image::CODE_MASK, &first).unwrap() | 0xff;
+                let want = s.image_transfer(word, false);
+                assert!(want != word && pixel(&s, 0, 200, 300) == want, "{unit}, a scaled pixel");
+            }
+            same_memory(&s, &one, &format!("{unit}, word 4 {word4:#x}, control {control:#x}, scaled {scaled}"));
+        }
+    }
+}
+
+/// An image drawn through the draw sentinel, stored a run at a time, lands as its pixels painted one by one: every
+/// form's size, clip rectangles, window origins, buffers, the id test and the id planes.
+#[test]
+fn a_drawn_image_lands_as_its_pixels_painted_one_by_one() {
+    use crate::clip::ClipRect;
+    use crate::consts::{ODSY_ID_COMPARE_ENABLE, ODSY_ID_COMPARE_MASK_SHIFT};
+    use crate::pixel_write::write_form;
+    // (bytes a pixel, bpp code, form): RGB, RGBA and ABGR bytes, luminance-alpha, 5-6-5.
+    let forms = [(3u32, 7u32, 0x049u32), (4, 1, 0x04b), (4, 1, 0x04c), (2, 0, 0x048), (2, 0, 0x189)];
+    let rects = [(30u32, 40u32, 1u32, 1u32), (30, 40, 17, 5), (0, 0, 300, 4), (1270, 10, 20, 3), (5, 120, 33, 20), (0, 4090, 5, 10), (5, 50, 0xffff, 2)];
+    // 16-byte pixels, 4-byte pixels, the id planes, a coded 2-byte field.
+    let modes = [0x0040_6d50u32, 0x2040_6d50, 0x0000_24d0, 0x2008_0080, 0x0000_2450];
+    let clips: [&[(i32, i32, i32, i32)]; 5] = [&[], &[(0, 0, 2047, 4095)], &[(10, 10, 100, 60)], &[(0, 0, 50, 50), (40, 30, 200, 130)], &[(0, 0, 20, 4), (30, 0, 31, 200), (35, 5, 90, 90), (1000, 0, 1900, 4095)]];
+    let mut rng = crate::raster_bench::Lcg(11);
+    for (unit, mut s, ram) in upload_boards() {
+        let (mut one, _, _) = board_with_ram();
+        for did in [s.dest_mem().did, one.dest_mem().did] {
+            for (x, y) in (0..128).flat_map(|y| (0..1280).map(move |x| (x, y))) {
+                did.store1(x, y, ((x >> 2) + y) as u8 & 3);
+            }
+        }
+        for case in 0..150 {
+            let mut pick = |n: usize| rng.next_u32() as usize % n;
+            let ((bytes, bpp, code), (x, y, w, h), mode) = (forms[pick(forms.len())], rects[pick(rects.len())], modes[pick(modes.len())]);
+            let (clip, mask, origin) = (clips[pick(clips.len())], [1, 4, 5, 0][pick(4)], [[0, 0], [7, 3], [-5, -2]][pick(3)]);
+            let id = [0, ODSY_ID_COMPARE_ENABLE | 3 << ODSY_ID_COMPARE_MASK_SHIFT | 1][pick(2)];
+            if unit == "gpu" && y >= 2048 {
+                continue; // the GPU unit covers 2048 rows
+            }
+            for b in [&mut s, &mut one] {
+                for v in [select(reg::DEST_SELECT), 0x2000, 0x50, mode, 0] {
+                    b.mmio_write(ODSY_USER_CMD_FIFO, v as u64, 4);
+                }
+                b.draw_mask = mask;
+                b.win.origin = origin;
+                b.win.id_compare = id;
+                b.win.clip_kept = clip.len() as u32;
+                for (r, &(x0, y0, x1, y1)) in b.win.clip_rect.iter_mut().zip(clip) {
+                    *r = ClipRect { x0, y0, x1, y1 };
+                }
+            }
+            let rowbytes = w * bytes;
+            let src: Vec<u8> = (0..rowbytes * h).map(|_| rng.next_u32() as u8).collect();
+            let at = 0x40_0ff0u64;
+            ram.put(at, &src);
+            let entries: Vec<u64> = (0..rowbytes * h).step_by(0xffff).map(|o| pte(at + o as u64, (rowbytes * h - o).min(0xffff))).collect();
+            put_table(&ram, TABLE, [dma::SENTINEL_DRAW, y << 16 | x, 0x50, h << 16 | w, 0x1000, 0, rowbytes, 1 << 30 | bpp << 16 | code], &entries);
+            descriptor(&mut s, TABLE);
+            let form = write_form(code).unwrap();
+            for (i, px) in src.chunks_exact(bytes as usize).enumerate() {
+                let (c, r) = (i as i64 % w as i64, i as i64 / w as i64);
+                one.paint_pixel(x as i64 + c + origin[0] as i64, y as i64 + h as i64 - 1 - r + origin[1] as i64, form.decode(px));
+            }
+            same_memory(&s, &one, &format!("{unit}, case {case}: form {code:#x}, {w}x{h} at {x},{y}, mode {mode:#x}, mask {mask}, clip {clip:?}, origin {origin:?}, id {id:#x}"));
+        }
+    }
+}
