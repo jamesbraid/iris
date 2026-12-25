@@ -186,6 +186,36 @@ fn a_fibre_channel_adapter_in_a_slot_is_built_with_its_loop() {
     });
 }
 
+/// The flush at a power-off or an exit reaches a Fibre Channel disk's overlay record.
+#[test]
+fn a_fibre_channel_disk_is_flushed_with_the_others() {
+    use crate::scsi::{scsi_cmd, ScsiDataLength, ScsiRequest};
+    use crate::workstation::Workstation;
+    let dir = TempPath::dir("fuel-fc-flush");
+    let entry = |text: &str| crate::devices::ConfiguredDevice::from_table(toml::from_str(text).unwrap()).unwrap();
+    let disk = dir.join("disk");
+    std::fs::write(&disk, [0u8; 8 * 512]).unwrap();
+    let mut cfg = fuel_config(&dir);
+    cfg.devices.extend([
+        entry("type = \"qla2200\"\nat = \"xio15/pci0/2\"\nname = \"fc\""),
+        entry(&format!("type = \"hdd\"\nat = \"fc/loop5\"\npath = {:?}\noverlay = true", disk.to_string_lossy())),
+    ]);
+    let sidecar = format!("{}.overlay.dirty", disk.display());
+    with_machine(cfg, move |m| {
+        for lba in [3, 4] {
+            let write = ScsiRequest {
+                cdb: vec![scsi_cmd::WRITE_10, 0, 0, 0, 0, lba, 0, 0, 1, 0],
+                data_len: ScsiDataLength::Unlimited,
+                data_in: Some(vec![0xA5; 512]),
+            };
+            m.with_disks(|buses| buses.last().unwrap().request(5, &write)).unwrap().unwrap();
+        }
+        m.flush_disks().unwrap();
+        let recorded = crate::cow_disk::load_dirty_sidecar(std::path::Path::new(&sidecar)).unwrap();
+        assert!(recorded.contains(&3) && recorded.contains(&4), "{recorded:?}");
+    });
+}
+
 /// A Fuel with `graphics` in its graphics slot.
 fn fuel_with_graphics(dir: &TempPath, graphics: Option<crate::config::GraphicsBoard>) -> crate::config::MachineConfig {
     let mut cfg = fuel_config(dir);

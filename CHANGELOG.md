@@ -135,6 +135,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - Rolling back or committing a disk's changes is refused while another iris has the disk open.
 - iris-gui: converting a CHD disk is refused while another iris has it open.
+- iris-gui: stopping the CPU from the monitor no longer counts as a guest
+  power-off, and a power-off whose disks could not be flushed is reported and
+  leaves the machine up.
 - A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
   Resume); it used to start cold, with its disks as after a power cut. The guest is kept still from the save to the stop:
   it could run on for a moment and write to a disk the saved state then no longer matched. A resumed state is deleted,
@@ -364,6 +367,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - `chd_diff_path` puts a CHD disk's writes in a file you name, over a base that
   is never committed to; the GUI follows it (all machines).
 - A CHD's diff is locked while in use: a second iris on the same CHD disk, `--ci` runs included, is now refused.
+- Fuel and Tezro: Fibre Channel disks are flushed at power-off and exit like the other disks.
 - A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.
