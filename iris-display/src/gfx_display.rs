@@ -239,6 +239,7 @@ pub mod testing {
     pub struct FakeDisplay {
         head: std::sync::Arc<HeadHandle>,
         stuck: bool,
+        pub cursor: Option<HwCursor>,
     }
 
     impl FakeDisplay {
@@ -249,7 +250,7 @@ pub mod testing {
                 let mut screen = head.screen().lock();
                 (screen.width, screen.height) = (w, h);
             }
-            Self { head, stuck }
+            Self { head, stuck, cursor: None }
         }
     }
 
@@ -258,6 +259,7 @@ pub mod testing {
         fn request_screenshot(&self) {}
         fn cycles(&self) -> CyclesPtr { CyclesPtr::dangling() }
         fn frame_pending(&self) -> bool { self.stuck }
+        fn hw_cursor(&self) -> Option<HwCursor> { self.cursor.clone() }
     }
 }
 

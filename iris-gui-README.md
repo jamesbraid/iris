@@ -267,7 +267,7 @@ costs no texture upload at all, and a blinking cursor costs one row.
 ### VNC
 
 Set **Serve on** in the Performance tab (a port for `127.0.0.1`, or
-`host:port`) and the machine's screen is served over the network with keyboard
+`host:port`) and the machine's screen (the first, on a machine with several) is served over the network with keyboard
 and mouse, for as long as the machine runs. Anyone who can reach the port
 controls the guest unless **Password file** names a file holding a password
 (only its first 8 bytes count; with no file set, the `IRIS_VNC_PASSWORD_FILE`

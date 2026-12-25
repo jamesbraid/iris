@@ -276,20 +276,21 @@ async def traceback(count: int = 10) -> str:
 
 # ---- The guest's screen, pointer and keyboard (any board) ----------------
 # These wrap the monitor's `screen`, `ptr` and `key` commands. Coordinates are
-# screen pixels, as in a screenshot. The pointer is steered onto the target
+# screen pixels, as in a screenshot. `screen` picks a head on a machine with
+# several (run_command("screen list")). The pointer is steered onto the target
 # by reading back the hardware cursor, so X's acceleration does not matter.
 
 _shot_dir = tempfile.mkdtemp(prefix="iris-mcp-")
 
 @mcp.tool()
-async def screenshot(x: int = 0, y: int = 0, width: int = 0, height: int = 0, max_width: int = 0) -> Image:
+async def screenshot(x: int = 0, y: int = 0, width: int = 0, height: int = 0, max_width: int = 0, screen: int = 0) -> Image:
     """A PNG of the guest's screen as the board composes it (no host status
     bar). Optionally cropped to x, y, width, height, and scaled down to
     max_width (needs Pillow). Coordinates in the image are screen pixels
     unless scaled."""
     path = os.path.join(_shot_dir, "shot.png")
     crop = f" {x} {y} {width} {height}" if width and height else ""
-    out = await client.send_command(f"screen shot {path}{crop}")
+    out = await client.send_command(f"screen {screen} shot {path}{crop}" if screen else f"screen shot {path}{crop}")
     if not out.startswith("saved"):
         raise RuntimeError(out)
     if max_width:
@@ -304,21 +305,21 @@ async def screenshot(x: int = 0, y: int = 0, width: int = 0, height: int = 0, ma
         return Image(data=f.read(), format="png")
 
 @mcp.tool()
-async def screen_info() -> str:
-    """Screen size, hardware cursor and pointer position, whether the guest
-    has enabled the mouse, and buttons held."""
-    return await client.send_command("screen info")
+async def screen_info(screen: int = 0) -> str:
+    """Screen size, refresh rate, hardware cursor and pointer position, whether
+    the guest has enabled the mouse, and buttons held."""
+    return await client.send_command(f"screen {screen} info" if screen else "screen info")
 
 @mcp.tool()
-async def screen_pixel(x: int, y: int) -> str:
+async def screen_pixel(x: int, y: int, screen: int = 0) -> str:
     """The colour (rrggbb) of one screen pixel."""
-    return await client.send_command(f"screen pix {x} {y}")
+    return await client.send_command(f"screen {screen} pix {x} {y}" if screen else f"screen pix {x} {y}")
 
 @mcp.tool()
-async def wait_screen(quiet_ms: int = 500, timeout_ms: int = 10000) -> str:
+async def wait_screen(quiet_ms: int = 500, timeout_ms: int = 10000, screen: int = 0) -> str:
     """Wait until the screen stops changing for quiet_ms (an app finished
     drawing, a window opened), at most timeout_ms."""
-    return await client.send_command(f"screen wait {quiet_ms} {timeout_ms}")
+    return await client.send_command(f"screen {screen} wait {quiet_ms} {timeout_ms}" if screen else f"screen wait {quiet_ms} {timeout_ms}")
 
 @mcp.tool()
 async def click(x: int, y: int, button: str = "left", count: int = 1) -> str:

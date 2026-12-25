@@ -810,6 +810,17 @@ fitted and producing frames: a machine with a `none` entry at `graphics` has no
 screen to serve. The window, the
 monitor and any number of viewers can type and click at the same time.
 
+A machine with several screens (a second Newport or IMPACT on an Indy or
+Indigo2, a dual-head Octane, Origin and Onyx graphics pipes) gets one server
+per screen: screen N listens N ports above the first, so `--vnc` puts screen 1
+on 5901; a second iris then cannot use that port. A viewer moves the pointer
+by its own screen's hardware cursor. While the guest shows the cursor on
+another screen, moving in a further screen's viewer nudges the guest's mouse by
+the same amount and its clicks are not sent; the first screen's viewer sends
+them as before. A further screen is not calibrated, so a cursor
+whose hotspot is not its tip can land a few pixels off. iris-gui serves the
+first screen only.
+
 **iris-gui** serves the screen too: set **Serve on** in the Performance tab
 (a port for `127.0.0.1`, or `host:port`), which is the same `vnc.listen` key
 the machine's TOML carries. The server starts with the machine and stops with

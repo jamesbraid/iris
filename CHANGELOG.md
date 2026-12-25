@@ -21,6 +21,11 @@ hashes are given where a change is easiest to understand by reading the commit.
   IMPACT, VPro, InfiniteReality and Newport's CPU raster.
 - The serial ports implement local loopback (WR14 bit 4), so a driver or diagnostic that tests the SCC gets its
   characters back instead of sending them to the host. Indy and Indigo2.
+- The monitor's `screen info` and `screen list` show each screen's refresh rate. All graphics boards; the O2
+  showed it nowhere before, nor did InfiniteReality, which always runs at 60 Hz.
+- The monitor's `screen` commands and VNC reach a second screen (`screen list`, `screen 1 shot x.png`; with `--vnc`,
+  screen 1 is served on the next port). Indy and Indigo2 with two graphics boards, dual-head Octane, Origin and Onyx.
+- VNC: a viewer that disconnects in the middle of a click no longer leaves the mouse button held down. All machines.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
