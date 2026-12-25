@@ -15,6 +15,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
+- The monitor's `screen info` and `screen list` show each screen's refresh rate. All graphics boards; the O2
+  showed it nowhere before, nor did InfiniteReality, which always runs at 60 Hz.
 - The monitor's `screen` commands and VNC reach a second screen (`screen list`, `screen 1 shot x.png`; with `--vnc`,
   screen 1 is served on the next port). Indy and Indigo2 with two graphics boards, dual-head Octane, Origin and Onyx.
 - VNC: a viewer that disconnects in the middle of a click no longer leaves the mouse button held down. All machines.
