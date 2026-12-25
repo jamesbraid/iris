@@ -83,7 +83,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as IoWrite;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::mem::MaybeUninit;
 use std::ptr::addr_of_mut;
 use std::sync::Arc;
@@ -396,6 +396,8 @@ pub struct Mgras {
     /// must not wait on `submit`: its holder may be waiting for idle).
     mem_rec: SpinLock<Option<record::RecHandle>>,
     engines: AtomicBool,
+    /// `set_dma_format`, as bits: wide, long, refused.
+    dma_format: AtomicU8,
     /// `bound_busy_status`: STATUS reads idle once the board has been busy
     /// for `BUSY_STATUS_BOUND` without a break.
     busy_bound: AtomicBool,
@@ -522,6 +524,10 @@ impl Hq3Sink for HqSink<'_> {
     }
     fn readback_probe(&self, addr: u32) -> Option<u32> {
         self.0.probe_answer(addr)
+    }
+    fn dma_format(&self) -> hq3::DmaFormat {
+        let bits = self.0.dma_format.load(Ordering::Acquire);
+        hq3::DmaFormat { wide: bits & 1 != 0, long: bits & 2 != 0, refused: bits & 4 != 0 }
     }
     fn sys_mem(&mut self) -> Option<Arc<dyn BusDevice>> {
         let mem = self.0.mem.lock().clone()?;
@@ -1401,6 +1407,11 @@ impl Mgras {
         assert!(!self.engines.load(Ordering::Acquire), "set before the engines start");
         // SAFETY: the HQ3 thread is not running.
         unsafe { &mut *self.eng.get() }.board = Some(board);
+    }
+
+    /// How the next DMA reads its page tables (`hq3::DmaFormat`).
+    pub(crate) fn set_dma_format(&self, f: hq3::DmaFormat) {
+        self.dma_format.store(u8::from(f.wide) | u8::from(f.long) << 1 | u8::from(f.refused) << 2, Ordering::Release);
     }
 
     /// Give the board its path to system memory, for DMA.
