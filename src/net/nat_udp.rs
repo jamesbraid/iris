@@ -1,14 +1,14 @@
 //! UDP: dispatch to the in-core services, otherwise relay through one host
 //! socket per guest endpoint.
 //!
-//! The mapping is endpoint-independent (RFC 4787): a guest port talks to any
-//! number of peers through the same host socket, and replies are presented
-//! from wherever they really came from. Protocols that answer from a new port
-//! (TFTP, some RPC) work. Where the guest addressed something the host knows
+//! The mapping is endpoint-independent and the filtering address-dependent
+//! (RFC 4787): a guest port talks to any number of peers through one host
+//! socket, which hears only the addresses it has sent to. Protocols that answer
+//! from a new port (TFTP, some RPC) work. Where the guest addressed something the host knows
 //! by another name (the gateway is host loopback, the DNS server the guest
 //! asked is our upstream), an alias maps the real address back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,18 @@ use super::wake::Watched;
 use crate::devlog::LogModule;
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
+/// Our limit on the addresses one guest port is heard from, to bound a scan.
+pub(super) const MAX_PEERS: usize = 256;
+
+/// Move `ip` to the back of `peers`, dropping the one sent to longest ago when full.
+pub(super) fn note_peer(peers: &mut VecDeque<Ipv4Addr>, ip: Ipv4Addr) {
+    if let Some(i) = peers.iter().position(|&p| p == ip) {
+        peers.remove(i);
+    } else if peers.len() >= MAX_PEERS {
+        peers.pop_front();
+    }
+    peers.push_back(ip);
+}
 
 /// Let `sock` send any datagram the guest can send (up to 64 KB, reassembled
 /// from fragments). macOS refuses a datagram larger than the socket's send
@@ -36,6 +48,10 @@ pub(super) struct NatUdpEntry {
     client_mac: MacAddr,
     /// Real peer address → the address the guest sent to.
     aliases: HashMap<SocketAddrV4, SocketAddrV4>,
+    /// Addresses whose datagrams the guest gets, the last sent to at the back.
+    peers: VecDeque<Ipv4Addr>,
+    /// Sent to a group, whose members answer from their own addresses.
+    any_peer: bool,
     /// The last destination, for status display.
     pub(super) last_dst: SocketAddrV4,
     pub(super) last_use: Instant,
@@ -101,12 +117,15 @@ impl NatEngine {
                 return;
             };
             self.udp_nat.insert(key, NatUdpEntry { sock, client_mac, aliases: HashMap::new(),
+                                                   peers: VecDeque::new(), any_peer: false,
                                                    last_dst: visible, last_use: Instant::now() });
         }
         let entry = self.udp_nat.get_mut(&key).unwrap();
         if real != visible {
             entry.aliases.insert(real, visible);
         }
+        note_peer(&mut entry.peers, *real.ip());
+        entry.any_peer |= real.ip().is_multicast();
         entry.client_mac = client_mac;
         entry.last_dst = visible;
         entry.last_use = Instant::now();
@@ -129,6 +148,10 @@ impl NatEngine {
         for (&key, entry) in &mut self.udp_nat {
             while let Ok((n, from)) = entry.sock.recv_from(&mut buf) {
                 let SocketAddr::V4(from) = from else { continue };
+                if !entry.any_peer && !entry.peers.contains(from.ip()) {
+                    dlog_dev!(LogModule::Net, "NAT UDP {} → guest :{}: dropped, never sent to", from, key.1);
+                    continue;
+                }
                 let shown = entry.aliases.get(&from).copied().unwrap_or(from);
                 dlog_dev!(LogModule::Net, "NAT UDP reply {} (as {}) → guest :{} len={}", from, shown, key.1, n);
                 entry.last_use = Instant::now();
