@@ -153,8 +153,7 @@ impl Head for Scan {
         }
     }
 
-    /// What the scan-out reads changes without a mark the display could
-    /// test for less than `compose` does.
+    /// `compose` finds whether the frame changed.
     fn changed(&self) -> bool {
         true
     }
