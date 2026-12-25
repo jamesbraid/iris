@@ -703,3 +703,32 @@ fn an_object_upload_takes_the_librarys_format_and_type_pair() {
         assert_eq!(object_word(&mut s, i as u32), texel, "format {format:#x} type {ty:#x}, {} bytes", bytes.len());
     }
 }
+
+/// The kernel pages a texture out and back in with these headers, and software
+/// only sees the bytes again through a page-in, so every texel must return.
+#[test]
+fn a_level_paged_out_and_back_in_keeps_its_texels() {
+    let (mut s, _, ram) = board_with_ram();
+    // (descriptor word 1, header word 4, word 7 size code, bytes, texels as the format keeps them)
+    let cases = [
+        (0x00c0_0001, 0x1001, 0, 4, [0xff00_00ff, 0x00ff_8888]),
+        (0x4110_0001, 0x1_3002, 1, 8, [0xff00_00ff, 0x00ff_8080]),
+        (0x8210_0001, 0x2_5004, 2, 16, [0xff00_00ff, 0x00ff_8080]),
+    ];
+    for (i, (word1, word4, size, bytes, texels)) in cases.into_iter().enumerate() {
+        let (from, to) = (0x10_0000 + 0x1000 * i as u32, 0x10_8000 + 0x1000 * i as u32);
+        let rows = |s: &Board, base| {
+            s.gpu_sync();
+            let (surface, field) = crate::field::level_surface(base, word1).unwrap();
+            Rows::new(s.vram_ptr(), View::colour(&surface, field, MAX_DIM))
+        };
+        for (x, &t) in texels.iter().enumerate() {
+            rows(&s, from).store_word(x as i32, 0, t);
+        }
+        for (base, way) in [(from, 0x3300_0000u32), (to, 0x3200_0000)] {
+            put_table(&ram, TABLE, [base, 0, 1, 1 << 16 | 2, word4, 0, bytes, way | size << 16], &[pte(PAGE_A, bytes)]);
+            descriptor(&mut s, TABLE);
+        }
+        assert_eq!([0, 1].map(|x| rows(&s, to).load_word(x, 0).unwrap()), texels, "word 4 {word4:#x}");
+    }
+}
