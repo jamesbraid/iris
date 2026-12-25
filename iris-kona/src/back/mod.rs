@@ -41,6 +41,7 @@ use super::defs::*;
 use super::ident::KonaConfig;
 use super::handle::DisplayHandle;
 use super::job::{BackPort, Grammar, Job, Reply};
+use display::bus::Bus;
 use display::clock::{Clock, DisplayThread, FRAME_PERIOD};
 use crate::gfx_display::GfxDisplay;
 use display::screen::Display;
@@ -232,6 +233,7 @@ pub struct KonaBackend {
     dac_cursor_refused: u64,
     /// The display generator's channels, which the video commands set.
     channels: display::channels::Channels,
+    bus: Bus,
     /// What the texture commands did.
     tex_counts: gl::texture::TexCounts,
     pix_counts: gl::pixels::Counts,
@@ -301,6 +303,7 @@ impl KonaBackend {
             dac_cursor_loads: 0,
             dac_cursor_refused: 0,
             channels: display::channels::Channels::new(cfg.rm_count).with_count(cfg.display().channels as usize).with_memory(cfg.spec().frame_memory).with_option(cfg.display().option_board),
+            bus: Bus::new(cfg.display().channels),
             tex_counts: Default::default(),
             pix_counts: Default::default(),
             query_counts: Default::default(),
@@ -381,12 +384,14 @@ impl KonaBackend {
         self.outputs.iter().map(|(display, _)| display.clone())
     }
 
-    /// Parse the small state over throwaway objects, to see that it parses, changing nothing.
-    pub fn check_small<S: stream::Stream>(s: &mut S) -> (u32, u32) {
+    /// Parse the small state of a board with this many video channels over throwaway objects, to see that
+    /// it parses, changing nothing.
+    pub fn check_small<S: stream::Stream>(s: &mut S, channels: u32) -> (u32, u32) {
         Tables::default().visit(s);
         Textport::default().visit(s);
         Contexts::default().visit(s);
         display::channels::Channels::new(0).visit(s);
+        Bus::new(channels).visit(s);
         let mut area = (0, 0);
         s.u32(&mut area.0);
         s.u32(&mut area.1);
@@ -428,6 +433,7 @@ impl KonaBackend {
         self.textport.visit(s);
         self.contexts.visit(s);
         self.channels.visit(s);
+        self.bus.visit(s);
         let mut area = self.area();
         s.u32(&mut area.0);
         s.u32(&mut area.1);
@@ -439,6 +445,16 @@ impl KonaBackend {
             self.pending_config = None;
         }
         Ok(())
+    }
+
+    /// A word on the display bus, from either of the host's ways to it.
+    fn bus_write(&mut self, address: u32, value: u32) {
+        self.bus.write(address, value);
+        self.tables.lock().indirect(address, value);
+    }
+
+    pub fn bus_read(&self, address: u32) -> u32 {
+        crate::ident::class_word(&self.cfg, address).unwrap_or_else(|| self.bus.read(address))
     }
 
     /// The bulk state as chunks (see `snapshot`), after every queued raster job has run.
@@ -699,6 +715,7 @@ impl KonaBackend {
         unsafe { self.store.reset() };
         self.textport.reset();
         self.tables.lock().reset();
+        self.bus.clear();
         self.contexts.reset();
         self.regions = RegionCounts::default();
         self.dac_cursor_loads = 0;
@@ -1508,13 +1525,17 @@ impl KonaBackend {
                 self.contexts.select(port.context()).x.pixel_rows(&surface, words);
             }
             Job::Data { grammar: Grammar::Kernel, selector: LOAD_CURSOR_IMAGE_BLOCK, args: &[at], words } => self.tables.lock().load_cursor(at, words),
-            Job::Indirect { selector, value } => self.tables.lock().indirect(selector, value),
+            Job::Indirect { selector, value } => self.bus_write(selector, value),
             Job::Video { command: VIDEO_DAC_CURSOR_LOAD, data } => {
                 self.dac_cursor_loads += 1;
                 match display::dac_cursor::DacCursor::from_request(data) {
                     Some(c) => self.tables.lock().load_dac_cursor(c),
                     None => self.dac_cursor_refused += 1,
                 }
+            }
+            Job::Video { command: VIDEO_BUS_WRITE, data: &[address, value, ..] } => self.bus_write(address, value),
+            Job::Video { command: VIDEO_BUS_READ, data: &[address, ..] } => {
+                port.post_return(VIDEO_REPLY_OFFSET, &display::channels::framed(BUS_READ_REPLY, &[self.bus_read(address)]));
             }
             Job::Video { command, data } => {
                 self.channels.set(command, data);

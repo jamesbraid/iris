@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- A Kona pipe's display-generator registers read back what was written to them, which SGI's InfiniteReality diagnostics test.
 - Programs that ask a Kona pipe for the histogram or min/max set-up they made (`glGetHistogramParameterivEXT`, `glGetMinmaxParameterivEXT`) get it back instead of nothing. The results are still not computed.
 - A Kona pipe can carry the graphics-to-video option board: `display = "dg5-2-gvo"` on the `kona` entry.
 - A Kona pipe can show each video channel in a window of its own: `heads = 2` (up to 8 with the DG5-8) on the `kona` entry, on the Onyx2 and the Onyx 3000.

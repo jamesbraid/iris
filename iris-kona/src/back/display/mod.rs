@@ -59,6 +59,7 @@
 //! index. The textport colour map's entries are 10-bit components the sender
 //! scales up by four, narrowed to eight bits as they are stored.
 
+pub mod bus;
 pub mod channels;
 pub mod clock;
 pub mod dac_cursor;

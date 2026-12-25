@@ -335,6 +335,12 @@ pub const XMAP_ID_TABLE_DATA: u32 = 0x11c;
 /// Channel set-up word (the channel is in `XMAP_INDEX`).
 pub const XMAP_CHANNEL_SETUP_DATA: u32 = 0x11d;
 
+/// The display requests that write and read one display-bus word: address, value; and address.
+pub const VIDEO_BUS_WRITE: u32 = 1;
+pub const VIDEO_BUS_READ: u32 = 2;
+/// The id of the read's reply, which has one word.
+pub const BUS_READ_REPLY: u32 = 1;
+
 /// The display request that loads the DAC cursor (263 words; established: the channel, the six
 /// colours as 10-bit values, and 256 image words of two bits a pixel, `pixel = mask << 1 | source`).
 /// The model decodes and keeps the load (`display::dac_cursor`) and does not draw it.
