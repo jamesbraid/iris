@@ -710,7 +710,10 @@ impl Core {
         match &mut self.input.run {
             Run::None => unreachable!("run_word with no run open"),
             Run::Words { words, remaining, .. } => {
-                words.push(word);
+                // Past the limit the words are only counted, so that the next command is still found.
+                if words.len() < MAX_RUN_WORDS {
+                    words.push(word);
+                }
                 *remaining -= 1;
                 if *remaining == 0 {
                     let Run::Words { grammar, selector, args, words, .. } = std::mem::replace(&mut self.input.run, Run::None) else {
@@ -1497,6 +1500,10 @@ impl Core {
     }
 }
 
+/// The most words a run keeps, a limit of ours and not the board's: an image of 64M pixels at 16 bytes each,
+/// the most a pixel draw accepts. Small in this crate's tests, which could not fill it otherwise.
+const MAX_RUN_WORDS: usize = if cfg!(test) { 1 << 22 } else { 1 << 28 };
+
 /// The video command search gives up after this many data words, a model
 /// bound.
 const VIDEO_SEARCH_MAX_WORDS: usize = 1024;
@@ -1547,6 +1554,36 @@ mod tests {
         assert!(core.post_return(&h, 0x1ec, 8, &[1, 2, 3, 4]));
         assert_eq!(t.bytes(0x1008, 4), [1, 2, 3, 4]);
         assert_eq!(t.word(0x1000), 1);
+    }
+
+    /// A pixel draw of 65535 by 65535 asks for 17 GB of words. The pipe keeps no more than its limit, counts the
+    /// rest, and takes the word after them as a new command.
+    #[test]
+    fn a_run_past_the_limit_is_counted_not_kept() {
+        let (_t, h, mut core) = rig();
+        let mut be = KonaBackend::new(KonaConfig::default());
+        core.gl_grammar = true;
+        let draw = |w, h| [DRAW_PIXEL_RECTANGLE_FROM_HOST_DATA, w, h, pixel::FORMAT_RGBA, pixel::TYPE_UNSIGNED_BYTE, 0, 0, 0, 0];
+        let mut push = |core: &mut Core, words: &[u32]| words.iter().for_each(|&w| core.textport_push(&h, &mut be, w));
+        let run = |core: &Core| match &core.input.run {
+            Run::Words { words, remaining, .. } => (words.len(), *remaining),
+            _ => (0, 0),
+        };
+        push(&mut core, &draw(65535, 65535));
+        let asked = 65535 * 65535;
+        assert_eq!(run(&core), (0, asked));
+        push(&mut core, &vec![0; MAX_RUN_WORDS]);
+        assert_eq!(run(&core), (MAX_RUN_WORDS, asked - MAX_RUN_WORDS as u32), "all kept up to the limit");
+        push(&mut core, &[0; 8]);
+        assert_eq!(run(&core), (MAX_RUN_WORDS, asked - MAX_RUN_WORDS as u32 - 8));
+        // As if all but one had been sent.
+        if let Run::Words { remaining, .. } = &mut core.input.run {
+            *remaining = 1;
+        }
+        push(&mut core, &[0]);
+        assert_eq!(run(&core), (0, 0), "the run ends");
+        push(&mut core, &draw(2, 3));
+        assert_eq!(run(&core), (0, 6), "and the next command opens");
     }
 
     #[test]
