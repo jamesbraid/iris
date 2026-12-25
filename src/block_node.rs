@@ -1431,7 +1431,7 @@ pub fn open_image(
             Box::new(ChdCdNode::open(path)?)
         } else {
             // The `overlay` flag is the per-disk copy-on-write toggle: COW on
-            // → always overlay (even an uncompressed base gets a diff) and
+            // → always overlay (an uncompressed base is refused) and
             // never auto-fold on exit (commit/roll back manually); COW off →
             // write in place (uncompressed) or a diff that auto-folds on a
             // clean exit (compressed).
@@ -1724,6 +1724,44 @@ mod tests {
         )
         .unwrap();
         base
+    }
+
+    /// MAME records no SHA-1 for an uncompressed CHD and will not open a diff
+    /// over one, so none is made.
+    #[test]
+    fn an_uncompressed_base_takes_no_diff() {
+        use libchdman_rs::hd::{create_from_reader, HdCreateOptions};
+
+        let dir = TempPath::dir("chd-plain");
+        let base = dir.join("plain.chd");
+        create_from_reader(
+            std::io::Cursor::new(vec![0xAB; 256 * 1024]),
+            &base,
+            HdCreateOptions {
+                logical_size: 256 * 1024,
+                hunk_size: 4096,
+                unit_size: SECTOR_BYTES as u32,
+                codecs: [0; 4],
+                geometry: None,
+                ident: None,
+            },
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+        for attempt in ["first", "second"] {
+            let e = crate::chd_disk::ChdHd::open(base.to_str().unwrap(), true)
+                .err()
+                .unwrap_or_else(|| panic!("{attempt}: a diff over an uncompressed base opened"));
+            let made = crate::chd_disk::diff_path_for(&base).exists();
+            assert!(e.to_string().contains("compress") && !made, "{attempt}: diff made: {made}: {e}");
+        }
+        // The empty diff an earlier version left behind says why, too.
+        let parent = libchdman_rs::Chd::open(base.to_str().unwrap(), false, None).unwrap();
+        let left = crate::chd_disk::diff_path_for(&base);
+        libchdman_rs::Chd::create_with_parent(left.to_str().unwrap(), parent.logical_bytes(), parent.hunk_bytes(), [0; 4], &parent).unwrap();
+        let e = crate::chd_disk::ChdHd::open(base.to_str().unwrap(), true).err().expect("an empty diff opened");
+        assert!(e.to_string().contains("compress") && e.to_string().contains("aside"), "{e}");
     }
 
     /// A node left behind by `process::exit` is never closed. `mem::forget`

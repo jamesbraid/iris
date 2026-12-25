@@ -246,6 +246,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Storage
 
+- An uncompressed CHD with `overlay = true` is refused with a reason, instead of leaving an empty diff that no start
+  can open.
 - A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.

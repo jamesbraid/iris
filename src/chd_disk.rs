@@ -42,8 +42,8 @@ pub struct ChdHd {
     /// that already existed (carrying changes from a previous session).
     dirty: bool,
     /// Copy-on-write requested for this disk (the per-disk `overlay`/COW flag).
-    /// When set we ALWAYS overlay (even an uncompressed base gets a diff, so the
-    /// base is never written in-session) and we NEVER auto-fold on exit — the
+    /// When set we ALWAYS overlay (an uncompressed base, which takes no diff, is
+    /// refused) and we NEVER auto-fold on exit — the
     /// user commits or rolls back deliberately via `cow commit` / `cow reset`.
     cow: bool,
 }
@@ -64,8 +64,8 @@ impl ChdHd {
         // Cases:
         //  - a diff already exists → reattach to it; it carries changes from a
         //    previous session, so mark dirty so a (non-COW) clean exit folds it.
-        //  - COW on → always overlay, even an uncompressed base, so the base is
-        //    never written in-session (protect + rollback).
+        //  - COW on → always overlay, so the base is never written in-session
+        //    (protect + rollback). An uncompressed base is refused.
         //  - no diff, base opens writable in place (uncompressed, COW off) → no diff.
         //  - no diff, base won't open writable (compressed) → create a fresh diff.
         let (chd, parent, file, diff_path, dirty) = if diff.exists() {
@@ -240,9 +240,15 @@ fn open_writable(path: &Path, parent: Option<&Chd>) -> io::Result<(Chd, Arc<ChdF
     Ok((chd, file))
 }
 
+const NO_DIFF: &str = "an uncompressed CHD takes no diff: compress it (chdman copy), or use a raw image with overlay = true";
+
 /// Open an existing diff and its parent.
 fn open_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Arc<ChdFile>)> {
     let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
+    // An earlier version left an empty diff here, which MAME calls only "invalid file".
+    if parent.sha1() == [0; 20] {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{NO_DIFF}. Move {} aside", diff_path.display())));
+    }
     let (chd, file) = open_writable(diff_path, Some(&parent))?;
     Ok((chd, parent, file))
 }
@@ -259,6 +265,10 @@ fn create_diff(parent_path: &Path, diff_path: &Path) -> io::Result<(Chd, Chd, Ar
     };
     let built = (|| {
         let parent = Chd::open(parent_path.to_str().ok_or_else(non_utf8)?, false, None).map_err(map_err)?;
+        // MAME opens no diff over a parent with no SHA-1, which is every uncompressed CHD.
+        if parent.sha1() == [0; 20] {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, NO_DIFF));
+        }
         let mut diff = Chd::create_with_parent(
             tmp.to_str().ok_or_else(non_utf8)?,
             parent.logical_bytes(),
