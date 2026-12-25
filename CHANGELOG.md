@@ -171,6 +171,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   program or exhaust host memory. GR2, VPro with the CPU raster unit, and InfiniteReality (Onyx2, Onyx 3000).
 - `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
   they killed the graphics pipe. InfiniteReality (Onyx2, Onyx 3000).
+- GR2: in a wgpu window the host's GPU composes the picture, so a changed frame takes under 1 ms of CPU time
+  instead of about 7. Not on software drivers such as lavapipe, where the CPU is faster.
 - GR2 (XZ/Elan/Extreme): an enabled OpenGL logic op now replaces blending instead of running after it.
 - GR2: the stencil buffer is 4 bits wide, as on the board, not 8.
 - GR2 (XZ/Elan/Extreme): points, bitmaps, characters and IRIS GL boxes are now depth-tested, stencilled and

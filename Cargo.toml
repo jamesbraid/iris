@@ -193,7 +193,7 @@ rex-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelif
 # Host-GPU rasterisation on wgpu: board memory on the GPU, primitives binned
 # into 8x8 tiles and rasterised by compute kernels (src/wgpu, and
 # src/dev/<board>/wgpu for each board). See clanker/plans/wgpu-raster.md.
-wgpu = ["dep:bytemuck", "dep:pollster", "dep:wgpu", "dep:ash", "iris-display/wgpu", "iris-mgras/wgpu", "iris-odyssey/wgpu", "iris-ng1/wgpu"]
+wgpu = ["dep:bytemuck", "dep:pollster", "dep:wgpu", "dep:ash", "iris-display/wgpu", "iris-gr2/wgpu", "iris-mgras/wgpu", "iris-odyssey/wgpu", "iris-ng1/wgpu"]
 # Cranelift-based JIT for IMPACT (GR4) raster shaders: RSS/TE1 pixel
 # pipelines monomorphised on a 64-bit key (iris-mgras/src/rss_jit).
 gr4-jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native", "iris-base/gr4-jit", "iris-mgras/gr4-jit"]
