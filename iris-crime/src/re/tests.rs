@@ -1611,7 +1611,7 @@ fn the_direct_scanout_is_the_renderer_s() {
             (FRM_SIZE_TILE, (bpp.trailing_zeros() << 13) | (wt as u32) << 5 | rhs as u32),
             (FRM_SIZE_PIXEL, (h as u32 - trial as u32 % 3) << 16),
             (OVR_WIDTH_TILE, (w as u32 / 512) << 5 | (w as u32 % 512).div_ceil(32)),
-            (CRS_CTL, (trial % 2) as u32),
+            (CRS_CTL, [0, 1, 0, 3][trial % 4]),
             (CRS_POS, [0x0ffa_0ffa, (h as u32 - 10) << 16 | (w as u32 - 10), 0x0020_0030][trial % 3]),
         ] {
             g.write32((0x1600_0000 + off) as u64, v);
@@ -1702,6 +1702,33 @@ fn an_rgb4_pixel_is_in_the_top_12_bits() {
     assert_eq!(first_pixels(&ram, &g, 4, 0x00d, 1), [0xaabbcc]);
 }
 
+/// With CRS_CTL bit 1 set the cursor is a crosshair centred on CRS_POS in
+/// cursor colour 1, and the glyph is ignored (GBE spec 2.10).
+#[test]
+fn the_crosshair_crosses_the_screen_at_the_cursor_position() {
+    let (ram, g) = desktop(false, false, 1024);
+    let reg = |off: u32, v: u32| g.write32((0x1600_0000 + off) as u64, v);
+    let shot = || {
+        let mut out = vec![0u32; 1280 * 1024];
+        assert!(g.render_direct(&mut ram.window(), &mut out, 1280, &mut ScanMemo::default()).is_some());
+        out
+    };
+    reg(CRS_CTL, 0);
+    let plain = shot();
+    reg(CRS_CMAP1, 0x1234_5600);
+    for i in 0..64 {
+        reg(CRS_GLYPH + 4 * i, 0xffff_ffff);
+    }
+    reg(CRS_POS, 700 << 16 | 300);
+    reg(CRS_CTL, 3);
+    let cross = shot();
+    for (i, (&c, &p)) in cross.iter().zip(&plain).enumerate() {
+        let (x, y) = (i % 1280, i / 1280);
+        assert_eq!(c, if x == 300 || y == 700 { 0xff56_3412 } else { p }, "({x}, {y})");
+    }
+    assert_eq!(g.cursor(), None, "no glyph to report");
+}
+
 /// A scan that remembers the last frame leaves what a scan of the whole
 /// frame leaves, whatever changed in between: pixels, a tile of the
 /// list, the overlay, the window-ID tables, the cursor's place and
@@ -1725,6 +1752,8 @@ fn a_remembered_scan_is_a_whole_one() {
     let reg = |off: u32, v: u32| g.write32((0x1600_0000 + off) as u64, v);
     for trial in 0..60 {
         let what = trial % 10;
+        // The glyph for the first half, the crosshair for the second.
+        reg(CRS_CTL, if trial < 30 { 1 } else { 3 });
         match what {
             // One pixel of the frame, anywhere.
             0 | 1 => { ram.write(0x0100_0000 + (rnd() as usize % (10 * 8 << 16)), &[rnd() as u8 | 1]); }
