@@ -160,6 +160,14 @@ impl Vc1 {
         (self.reg16(DID_END_EP).saturating_sub(self.reg16(DID_EP)) / 2) as u32
     }
 
+    /// The size the guest programmed: the width at SRAM 0x9f2 (1025 for a 1024 mode) and the DID
+    /// frame table's lines. None for a size no timing file has.
+    pub fn picture_size(&self) -> Option<(usize, usize)> {
+        let w = match self.sram16(0x9f2) as usize { 1025 => 1024, w => w };
+        let h = match self.did_lines() as usize { 1025 => 1024, h => h };
+        ((320..=FB_W).contains(&w) && (240..=1024).contains(&h)).then_some((w, h))
+    }
+
     pub fn reg16(&self, a: usize) -> u16 {
         ((self.regs[a & 0xff] as u16) << 8) | self.regs[(a + 1) & 0xff] as u16
     }
@@ -173,16 +181,20 @@ impl Vc1 {
         self.sysctl & (SYSCTL_CURSOR | SYSCTL_CURSOR_DISPLAY) == (SYSCTL_CURSOR | SYSCTL_CURSOR_DISPLAY)
     }
 
-    /// Cursor top-left in display coordinates (0,0 = top-left), undoing the
-    /// host's timing-table offsets. The offsets are inferred from the PROM and
-    /// kernel cursor code; see VC1.h.
+    /// Cursor top-left in display coordinates (0,0 = top-left), less the offsets of the loaded timing
+    /// file. Told apart by picture lines: the stored size outlives a console reload of the 60 Hz timing.
     pub fn cursor_pos(&self) -> (i32, i32) {
-        const X_ADJ: i32 = 250;
-        const Y_ADJ: i32 = 35;
+        let (x_adj, y_adj) = match self.totals().map(|t| t.visible_lines) {
+            Some(768) => (150, 39), // iris3k.u; presenter.u has 145, 30
+            Some(487) => (60, 14),  // ntsc.u
+            Some(578) => (90, 20),  // pal.u
+            Some(961) => (150, 26), // rs343a.u
+            _ => (250, 35),         // 60hz.u
+        };
         let xl = self.reg16(CUR_XL) as i32;
         let yl = self.reg16(CUR_YL) as i32;
-        let x = if self.reg16(VID_EP) == 0x800 { xl - X_ADJ } else { xl };
-        (x, yl - Y_ADJ)
+        let x = if self.reg16(VID_EP) == 0x800 { xl - x_adj } else { xl };
+        (x, yl - y_adj)
     }
 
     /// 2-bit cursor pixel at glyph position (cx, cy), 32x32. Plane 0 lives at
@@ -278,4 +290,52 @@ mod tests {
         v.regs[DID_END_EP] = 0x13;
         assert_eq!(v.did_lines(), 1024);
     }
+
+    /// A timing program with `n` picture lines at VID_EP 0x800.
+    fn load_timing(v: &mut Vc1, n: u8, fields: usize) {
+        let blank = [0x2c, 0xa4, 0x80 | 100];
+        let active = [0x2c, 0xdf, 0x80 | 100];
+        v.sram[0x10..0x13].copy_from_slice(&blank);
+        v.sram[0x40..0x43].copy_from_slice(&active);
+        let mut frame = vec![0, 0];
+        let mut total = 0u16;
+        for _ in 0..fields {
+            frame.extend([0x00, 0x10, 8, 0x00, 0x40, n]);
+            total += 8 + n as u16;
+        }
+        frame[..2].copy_from_slice(&total.to_be_bytes());
+        v.sram[0x800..0x800 + frame.len()].copy_from_slice(&frame);
+        v.regs[VID_EP] = 0x08;
+    }
+
+    fn set16(regs: &mut [u8], a: usize, x: u16) {
+        regs[a..a + 2].copy_from_slice(&x.to_be_bytes());
+    }
+
+    /// Registers read in IRIX 6.5.22 on an XZ with the pointer where X reported it.
+    #[test]
+    fn the_cursor_takes_the_offsets_of_the_loaded_timing() {
+        // SAFETY: plain data, valid zeroed.
+        let mut v: Box<Vc1> = unsafe { Box::new_zeroed().assume_init() };
+        set16(&mut v.sram, 0x9f2, 1025);
+        set16(&mut v.regs, DID_EP, 0x0d00);
+        set16(&mut v.regs, DID_END_EP, 0x1300);
+        set16(&mut v.regs, CUR_XL, 550);
+        set16(&mut v.regs, CUR_YL, 235);
+        // setmon iris3k under a running server: X is at (400, 452), 256 lines below the register.
+        load_timing(&mut v, 192, 4);
+        assert_eq!(v.totals().map(|t| t.visible_lines), Some(768));
+        assert_eq!(v.picture_size(), Some((1024, 768)));
+        assert_eq!(v.cursor_pos(), (400, 196));
+        // The console reloads the 60 Hz timing; the stored size stays.
+        load_timing(&mut v, 205, 5);
+        assert_eq!(v.totals().map(|t| t.visible_lines), Some(1025));
+        set16(&mut v.regs, DID_EP, 0x0b00);
+        set16(&mut v.regs, DID_END_EP, 0x1100);
+        set16(&mut v.regs, CUR_XL, 745);
+        set16(&mut v.regs, CUR_YL, 162);
+        assert_eq!(v.picture_size(), Some((1024, 768)));
+        assert_eq!(v.cursor_pos(), (495, 127));
+    }
 }
+

@@ -232,6 +232,7 @@ impl Gr2 {
                     if v.sysctl & 0x20 != 0 { "CURDISP " } else { "" },
                     if v.sysctl & 0x80 != 0 { "VIDEO" } else { "" })?;
                 writeln!(w, "  VID_EP={:#06x} VID_ENAB={:#06x}", v.reg16(vc1::VID_EP), v.reg16(0x14))?;
+                writeln!(w, "  picture size: {:?}", v.picture_size())?;
                 match (v.totals(), pll_hz(&r.pll_last)) {
                     (Some(t), Some(hz)) => writeln!(w, "  timing: {} x {} total, {} picture lines in {} field(s), at {hz} Hz: {:.3} Hz", t.h_total, t.v_total, t.visible_lines, t.fields, hz as f64 / (t.h_total as f64 * t.v_total as f64))?,
                     (totals, hz) => writeln!(w, "  timing: not decoded (table totals {totals:?}, pixel clock {hz:?})")?,
