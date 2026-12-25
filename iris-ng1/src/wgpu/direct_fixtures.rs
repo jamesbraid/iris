@@ -35,7 +35,7 @@ use crate::rex3_shape;
 use crate::vc2::{
     Vc2, VC2_CTRL_BLACKOUT, VC2_CTRL_CURSOR_EN, VC2_CTRL_CURSOR_SIZE, VC2_CTRL_DID_EN,
     VC2_CTRL_VIDEO_TIMING_EN, VC2_REG_CURRENT_CURSOR_X, VC2_REG_CURSOR_ENTRY_PTR,
-    VC2_REG_CURSOR_Y_LOC, VC2_REG_DID_ENTRY_PTR, VC2_REG_DISPLAY_CONTROL, VC2_REG_SCANLINE_LEN,
+    VC2_REG_CURSOR_X_LOC, VC2_REG_CURSOR_Y_LOC, VC2_REG_DID_ENTRY_PTR, VC2_REG_DISPLAY_CONTROL, VC2_REG_SCANLINE_LEN,
     VC2_REG_VIDEO_ENTRY_PTR, VC2_REG_WORKING_CURSOR_Y, VT_CBLANK_XMAP_N,
 };
 use crate::xmap9::Xmap9;
@@ -135,6 +135,14 @@ impl Display {
             &self.diag,
         )
     }
+}
+
+/// A mouse move as the guest makes it: X then Y by DCB, then the retrace latch of Y.
+pub fn move_cursor(vc2: &Mutex<Vc2>, x: u16, y: u16) {
+    let mut vc2 = vc2.lock();
+    vc2.write(0, (VC2_REG_CURSOR_X_LOC as u32) << 24 | (x as u32) << 8, 32);
+    vc2.write(0, (VC2_REG_CURSOR_Y_LOC as u32) << 24 | (y as u32) << 8, 32);
+    vc2.regs[VC2_REG_WORKING_CURSOR_Y as usize] = vc2.regs[VC2_REG_CURSOR_Y_LOC as usize];
 }
 
 pub fn cpu_source<'a>(state: &'a Ng1DisplaySource<'_>, rgb: &'a [u32], aux: &'a [u32]) -> CompositorSource<'a> {
