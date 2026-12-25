@@ -424,7 +424,8 @@ impl Kona {
                     return None;
                 }
                 let mut pipe = s.pipe.try_lock()?;
-                Some(pipe.core.read_wait(&s.host.front, off))
+                let p = &mut *pipe;
+                Some(p.core.read_wait(&s.host.front, &p.backend, off))
             }
         }
     }
@@ -696,8 +697,8 @@ impl Kona {
     /// Restore what `save_chunks` wrote, into a board of the same configuration, all or nothing.
     /// Every chunk is read, and the small state is parsed once over throwaway objects, before
     /// the board is touched; only then does the real pass run (which cannot fail on the bytes,
-    /// since a visit is a function of them alone), the bulk state go in, and the flash image,
-    /// the one effect outside the board, be written through to its file last.
+    /// since a visit is a function of them and the board's configuration), the bulk state go in, and
+    /// the flash image, the one effect outside the board, be written through to its file last.
     pub fn load_chunks(&self, store: &crate::chunk_store::ChunkStore, list: &[KonaChunk]) -> Result<(), String> {
         let (state, rest): (Vec<_>, Vec<_>) = list.iter().cloned().partition(|c| c.name.starts_with("state-"));
         let [c] = &state[..] else { return Err("a snapshot holds one state list".into()) };
@@ -731,10 +732,11 @@ impl Kona {
     /// cut short or has bytes left. Returns the managed area its pixels are of.
     fn check_state(p: &Pipe, blob: &[u8]) -> Result<(u32, u32), String> {
         let cfg = p.core.cfg.clone();
+        let channels = cfg.display().channels;
         let mut r = stream::Reader::new(blob);
         Front::new(&cfg).visit(&mut r);
         Core::new(cfg, flash::Flash::fresh()).visit(&mut r);
-        let area = KonaBackend::check_small(&mut r);
+        let area = KonaBackend::check_small(&mut r, channels);
         r.finish()?;
         Ok(area)
     }

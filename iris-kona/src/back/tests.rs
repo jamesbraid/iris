@@ -2643,6 +2643,70 @@ fn the_histogram_and_min_max_set_ups_read_back() {
     assert_eq!(ask(&mut b, QUERY_PENDING_ERROR, &[]), [crate::defs::gl::INVALID_ENUM]);
 }
 
+/// A word written by the register pair or by request 1 reads back by both. A snapshot keeps it and a reset
+/// clears it. Status words, indexed ports and what this board lacks read 0.
+#[test]
+fn display_bus_words_read_back() {
+    use crate::traits::Resettable;
+    // Channel 0's tiles per row and pixel blank.
+    const WORDS: [(u32, u32); 2] = [(0x245, 0x5a5a_a5a5), (0x214, 0x1234)];
+    let (mut b, mut r) = (backend(), Rig::new());
+    r.send(&mut b, Job::Indirect { selector: WORDS[0].0, value: WORDS[0].1 });
+    r.send(&mut b, Job::Video { command: VIDEO_BUS_WRITE, data: &[WORDS[1].0, WORDS[1].1] });
+    for (address, word) in [WORDS[0], WORDS[1], (0x246, 0)] {
+        r.send(&mut b, Job::Video { command: VIDEO_BUS_READ, data: &[address] });
+        assert_eq!([0, 4, 8].map(|at| r.ram.word(RETURN_PAGE + VIDEO_REPLY_OFFSET as u64 + at)), [1, word, word + 1], "{address:#x}");
+    }
+    let (_, kona) = board();
+    let w = |off: u64, v: u32| assert_eq!(kona.test_write(off, 4, v as u64), crate::traits::BUS_OK);
+    let read = |k: &Kona, address: u32| {
+        assert_eq!(k.test_write(0x8003c0, 4, address as u64), crate::traits::BUS_OK);
+        k.bus_read(0x8003d0, 4).1 as u32
+    };
+    for (address, word) in WORDS {
+        w(0x8003c0, address);
+        w(0x8003d0, word);
+        assert_eq!(read(&kona, address), word);
+    }
+    for address in [0x05, 0x8d, 0x112, 0x11c, 0x200, 0x309, 0x572, 0x273, 0x973, 0xb02, 0x1802, 0x1803, 0x2000, 0x6031, 0xc831, u32::MAX] {
+        w(0x8003c0, address);
+        w(0x8003d0, 0x77);
+        assert_eq!(read(&kona, address), 0, "{address:#x}");
+    }
+    let blob = kona.state_bytes(&mut kona.shared.pipe.lock()).unwrap();
+    let (_, other) = board();
+    other.load_state(&mut other.shared.pipe.lock(), &blob).unwrap();
+    assert_eq!(WORDS.map(|(address, _)| read(&other, address)), WORDS.map(|(_, word)| word));
+    other.power_on();
+    assert_eq!(read(&other, WORDS[0].0), 0);
+    // A DG5-2 has channels 0 and 1, and no chips for the others.
+    let mut two = KonaBackend::new(KonaConfig { display: Some(crate::ident::DisplayBoard::Dg5_2), ..KonaConfig::default() });
+    for address in [0x345, 0x445, 0xc10, 0xd10] {
+        two.bus_write(address, 0x77);
+    }
+    assert_eq!([0x345, 0x445, 0xc10, 0xd10].map(|address| two.bus_read(address)), [0x77, 0, 0x77, 0]);
+}
+
+/// A state with a word of channel 2 does not load into a two-channel DG5-2, and the refusal comes before
+/// any of the board has changed.
+#[test]
+fn a_bus_word_of_a_channel_the_board_lacks_refuses_the_whole_load() {
+    let dir = crate::test_temp::TempPath::dir("kona-bus-snapshot");
+    let cs = crate::chunk_store::ChunkStore::new(&*dir);
+    let (_host, eight) = board();
+    for (off, v) in [(0x8003c0, 0x445), (0x8003d0, 0x77)] {
+        assert_eq!(eight.test_write(off, 4, v), crate::traits::BUS_OK);
+    }
+    let saved = eight.save_chunks(&cs).unwrap();
+    let host = TestHost::new();
+    let cfg = KonaConfig { display: Some(crate::ident::DisplayBoard::Dg5_2), ..test_cfg() };
+    let two = Kona::new(cfg, host.clone(), host.clone(), crate::tests::test_status(), None).unwrap();
+    let before = two.save_chunks(&cs).unwrap();
+    let refused = two.load_chunks(&cs, &saved).unwrap_err();
+    assert!(refused.contains("display-bus word"), "{refused}");
+    assert_eq!(two.save_chunks(&cs).unwrap(), before, "a refused load changed the board");
+}
+
 /// The set-ups are saved with each context.
 #[test]
 fn the_histogram_set_ups_are_saved() {

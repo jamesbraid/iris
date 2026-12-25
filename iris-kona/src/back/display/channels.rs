@@ -174,6 +174,12 @@ impl Channel {
     }
 }
 
+/// A reply's bytes: its id, the data words and the sum of both.
+pub fn framed(id: u32, words: &[u32]) -> Vec<u8> {
+    let sum = words.iter().fold(id, |s, w| s.wrapping_add(*w));
+    std::iter::once(&id).chain(words).chain([&sum]).flat_map(|w| w.to_be_bytes()).collect()
+}
+
 /// The display generator's video state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Channels {
@@ -343,12 +349,7 @@ impl Channels {
         if command == VIDEO_LOAD_XILINX {
             words[0] = self.takes_logic(data) as u32;
         }
-        let sum = words.iter().fold(id as u32, |s, w| s.wrapping_add(*w));
-        let mut out = Vec::with_capacity(8 + bytes as usize);
-        out.extend_from_slice(&(id as u32).to_be_bytes());
-        out.extend(words.iter().flat_map(|w| w.to_be_bytes()));
-        out.extend_from_slice(&sum.to_be_bytes());
-        Some(out)
+        Some(framed(id as u32, &words))
     }
 
     /// Whether a piece of an option board's logic loads: the clear (a count of -1) and up to sixteen bytes
