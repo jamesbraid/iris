@@ -870,7 +870,8 @@ impl XState {
     /// The bytes of the rectangle at `args`, or why the store cannot answer
     /// it: the setup or context is not a form the X server's reads send, the
     /// rectangle is off the screen or too big for the page, or a source word
-    /// is not a main-plane colour of the width the packing takes.
+    /// is too wide to be an index. A 24-bit reply's fourth byte is zero, not the
+    /// pixel's alpha (inferred; the X server's use of that byte is not known).
     fn read_payload(&mut self, surface: &Surface<'_>, args: &[u32], limit: usize) -> Result<Vec<u8>, &'static str> {
         let &[x, y] = <&[u32; 2]>::try_from(args).map_err(|_| "not two words")?;
         let s = self.pixel.setup.ok_or("no setup loaded")?;
@@ -908,7 +909,7 @@ impl XState {
             return Err("payload exceeds the room for it");
         }
         let array = surface.array();
-        let limit = if rgb { 0xff_ffff } else { 0xffff };
+        let limit = if rgb { u32::MAX } else { 0xffff };
         let at = |c: i64, r: i64| (sh as i64 - 1 - y - r) as usize * array.pitch() + (x + c) as usize;
         // Every source is checked before any of the reply is made.
         for r in 0..height {
@@ -934,7 +935,7 @@ impl XState {
             };
         }
         match bytes {
-            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&word.to_be_bytes())),
+            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&(word & 0xff_ffff).to_be_bytes())),
             2 => rows!(2, |word: u32, px: &mut [u8]| px.copy_from_slice(&(((word >> 4) & 0xfff) as u16).to_be_bytes())),
             _ => rows!(1, |word: u32, px: &mut [u8]| px[0] = (word >> 8) as u8),
         }
@@ -1466,8 +1467,11 @@ mod tests {
         // So is a rectangle off the screen, and a source too wide for the packing.
         cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 2, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[31, 0]), Next::Return(vec![0; READ_LIMIT]));
-        s.write(0, 31, 1, 0x100_0000);
-        cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 1, 1, 0]);
+        s.write(0, 31, 1, 0x1_0000);
+        let mut gc = [0u32; 13];
+        gc[6..].copy_from_slice(&[0x180c, 0x40001, 1, 6, 5, 1, 1]);
+        x.command(0x129, &gc);
+        cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 1, 0, 8, 1, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[0, 0]), Next::Return(vec![0; READ_LIMIT]));
         let c = x.pixel_counts();
         assert_eq!((c.reads, c.reads_refused, c.fb_word_reads), (6, 3, 1));
