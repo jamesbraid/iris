@@ -2353,6 +2353,31 @@ fn gl_draw_pixels_rows_are_send_pixels_words_0_and_1() {
     m.stop_engines();
 }
 
+/// A row narrower than one pixel (one word of 8-byte pixels): the draw takes
+/// the word's bytes then zeros, without subtracting from a zero width.
+#[test]
+fn gl_draw_pixels_row_narrower_than_a_pixel() {
+    // The underflow panics an engine thread and the board stops answering: give the draw a deadline.
+    let (done, drawn) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let m = live_board();
+        x_server(&m);
+        gl_window_400x300(&m);
+        fifo_token(&m, 0x15, &[]);
+        fifo_token(&m, 0x7F, &[1, 2]);
+        write(&m, 32, CFIFO, 0x8000_0008);
+        write(&m, 32, CFIFO, 0x159);
+        write(&m, 32, CFIFO, 0x00C0_0081);
+        fifo_token(&m, 0x38, &[f(10.0), f(20.0), f(0.0)]);
+        fifo_token(&m, 0x8D, &[1, 0, 0, 1, 0, 1, 0x49D0, 0x18]);
+        fifo_pixel_data(&m, &[0x1122_3344]);
+        done.send([gl_px(&m, 10, 20), gl_px(&m, 11, 20), gl_px(&m, 10, 21)]).ok();
+        m.stop_engines();
+    });
+    let drawn = drawn.recv_timeout(std::time::Duration::from_secs(20)).expect("the draw did not finish");
+    assert_eq!(drawn, [0x00_3311, 0, 0]);
+}
+
 /// glPixelZoom(1, -1) (Mirai's splash, traced): the GE pixel state 0xDA8
 /// gives the first row at y -1 and the last at y -rows, so the image runs
 /// down from the raster position, first row on top. The same image drawn
@@ -4456,4 +4481,45 @@ fn real_board_fogtest() {
     }
     m.stop_engines();
     assert!(bad.is_empty(), "more than 3 levels from the board: {bad:?}");
+}
+
+#[test]
+fn a_stop_and_start_keeps_the_picture() {
+    use crate::gfx_display::GraphicsBoard;
+    use std::sync::atomic::Ordering;
+    // A refresh with no thread: no retrace comes until the test moves the clock.
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let c = clock.clone();
+    let refresh = crate::display::Refresh::manual(move || c.load(Ordering::SeqCst));
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let status = crate::status::MachineStatus::with_refresh(Arc::default(), refresh.clone());
+    let m = Mgras::new(GraphicsBoard::HighImpact, lines, status);
+    let shown = |m: &Mgras| {
+        let screen = m.head.screen().lock();
+        ((screen.width, screen.height), screen.fb_rgb[0])
+    };
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "a new board");
+    m.start_display();
+    m.stop_display();
+    {
+        let mut screen = m.head.screen().lock();
+        (screen.width, screen.height) = (640, 480);
+        screen.fb_rgb[0] = 0xFF12_3456;
+    }
+    m.start_display();
+    refresh.step();
+    assert_eq!(shown(&m), ((640, 480), 0xFF12_3456), "before the first retrace");
+    // One frame and its blank.
+    let until = clock.load(Ordering::SeqCst) + 25_000_000;
+    while let Some(next) = refresh.step().filter(|&next| next <= until) {
+        clock.fetch_max(next, Ordering::SeqCst);
+    }
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "the first frame replaces the old picture");
+    m.stop_display();
+    {
+        let mut screen = m.head.screen().lock();
+        screen.fb_rgb[0] = 0xFF12_3456;
+    }
+    m.blank_screen();
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "power-on");
 }

@@ -684,6 +684,7 @@ impl Mgras {
         };
         let head: Arc<dyn crate::display::Head> = m.clone();
         m.head.attach(Arc::downgrade(&head));
+        m.blank_screen();
         Ok(m)
     }
 }

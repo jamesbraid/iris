@@ -1414,6 +1414,8 @@ impl Machine {
         if let Some(rex3) = &self.board.rex3 { rex3.power_on(); }
         if let Some(rex3) = &self.board.rex3_head1 { rex3.power_on(); }
         if let Some(gr2) = &self.board.gr2 { gr2.power_on(); }
+        if let Some(mgras) = &self.board.mgras { mgras.blank_screen(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.blank_screen(); }
         if let Some(td) = &self.board.testdev { td.power_on(); }
         if let Some(v) = &self.board.virtio { v.power_on(); }
         if let Some(v) = &self.board.virtio_9p { v.power_on(); }

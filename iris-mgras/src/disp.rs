@@ -516,12 +516,14 @@ impl Mgras {
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
-        {
-            let mut screen = self.head.screen().lock();
-            (screen.width, screen.height) = frame::DEFAULT_SIZE;
-            screen.fb_rgb.fill(0xFF00_0000);
-        }
         self.head.start();
+    }
+
+    /// A black screen at the default size: how the board powers on. A stop and start keeps the picture.
+    pub fn blank_screen(&self) {
+        let mut screen = self.head.screen().lock();
+        (screen.width, screen.height) = frame::DEFAULT_SIZE;
+        screen.fb_rgb.fill(0xFF00_0000);
     }
 
     pub fn stop_display(&self) {

@@ -17,6 +17,14 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - `no_monitor` serves no monitor console.
 - `nat_dns` names the server NAT sends the guest's UDP DNS queries to.
+### Graphics
+
+- IMPACT (Indigo2, Octane): the X server's screen saver blanks the screen.
+- IMPACT: saving a snapshot no longer leaves the window black until the next retrace.
+- IMPACT: more of IRIX's standalone graphics diagnostic is answered as a board would (DAC, XMAP and VC3 registers,
+  the rows its triangles cover).
+- IMPACT: a guest-sized triangle or line can no longer stall the emulator, and a `glDrawPixels` row narrower than a
+  pixel no longer stops a debug build.
 
 ### Machines
 

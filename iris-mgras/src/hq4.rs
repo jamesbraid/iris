@@ -1455,6 +1455,7 @@ impl Device for ImpactXio {
 impl Resettable for ImpactXio {
     fn power_on(&self) {
         self.reset();
+        self.mgras.blank_screen();
     }
 }
 
