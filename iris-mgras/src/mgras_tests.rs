@@ -4421,3 +4421,44 @@ fn real_board_fogtest() {
     m.stop_engines();
     assert!(bad.is_empty(), "more than 3 levels from the board: {bad:?}");
 }
+
+#[test]
+fn a_stop_and_start_keeps_the_picture() {
+    use crate::gfx_display::GraphicsBoard;
+    use std::sync::atomic::Ordering;
+    // A refresh with no thread: no retrace comes until the test moves the clock.
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let c = clock.clone();
+    let refresh = crate::display::Refresh::manual(move || c.load(Ordering::SeqCst));
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let status = crate::status::MachineStatus::with_refresh(Arc::default(), refresh.clone());
+    let m = Mgras::new(GraphicsBoard::HighImpact, lines, status);
+    let shown = |m: &Mgras| {
+        let screen = m.head.screen().lock();
+        ((screen.width, screen.height), screen.fb_rgb[0])
+    };
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "a new board");
+    m.start_display();
+    m.stop_display();
+    {
+        let mut screen = m.head.screen().lock();
+        (screen.width, screen.height) = (640, 480);
+        screen.fb_rgb[0] = 0xFF12_3456;
+    }
+    m.start_display();
+    refresh.step();
+    assert_eq!(shown(&m), ((640, 480), 0xFF12_3456), "before the first retrace");
+    // One frame and its blank.
+    let until = clock.load(Ordering::SeqCst) + 25_000_000;
+    while let Some(next) = refresh.step().filter(|&next| next <= until) {
+        clock.fetch_max(next, Ordering::SeqCst);
+    }
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "the first frame replaces the old picture");
+    m.stop_display();
+    {
+        let mut screen = m.head.screen().lock();
+        screen.fb_rgb[0] = 0xFF12_3456;
+    }
+    m.blank_screen();
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "power-on");
+}
