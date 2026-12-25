@@ -619,7 +619,7 @@ impl Gr2 {
                 // every FIN2 it raised (sampling after would race).
                 let hq_working = off - HQREGS == hq2::HQ_VERSION
                     && (!self.hq_fifo.is_empty() || self.hq_busy.load(Ordering::Acquire));
-                let v = r.hq.read(off - HQREGS);
+                let v = r.hq.read(off - HQREGS, self.variant.board_rev());
                 if off - HQREGS == hq2::HQ_VERSION {
                     if self.fin2_wait.load(Ordering::Acquire) != 0 {
                         if v & 2 != 0 {

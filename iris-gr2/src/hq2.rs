@@ -36,8 +36,11 @@ pub const HQ_REFRESH: u32 = 0x80;
 pub const HQ_FIN3: u32 = 0x100;
 
 pub const HQ2_MYSTERY: u32 = 0xdead_beef;
-/// HQ2 revision, reported in version\[31:23\] and hq_gepc\[31:16\].
-pub const HQ2_REV: u32 = 2;
+/// HQ2 revision, in version\[31:23\] and hq_gepc\[31:16\]: 0 is HQ2 (GR2 revision 2), 1 is HQ2.1
+/// (the revision 4 and 6 boards).
+pub const fn hq2_rev(board_rev: u32) -> u32 {
+    (board_rev > 2) as u32
+}
 pub const HQ_UCODE_WORDS: usize = 8192;
 
 /// FIFO low-watermark flag in `version`.
@@ -534,12 +537,12 @@ pub struct Hq2Regs {
 }
 
 impl Hq2Regs {
-    pub fn read(&self, off: u32) -> u32 {
+    pub fn read(&self, off: u32, board_rev: u32) -> u32 {
         match off {
             o if o < HQ_VERSION => self.attrjmp[(o >> 2) as usize & 15],
             HQ_VERSION => {
                 let f = |i: usize| (self.fin[i].load(Ordering::Acquire) != 0) as u32;
-                (HQ2_REV << 23) | VERSION_LOWATER | (f(FIN1) << 2) | (f(FIN2) << 1) | f(FIN3)
+                (hq2_rev(board_rev) << 23) | VERSION_LOWATER | (f(FIN1) << 2) | (f(FIN2) << 1) | f(FIN3)
             }
             HQ_NUMGE => self.numge,
             HQ_FIN1 => self.fin[FIN1].load(Ordering::Acquire),
@@ -551,7 +554,7 @@ impl Hq2Regs {
             HQ_FIFO_EMPTY => self.fifo_empty,
             HQ_GE7LOADUCODE => self.loaducode & LOADUCODE_MASK,
             // The kernel reads the HQ2 revision from hq_gepc[31:16] (HQ2.h).
-            HQ_HQ_GEPC => (HQ2_REV << 16) | (self.gepc & 0xffff),
+            HQ_HQ_GEPC => (hq2_rev(board_rev) << 16) | (self.gepc & 0xffff),
             HQ_GEPC => self.gepc,
             HQ_INTR => self.intr,
             HQ_MYSTERY => HQ2_MYSTERY,

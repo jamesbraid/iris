@@ -29,6 +29,14 @@ fn tp_init(g: &Gr2) {
     data(g, 1023);
 }
 
+/// gfxinfo prints "HQ2 rev unknown" for anything but 0 and 1 in hq_gepc[23:16].
+#[test]
+fn hq2_revision_follows_the_board_revision() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    assert_eq!((r32(g, 0x6a06c) >> 16, r32(g, 0x6a040) >> 23), (1, 1));
+    assert_eq!((hq2::hq2_rev(2), hq2::hq2_rev(4), hq2::hq2_rev(6)), (0, 1, 1));
+}
+
 #[test]
 fn hq_ucode_and_ge_staging_verify_like_the_prom() {
     let g = &live_gr2(Gr2Variant::Extreme);
