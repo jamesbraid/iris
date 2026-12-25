@@ -653,30 +653,32 @@ impl Board {
             out += rowbytes as u64;
         }
 
-        for r in 0..h {
-            for c in 0..w {
-                let off = ((r as u64) * (rowbytes as u64) + (c as u64) * (psize as u64)) as usize;
-                let src = &payload[off..];
-                let px = (x as i64) + (c as i64) + self.win.origin[0] as i64;
-                let py = (if top_down {
-                    rows - (y as i64) - (h as i64) + (r as i64)
-                } else {
-                    (y as i64) + (h as i64) - 1 - (r as i64)
-                }) + self.win.origin[1] as i64;
-                if let Some(plane) = depth_stencil {
-                    let value = be32(&src[..4]);
+        let mut words = Vec::new();
+        for (r, row) in payload.chunks_exact(rowbytes as usize).enumerate() {
+            let x0 = (x as i64) + self.win.origin[0] as i64;
+            let py = (if top_down {
+                rows - (y as i64) - (h as i64) + (r as i64)
+            } else {
+                (y as i64) + (h as i64) - 1 - (r as i64)
+            }) + self.win.origin[1] as i64;
+            let pixels = row.chunks_exact(psize as usize);
+            let Some(plane) = depth_stencil else {
+                let form = form.as_ref().expect("a form when not depth or stencil");
+                words.clear();
+                words.extend(pixels.map(|px| form.decode(px)));
+                self.paint_row(x0, py, &words);
+                continue;
+            };
+            for (px, src) in (x0..).zip(pixels) {
+                let value = be32(src);
 
-                    if self.pixel_allowed(px, py) {
-                        if plane == DepthStencil::Depth {
-                            self.depth_store(px, py, value & ODSY_DEPTH24_MAX);
-                        } else {
-                            self.stencil_store(px, py, value as u8);
-                        }
+                if self.pixel_allowed(px, py) {
+                    if plane == DepthStencil::Depth {
+                        self.depth_store(px, py, value & ODSY_DEPTH24_MAX);
+                    } else {
+                        self.stencil_store(px, py, value as u8);
                     }
-                    continue;
                 }
-                let rgba = form.as_ref().expect("a form when not depth or stencil").decode(src);
-                self.paint_pixel(px, py, rgba);
             }
         }
     }

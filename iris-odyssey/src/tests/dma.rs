@@ -896,3 +896,131 @@ fn an_image_to_the_screen_holds_its_sources_colours_and_indices() {
         }
     }
 }
+
+/// A source whose second page does not answer, half way along the image's second row: the first row of an image to the
+/// screen's address is stored and no other, and nothing of a drawn image is.
+#[test]
+fn an_image_whose_source_fails_part_way_keeps_its_whole_rows() {
+    const NO_RAM: u64 = 0x1000_0000;
+    let src: Vec<u8> = (1..=32).collect();
+    for (unit, mut s, ram) in upload_boards() {
+        let (mut one, _, one_ram) = board_with_ram();
+        let mut before = Vec::new();
+        same_memory(&s, &one, &mut before, "before");
+        for (b, ram) in [(&mut s, &ram), (&mut one, &one_ram)] {
+            colour_destination(b);
+            ram.put(IMAGE, &src);
+            b.draw_mask = 1;
+            b.win.clip_kept = 1;
+            b.win.clip_rect[0] = crate::clip::ClipRect { x0: 0, y0: 0, x1: 1279, y1: 1023 };
+        }
+        let table = |dest: u32, word4: u32, control: u32, h: u32| [dest, 50 << 16 | 40, 0x50, h << 16 | 4, word4, 0, 16, control];
+
+        put_table(&ram, TABLE, table(dma::SENTINEL_DRAW, 0x1000, 1 << 30 | 1 << 16 | 0x4b, 2), &[pte(IMAGE, 24), pte(NO_RAM, 8)]);
+        descriptor(&mut s, TABLE);
+        assert!(!same_memory(&s, &one, &mut before, unit), "{unit}: part of a drawn image");
+        // The same image with its source whole is drawn.
+        put_table(&ram, TABLE, table(dma::SENTINEL_DRAW, 0x1000, 1 << 30 | 1 << 16 | 0x4b, 2), &[pte(IMAGE, 32)]);
+        put_table(&one_ram, TABLE, table(dma::SENTINEL_DRAW, 0x1000, 1 << 30 | 1 << 16 | 0x4b, 2), &[pte(IMAGE, 32)]);
+        descriptor(&mut s, TABLE);
+        descriptor(&mut one, TABLE);
+        assert!(same_memory(&s, &one, &mut before, unit), "{unit}: the drawn image");
+
+        put_table(&ram, TABLE, table(0x2000, 0x8263_305a, 0x3201_004c, 2), &[pte(IMAGE, 24), pte(NO_RAM, 8)]);
+        put_table(&one_ram, TABLE, table(0x2000, 0x8263_305a, 0x3201_004c, 1), &[pte(IMAGE, 16)]);
+        descriptor(&mut s, TABLE);
+        descriptor(&mut one, TABLE);
+        assert!(same_memory(&s, &one, &mut before, unit), "{unit}: the first row");
+    }
+}
+
+/// An image drawn through the draw sentinel, stored a run at a time, lands as its pixels painted one by one: every
+/// form's size, clip rectangles, window origins, buffers, the id test and the id planes.
+#[test]
+fn a_drawn_image_lands_as_its_pixels_painted_one_by_one() {
+    use crate::clip::ClipRect;
+    use crate::consts::{ODSY_ID_COMPARE_ENABLE, ODSY_ID_COMPARE_MASK_SHIFT, ODSY_PLANE_MASK_SHIFT};
+    use crate::pixel_write::write_form;
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        /// Bytes a pixel, its code in word 7, and the source form.
+        form: (u32, u32, u32),
+        rect: (u32, u32, u32, u32),
+        mode: u32,
+        clip: &'static [(i32, i32, i32, i32)],
+        mask: u32,
+        origin: [i32; 2],
+        id: u32,
+        draws: bool,
+    }
+    let base = Case {
+        form: (3, 7, 0x049),
+        rect: (0, 0, 300, 40),
+        mode: 0x0040_6d50,
+        clip: &[(0, 0, 2047, 4095)],
+        mask: 5,
+        origin: [0, 0],
+        id: ODSY_ID_COMPARE_ENABLE | 3 << ODSY_ID_COMPARE_MASK_SHIFT | 1,
+        draws: true,
+    };
+    let mut cases = vec![Case { id: 0, ..base }, Case { clip: &[], draws: false, ..base }, Case { mask: 0, draws: false, ..base }];
+    // RGB, RGBA and ABGR bytes, luminance-alpha, 5-6-5.
+    cases.extend([(3, 7, 0x049), (4, 1, 0x04b), (4, 1, 0x04c), (2, 0, 0x048), (2, 0, 0x189)].map(|form| Case { form, ..base }));
+    cases.extend([(30, 42, 1, 1), (30, 40, 17, 5), (1270, 10, 20, 3), (5, 120, 33, 20), (5, 50, 0xffff, 2)].map(|rect| Case { rect, ..base }));
+    // No ids are set down there.
+    cases.push(Case { rect: (0, 4090, 5, 10), id: 0, ..base });
+    // A double-buffered 4-byte window, 4-byte pixels, the id planes, a coded 2-byte field, a double-buffered 8-byte window.
+    for mode in [0x2040_6d50, 0x0000_24d0, 0x2008_0080, 0x0000_2450, 0x0000_6cd0] {
+        cases.extend([Case { mode, ..base }, Case { mode, id: 0, ..base }]);
+    }
+    let clips: [&[_]; 3] = [&[(10, 10, 100, 60)], &[(0, 0, 50, 20), (40, 10, 200, 130)], &[(0, 0, 20, 4), (30, 0, 31, 200), (35, 5, 90, 90), (1000, 0, 1900, 4095)]];
+    for clip in clips {
+        cases.extend([Case { clip, ..base }, Case { clip, id: 0, origin: [7, 3], ..base }]);
+    }
+    cases.extend([1, 4].map(|mask| Case { mask, ..base }));
+    cases.extend([[7, 3], [-5, -2]].map(|origin| Case { origin, ..base }));
+    let mut rng = crate::raster_bench::Lcg(11);
+    for (unit, mut s, ram) in upload_boards() {
+        let (mut one, _, _) = board_with_ram();
+        for b in [&mut s, &mut one] {
+            b.plane_write_mask = 0x0f << ODSY_PLANE_MASK_SHIFT;
+            let did = b.dest_mem().did;
+            for (x, y) in (0..192).flat_map(|y| (0..1280).map(move |x| (x, y))) {
+                did.store1(x, y, ((x >> 2) + y) as u8 & 3);
+            }
+        }
+        let mut before = Vec::new();
+        same_memory(&s, &one, &mut before, "before");
+        // The GPU unit covers 2048 rows.
+        for case in cases.iter().filter(|c| unit == "cpu" || c.rect.1 < 2048) {
+            let &Case { form: (bytes, bpp, code), rect: (x, y, w, h), clip, origin, .. } = case;
+            for b in [&mut s, &mut one] {
+                for v in [select(reg::DEST_SELECT), 0x2000, 0x50, case.mode, 0] {
+                    b.mmio_write(ODSY_USER_CMD_FIFO, v as u64, 4);
+                }
+                b.draw_mask = case.mask;
+                b.win.origin = origin;
+                b.win.id_compare = case.id;
+                b.win.clip_kept = clip.len() as u32;
+                for (r, &(x0, y0, x1, y1)) in b.win.clip_rect.iter_mut().zip(clip) {
+                    *r = ClipRect { x0, y0, x1, y1 };
+                }
+                b.vram.ptr().take_written();
+            }
+            let rowbytes = w * bytes;
+            let src: Vec<u8> = (0..rowbytes * h).map(|_| rng.next_u32() as u8).collect();
+            ram.put(IMAGE, &src);
+            put_table(&ram, TABLE, [dma::SENTINEL_DRAW, y << 16 | x, 0x50, h << 16 | w, 0x1000, 0, rowbytes, 1 << 30 | bpp << 16 | code], &entries(IMAGE, rowbytes * h));
+            descriptor(&mut s, TABLE);
+            let form = write_form(code).unwrap();
+            for (i, px) in src.chunks_exact(bytes as usize).enumerate() {
+                let (c, r) = (i as i64 % w as i64, i as i64 / w as i64);
+                one.paint_pixel(x as i64 + c + origin[0] as i64, y as i64 + h as i64 - 1 - r + origin[1] as i64, form.decode(px));
+            }
+            if !s.gpu_unit() {
+                assert_eq!([&s, &one].map(|b| b.vram.ptr_shared().take_written()), [case.draws; 2], "{case:x?}: the display is told of a store");
+            }
+            assert_eq!(same_memory(&s, &one, &mut before, &format!("{unit}, {case:x?}")), case.draws, "{unit}, {case:x?}: whether it draws");
+        }
+    }
+}
