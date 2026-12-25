@@ -501,6 +501,49 @@ fn stop_ends_the_blank_and_releases_the_renderer() {
     assert_eq!(rig.take(), ["a start0", "a end0", "a capture", "a compose", "a resize 4x2", "a present"]);
 }
 
+#[cfg(feature = "wgpu")]
+mod on_wgpu {
+    use super::*;
+
+    /// A board may answer `Unchanged` after a stop and a start: the frame it left on the GPU is shown.
+    #[test]
+    fn a_restart_shows_the_frame_held_on_the_gpu() {
+        let Some(gpu) = crate::wgpu::test_gpu::gpu() else { return };
+        struct Still(::wgpu::Buffer, AtomicBool);
+        impl Head for Still {
+            fn compose(&self, _: &mut Screen, _: Want) -> Composed {
+                if self.1.swap(true, Ordering::SeqCst) {
+                    return Composed::Unchanged;
+                }
+                Composed::Gpu { frame: self.0.clone(), width: 4, height: 2 }
+            }
+        }
+        struct Window(Arc<AtomicUsize>);
+        impl Renderer for Window {
+            fn present(&mut self, _: &Screen, _: &[u32]) {}
+            fn present_gpu_frame(&mut self, _: &::wgpu::Buffer, _: u32, _: u32, _: Option<&[u32]>, _: &[u32]) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let frame = gpu.device.create_buffer(&::wgpu::BufferDescriptor {
+            label: None, size: 32, usage: ::wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+        });
+        let rig = Rig::new();
+        let head = Arc::new(Still(frame, AtomicBool::new(false)));
+        let weak: Weak<dyn Head> = Arc::downgrade(&(head.clone() as Arc<dyn Head>));
+        let handle = rig.refresh.add_head(weak, MachineStatus::detached());
+        let shown = Arc::new(AtomicUsize::new(0));
+        *handle.renderer_slot().lock() = Some(Box::new(Window(shown.clone())));
+        handle.start();
+        rig.run(20 * MS);
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
+        handle.stop();
+        handle.start();
+        rig.run(200 * MS);
+        assert!(shown.load(Ordering::SeqCst) > 1, "the window stays empty");
+    }
+}
+
 /// A head stopped before the thread has run it once (a start and a stop
 /// in quick succession) still has its renderer let go.
 #[test]
