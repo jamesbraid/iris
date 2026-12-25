@@ -153,17 +153,17 @@ impl RegionCounts {
     /// Count a kernel command if it is a region command. A swap's size is its
     /// size in granules times the granule times the copy count.
     fn note(&mut self, selector: u32, args: &[u32]) {
-        let bytes = |a: &[u32]| a.get(2..5).map_or(0, |s| s.iter().map(|&w| w as u64).product());
+        let bytes = |a: &[u32]| a.get(2..5).map_or(0, |s| s.iter().fold(1u64, |n, &w| n.saturating_mul(w as u64)));
         match selector {
             PIPE_MEMORY_RESERVE => self.placed += 1,
             PIPE_MEMORY_COPY_DOWN => self.copy_downs += 1,
             PIPE_MEMORY_SWAP_OUT => {
                 self.swapped_out += 1;
-                self.bytes_out += bytes(args);
+                self.bytes_out = self.bytes_out.saturating_add(bytes(args));
             }
             PIPE_MEMORY_SWAP_IN => {
                 self.swapped_in += 1;
-                self.bytes_in += bytes(args);
+                self.bytes_in = self.bytes_in.saturating_add(bytes(args));
             }
             _ => {}
         }
@@ -921,14 +921,14 @@ impl KonaBackend {
     }
 
     /// A texel read-back (token 0x052): the named level's texels from the texture arena, packed in the
-    /// requested host format and type by the pixel packer under the pack record, with no header. There are two routes,
+    /// requested host format and type by the pixel packer, the width's own bytes a row, with no header. There are two routes,
     /// chosen by the client from the size of the read (established): a read of more than 0x3ff0 bytes comes inside a
     /// select-feed bracket and returns by the bracket's output DMA; a smaller one is bare and returns on the return
     /// page from offset 8, with the completion word written last. The client has no timeout on the bare form, so
     /// every read is answered. A level that is not loaded answers zeros, and so does a format or type the packer does
     /// not know (the whole reply area is zeroed, then the completion word), counted. A read too big to build, or a bare
     /// one whose image would be larger than the page, is refused and counted: only the completion word is posted, or the
-    /// bracket is refused. A read with no context or return page to answer on is counted.
+    /// bracket completes with zeros. A read with no context or return page to answer on is counted.
     ///
     /// Luminance and luminance-alpha come from the sum of red, green and blue clamped at 1.0, as the pipe's colour path
     /// makes them, unless the texture holds one channel, which is read as it is (the table: stage selection established,
@@ -938,7 +938,7 @@ impl KonaBackend {
         self.tex_counts.reads += 1;
         let c = self.contexts.select(port.context());
         let header = gl::texture::ReadHeader::parse(args);
-        let pack = c.gl.pix.pack;
+        let pack = c.gl.pix.pack.reply();
         let bracket = c.x.bracket_open();
         // What the read answers with: the packed bytes and the row they step by, or nothing to pack.
         enum Answer {
@@ -948,7 +948,6 @@ impl KonaBackend {
         }
         let sized = header.and_then(|h| {
             let (_, stride) = gl::pixels::row_bytes(h.w as usize, h.format, h.ty, &pack)?;
-            // The bytes the packer will build, which include the pack record's skips: all of them the guest's.
             let bytes = gl::pixels::packed_len(h.w as usize, h.h as usize, h.format, h.ty, 0, &pack).unwrap_or(u64::MAX);
             Some((h, stride, bytes))
         });
@@ -983,10 +982,11 @@ impl KonaBackend {
         if bracket {
             self.tex_counts.reads_bracketed += 1;
             match (answer, header) {
-                (Answer::Image(bytes, row), Some(h)) => c.x.feed_image(row, h.h, bytes),
-                // Nothing to describe to the bracket: a row of none refuses it.
-                _ => c.x.feed_image(0, 0, Vec::new()),
-            };
+                (Answer::Image(bytes, row), Some(h)) => {
+                    c.x.feed_image(row, h.h, bytes);
+                }
+                _ => c.x.feed_zeros(),
+            }
         } else if port.context().is_some() && port.return_page_valid() {
             match answer {
                 Answer::Image(bytes, _) if bytes.len() <= READ_REPLY_LIMIT => port.post_return(8, &bytes),
@@ -1107,10 +1107,11 @@ impl KonaBackend {
         if selector == READ_PIXEL_RECTANGLE_BACK_TO_HOST && c.x.bracket_open() {
             let env = gl::pixels::Env { store: &self.store, ds };
             match gl::pixels::read_dma(&c.gl, &mut self.pix_counts, &env, args) {
-                Some((row, rows, bytes)) => c.x.feed_image(row as u32, rows, bytes),
-                // Nothing to describe to the bracket: a row of none refuses it.
-                None => c.x.feed_image(0, 0, Vec::new()),
-            };
+                Some((row, rows, bytes)) => {
+                    c.x.feed_image(row as u32, rows, bytes);
+                }
+                None => c.x.feed_zeros(),
+            }
             return Reply::Done;
         }
         match gl::pixels::plane_command(&mut c.gl, &mut self.pix_counts, &gl::pixels::Env { store: &self.store, ds }, selector, args) {

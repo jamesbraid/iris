@@ -26,6 +26,9 @@ fn vram_mask(n: u32) -> u32 {
 
 // The n (1 to 4) bytes at byte address a, which lie in one word.
 fn vram_load(a: u32, n: u32) -> u32 {
+    if (a & 7u) + n > 8u {
+        return 0u;
+    }
     let w = vram_word(a);
     let shift = 64u - 8u * ((a & 7u) + n);
     let m = vram_mask(n);
@@ -42,6 +45,9 @@ fn vram_load(a: u32, n: u32) -> u32 {
 
 // Store v as the n (1 to 4) bytes at byte address a.
 fn vram_store(a: u32, n: u32, v: u32) {
+    if (a & 7u) + n > 8u {
+        return;
+    }
     let w = vram_word(a);
     let shift = 64u - 8u * ((a & 7u) + n);
     let m = vram_mask(n);
@@ -77,6 +83,9 @@ fn vram_store(a: u32, n: u32, v: u32) {
 // The n (1 to 8) bytes at byte address a as a 64-bit value, low half
 // first: the lane fields (6 bytes) need it.
 fn vram_load64(a: u32, n: u32) -> vec2<u32> {
+    if (a & 7u) + n > 8u {
+        return vec2<u32>(0u);
+    }
     let w = vram_word(a);
     let shift = 64u - 8u * ((a & 7u) + n);
     let lo = mem_load(w);
@@ -102,6 +111,9 @@ fn vram_load64(a: u32, n: u32) -> vec2<u32> {
 // Store the 64-bit value v (low half first) as the n (1 to 8) bytes at
 // byte address a.
 fn vram_store64(a: u32, n: u32, v: vec2<u32>) {
+    if (a & 7u) + n > 8u {
+        return;
+    }
     let w = vram_word(a);
     let shift = 64u - 8u * ((a & 7u) + n);
     // The value's mask, 64 bits, before the shift.

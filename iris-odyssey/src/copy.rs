@@ -140,7 +140,7 @@ impl CopyOperands {
             stride: w[2] & PITCH_MASK,
             pixel_log2: ((w[4] >> 16) & 0xf) as u8 + 1,
             at: 2 * (if front { (w[4] >> 20) & 0xf } else { (w[4] >> 24) & 0xf }) as u8,
-            bytes: 2 << ((w[4] >> 13) & 7),
+            bytes: field_bytes(w[4] >> 13),
             format: w[4] & 0xff,
         }
     }
@@ -173,7 +173,7 @@ impl CopyOperands {
             stride: (w[2] >> 16) & PITCH_MASK,
             pixel_log2: ((w[7] >> 16) & 0xf) as u8 + 1,
             at: 2 * ((w[2] >> 12) & 0xf) as u8,
-            bytes: 2 << ((w[7] >> 13) & 7),
+            bytes: field_bytes(w[7] >> 13),
             format: 0,
         }
     }
@@ -191,6 +191,12 @@ pub(super) fn codec_bytes(c: Codec) -> u8 {
     }
 }
 
+/// Bytes of the field the 3-bit size code in bits 2:0 of `v` names, 2 << code. Code 7 (256) wrapped
+/// to 0 in a byte, so it reads as 128; every size from 8 up takes the same 8-byte field.
+pub(super) fn field_bytes(v: u32) -> u8 {
+    (2u32 << (v & 7)).min(128) as u8
+}
+
 pub(super) fn source_codec(bytes: u8, format: u32) -> Codec {
     let (class, code) = (format & 7, (format >> 3) & 0x1f);
     match (bytes, class, code) {
@@ -203,6 +209,25 @@ pub(super) fn source_codec(bytes: u8, format: u32) -> Codec {
     }
 }
 
+/// The part of a copy's `len` pixels, stored from `at` on, that lands in 0..`limit`: how many to
+/// skip in the source and in the destination, and how many are left. A mirrored copy stores its last first.
+fn clip_axis(at: i32, len: u32, limit: u32, mirror: bool) -> (u32, u32, u32) {
+    let (at, len) = (at as i64, len as i64);
+    let first = (-at).clamp(0, len);
+    let end = (limit as i64 - at).clamp(first, len);
+    let skip = if mirror { len - end } else { first };
+    (skip as u32, first as u32, (end - first) as u32)
+}
+
+/// The part of a `w` by `h` copy to `at` that its destination holds, on each axis as `clip_axis` gives it: what
+/// it shows, and no more rows than its memory has pixels for.
+pub(super) fn cut(at: (i32, i32), (w, h): (u32, u32), shown: (u32, u32), memory: u64, mirror: (bool, bool)) -> [(u32, u32, u32); 2] {
+    let x = clip_axis(at.0, w, shown.0, mirror.0);
+    let rows = (memory / x.2.max(1) as u64).min(u32::MAX as u64) as u32;
+    let y = clip_axis(at.1, h, shown.1.min((at.1.max(0) as u32).saturating_add(rows)), mirror.1);
+    [x, y]
+}
+
 impl Board {
     /// How the read drawable's field at offset `at` holds a colour at plane
     /// pixel (x, y): as the display mode of the window the pixel belongs to
@@ -213,7 +238,12 @@ impl Board {
     pub fn drawable_codec(&self, x: i32, y: i32, at: u8) -> Option<Codec> {
         // The id bytes are the front end's own: no wait (Board::id_compare_passes).
         let did = DestMem::of(self.vram_ptr(), &self.dest_views()).did.load1(x, y)? as u32;
-        let mode = self.regs().dispmode((did >> ODSY_DID_MAIN_SHIFT) as usize);
+        self.display_codec(did >> ODSY_DID_MAIN_SHIFT, at)
+    }
+
+    /// The codec window id `id`'s display mode gives the field at byte `at`, None where it names none.
+    pub fn display_codec(&self, id: u32, at: u8) -> Option<Codec> {
+        let mode = self.regs().dispmode(id as usize);
         super::frame::mode_fields(mode).into_iter().find(|f| f.at == at).map(|f| f.codec)
     }
 
@@ -344,10 +374,23 @@ impl Board {
         // Bytes move as they are when both sides hold a word the same way.
         let raw = !fragment && (index || (src_codec(src.at) == dst_codec && !filter));
 
+        // The operands name up to 65535 pixels a side. Only those the destination holds are stored, so only
+        // those are copied: no more than its view shows, nor than the memory has room for.
+        let shown = if fragment { self.dest_views().colour[0] } else { to.v };
+        let at = ((dst.x as i32).wrapping_add(dx0), (dst.y as i32).wrapping_add(dy0));
+        let [(sx, dx, w), (sy, dy, h)] = cut(at, (w, h), (shown.width, shown.height), self.vram.size() >> dst.pixel_log2, (mirror_x, mirror_y));
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut c = c;
+        c.w[3] = h << 16 | w;
+        let src = Side { x: src.x + sx, y: src.y + sy, ..src };
+        let dst = Side { x: dst.x + dx, y: dst.y + dy, ..dst };
+
         if gpu {
             // The unit copies within its own memory, in order with the
             // records and with no readback, when it can take the copy.
-            if !fragment {
+            if !fragment && super::gpu_unit::copy_fits(w, h) {
                 let op = self.copy_op(&c, &src, &dst, &from, ab.as_ref(), &to, (ox, oy), (dx0, dy0), (mirror_x, mirror_y), raw, byte_masks, filter);
                 match self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").copy(&op)) {
                     Ok(()) => return,
@@ -357,8 +400,12 @@ impl Board {
                     }
                 }
             }
-            // Otherwise the source and destination rectangles come back,
-            // current in the mirror, and the CPU copies.
+            // The CPU's stores are uploaded ahead of the open batch, so the queued draws run first.
+            if !fragment {
+                self.raster_wait();
+            }
+            // Otherwise (a fragment copy, or one past the unit's scratch) the source and
+            // destination rectangles come back, current in the mirror, and the CPU copies.
             let region = |rows: &Rows, x: i32, y: i32| {
                 self.raster.run_now(|ctx| {
                     if let Some(g) = &mut ctx.gpu {
@@ -385,7 +432,7 @@ impl Board {
         }
         // The whole source first, so an overlapping copy reads what was there.
         let n = w as usize * h as usize;
-        let mut words = vec![0u32; n];
+        let mut words = vec![0u32; if raw { 0 } else { n }];
         let mut raws = vec![0u64; if raw { n } else { 0 }];
         for y in 0..h {
             for x in 0..w {
@@ -551,6 +598,18 @@ mod tests {
 
     // The signed upload's copy, from the raw recording.
     const SIGNED: [u32; 8] = [0x0016b800, 0, 0x80020020, 0x00040004, 0x8002500b, 0x0016f800, 0, 0xb801204b];
+
+    #[test]
+    fn a_copy_is_clipped_to_what_its_destination_shows() {
+        assert_eq!(clip_axis(10, 90, 100, false), (0, 0, 90), "one that ends at the edge is whole");
+        assert_eq!(clip_axis(10, 91, 100, false), (0, 0, 90));
+        assert_eq!(clip_axis(10, 91, 100, true), (1, 0, 90), "mirrored, the pixel lost is the source's first");
+        assert_eq!(clip_axis(-5, 20, 100, false), (5, 5, 15));
+        assert_eq!(clip_axis(-5, 20, 100, true), (0, 5, 15));
+        assert_eq!(clip_axis(100, 20, 100, false).2, 0);
+        assert_eq!(clip_axis(-20, 20, 100, true).2, 0);
+        assert_eq!(clip_axis(i32::MIN, u32::MAX, 4096, true).2, 4096);
+    }
 
     #[test]
     fn a_window_move_copies_the_second_half_onto_the_second_half() {
