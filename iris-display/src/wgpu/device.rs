@@ -370,10 +370,13 @@ impl Gpu {
         // The rest of wgpu's environment applies as well: the instance flags
         // (WGPU_DEBUG, WGPU_VALIDATION, ...) and the backend options
         // (WGPU_GL_FENCE_BEHAVIOR, WGPU_GLES_MINOR_VERSION, WGPU_DX12_COMPILER, ...).
-        let desc = match display {
+        let mut desc = match display {
             Some(d) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d.clone())),
             None => wgpu::InstanceDescriptor::new_without_display_handle(),
         };
+        // No object names by default: naming reads the Vulkan loader's driver list, which another
+        // thread's open edits. WGPU_DEBUG=1 turns them back on.
+        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
         let mut desc = desc.with_env();
         desc.backends = backends;
         let instance = wgpu::Instance::new(desc);
