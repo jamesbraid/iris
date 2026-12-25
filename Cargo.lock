@@ -3015,6 +3015,7 @@ dependencies = [
  "iris-display",
  "iris-env",
  "iris-mem",
+ "libc",
  "png",
  "toml",
 ]

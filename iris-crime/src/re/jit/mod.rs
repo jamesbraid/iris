@@ -37,6 +37,8 @@
 mod compiler;
 #[cfg(feature = "crm-jit")]
 mod kernels;
+#[cfg(all(feature = "crm-jit", target_os = "macos"))]
+mod map_jit;
 #[macro_use]
 mod native;
 mod shapes;
