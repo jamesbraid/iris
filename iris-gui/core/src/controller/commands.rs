@@ -43,6 +43,7 @@ pub mod menu {
     /// now: no black around it and nothing to scroll.
     pub const VIEW_FIT_WINDOW: &str = "menu.view-fit-window";
     pub const CHECK_NETWORK: &str = "menu.check-network";
+    pub const MUTE: &str = "menu.mute";
     pub const BENCHMARK: &str = "menu.benchmark";
     pub const CAMERA_TEST: &str = "menu.camera-test";
     pub const DIAGNOSTICS: &str = "menu.diagnostics";
@@ -457,7 +458,7 @@ impl AppController {
 
     /// The command a status-bar light's id stands for: a disk opens the
     /// browser, a CD-ROM asks for a disc, network opens the check, serial the
-    /// console, capture toggles capture. `None` for other ids and for lights
+    /// console, capture toggles capture, audio mutes. `None` for other ids and for lights
     /// that only show something.
     pub fn light_command(&self, id: &str) -> Option<String> {
         use super::ids::item;
@@ -473,7 +474,8 @@ impl AppController {
             L::Network => menu::CHECK_NETWORK.to_string(),
             L::Serial => tb::SERIAL_CONSOLE.to_string(),
             L::Capture => menu::CAPTURE.to_string(),
-            L::Audio | L::Scale => return None,
+            L::Audio => menu::MUTE.to_string(),
+            L::Scale => return None,
         })
     }
 
@@ -508,6 +510,10 @@ impl AppController {
             return r;
         }
         use super::ids::item;
+        if id == menu::MUTE {
+            iris::host_audio::set_muted(!iris::host_audio::muted());
+            return r;
+        }
         let selected = self.selected().map(str::to_string);
         let display = |a: DisplayAction| AppAction::Display(a);
         let per_item = if let Some(n) = id.strip_prefix(item::RESTORE_STATE) {

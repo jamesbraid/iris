@@ -1469,6 +1469,21 @@ mod tests {
         app.shutdown();
     }
 
+    #[test]
+    fn the_audio_light_mutes_and_unmutes() {
+        use super::super::session::LightTarget;
+        let root = TempRoot::new("mute");
+        let mut app = app_in(&root, &["alpha"]);
+        let light = |app: &AppController| app.status_bar().lights.into_iter().find(|l| l.target == LightTarget::Audio).expect("light");
+        assert!(!iris::host_audio::muted());
+        app.command(&light(&app).id);
+        assert!(iris::host_audio::muted());
+        assert_eq!(light(&app).tooltip, t!("status-audio-muted-tip"));
+        app.command(&light(&app).id);
+        assert!(!iris::host_audio::muted());
+        app.shutdown();
+    }
+
     /// A disc command names a CD-ROM by its slot key, as the machine's disc
     /// changers number drives, so a drive on the second controller is
     /// reached and not the same id on the first.

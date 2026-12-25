@@ -43,6 +43,7 @@ pub mod backend;
 pub mod format;
 pub mod input;
 pub mod mix;
+mod mute;
 pub mod resample;
 pub mod stream;
 pub mod tee;
@@ -64,6 +65,7 @@ pub use backend::{Backend, Capture, CaptureInfo, InputRequest, OutputRequest, Re
 pub use format::{DeviceFormat, MAX_CHANNELS, Sample};
 pub use input::{Input, InputConfig};
 pub use mix::Mixer;
+pub use mute::{muted, set_muted};
 pub use stream::{Output, OutputConfig, Renderer, Stats};
 
 /// Why something could not be opened or set.
@@ -225,6 +227,7 @@ impl Audio {
             Some(path) => Box::new(tee::Tee::new(voices, path)?),
             None => voices,
         };
+        let render: Box<dyn Render> = Box::new(mute::Muted(render));
         let request = OutputRequest {
             name: first.name.clone(),
             channels: configs.iter().map(|c| c.channels).max().unwrap_or(first.channels),
