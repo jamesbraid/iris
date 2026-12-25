@@ -23,6 +23,10 @@ pub fn set_display(display: winit::event_loop::OwnedDisplayHandle) {
     let _ = DISPLAY.set(display);
 }
 
+/// One device opens at a time: Vulkan loaders before SDK 1.4.350 walk every instance's drivers in
+/// vkGetDeviceProcAddr while another thread's vkEnumeratePhysicalDevices frees some of them.
+static OPENING: Mutex<()> = Mutex::new(());
+
 /// How to open the GPU. All fields have defaults; `backend` is the only
 /// one users set.
 #[derive(Clone, Debug)]
@@ -325,6 +329,7 @@ impl Gpu {
         if iris_env::TEST_GPU.get().is_some_and(|m| m.eq_ignore_ascii_case("skip")) {
             return Err("IRIS_TEST_GPU=skip".into());
         }
+        let _opening = OPENING.lock();
         #[cfg(windows)]
         load_warp_override();
         // wgpu's own `WGPU_BACKEND` (a comma list: vulkan, metal, dx12, gl)
