@@ -5,6 +5,8 @@ use super::display_fifo::DisplayFifoSnapshot;
 use super::interface::HostInterfaceSnapshot;
 use super::reader::DisplayRegsSnapshot;
 use super::Odyssey;
+use crate::chunk_store::{pack_bytes, unpack_bytes};
+use crate::traits::{BoardParts, SaveableBoard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -28,38 +30,6 @@ struct OdysseyState {
     display_fifo: DisplayFifoSnapshot,
     display_regs: DisplayRegsSnapshot,
     line_phase: u32,
-}
-
-fn pack_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| format!("VPro snapshot part is too large: {} bytes", bytes.len()))?;
-    let mut words = Vec::with_capacity(1 + bytes.len().div_ceil(4));
-    words.push(len);
-    for chunk in bytes.chunks(4) {
-        let mut word = [0; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        words.push(u32::from_be_bytes(word));
-    }
-    Ok(words)
-}
-
-fn unpack_bytes(name: &str, words: &[u32]) -> Result<Vec<u8>, String> {
-    let Some((&len, body)) = words.split_first() else {
-        return Err(format!("VPro snapshot part {name} is empty"));
-    };
-    let len = len as usize;
-    if body.len() != len.div_ceil(4) {
-        return Err(format!(
-            "VPro snapshot part {name} has {} payload words for {len} bytes",
-            body.len()
-        ));
-    }
-    let mut bytes = Vec::with_capacity(body.len() * 4);
-    for word in body {
-        bytes.extend_from_slice(&word.to_be_bytes());
-    }
-    bytes.truncate(len);
-    Ok(bytes)
 }
 
 fn pack_vram(words: &[u64], bytes: u64) -> Result<Vec<u32>, String> {
@@ -93,10 +63,10 @@ fn decode_state(bytes: &[u8]) -> Result<OdysseyState, String> {
     Ok(state)
 }
 
-impl Odyssey {
+impl SaveableBoard for Odyssey {
     /// Architectural state and VRAM split into named word streams. The
     /// board and raster workers must already be stopped.
-    pub fn snapshot_parts(&self) -> Result<(String, Vec<(String, Vec<u32>)>), String> {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
         if self.running.load(Ordering::Acquire) {
             return Err("VPro workers must be stopped before taking a snapshot".into());
         }
@@ -148,7 +118,7 @@ impl Odyssey {
 
     /// Restore a complete VPro snapshot after the machine's power-on reset.
     /// Every named payload is decoded and validated before live state changes.
-    pub fn restore_snapshot_parts(
+    fn restore_snapshot_parts(
         &self,
         metadata: &str,
         parts: &[(String, Vec<u32>)],

@@ -13,7 +13,7 @@ use super::record::tests::{live_board, live_board_of, poll_until, read, replay_r
 use super::record::load_text;
 use super::{host, Mgras};
 use crate::gfx_display::GraphicsBoard;
-use crate::traits::{BusDevice, BusRead32, BusRead8, BUS_OK};
+use crate::traits::{BusDevice, BusRead32, BusRead8, SaveableBoard, BUS_OK};
 
 const CFIFO: u32 = 0x70080;
 const RASTER: u32 = 0x7C000;

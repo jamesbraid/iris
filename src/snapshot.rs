@@ -23,6 +23,7 @@ use toml::Value;
 
 use crate::chunk_store::{get_chunks_as_words, put_words_as_chunks, ChunkHash, ChunkStore};
 use crate::machine_state::GuestState;
+use crate::traits::{BoardParts, SaveableBoard};
 use crate::workstation::Workstation;
 
 /// On-disk schema version for the snapshot directory layout. Bumped when a
@@ -668,22 +669,34 @@ impl Image<'_> {
         self.files.iter().find(|f| f.0 == name).map(|f| &f.1[..]).ok_or_else(|| format!("snapshot has no file {name}"))
     }
 
-    pub fn board(&self, state: &str) -> Option<&Board> {
-        self.boards.iter().find(|b| b.state == state)
+    /// Put each board's state back into it.
+    pub fn restore_boards(&self, boards: Vec<BoardRef>) -> Result<(), String> {
+        for (state, list, board) in boards {
+            let saved = self.boards.iter().find(|b| b.state == state)
+                .ok_or_else(|| format!("snapshot has no state for the configured {} board ({state})", list.label()))?;
+            board.restore_snapshot_parts(&saved.metadata, &saved.parts)?;
+        }
+        Ok(())
     }
 }
+
+/// A machine's graphics board: the state its metadata is kept in, the list its parts go in, and the board.
+pub type BoardRef<'a> = (String, BoardList, &'a dyn SaveableBoard);
 
 /// A graphics board's state: its metadata, kept as `<state>.bin`, and its large named parts.
 pub struct Board {
     pub state: String,
     pub list: BoardList,
     pub metadata: String,
-    pub parts: Vec<(String, Vec<u32>)>,
+    pub parts: BoardParts,
 }
 
 impl Board {
-    pub fn new(state: impl Into<String>, list: BoardList, (metadata, parts): (String, Vec<(String, Vec<u32>)>)) -> Self {
-        Self { state: state.into(), list, metadata, parts }
+    pub fn capture(boards: Vec<BoardRef>) -> Result<Vec<Self>, String> {
+        boards.into_iter().map(|(state, list, board)| {
+            let (metadata, parts) = board.snapshot_parts()?;
+            Ok(Self { state, list, metadata, parts })
+        }).collect()
     }
 }
 
