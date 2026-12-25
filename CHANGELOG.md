@@ -179,6 +179,11 @@ hashes are given where a change is easiest to understand by reading the commit.
   program or exhaust host memory. GR2, VPro with the CPU raster unit, and InfiniteReality (Onyx2, Onyx 3000).
 - `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
   they killed the graphics pipe. InfiniteReality (Onyx2, Onyx 3000).
+- VPro displays 1920x1200 formats whole; they were cut to 1280x1024. Older snapshots still load.
+- VPro: two-field video formats raise one retrace per frame, so video-sync timed playback runs at the right speed.
+- VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
+  comparators it checks.
+- VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
