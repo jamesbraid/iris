@@ -36,7 +36,6 @@ use crate::cpu::mips_cache_v2::MipsCache;
 use crate::cpu::mips_tlb::MipsTlb;
 use crate::dev::crime_mem::O2Memory;
 use crate::dev::prom_image;
-use crate::dev::ng1::rex3::Renderer;
 use crate::disp::Screen;
 use crate::hptimer::TimerManager;
 use crate::ip32::{Ip32Bus, Ip32Options, FIRMWARE_LOAD_VA, FIRMWARE_SPAN, NO_ECC_BASE, PCI_MEM_64_BASE, PCI_MEM_64_SIZE, PROM_SIZE, RAM_BASE, RAM_WINDOW_SIZE};
@@ -950,14 +949,7 @@ impl crate::display::Head for O2Display {
 }
 
 impl crate::gfx_display::GfxDisplay for O2Display {
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head.renderer_slot() }
-    fn display_stop(&self) -> &crate::gfx_display::DisplayStop { self.head.display_stop() }
-    fn screen(&self) -> &Mutex<Screen> { self.head.screen() }
-    fn request_screenshot(&self) { self.head.request_screenshot(); }
-    fn screenshot_pending(&self) -> bool { self.head.screenshot_pending() }
-    fn request_frame(&self) { self.head.request_frame(); }
-    fn frame_pending(&self) -> bool { self.head.frame_pending() }
-    fn set_capture(&self, on: bool) { self.head.set_capture(on); }
+    fn head(&self) -> &Arc<crate::display::HeadHandle> { &self.head }
     fn cycles(&self) -> CyclesPtr {
         self.status.cycles()
     }

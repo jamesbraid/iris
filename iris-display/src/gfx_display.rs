@@ -14,39 +14,41 @@ use serde::{Deserialize, Serialize};
 
 use crate::disp::Screen;
 use crate::traits::CyclesPtr;
-use crate::display::Renderer;
+use crate::display::{HeadHandle, Renderer};
 
 pub trait GfxDisplay: Send + Sync {
+    /// The board's head on the display refresh. The methods below that only
+    /// pass a call on to it need no code in a board.
+    fn head(&self) -> &std::sync::Arc<HeadHandle>;
+
     /// The board's [`DisplayStop`], which its stop and its display thread use.
-    fn display_stop(&self) -> &DisplayStop;
+    fn display_stop(&self) -> &DisplayStop { self.head().display_stop() }
 
     /// Slot the front-end installs its renderer into. The board's display
     /// thread presents every frame through whatever is installed here.
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>>;
+    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head().renderer_slot() }
 
     /// Last presented frame state. Screenshots read `rgba` (stride 2048).
-    fn screen(&self) -> &Mutex<Screen>;
+    fn screen(&self) -> &Mutex<Screen> { self.head().screen() }
 
     /// Ask the display thread to read the next frame back into `screen().rgba`.
-    fn request_screenshot(&self);
+    fn request_screenshot(&self) { self.head().request_screenshot(); }
 
     /// True while a [`request_screenshot`](Self::request_screenshot) readback is
     /// still pending. Callers wait for this to clear (bounded) so they copy the
-    /// requested frame rather than the one that happened to be current. The
-    /// default is `false`: a board that does not consume the request has
-    /// nothing to wait for.
-    fn screenshot_pending(&self) -> bool { false }
+    /// requested frame rather than the one that happened to be current.
+    fn screenshot_pending(&self) -> bool { self.head().screenshot_pending() }
 
     /// CPU cycle counter the board was wired to (GUI's live MIPS estimate).
     fn cycles(&self) -> CyclesPtr;
 
     /// Ask for the next composed frame in `screen().rgba`, without the
     /// screenshot file [`request_screenshot`](Self::request_screenshot) also
-    /// writes. Boards that compose into `rgba` every frame ignore it.
-    fn request_frame(&self) {}
+    /// writes.
+    fn request_frame(&self) { self.head().request_frame(); }
 
     /// True while a [`request_frame`](Self::request_frame) is still pending.
-    fn frame_pending(&self) -> bool { false }
+    fn frame_pending(&self) -> bool { self.head().frame_pending() }
 
     /// Minimum time a frontend should allow for an explicit fresh-frame
     /// request. Slow compatibility paths can raise the caller's timeout.
@@ -62,8 +64,7 @@ pub trait GfxDisplay: Send + Sync {
     /// one consumer (VNC) has turned capture on. Calls nest: each `true` is
     /// matched by a `false`. Newport's GL capture composes in software; its
     /// wgpu window and resident mode read back composed GPU output.
-    /// Boards that always compose into `rgba` ignore it.
-    fn set_capture(&self, _on: bool) {}
+    fn set_capture(&self, on: bool) { self.head().set_capture(on); }
 
     /// The hardware cursor as the guest has set it, read live from the
     /// board's registers (not the last composed frame).
@@ -223,10 +224,13 @@ pub fn fresh_frame(display: &dyn GfxDisplay, out: &mut Vec<u32>, timeout: std::t
 pub mod testing {
     use super::*;
 
+    /// A head no thread refreshes, on a clock that stands still.
+    pub fn idle_head() -> std::sync::Arc<HeadHandle> {
+        crate::display::Refresh::manual(|| 0).head(crate::status::MachineStatus::detached())
+    }
+
     pub struct FakeDisplay {
-        stop: DisplayStop,
-        renderer: Mutex<Option<Box<dyn Renderer>>>,
-        screen: Mutex<Screen>,
+        head: std::sync::Arc<HeadHandle>,
         stuck: bool,
         pub cursor: Option<HwCursor>,
     }
@@ -234,16 +238,17 @@ pub mod testing {
     impl FakeDisplay {
         /// A `w` by `h` screen; `stuck` never composes a requested frame.
         pub fn new(w: usize, h: usize, stuck: bool) -> Self {
-            let mut screen = Screen::new();
-            (screen.width, screen.height) = (w, h);
-            Self { stop: DisplayStop::default(), renderer: Mutex::new(None), screen: Mutex::new(screen), stuck, cursor: None }
+            let head = idle_head();
+            {
+                let mut screen = head.screen().lock();
+                (screen.width, screen.height) = (w, h);
+            }
+            Self { head, stuck, cursor: None }
         }
     }
 
     impl GfxDisplay for FakeDisplay {
-        fn display_stop(&self) -> &DisplayStop { &self.stop }
-        fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { &self.renderer }
-        fn screen(&self) -> &Mutex<Screen> { &self.screen }
+        fn head(&self) -> &std::sync::Arc<HeadHandle> { &self.head }
         fn request_screenshot(&self) {}
         fn cycles(&self) -> CyclesPtr { CyclesPtr::dangling() }
         fn frame_pending(&self) -> bool { self.stuck }
@@ -253,24 +258,19 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::FakeDisplay;
+    use super::testing::{idle_head, FakeDisplay};
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     struct ChangingDisplay {
-        stop: DisplayStop,
-        renderer: Mutex<Option<Box<dyn Renderer>>>,
-        screen: Mutex<Screen>,
+        head: std::sync::Arc<HeadHandle>,
         checks: AtomicUsize,
         available_checks: AtomicUsize,
     }
 
     impl GfxDisplay for ChangingDisplay {
-        fn display_stop(&self) -> &DisplayStop { &self.stop }
-        fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { &self.renderer }
-        fn screen(&self) -> &Mutex<Screen> { &self.screen }
-        fn request_screenshot(&self) {}
+        fn head(&self) -> &std::sync::Arc<HeadHandle> { &self.head }
         fn cycles(&self) -> CyclesPtr { CyclesPtr::dangling() }
         fn frame_available(&self) -> bool {
             self.checks.fetch_add(1, Ordering::Relaxed) < self.available_checks.load(Ordering::Relaxed)
@@ -288,15 +288,16 @@ mod tests {
     #[test]
     fn copy_frame_rechecks_availability_under_the_screen_lock() {
         std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
-            let mut screen = Screen::new();
-            screen.width = 1;
-            screen.height = 1;
-            screen.rgba[0] = 0xff12_3456;
-            screen.frame_seq = 7;
             let display = ChangingDisplay {
-                stop: DisplayStop::default(), renderer: Mutex::new(None), screen: Mutex::new(screen),
-                checks: AtomicUsize::new(0), available_checks: AtomicUsize::new(usize::MAX),
+                head: idle_head(), checks: AtomicUsize::new(0), available_checks: AtomicUsize::new(usize::MAX),
             };
+            {
+                let mut screen = display.screen().lock();
+                screen.width = 1;
+                screen.height = 1;
+                screen.rgba[0] = 0xff12_3456;
+                screen.frame_seq = 7;
+            }
             let mut pixels = Vec::new();
             assert_eq!(copy_frame(&display, &mut pixels), Some((1, 1, 7)));
             assert_eq!(pixels, [0xff12_3456]);

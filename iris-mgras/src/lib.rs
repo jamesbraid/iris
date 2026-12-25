@@ -90,7 +90,6 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::gfx_display::GraphicsBoard;
-use crate::display::Renderer;
 use crate::gfifo::GFifo;
 use crate::locks::SpinLock;
 use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_BUSY, BUS_ERR, BUS_OK, Device, Saveable};
@@ -2106,14 +2105,7 @@ impl Mgras {
 }
 
 impl crate::gfx_display::GfxDisplay for Mgras {
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head.renderer_slot() }
-    fn display_stop(&self) -> &crate::gfx_display::DisplayStop { self.head.display_stop() }
-    fn screen(&self) -> &Mutex<iris_display::disp::Screen> { self.head.screen() }
-    fn request_screenshot(&self) { self.head.request_screenshot(); }
-    fn screenshot_pending(&self) -> bool { self.head.screenshot_pending() }
-    fn request_frame(&self) { self.head.request_frame(); }
-    fn frame_pending(&self) -> bool { self.head.frame_pending() }
-    fn set_capture(&self, on: bool) { self.head.set_capture(on); }
+    fn head(&self) -> &Arc<crate::display::HeadHandle> { &self.head }
     #[cfg(feature = "wgpu")]
     fn gpu(&self) -> Option<Arc<iris_display::wgpu::Gpu>> { self.gpu_device.clone() }
     fn cycles(&self) -> crate::traits::CyclesPtr { self.status.cycles() }
