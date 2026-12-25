@@ -670,10 +670,11 @@ developer build.
 Modules (`help` lists them too): `net hpc3 seeq hal2 mc rex3 mips ioc scsi
 pdma vino dcb vc2 cmap xmap bt445 scc ps2 rtc eeprom l1i l1d l2c ultra scsi1
 nveeprom gr2 rad1 odyssey bedrock hub pci bridge heart nvme l1 usb module kona
-ice1724 phys o2audio`. `scsi1` is the Indigo2's second SCSI controller, `nveeprom` its NVRAM
+mgras ice1724 phys o2audio`. `scsi1` is the Indigo2's second SCSI controller, `nveeprom` its NVRAM
 EEPROM, `ultra` the N64 development board, `gr2` the GR2 board, `rad1` the RAD1
-audio of the Octane and the Onyx2's MediaIO card, `odyssey` the VPro and `kona`
-the InfiniteReality pipe. `hub`
+audio of the Octane and the Onyx2's MediaIO card, `odyssey` the VPro, `kona`
+the InfiniteReality pipe and `mgras` the IMPACT boards (each host DMA and display
+list, and the code of a shader that failed to compile). `hub`
 logs the SN0 Hub's unsupported register accesses and accesses to unfitted
 node memory. `module` logs the module controller's refused commands and
 protocol surprises (the Origin 200's ELSC and the Origin 2000 module's

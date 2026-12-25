@@ -1711,7 +1711,7 @@ impl Rss {
                     self.device.insert(a, val);
                     if self.device.overflowed {
                         self.device.overflowed = false;
-                        eprintln!("mgras: raster device space full, write to {a:#x} dropped");
+                        crate::notice!((), "mgras: raster device space full, write to {a:#x} dropped");
                     }
                 }
             }

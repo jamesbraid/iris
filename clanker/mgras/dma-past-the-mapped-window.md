@@ -20,8 +20,8 @@ graphics TLB, flag bit 7 TLB miss): past the window it asks the kernel for
 more, and the kernel refills the table (mgras_dma: Fill/Plug/EditAppend).
 
 **Now.** `hq3.rs` `dma` stops a transfer at entry `MAX_PTR_OFFSET + pool`
-and logs it once ("stops at page N, past the M the kernel mapped"); any
-transfer that still reads a zero frame is logged too. Such a read returns
+and says so on stderr ("stops at page N, past the M the kernel mapped"); any
+transfer that still reads a zero frame is reported too. Such a read returns
 only its first window.
 
 **To do.** Model the miss: stop at the window, raise flag bit 7 and its

@@ -65,8 +65,9 @@ impl Compiler {
         Compiler { ctx: module.make_context(), module, fctx: FunctionBuilderContext::new(), n: 0 }
     }
 
-    /// Compile the shader for a packed key: its entry and code size.
-    pub fn compile(&mut self, packed: u64) -> Option<(ShaderFn, u32)> {
+    /// Compile the shader for a packed key: its entry and code size, or why
+    /// it failed.
+    pub fn compile(&mut self, packed: u64) -> Result<(ShaderFn, u32), String> {
         let key = PipeKey::unpack(packed);
         let ptr = self.module.target_config().pointer_type();
         let name = format!("gr4_{packed:016x}_{}", self.n);
@@ -76,10 +77,7 @@ impl Compiler {
         self.ctx.func.signature.params.push(AbiParam::new(ptr));
         let id = match self.module.declare_function(&name, Linkage::Local, &self.ctx.func.signature) {
             Ok(id) => id,
-            Err(e) => {
-                eprintln!("GR4 JIT: declare_function: {e}");
-                return None;
-            }
+            Err(e) => return Err(format!("declare_function: {e}")),
         };
         {
             let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
@@ -106,10 +104,9 @@ impl Compiler {
 
         self.ctx.set_disasm(disasm);
         if let Err(err) = self.module.define_function(id, &mut self.ctx) {
-            eprintln!("GR4 JIT: define_function failed for {key}: {err}");
-            eprintln!("--- Cranelift IR ---\n{}", self.ctx.func.display());
+            crate::dlog!(crate::devlog::LogModule::Mgras, "GR4 JIT: Cranelift IR of the failed shader {key}\n{}", self.ctx.func.display());
             self.module.clear_context(&mut self.ctx);
-            return None;
+            return Err(format!("define_function: {err}"));
         }
         let bytes = self.ctx.compiled_code().map(|c| c.code_buffer().len() as u32).unwrap_or(0);
         if disasm {
@@ -119,12 +116,11 @@ impl Compiler {
         }
         self.module.clear_context(&mut self.ctx);
         if let Err(err) = self.module.finalize_definitions() {
-            eprintln!("GR4 JIT: finalize_definitions: {err}");
-            return None;
+            return Err(format!("finalize_definitions: {err}"));
         }
         let code = self.module.get_finalized_function(id);
         // SAFETY: the function was built with the ShaderFn signature.
-        Some((unsafe { std::mem::transmute::<*const u8, ShaderFn>(code) }, bytes))
+        Ok((unsafe { std::mem::transmute::<*const u8, ShaderFn>(code) }, bytes))
     }
 }
 
@@ -2378,4 +2374,22 @@ struct Geo {
     off: Value,
     bpage: Value,
     boff: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reason goes to the user's terminal, so the shader's IR stays out of it.
+    #[test]
+    fn a_failed_compile_gives_its_reason_in_one_line() {
+        let key = PipeKey::default().normalized().pack();
+        let mut c = Compiler::new();
+        c.compile(key).unwrap();
+        // The same name again: defining it twice fails.
+        c.n = 0;
+        let why = c.compile(key).err().expect("a second definition");
+        assert!(why.starts_with("define_function: ") && !why.contains('\n'), "{why}");
+        c.compile(key).expect("the compiler goes on after a failure");
+    }
 }
