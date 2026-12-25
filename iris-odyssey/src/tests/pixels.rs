@@ -1827,3 +1827,65 @@ fn a_16_bit_luminance_alpha_burst_stores_its_alpha() {
     assert_eq!(pixel(&s, 0, 40, 60), 0x1111_1155);
     assert_eq!(pixel(&s, 0, 41, 60), 0xd3d3_d37a);
 }
+
+/// The X server's 24-bit pixel for colour 0xRRGGBB, as code 0x4c carries it.
+fn x_pixel(rgb: u32) -> u32 {
+    (rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16) & 0xff
+}
+
+fn window_origin(s: &mut Board, x: u32, y: u32) {
+    for w in [select(reg::WINDOW_ORIGIN), x, y] {
+        cmd(s, w);
+    }
+}
+
+/// An image to the screen is placed from the window origin the kernel's clip
+/// push sends, a signed 13-bit pair, so a window can hang off the left edge.
+#[test]
+fn an_image_is_placed_from_the_signed_window_origin() {
+    let (mut s, _) = window();
+    let rgb = |s: &Board, x, y| pixel(s, 0, x, y) >> 8;
+
+    window_origin(&mut s, 8, 6);
+    burst_image(&mut s, (2, 3, 4, 4), 2 << 20 | 0x4c, image::FMT_RGB, &[x_pixel(0x112233), x_pixel(0x445566)]);
+    assert_eq!((rgb(&s, 10, 9), rgb(&s, 11, 9), rgb(&s, 2, 3)), (0x11_2233, 0x44_5566, 0));
+
+    window_origin(&mut s, 0x1ffe, 0x1ffe);
+    let colours = [0xff0000, 0x00ff00, 0x0000ff, 0xffffff].map(x_pixel);
+    burst_image(&mut s, (1, 1, 3, 3), 4 << 20 | 0x4c, image::FMT_RGB, &colours);
+    assert_eq!((rgb(&s, 0, 0), rgb(&s, 0, 1), rgb(&s, 1, 0)), (0xff_ffff, 0, 0));
+}
+
+/// One row of two 12-bit source texels by DMA into the RGBA8 level at `base`.
+fn texel12_row(s: &mut Board, ram: &Ram, base: u32, code: u32, size: u32, bpp: u32, bytes: &[u8]) -> [u32; 2] {
+    for w in [select(reg::DEST_SELECT), base, 2, 0x0800_24d0, 0] {
+        cmd(s, w);
+    }
+    ram.put(PAGE_A, bytes);
+    let header = [base, 0, 2, 1 << 16 | 2, 0x8001_5000, 0, 2 * bpp, 0x3a00_0000 | size << 16 | code];
+    put_table(ram, TABLE, header, &[pte(PAGE_A, bytes.len() as u32)]);
+    descriptor(s, TABLE);
+    s.gpu_sync();
+    let (surface, field) = crate::field::level_surface(base, 0x4110_0002).unwrap();
+    let rows = Rows::new(s.vram_ptr(), View::colour(&surface, field, MAX_DIM));
+    [0, 1].map(|x| rows.load_word(x, 0).unwrap())
+}
+
+/// The source code gives the components' order and word 7 bits 18:16 a byte or
+/// a 16-bit word for each.
+#[test]
+fn a_12_bit_texture_source_decodes_by_its_code_and_component_size() {
+    let (mut s, _, ram) = board_with_ram();
+    type Case = (u32, u32, u32, u32, &'static [u8], [u32; 2]);
+    let cases: [Case; 6] = [
+        (0x18_0000, 0x6c, 2, 8, &[0x11, 0x22, 0x55, 0x66, 0x99, 0xaa, 0xdd, 0xee, 0xff, 0xff, 0x22, 0x02, 0x3e, 0xb4, 0x46, 0xfd], [0xdd99_5511, 0x473e_22ff]),
+        (0x18_1000, 0x6b, 2, 8, &[0x11, 0x22, 0x55, 0x66, 0x99, 0xaa, 0xdd, 0xee, 0x00, 0x00, 0xff, 0xff, 0x80, 0x00, 0x00, 0x7f], [0x1155_99dd, 0x00ff_8000]),
+        (0x18_2000, 0x69, 6, 6, &[0x11, 0x22, 0x55, 0x66, 0x99, 0xaa, 0xdf, 0xdf, 0xa0, 0xa0, 0x00, 0x00], [0x1155_99ff, 0xdfa0_00ff]),
+        (0x18_3000, 0x69, 7, 3, &[0x11, 0x55, 0x99, 0xd4, 0xa0, 0x00], [0x1155_99ff, 0xd4a0_00ff]),
+        (0x18_4000, 0x68, 1, 4, &[0x11, 0x22, 0x55, 0x66, 0xd3, 0xd3, 0x7a, 0x7a], [0x1111_1155, 0xd3d3_d37a]),
+        (0x18_5000, 0x62, 0, 2, &[0xa6, 0x8c, 0x87, 0x0d], [0xa6a6_a6ff, 0x8787_87ff]),
+    ];
+    for (base, code, size, bpp, bytes, want) in cases {
+        assert_eq!(texel12_row(&mut s, &ram, base, code, size, bpp, bytes), want, "code {code:#x} at {base:#x}");
+    }
+}
