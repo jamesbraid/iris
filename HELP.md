@@ -732,7 +732,10 @@ The window draws through wgpu (`renderer = "wgpu"`, the default in builds with
 the `wgpu` feature, which is on by default). If the host has no usable wgpu
 device, the window falls back to OpenGL by itself and says so on the console;
 `renderer = "gl"` (or `--renderer gl`) asks for OpenGL from the start. Both
-follow the same scaling rules. With wgpu, Newport composes its screen on the
+follow the same scaling rules. If the `iris` window later loses a GPU that no
+board draws on, its title says that the picture has stopped and the machine
+keeps running: shut the guest down over the network, VNC or a serial port, then
+restart iris. With wgpu, Newport composes its screen on the
 window's GPU, and a VPro or IMPACT whose raster unit is on the GPU
 (`raster = "wgpu"`) shares that GPU, so each frame goes from the board's memory
 to the screen without passing through main memory; screenshots and VNC still
