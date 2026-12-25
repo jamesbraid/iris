@@ -762,6 +762,7 @@ impl Ip32Bus {
     /// on the hardware. The PROM sets up the rest again as it starts.
     pub fn power_on(&self) {
         use crate::traits::Resettable;
+        self.crime.re.power_on();
         self.crime.regs.power_on();
         let m = &self.mace;
         let devices: [&dyn Resettable; 8] =
