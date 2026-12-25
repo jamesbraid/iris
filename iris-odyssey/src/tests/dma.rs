@@ -703,3 +703,72 @@ fn an_object_upload_takes_the_librarys_format_and_type_pair() {
         assert_eq!(object_word(&mut s, i as u32), texel, "format {format:#x} type {ty:#x}, {} bytes", bytes.len());
     }
 }
+
+/// A `w` by `h` image uploaded as the library does, in tables of twelve entries: to the screen's address (4-byte
+/// XRGB pixels), or drawn into the window through the draw sentinel (3-byte RGB).
+struct Upload {
+    s: Box<Board>,
+    ram: Arc<Ram>,
+    w: u32,
+    h: u32,
+    drawn: bool,
+}
+
+impl Upload {
+    const SOURCE: u64 = 0x100_0000;
+
+    fn new(w: u32, h: u32, drawn: bool) -> Upload {
+        let (mut s, _, ram) = board_with_ram();
+        let pitch = w.div_ceil(16);
+        for v in [select(reg::DEST_SELECT), 0x2000, pitch, 0x0040_6d50, 0] {
+            s.mmio_write(ODSY_USER_CMD_FIFO, v as u64, 4);
+        }
+        s.win.clip_kept = 1;
+        s.win.clip_rect[0] = crate::clip::ClipRect { x0: 0, y0: 0, x1: w as i32 - 1, y1: h as i32 - 1 };
+        s.draw_mask = 1;
+        let mut rng = crate::raster_bench::Lcg(1);
+        ram.put(Self::SOURCE, &(0..4 * w * h).map(|_| rng.next_u32() as u8 | 1).collect::<Vec<_>>());
+        Upload { s, ram, w, h, drawn }
+    }
+
+    fn frame(&mut self) {
+        let (w, h) = (self.w, self.h);
+        let (word0, word4, control, bytes) = if self.drawn { (dma::SENTINEL_DRAW, 0x1000, 1 << 30 | 7 << 16 | 0x49, 3) } else { (0x2000, 0x8263_305a, 0x3201_0000, 4) };
+        let rowbytes = w * bytes;
+        let rows = 12 * 0xffff / rowbytes;
+        for y in (0..h).step_by(rows as usize) {
+            let n = rows.min(h - y);
+            let at = Self::SOURCE + (y * rowbytes) as u64;
+            let entries: Vec<u64> = (0..n * rowbytes).step_by(0xffff).map(|o| pte(at + o as u64, (n * rowbytes - o).min(0xffff))).collect();
+            put_table(&self.ram, TABLE, [word0, y << 16, w.div_ceil(16), n << 16 | w, word4, 0, rowbytes, control], &entries);
+            descriptor(&mut self.s, TABLE);
+        }
+        self.s.raster_wait();
+    }
+}
+
+/// Milliseconds a frame of image uploads (on the GPU unit with IRIS_VPRO_GPU=1):
+///
+///     cargo test --release -p iris-odyssey --lib upload_timings -- --ignored --nocapture
+///
+/// IRIS_TEST_BENCH_SECS is the time each case takes (default one second).
+#[test]
+#[ignore = "benchmark"]
+fn upload_timings() {
+    let secs: f64 = iris_env::TEST_BENCH_SECS.get().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    for (w, h) in [(720, 486), (1920, 1080)] {
+        for drawn in [false, true] {
+            let mut u = Upload::new(w, h, drawn);
+            u.frame();
+            let mut ms = Vec::new();
+            while ms.len() < 3 || ms.iter().sum::<f64>() < secs * 1e3 {
+                let t = std::time::Instant::now();
+                u.frame();
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(f64::total_cmp);
+            let name = if drawn { "drawn, 3-byte" } else { "to the screen, 4-byte" };
+            println!("upload {w}x{h} {name}: {:.2} ms best, {:.2} median, {} frames", ms[0], ms[ms.len() / 2], ms.len());
+        }
+    }
+}
