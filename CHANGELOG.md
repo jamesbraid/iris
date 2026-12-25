@@ -187,6 +187,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - VPro: two-field video formats raise one retrace per frame, so video-sync timed playback runs at the right speed.
 - VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
   comparators it checks.
+- VPro GPU raster (`raster = "wgpu"`): a picture that stands still is no longer composed again for every frame, which
+  saves host CPU and GPU time with a window or a VNC client open.
 - VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
 - Losing the host GPU during an upload no longer crashes iris (Metal, Direct3D 12 and software Vulkan).
 - A host GPU that makes no progress for 30 seconds counts as hung (a software renderer: 5 minutes). It then stops the
