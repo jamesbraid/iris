@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use parking_lot::Mutex;
@@ -821,16 +822,23 @@ struct WgpuRenderer {
     display_res: Arc<Mutex<(u32, u32)>>,
     /// The first presentation error, reported once.
     failed: bool,
+    /// Set on that error for the event thread, unless the board draws on
+    /// this device too: then its own fault stops the machine.
+    stopped: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(feature = "wgpu")]
 impl WgpuRenderer {
     fn report(&mut self, r: Result<(), String>) {
-        if let Err(e) = r {
-            if !self.failed {
-                self.failed = true;
-                eprintln!("iris: wgpu present: {e}");
-            }
+        let Err(e) = r else { return };
+        if std::mem::replace(&mut self.failed, true) {
+            return;
+        }
+        eprintln!("iris: wgpu present: {e}");
+        if let Some(stopped) = &self.stopped {
+            eprintln!("iris: the window's GPU failed and the window shows no new frames; the machine is still running");
+            stopped.store(true, Ordering::Release);
+            let _ = self.event_proxy.send_event(());
         }
     }
 
@@ -908,13 +916,15 @@ struct View {
     display_res: Arc<Mutex<(u32, u32)>>,
     // Last accepted window size: tells which edge is being dragged when locking the aspect ratio.
     last_win_size: (u32, u32),
+    // The window's own GPU failed: say so in its title.
+    stopped: Arc<AtomicBool>,
 }
 
 impl View {
     fn new(display: Arc<dyn GfxDisplay>, window: Arc<Window>, window_size: Arc<Mutex<Option<(u32, u32)>>>,
            resize_request: Arc<Mutex<Option<ResizeRequest>>>, display_res: Arc<Mutex<(u32, u32)>>) -> Self {
         let s = window.inner_size();
-        Self { display, window, window_size, resize_request, display_res, last_win_size: (s.width, s.height) }
+        Self { display, window, window_size, resize_request, display_res, last_win_size: (s.width, s.height), stopped: Default::default() }
     }
 }
 
@@ -970,9 +980,7 @@ impl Ui {
         #[cfg(feature = "wgpu")]
         if renderer == crate::config::UiRenderer::Wgpu {
             match Self::new_wgpu(&display, event_loop, window_builder.clone(), scale) {
-                Ok((window, window_size, resize_request, display_res)) => {
-                    return Ok(View::new(display, window, window_size, resize_request, display_res));
-                }
+                Ok(view) => return Ok(view),
                 Err(e) if board_presenter => {
                     return Err(format!(
                         "a GPU raster presented directly requires a wgpu presenter on the board's device: {e}"
@@ -1133,14 +1141,15 @@ impl Ui {
     /// from glutin, this one does not); the device is the board's when it
     /// draws on one, so a frame it composes there stays on it.
     #[cfg(feature = "wgpu")]
-    #[allow(clippy::type_complexity)]
     fn new_wgpu(
         display: &Arc<dyn GfxDisplay>,
         event_loop: &EventLoop<()>,
         attrs: WindowAttributes,
         scale: u32,
-    ) -> Result<(Arc<Window>, Arc<Mutex<Option<(u32, u32)>>>, Arc<Mutex<Option<ResizeRequest>>>, Arc<Mutex<(u32, u32)>>), String> {
-        let gpu = match display.gpu() {
+    ) -> Result<View, String> {
+        let board_gpu = display.gpu();
+        let own_device = board_gpu.is_none();
+        let gpu = match board_gpu {
             Some(g) => g,
             None => crate::wgpu::Gpu::new(&crate::wgpu::GpuOptions::default())?,
         };
@@ -1155,20 +1164,19 @@ impl Ui {
             (crate::disp::FB_STRIDE as u32, STATUS_BAR_HEIGHT as u32),
         )?;
         eprintln!("iris: drawing the window with wgpu on {}", gpu.caps.adapter);
-        let window_size = Arc::new(Mutex::new(None));
-        let resize_request = Arc::new(Mutex::new(None));
-        let display_res = Arc::new(Mutex::new((1280u32, 1024u32)));
+        let view = View::new(display.clone(), window, Default::default(), Default::default(), Arc::new(Mutex::new((1280, 1024))));
         let renderer = WgpuRenderer {
             presenter,
-            window_size: window_size.clone(),
-            resize_request: resize_request.clone(),
+            window_size: view.window_size.clone(),
+            resize_request: view.resize_request.clone(),
             event_proxy: event_loop.create_proxy(),
             scale,
-            display_res: display_res.clone(),
+            display_res: view.display_res.clone(),
             failed: false,
+            stopped: own_device.then(|| view.stopped.clone()),
         };
         *display.renderer_slot().lock() = Some(Box::new(renderer));
-        Ok((window, window_size, resize_request, display_res))
+        Ok(view)
     }
 
     /// Run the UI event loop (blocks the current thread)
@@ -1246,7 +1254,6 @@ impl Ui {
         input: KeyEvent, grabbed: &mut bool, rctrl_held: &mut bool, held_keys: &mut Vec<KeyCode>,
         window: &Window)
     {
-        use std::sync::atomic::Ordering;
         if let PhysicalKey::Code(keycode) = input.physical_key {
             let pressed = input.state == ElementState::Pressed;
 
@@ -1391,7 +1398,7 @@ pub(crate) fn install_test_wgpu_renderer(
     event_loop: &EventLoop<()>,
     attrs: WindowAttributes,
 ) -> Result<Arc<Window>, String> {
-    Ui::new_wgpu(display, event_loop, attrs, 1).map(|(window, _, _, _)| window)
+    Ui::new_wgpu(display, event_loop, attrs, 1).map(|view| view.window)
 }
 
 /// `Ui::run`'s event-loop state: `run_app` takes the old closure's captures as a struct.
@@ -1517,6 +1524,10 @@ impl ApplicationHandler for UiApp {
     // re-entrancy hazard.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         for v in 0..self.views.len() {
+            if self.views[v].stopped.swap(false, Ordering::Acquire) {
+                let title = format!("{}: display stopped, machine still running", crate::machine::emulator_name());
+                self.views[v].window.set_title(&title);
+            }
             let Some(req) = self.views[v].resize_request.lock().take() else { continue };
 
             // Fullscreen is a mode change, not a resize, so it is handled before
@@ -1618,5 +1629,32 @@ mod tests {
     fn zero_resolution_is_noop() {
         // Guard against a divide-by-zero before the first frame publishes a res.
         assert_eq!(Ui::aspect_fit(800, 600, (800, 600), 0, 0), None);
+    }
+
+    /// A window with a device of its own outlives it, and tells the event thread once.
+    #[cfg(all(feature = "wgpu", target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a desktop and a GPU (or Xvfb and lavapipe)"]
+    fn a_window_whose_own_gpu_is_lost_says_so_and_runs_on() {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        let event_loop = EventLoop::builder().with_any_thread(true).build().expect("an event loop");
+        let board: Arc<dyn GfxDisplay> =
+            crate::dev::gr2::Gr2::new(crate::dev::gr2::Gr2Variant::Extreme, crate::status::MachineStatus::detached());
+        let view = Ui::new_wgpu(&board, &event_loop, WindowAttributes::default(), 1).expect("a wgpu window");
+        let mut screen = Screen::new();
+        (screen.width, screen.height) = (1280, 1024);
+        let bar = vec![0; crate::disp::FB_STRIDE * STATUS_BAR_HEIGHT];
+        let mut slot = board.renderer_slot().lock();
+        let renderer = slot.as_mut().expect("the window's renderer");
+        renderer.present(&screen, &bar);
+        assert!(!view.stopped.load(Ordering::Acquire));
+
+        let gpu = renderer.gpu().expect("the window's device");
+        gpu.device.destroy();
+        gpu.poll();
+        renderer.present(&screen, &bar);
+        assert!(view.stopped.swap(false, Ordering::Acquire));
+        renderer.present(&screen, &bar);
+        assert!(!view.stopped.load(Ordering::Acquire), "said once");
     }
 }
