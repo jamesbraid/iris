@@ -437,7 +437,7 @@ in the `irix-gfx-loop` skill (`clanker/skills/irix-gfx-loop/SKILL.md`).
 | `gr2 ge <n> [start] [count]` | GE7 window words |
 | `gr2 shram [start] [count]` | Shared RAM words |
 | `gr2 ucode [start] [count]` | HQ2 microcode RAM |
-| `gr2 vc1` / `gr2 vc1 sram <addr> [n]` | VC1 registers, the video timing decoded from its tables and the PLL programming, cursor, DID table / SRAM (byte address) |
+| `gr2 vc1` / `gr2 vc1 sram <addr> [n]` | VC1 registers, the guest's width word and display-ID table length, the video timing decoded from its tables and the PLL programming, cursor, DID table / SRAM (byte address) |
 | `gr2 xmap [ch]` | XMAP5 mode table |
 | `gr2 clut [start] [n] [ch]` | Colour lookup table entries |
 | `gr2 dac` | Bt457 state |

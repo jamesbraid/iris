@@ -178,6 +178,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   blended like filled polygons; pixel rows (glDrawPixels, lrectwrite) are stencilled and blended, not depth-tested.
 - GR2: the bottom screen line is shown in its window's display mode, not in mode 0.
 - GR2: points drawn by the X server (point lists, thin arcs) now appear.
+- GR2 under a timing from `setmon` other than 60 Hz 1280x1024: the pointer takes that timing's offsets (it was
+  up to 190 pixels off). The picture is still 1280x1024.
 - GR2 under IRIX 6.2: setting the OpenGL raster position no longer swallows the command that follows it.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
