@@ -13,13 +13,12 @@
 //!
 //! - Current values (0x03b): the table's established layout, in the order the pipe pushes the
 //!   current attributes: colour at byte 0, colour index at 16, normal at 20, texture coordinates
-//!   at 32 and the edge flag at 48. The colour index is zero (the model keeps none). The edge
-//!   flag word is a single-precision float, which the client truncates to an integer for integer
-//!   and boolean reads (established), so a set flag is 1.0 and a clear one 0.0; the engine
-//!   handler's own bit pattern is not decoded (inferred).
+//!   at 32 and the edge flag at 48. The edge flag word is a single-precision float, which the
+//!   client truncates to an integer for integer and boolean reads (established), so a set flag is
+//!   1.0 and a clear one 0.0; the engine handler's own bit pattern is not decoded (inferred).
 //! - Raster position (0x03d): colour at 0, index at 16, texture coordinates at 20, position at 36
 //!   (window x, y, depth as a fraction, 1), the valid flag at 52 (an integer word) and the distance
-//!   at 56. The index, texture coordinates and distance are zero (the model keeps none).
+//!   at 56. The distance is zero (the model keeps none).
 //! - Generic state (0x04c): the 171 names the table lists, each with its reply's word count. A
 //!   row the model holds state for answers from the context in the type the client reads it as
 //!   (the return-data descriptor inventory: signed 32-bit integers for the enables, enumerants,
@@ -36,8 +35,10 @@
 //!   returning (eight rows of 0x2000, 0x2000, 0, 0). The hardware's is not known.
 //! - Select and feedback follow GL's own layouts for the words the table does not decode:
 //!   feedback is the record code, then (polygons) the vertex count, then each vertex as the
-//!   feedback type says; a select record is a marker word of 1, the name count, the nearest and
-//!   farthest depth and the names. The table establishes the record codes and sizes. Inferred:
+//!   feedback type says; a select record is a tag, the name count, the nearest and farthest depth
+//!   and the names. The client merges adjacent records with equal tags. The tag counts the hits
+//!   that have ended (the engine counts hits; that the word is that count is inferred). The table
+//!   establishes the record codes and sizes. Inferred:
 //!   the order of the values in a vertex, the vertex scaling (x and y by 0.0625, z by 2^-20, which
 //!   take the engine's sixteenths of a pixel and its 20-bit depth back to a pixel and a fraction;
 //!   see `defs::reply`) and the select depths, unsigned 32-bit integers clamped at 4294967040.0.
@@ -86,18 +87,20 @@ pub struct Feed {
     /// takes the result. The client switches the mode before it finishes the one it leaves, so
     /// the first finish of a pass belongs to the mode before.
     pub bracket: bool,
+    /// The tag of the open hit's records.
+    tag: u32,
 }
 
 impl Default for Feed {
     fn default() -> Self {
-        Feed { mode: RENDER, kind: FEEDBACK_2D, names: Vec::new(), open: None, words: Vec::new(), limit: None, overflow: false, bracket: false }
+        Feed { mode: RENDER, kind: FEEDBACK_2D, names: Vec::new(), open: None, words: Vec::new(), limit: None, overflow: false, bracket: false, tag: 1 }
     }
 }
 
 impl Feed {
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { mode: _, kind: _, names: _, open: _, words: _, limit: _, overflow: _, bracket: _ } = self;
+        let Self { mode: _, kind: _, names: _, open: _, words: _, limit: _, overflow: _, bracket: _, tag: _ } = self;
         s.u32(&mut self.mode);
         s.u32(&mut self.kind);
         s.vec_u32(&mut self.names);
@@ -111,6 +114,7 @@ impl Feed {
         self.limit = (limit != u32::MAX).then_some(limit as usize);
         s.bool(&mut self.overflow);
         s.bool(&mut self.bracket);
+        s.u32(&mut self.tag);
     }
 
     /// A start: the buffer's size in bytes, and an empty result.
@@ -132,13 +136,19 @@ impl Feed {
         }
     }
 
-    /// A select hit written out: the marker, the name count, the depths, the names.
+    /// A select hit written out: the tag, the name count, the depths, the names.
     fn close(&mut self) {
         if let Some((near, far)) = self.open.take() {
-            let mut r = vec![1, self.names.len() as u32, near, far];
+            let mut r = vec![self.tag, self.names.len() as u32, near, far];
             r.extend_from_slice(&self.names);
             self.push(&r);
         }
+    }
+
+    /// The hit is over, as opposed to cut in two by the end of a bracket: the next one's tag differs.
+    fn end_hit(&mut self) {
+        self.close();
+        self.tag = self.tag.wrapping_add(1);
     }
 
     /// A primitive that survived clipping and culling, with its window vertices, in the active mode.
@@ -173,7 +183,7 @@ impl Feed {
         if self.mode != SELECT {
             return None;
         }
-        self.close();
+        self.end_hit();
         match selector {
             CLEAR_SELECTION_NAME_STACK => self.names.clear(),
             REPLACE_TOP_SELECTION_NAME => match self.names.last_mut() {
@@ -338,7 +348,7 @@ pub fn mode_command(gl: &mut Gl, c: &mut Counts, selector: u32, a: &[u32]) -> bo
     match (selector, a) {
         (SWITCH_BETWEEN_RENDER_SELECT_AND_FEEDBACK_MODES, &[mode]) => {
             if matches!(mode, RENDER | FEEDBACK | SELECT) {
-                gl.feed.close();
+                gl.feed.end_hit();
                 gl.feed.mode = mode;
                 c.passes += (mode != RENDER) as u64;
             } else if gl.error == 0 {
@@ -419,6 +429,7 @@ pub fn answer(gl: &mut Gl, c: &mut Counts, selector: u32, a: &[u32]) -> Vec<u32>
         (QUERY_CURRENT_VERTEX_ATTRIBUTES, _) => {
             let mut r = [0u32; reply::CURRENT_WORDS];
             r[reply::CURRENT_COLOUR..][..4].copy_from_slice(&floats(&gl.color));
+            r[reply::CURRENT_INDEX] = gl.index.to_bits();
             r[reply::CURRENT_NORMAL..][..3].copy_from_slice(&floats(&gl.normal));
             r[reply::CURRENT_TEXTURE..][..4].copy_from_slice(&floats(&gl.texcoord));
             r[reply::CURRENT_EDGE_FLAG] = (gl.edge_flag as u32 as f32).to_bits();
@@ -428,6 +439,8 @@ pub fn answer(gl: &mut Gl, c: &mut Counts, selector: u32, a: &[u32]) -> Vec<u32>
             let p = gl.pix.pos;
             let mut r = [0u32; reply::RASTER_WORDS];
             r[reply::RASTER_COLOUR..][..4].copy_from_slice(&floats(&p.colour));
+            r[reply::RASTER_INDEX] = p.index.to_bits();
+            r[reply::RASTER_TEXTURE..][..4].copy_from_slice(&floats(&p.texture));
             r[reply::RASTER_POSITION..][..4].copy_from_slice(&floats(&[p.x, p.y, p.z as f32 / 4_294_967_040.0, 1.0]));
             r[reply::RASTER_VALID] = p.valid as u32;
             r.to_vec()
@@ -458,6 +471,16 @@ pub fn answer(gl: &mut Gl, c: &mut Counts, selector: u32, a: &[u32]) -> Vec<u32>
         },
         (QUERY_TEXTURE_GENERATION_FLOAT, &[coord, name]) => texgen(gl, coord, name),
         (QUERY_LINE_MODE_LIMIT_TABLE, _) => (0..8).flat_map(|_| [0x2000, 0x2000, 0, 0]).collect(),
+        // One word from the set-up. A bad target or name gets an empty reply and the invalid-enumerant error (established).
+        (QUERY_HISTOGRAM_PARAMETERS | QUERY_MIN_MAX_PARAMETERS, _) => match gl.tally.parameter(selector, a) {
+            Some(word) => vec![word],
+            None => {
+                if gl.error == 0 {
+                    gl.error = gl::INVALID_ENUM;
+                }
+                Vec::new()
+            }
+        },
         // Anything else the table lists: nothing the model keeps answers it.
         (QUERY_STATE_FLOAT | QUERY_STATE_INTEGER | QUERY_LIGHT_INTEGER | QUERY_MATERIAL_INTEGER | QUERY_TEXTURE_ENVIRONMENT_INTEGER, _) => {
             c.unsent += 1;
@@ -725,7 +748,32 @@ mod tests {
         let (words, overflow) = gl.feed.take();
         assert!(!overflow);
         let z = |x: f32| (x * 4_294_967_040.0) as u32;
-        assert_eq!(words, vec![1, 1, z(0.25), z(0.75), 7, 1, 1, z(1.0), z(1.0), 9]);
+        assert_ne!(words[0], words[5], "records with equal tags are merged by the client");
+        assert_eq!((&words[1..5], &words[6..]), (&[1, z(0.25), z(0.75), 7][..], &[1, z(1.0), z(1.0), 9][..]));
+    }
+
+    /// A query mid pass ends the bracket and opens another in the same buffer.
+    #[test]
+    fn select_tags_hold_across_the_brackets_of_a_pass() {
+        let mut gl = Gl::default();
+        let mut c = Counts::default();
+        let point = [Fv::default()];
+        mode_command(&mut gl, &mut c, SWITCH_BETWEEN_RENDER_SELECT_AND_FEEDBACK_MODES, &[SELECT]);
+        mode_command(&mut gl, &mut c, PUSH_SELECTION_NAME, &[1]);
+        gl.feed.start(1024);
+        assert!(gl.feed.primitive(POINT, &point));
+        mode_command(&mut gl, &mut c, REPLACE_TOP_SELECTION_NAME, &[2]);
+        let (first, _) = gl.feed.take();
+        gl.feed.start(1024);
+        assert!(gl.feed.primitive(POINT, &point));
+        // The query comes in the middle of name 2's hit: both halves must merge.
+        let (second, _) = gl.feed.take();
+        gl.feed.start(1024);
+        assert!(gl.feed.primitive(POINT, &point));
+        mode_command(&mut gl, &mut c, REPLACE_TOP_SELECTION_NAME, &[3]);
+        let (third, _) = gl.feed.take();
+        assert_ne!(first[0], second[0], "two names, two hits");
+        assert_eq!(second[0], third[0], "one name's hit cut in two");
     }
 
     #[test]
@@ -774,6 +822,7 @@ mod tests {
         let r = answer(&mut gl, &mut c, QUERY_CURRENT_VERTEX_ATTRIBUTES, &[0]);
         assert_eq!(r.len(), 13);
         assert_eq!(f32::from_bits(r[0]), 0.1);
+        assert_eq!(f32::from_bits(r[4]), 1.0, "the current colour index, 1 until a client sets one");
         assert_eq!([f32::from_bits(r[5]), f32::from_bits(r[6]), f32::from_bits(r[7])], [0.0, 1.0, 0.0], "the normal at byte 20");
         assert_eq!(r.iter().skip(8).take(4).map(|w| f32::from_bits(*w)).collect::<Vec<_>>(), [5.0, 6.0, 7.0, 8.0], "all four texture coordinates at byte 32");
         assert_eq!(r[12], 0, "the edge flag at byte 48, a clear flag the float 0.0");
@@ -1013,12 +1062,14 @@ mod tests {
     fn the_raster_position_reply_tiles_its_fifteen_words() {
         let mut gl = Gl::default();
         let mut c = Counts::default();
-        gl.pix.pos = crate::back::gl::pixels::RasterPos { valid: true, x: 3.0, y: 4.0, z: 0, colour: [0.25, 0.5, 0.75, 1.0] };
+        gl.pix.pos = crate::back::gl::pixels::RasterPos { valid: true, x: 3.0, y: 4.0, z: 0, colour: [0.25, 0.5, 0.75, 1.0], index: 7.0, texture: [0.1, 0.2, 0.3, 0.4] };
         let r = answer(&mut gl, &mut c, QUERY_RASTER_POSITION_STATE, &[0]);
         assert_eq!(r.len(), 15);
         let f = |i: usize| f32::from_bits(r[i]);
         assert_eq!([f(0), f(1), f(2), f(3)], [0.25, 0.5, 0.75, 1.0], "colour at byte 0");
         assert_eq!([f(9), f(10), f(11), f(12)], [3.0, 4.0, 0.0, 1.0], "position at byte 36");
+        assert_eq!(f(4), 7.0, "index at byte 16");
+        assert_eq!([f(5), f(6), f(7), f(8)], [0.1, 0.2, 0.3, 0.4], "texture coordinates at byte 20");
         assert_eq!(r[13], 1, "valid at byte 52");
         assert_eq!(r[14], 0, "distance at byte 56");
         gl.pix.pos.valid = false;

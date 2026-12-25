@@ -41,11 +41,12 @@ use super::defs::*;
 use super::ident::KonaConfig;
 use super::handle::DisplayHandle;
 use super::job::{BackPort, Grammar, Job, Reply};
+use display::bus::Bus;
 use display::clock::{Clock, DisplayThread, FRAME_PERIOD};
 use crate::gfx_display::GfxDisplay;
 use display::screen::Display;
 use display::tables::Tables;
-use display::{ColourMap, Compositor};
+use display::{ColourMap, Compositor, Picture};
 use store::layout::{BufferConfig, Layout, Refusal};
 use textport::Textport;
 use context::Contexts;
@@ -53,9 +54,8 @@ use raster::setup::Shape;
 use raster::Rect;
 use tiles::{ClearJob, RasterJob, Tiles};
 use store::texture::{Exclusive, TextureStore, PAGE_WORDS};
-use store::PixelStore;
+use store::{PixelStore, ShownStore};
 use super::stream;
-use crate::devlog::LogModule;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -153,17 +153,17 @@ impl RegionCounts {
     /// Count a kernel command if it is a region command. A swap's size is its
     /// size in granules times the granule times the copy count.
     fn note(&mut self, selector: u32, args: &[u32]) {
-        let bytes = |a: &[u32]| a.get(2..5).map_or(0, |s| s.iter().map(|&w| w as u64).product());
+        let bytes = |a: &[u32]| a.get(2..5).map_or(0, |s| s.iter().fold(1u64, |n, &w| n.saturating_mul(w as u64)));
         match selector {
             PIPE_MEMORY_RESERVE => self.placed += 1,
             PIPE_MEMORY_COPY_DOWN => self.copy_downs += 1,
             PIPE_MEMORY_SWAP_OUT => {
                 self.swapped_out += 1;
-                self.bytes_out += bytes(args);
+                self.bytes_out = self.bytes_out.saturating_add(bytes(args));
             }
             PIPE_MEMORY_SWAP_IN => {
                 self.swapped_in += 1;
-                self.bytes_in += bytes(args);
+                self.bytes_in = self.bytes_in.saturating_add(bytes(args));
             }
             _ => {}
         }
@@ -181,14 +181,14 @@ pub(super) struct TestHook {
 }
 
 /// A hook that answers every job as nothing, as a board with no drawing does:
-/// retrace requests complete at once, DMA rows are unclaimed.
+/// retrace tags are stored, DMA rows are unclaimed.
 #[cfg(test)]
 pub(super) fn null_hook() -> TestHook {
     TestHook {
         job: Box::new(|port, job| {
             Some(match job {
                 Job::Retrace { tag } => {
-                    port.retrace_done(*tag);
+                    port.set_retrace_tag(*tag);
                     Reply::Done
                 }
                 Job::DmaIn { .. } => Reply::Unclaimed,
@@ -211,15 +211,19 @@ pub struct KonaBackend {
     /// What the display thread completes, and the thread while the board runs.
     clock: Arc<Clock>,
     thread: Option<DisplayThread>,
-    /// The window the board shows the guest, which the machine keeps a clone
-    /// of (`KonaBackend::display`).
-    display: Arc<Display>,
+    /// The windows the board shows the guest, one a video output, which the machine keeps clones
+    /// of (`KonaBackend::displays`), with what each shows. The first times the board.
+    outputs: Vec<(Arc<Display>, Arc<parking_lot::Mutex<Picture>>)>,
+    /// The threads of the outputs past the first.
+    other_threads: Vec<DisplayThread>,
     /// The textport's colour map, copied by the display once a frame.
     map: Arc<parking_lot::Mutex<ColourMap>>,
     /// The X server's colour map and display-ID table, which the display
     /// reads a frame at a time.
     tables: Arc<parking_lot::Mutex<Tables>>,
     store: Arc<PixelStore>,
+    /// The same store, where the display and the monitor find it.
+    shown: ShownStore,
     textport: Textport,
     /// The X path's state, one copy per rendering context.
     contexts: Contexts,
@@ -229,6 +233,7 @@ pub struct KonaBackend {
     dac_cursor_refused: u64,
     /// The display generator's channels, which the video commands set.
     channels: display::channels::Channels,
+    bus: Bus,
     /// What the texture commands did.
     tex_counts: gl::texture::TexCounts,
     pix_counts: gl::pixels::Counts,
@@ -281,19 +286,24 @@ impl KonaBackend {
         let map = Arc::new(parking_lot::Mutex::new(ColourMap::default()));
         let store = Arc::new(PixelStore::with_texture(cfg.managed.0, cfg.managed.1, TextureStore::with_capacity_bytes(cfg.texture_bytes_per_rm())));
         let tables = Arc::<parking_lot::Mutex<Tables>>::default();
-        let display = Arc::new(Display::detached());
-        display.set_tables(tables.clone());
+        let outputs: Vec<(Arc<Display>, Arc<parking_lot::Mutex<Picture>>)> = (0..cfg.heads).map(|_| (Arc::new(Display::detached()), Arc::default())).collect();
+        for (n, (display, picture)) in outputs.iter().enumerate() {
+            display.set_source(tables.clone(), n, picture.clone());
+        }
         KonaBackend {
             store: store.clone(),
+            shown: store.into(),
             textport: Textport::with_map(map.clone()),
             map,
             tables,
-            display,
+            outputs,
+            other_threads: Vec::new(),
             contexts: Contexts::default(),
             regions: RegionCounts::default(),
             dac_cursor_loads: 0,
             dac_cursor_refused: 0,
-            channels: display::channels::Channels::new(cfg.rm_count),
+            channels: display::channels::Channels::new(cfg.rm_count).with_count(cfg.display().channels as usize).with_memory(cfg.spec().frame_memory).with_option(cfg.display().option_board),
+            bus: Bus::new(cfg.display()),
             tex_counts: Default::default(),
             pix_counts: Default::default(),
             query_counts: Default::default(),
@@ -332,7 +342,7 @@ impl KonaBackend {
             return;
         };
         let config = BufferConfig::from_words(words);
-        match Layout::new(&config, 0, self.cfg.record_words()) {
+        match Layout::new(&config, 0, self.cfg.record_words_at(self.area())) {
             Ok(l) => {
                 self.layouts += 1;
                 self.pending_config = Some((config.level, config.double_buffer, l.clone(), config.samples));
@@ -342,86 +352,148 @@ impl KonaBackend {
         }
     }
 
-    /// The window this board shows the guest, to hand to the machine so
-    /// `get_display` can return it.
-    pub fn display(&self) -> Arc<Display> {
-        self.display.clone()
+    /// The managed area the pixels are held for.
+    fn area(&self) -> (u32, u32) {
+        (self.store.width(), self.store.height())
     }
 
-    /// Parse the small state over throwaway objects, to see that it parses, changing nothing.
-    pub fn check_small<S: stream::Stream>(s: &mut S) {
+    /// Hold the pixels of another managed area: the frame buffer starts again empty, and texture memory stays.
+    fn set_area(&mut self, area: (u32, u32)) {
+        if area == self.area() || self.is_poisoned() {
+            return;
+        }
+        // The tile workers hold the old store, so they finish and go first.
+        self.drain();
+        self.tiles = None;
+        self.store = Arc::new(self.store.resized(area.0, area.1));
+        if self.outputs.len() == 1 && (area.0 as usize > crate::disp::FB_STRIDE || area.1 as usize > crate::disp::FB_MAX_H) {
+            eprintln!("iris: kona: the window shows the top left {}x{} of the pipe's {}x{} frame buffer; heads = N gives each video channel its own", crate::disp::FB_STRIDE, crate::disp::FB_MAX_H, area.0, area.1);
+        }
+        self.shown.set(self.store.clone());
+        self.gl.set_screen(area);
+    }
+
+    /// The first window this board shows the guest.
+    #[cfg(test)]
+    pub fn display(&self) -> Arc<Display> {
+        self.outputs[0].0.clone()
+    }
+
+    /// Every window this board shows the guest, to hand to the machine.
+    pub fn displays(&self) -> impl Iterator<Item = Arc<Display>> + '_ {
+        self.outputs.iter().map(|(display, _)| display.clone())
+    }
+
+    /// Parse a small state over throwaway objects, to see that it parses and fits this board, changing
+    /// nothing. Returns the managed area its pixels are of.
+    pub fn check_small<S: stream::Stream>(&self, s: &mut S) -> (u32, u32) {
         Tables::default().visit(s);
         Textport::default().visit(s);
-        Contexts::default().visit(s);
+        let mut contexts = Contexts::default();
+        contexts.visit(s);
+        if s.ok() && !contexts.textures_are_inside(self.store.texture()) {
+            s.fail("a saved texture level is outside this board's texture memory");
+        }
+        gl::GlPath::new((0, 0)).visit(s);
         display::channels::Channels::new(0).visit(s);
+        self.bus.clone().visit(s);
+        let mut area = (0, 0);
+        s.u32(&mut area.0);
+        s.u32(&mut area.1);
+        if s.loading() && !display::channels::holds_area(area) {
+            s.fail(&format!("a managed area of {}x{} is past the model's", area.0, area.1));
+        }
+        area
     }
 
     /// Tell the display whether channel 0, the frame it shows, is blanked: by its own blanking or by
-    /// a temporary blank of every channel.
-    fn sync_blank(&self) {
+    /// a temporary blank of every channel. The frames follow the loaded format, and keep their rate
+    /// while no channel gives one.
+    fn sync_video(&self) {
         self.tables.lock().set_blank(self.channels.blanked || self.channels.channel[0].blanked);
+        if let (Some(_), Some(timing)) = (&self.thread, self.channels.retrace_timing()) {
+            self.outputs.iter().for_each(|(display, _)| {
+                display.head().set_timing(timing);
+            });
+        }
+        if self.outputs.len() > 1 {
+            for (n, (_, picture)) in self.outputs.iter().enumerate() {
+                *picture.lock() = self.channels.picture(n, self.area());
+            }
+        }
     }
 
     /// The small state the back end holds, as the stream module reads and writes it: the
-    /// display tables, the textport and every context. Refused on save when a context is
-    /// part way through a primitive or a pixel transfer. The counters, the tile scheduler and
-    /// what a frame is composed from are not saved.
-    pub fn visit_small<S: stream::Stream>(&mut self, s: &mut S) -> Result<(), String> {
+    /// display tables, the textport, every context, the open primitive, the channels, the display
+    /// bus and the managed area. The counters, the tile scheduler and what a frame is composed from
+    /// are not saved.
+    pub fn visit_small<S: stream::Stream>(&mut self, s: &mut S) {
         if !s.loading() {
             self.drain();
-            if self.contexts.busy() {
-                return Err("a context is in the middle of a primitive or a pixel transfer".into());
-            }
         }
         self.tables.lock().visit(s);
         self.textport.visit(s);
         self.contexts.visit(s);
+        self.gl.visit(s);
         self.channels.visit(s);
-        self.sync_blank();
+        self.bus.visit(s);
+        let mut area = self.area();
+        s.u32(&mut area.0);
+        s.u32(&mut area.1);
         if s.loading() {
+            self.set_area(area);
+            self.sync_video();
             self.drain();
             self.last_layout = None;
             self.pending_config = None;
         }
-        Ok(())
     }
 
-    /// The bulk state as chunks (see `snapshot`), after every queued raster job has run.
-    pub fn save_chunks(&mut self, cs: &crate::chunk_store::ChunkStore) -> std::io::Result<Vec<snapshot::KonaChunk>> {
+    /// A word on the display bus, from either of the host's ways to it.
+    fn bus_write(&mut self, address: u32, value: u32) {
+        self.bus.write(address, value);
+        self.tables.lock().indirect(address, value);
+    }
+
+    pub fn bus_read(&self, address: u32) -> u32 {
+        crate::ident::class_word(&self.cfg, address).unwrap_or_else(|| self.bus.read(address))
+    }
+
+    /// The bulk state as parts (see `snapshot`), after every queued raster job has run.
+    pub fn save_parts(&mut self) -> crate::traits::BoardParts {
         self.drain();
-        snapshot::save(&self.store, &self.tables.lock(), cs)
+        snapshot::save(&self.store, &self.tables.lock())
     }
 
-    /// Read and check the bulk state from chunks, changing nothing.
-    pub fn prepare_chunks(&mut self, cs: &crate::chunk_store::ChunkStore, list: &[snapshot::KonaChunk]) -> Result<snapshot::Prepared, String> {
+    /// Check the bulk state's parts, of a board whose managed area is `area`, changing nothing.
+    pub fn prepare_parts<'a>(&mut self, parts: &'a [(String, Vec<u32>)], area: (u32, u32)) -> Result<snapshot::Prepared<'a>, String> {
         self.drain();
-        snapshot::prepare(&self.store, &self.tables.lock(), cs, list)
+        snapshot::prepare(&self.store, area, &self.tables.lock(), parts)
     }
 
-    /// Put what `prepare_chunks` read into the store.
-    pub fn apply_chunks(&mut self, p: snapshot::Prepared) -> Result<(), String> {
+    /// Put what `prepare_parts` checked into the store.
+    pub fn apply_parts(&mut self, p: snapshot::Prepared) -> Result<(), String> {
         self.drain();
         let applied = snapshot::apply(&self.store, &mut self.tables.lock(), p);
         self.store.touch();
         applied
     }
 
-    /// Restore the bulk state from chunks.
-    #[allow(dead_code, reason = "the snapshot restore half; only the tests and replays call it so far")]
-    pub fn load_chunks(&mut self, cs: &crate::chunk_store::ChunkStore, list: &[snapshot::KonaChunk]) -> Result<(), String> {
-        let p = self.prepare_chunks(cs, list)?;
-        self.apply_chunks(p)
+    #[cfg(test)]
+    pub fn load_parts(&mut self, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+        let p = self.prepare_parts(parts, self.area())?;
+        self.apply_parts(p)
     }
 
     /// Wire the machine's status-bar inputs into the display.
     pub fn set_status(&self, status: Arc<crate::status::MachineStatus>) {
-        // The same window, whether the machine took `display()` before or after.
-        self.display.set_status(status);
+        // The same window, whether the machine took `displays()` before or after.
+        self.outputs.iter().for_each(|(display, _)| display.set_status(status.clone()));
     }
 
     /// A reader of the store that needs no access to the back end's state.
     pub(super) fn pixels(&self) -> display::Pixels {
-        display::Pixels::new(self.store.clone(), self.map.clone(), self.tables.clone())
+        display::Pixels::new(self.shown.clone(), self.map.clone(), self.tables.clone())
     }
 
     #[allow(dead_code, reason = "for the machine and monitor; nothing reads it yet")]
@@ -434,10 +506,10 @@ impl KonaBackend {
         writeln!(w, "product           {}", c.spec().label)?;
         writeln!(w, "raster managers   {}", c.rm_count)?;
         writeln!(w, "texture per RM    {} MiB", c.texture_bytes_per_rm() >> 20)?;
-        writeln!(w, "managed area      {} x {}", c.managed.0, c.managed.1)?;
-        writeln!(w, "record bound      {} words per pixel", c.record_words())?;
+        writeln!(w, "managed area      {} x {}", self.area().0, self.area().1)?;
+        writeln!(w, "record bound      {} words per pixel", c.record_words_at(self.area()))?;
         writeln!(w, "display handle    {}", if self.handle.is_some() { "attached" } else { "detached" })?;
-        writeln!(w, "display           {} frames, {} retraces completed, thread {}", self.clock.frames(), self.clock.completed(), if self.thread.is_some() { "running" } else { "stopped" })?;
+        writeln!(w, "display           {} frames, thread {}", self.clock.frames(), if self.thread.is_some() { "running" } else { "stopped" })?;
         writeln!(w, "pixel store       {} word arrays of {} x {}", self.store.allocated().len(), self.store.width(), self.store.height())?;
         writeln!(w, "textport          colour {} raster {:?}, {} drawn, {} unmodelled", self.textport.colour(), self.textport.raster(), self.textport.drawn, self.textport.unmodelled)?;
         let x = &self.contexts.current().x;
@@ -478,9 +550,14 @@ impl KonaBackend {
             "memory regions    {} placed, {} copied down, {} swapped out ({} bytes), {} swapped in ({} bytes)",
             r.placed, r.copy_downs, r.swapped_out, r.bytes_out, r.swapped_in, r.bytes_in
         )?;
+        if self.outputs.len() > 1 {
+            for (n, (_, picture)) in self.outputs.iter().enumerate() {
+                writeln!(w, "output {n}          {:?}", *picture.lock())?;
+            }
+        }
         writeln!(w, "display tables    {}", self.tables.lock().describe())?;
-        let on: Vec<usize> = (0..display::channels::CHANNELS).filter(|&c| self.channels.channel[c].enabled).collect();
-        let blanked: Vec<usize> = (0..display::channels::CHANNELS).filter(|&c| self.channels.channel[c].blanked).collect();
+        let on: Vec<u32> = self.channels.present().filter(|(_, c)| c.enabled).map(|(n, _)| n).collect();
+        let blanked: Vec<u32> = self.channels.present().filter(|(_, c)| c.blanked).map(|(n, _)| n).collect();
         writeln!(w, "video channels   enabled {:?}, blanked {:?} (channel 0's, and all while temporarily blanked, are drawn black), frame {} x {}{}", on, blanked, self.channels.frame.0, self.channels.frame.1, if self.channels.blanked { ", all blanked" } else { "" })?;
         let tables = self.tables.lock();
         let dac = tables.dac();
@@ -603,8 +680,8 @@ impl KonaBackend {
         reply
     }
 
-    /// The board is starting: spawn the display thread, which completes retrace
-    /// requests and raises the video interrupt through `handle`.
+    /// The board is starting: spawn the display thread, which raises the
+    /// video interrupt through `handle`.
     pub fn attach(&mut self, handle: DisplayHandle) {
         #[cfg(test)]
         if let Some(hook) = &mut self.hook {
@@ -614,9 +691,15 @@ impl KonaBackend {
             }
             return;
         }
-        let sink = Compositor::new(self.store.clone(), textport::COLOUR_WORD, self.map.clone(), self.tables.clone(), self.display.clone());
-        self.thread = Some(DisplayThread::spawn(self.clock.clone(), handle.clone(), FRAME_PERIOD, sink));
+        let draws: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let mut threads = self.outputs.iter().enumerate().map(|(n, (display, picture))| {
+            let sink = Compositor::new(self.shown.clone(), textport::COLOUR_WORD, self.map.clone(), self.tables.clone(), display.clone()).for_output(n, picture.clone(), draws.clone());
+            DisplayThread::spawn(self.clock.clone(), (n == 0).then(|| handle.clone()), FRAME_PERIOD, sink)
+        });
+        self.thread = threads.next();
+        self.other_threads = threads.collect();
         self.handle = Some(handle);
+        self.sync_video();
     }
 
     pub fn reset(&mut self) {
@@ -626,19 +709,20 @@ impl KonaBackend {
             return;
         }
         self.resets += 1;
-        self.clock.cancel();
+        self.set_area(self.cfg.managed);
         // Jobs queued before the reset finish first: they write the store it clears.
         self.drain();
         // SAFETY: the tiles are drained, and nothing draws until the reset returns.
         unsafe { self.store.reset() };
         self.textport.reset();
         self.tables.lock().reset();
+        self.bus.clear();
         self.contexts.reset();
         self.regions = RegionCounts::default();
         self.dac_cursor_loads = 0;
         self.dac_cursor_refused = 0;
         self.channels.reset();
-        self.sync_blank();
+        self.sync_video();
         self.tex_counts = Default::default();
         self.pix_counts = Default::default();
         self.query_counts = Default::default();
@@ -654,6 +738,11 @@ impl KonaBackend {
         self.pending_config = None;
     }
 
+    /// Join the tile workers, after what is queued has run.
+    pub fn stop_tiles(&mut self) {
+        self.tiles = None;
+    }
+
     pub fn stop(&mut self) {
         #[cfg(test)]
         if let Some(hook) = &self.hook {
@@ -666,11 +755,11 @@ impl KonaBackend {
         // renderer to the main thread (the macOS hang `DisplayStop` exists for),
         // so the request is made before the display thread, which releases the
         // renderer as its last act, is joined.
-        self.display.display_stop().request();
+        self.outputs.iter().for_each(|(display, _)| display.display_stop().request());
         // The display thread joins first: it may be inside a handle call.
         self.thread = None;
+        self.other_threads.clear();
         self.handle = None;
-        self.clock.cancel();
     }
 
     pub fn quiesce(&mut self) {
@@ -795,7 +884,8 @@ impl KonaBackend {
 
     /// Allocate the arrays a job writes, before a worker can see it.
     fn arrays(&self, ds: &raster::DrawState) {
-        ds.colour[..ds.colours as usize].iter().for_each(|&w| self.store.ensure(w as usize));
+        let colours = ds.colours as usize;
+        ds.colour[..colours].iter().chain(ds.low[..colours].iter().filter(|&&w| w != 0)).for_each(|&w| self.store.ensure(w as usize));
         if ds.depth_bits != 0 {
             self.store.ensure(ds.depth_word as usize);
         }
@@ -921,14 +1011,14 @@ impl KonaBackend {
     }
 
     /// A texel read-back (token 0x052): the named level's texels from the texture arena, packed in the
-    /// requested host format and type by the pixel packer under the pack record, with no header. There are two routes,
+    /// requested host format and type by the pixel packer, the width's own bytes a row, with no header. There are two routes,
     /// chosen by the client from the size of the read (established): a read of more than 0x3ff0 bytes comes inside a
     /// select-feed bracket and returns by the bracket's output DMA; a smaller one is bare and returns on the return
     /// page from offset 8, with the completion word written last. The client has no timeout on the bare form, so
     /// every read is answered. A level that is not loaded answers zeros, and so does a format or type the packer does
     /// not know (the whole reply area is zeroed, then the completion word), counted. A read too big to build, or a bare
     /// one whose image would be larger than the page, is refused and counted: only the completion word is posted, or the
-    /// bracket is refused. A read with no context or return page to answer on is counted.
+    /// bracket completes with zeros. A read with no context or return page to answer on is counted.
     ///
     /// Luminance and luminance-alpha come from the sum of red, green and blue clamped at 1.0, as the pipe's colour path
     /// makes them, unless the texture holds one channel, which is read as it is (the table: stage selection established,
@@ -938,7 +1028,7 @@ impl KonaBackend {
         self.tex_counts.reads += 1;
         let c = self.contexts.select(port.context());
         let header = gl::texture::ReadHeader::parse(args);
-        let pack = c.gl.pix.pack;
+        let pack = c.gl.pix.pack.reply();
         let bracket = c.x.bracket_open();
         // What the read answers with: the packed bytes and the row they step by, or nothing to pack.
         enum Answer {
@@ -948,7 +1038,6 @@ impl KonaBackend {
         }
         let sized = header.and_then(|h| {
             let (_, stride) = gl::pixels::row_bytes(h.w as usize, h.format, h.ty, &pack)?;
-            // The bytes the packer will build, which include the pack record's skips: all of them the guest's.
             let bytes = gl::pixels::packed_len(h.w as usize, h.h as usize, h.format, h.ty, 0, &pack).unwrap_or(u64::MAX);
             Some((h, stride, bytes))
         });
@@ -983,10 +1072,11 @@ impl KonaBackend {
         if bracket {
             self.tex_counts.reads_bracketed += 1;
             match (answer, header) {
-                (Answer::Image(bytes, row), Some(h)) => c.x.feed_image(row, h.h, bytes),
-                // Nothing to describe to the bracket: a row of none refuses it.
-                _ => c.x.feed_image(0, 0, Vec::new()),
-            };
+                (Answer::Image(bytes, row), Some(h)) => {
+                    c.x.feed_image(row, h.h, bytes);
+                }
+                _ => c.x.feed_zeros(),
+            }
         } else if port.context().is_some() && port.return_page_valid() {
             match answer {
                 Answer::Image(bytes, _) if bytes.len() <= READ_REPLY_LIMIT => port.post_return(8, &bytes),
@@ -1057,8 +1147,9 @@ impl KonaBackend {
         let screen = self.gl.screen();
         let c = self.contexts.select(port.context());
         let ds = c.gl.draw_state(screen);
-        if let Some(l) = c.gl.layout.clone() {
-            l.colour.chain(l.accumulation).for_each(|w| self.store.ensure(w as usize));
+        if let Some(l) = &c.gl.layout {
+            let low = (0..2).filter_map(|b| c.gl.low_word(l.colour.start + b));
+            l.colour.clone().chain(l.accumulation.clone()).chain(low).for_each(|w| self.store.ensure(w as usize));
         }
         self.arrays(&ds);
         ds
@@ -1107,10 +1198,11 @@ impl KonaBackend {
         if selector == READ_PIXEL_RECTANGLE_BACK_TO_HOST && c.x.bracket_open() {
             let env = gl::pixels::Env { store: &self.store, ds };
             match gl::pixels::read_dma(&c.gl, &mut self.pix_counts, &env, args) {
-                Some((row, rows, bytes)) => c.x.feed_image(row as u32, rows, bytes),
-                // Nothing to describe to the bracket: a row of none refuses it.
-                None => c.x.feed_image(0, 0, Vec::new()),
-            };
+                Some((row, rows, bytes)) => {
+                    c.x.feed_image(row as u32, rows, bytes);
+                }
+                None => c.x.feed_zeros(),
+            }
             return Reply::Done;
         }
         match gl::pixels::plane_command(&mut c.gl, &mut self.pix_counts, &gl::pixels::Env { store: &self.store, ds }, selector, args) {
@@ -1237,23 +1329,15 @@ impl KonaBackend {
                 self.gl.command(&mut c.gl, selector, args, packed, &mut self.prims);
                 self.flush();
             }
-            // With the display thread running, a retrace completes at its next
-            // frame boundary; with none (before the board starts, in a test)
-            // there is no boundary, so it completes at once.
-            Job::Retrace { tag } => match &self.handle {
-                Some(h) if self.thread.is_some() => self.clock.request(h.epoch(), tag),
-                _ => port.retrace_done(tag),
-            },
+            Job::Retrace { tag } => port.set_retrace_tag(tag),
             Job::DmaIn { io, physical, lines, per_line, pitch } => return self.dma_rows(port, io, physical, lines, per_line, pitch),
             Job::FirmwareStart { combination } => {
-                // The store keeps the configured size; a combination that sets another is logged and the
-                // configured size is what the configuration request reports.
+                port.set_retrace_tag(0);
                 let frame = self.channels.start(combination);
-                self.sync_blank();
-                if frame != self.cfg.managed {
-                    crate::dlog!(LogModule::Kona, "kona: the combination set a managed area of {}x{}; the board keeps {}x{}", frame.0, frame.1, self.cfg.managed.0, self.cfg.managed.1);
-                }
-                port.set_managed_size(self.cfg.managed.0, self.cfg.managed.1)
+                self.set_area(frame);
+                self.sync_video();
+                port.set_managed_size(frame.0, frame.1);
+                port.set_pixel_depth(self.channels.depth);
             }
             Job::Command { grammar: Grammar::Gl, selector: CONFIGURE_FRAME_BUFFER_LAYOUT, args, .. } => {
                 self.buffer_config(args);
@@ -1449,7 +1533,7 @@ impl KonaBackend {
                 self.contexts.select(port.context()).x.pixel_rows(&surface, words);
             }
             Job::Data { grammar: Grammar::Kernel, selector: LOAD_CURSOR_IMAGE_BLOCK, args: &[at], words } => self.tables.lock().load_cursor(at, words),
-            Job::Indirect { selector, value } => self.tables.lock().indirect(selector, value),
+            Job::Indirect { selector, value } => self.bus_write(selector, value),
             Job::Video { command: VIDEO_DAC_CURSOR_LOAD, data } => {
                 self.dac_cursor_loads += 1;
                 match display::dac_cursor::DacCursor::from_request(data) {
@@ -1457,9 +1541,16 @@ impl KonaBackend {
                     None => self.dac_cursor_refused += 1,
                 }
             }
+            Job::Video { command: VIDEO_BUS_WRITE, data: &[address, value, ..] } => self.bus_write(address, value),
+            Job::Video { command: VIDEO_BUS_READ, data: &[address, ..] } => {
+                port.post_return(VIDEO_REPLY_OFFSET, &display::channels::framed(BUS_READ_REPLY, &[self.bus_read(address)]));
+            }
             Job::Video { command, data } => {
+                if command == VIDEO_LOAD_XILINX && self.channels.takes_logic(data) {
+                    display::bus::logic_writes(data).into_iter().for_each(|(address, value)| self.bus_write(address, value));
+                }
                 self.channels.set(command, data);
-                self.sync_blank();
+                self.sync_video();
                 // A Get's reply: the id, the data and their sum from byte 8, then the ready word.
                 if let Some(reply) = self.channels.reply(command, data) {
                     port.post_return(VIDEO_REPLY_OFFSET, &reply);

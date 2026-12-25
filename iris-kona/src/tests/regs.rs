@@ -582,12 +582,13 @@ fn the_dma_widget_handle_follows_the_register() {
     assert_eq!(handle.load(std::sync::atomic::Ordering::Relaxed), 9);
     f.w(WIDGET_CONTROL, 5 << 22);
     assert_eq!(handle.load(std::sync::atomic::Ordering::Relaxed), 5);
-    let dir = crate::test_temp::TempPath::dir("kona-widget-handle");
-    let cs = crate::chunk_store::ChunkStore::new(dir.join("saves"));
-    let saved = f.kona.save_chunks(&cs).unwrap();
+    f.kona.stop();
+    let (metadata, saved) = f.kona.snapshot_parts().unwrap();
+    f.kona.start();
     f.w(WIDGET_CONTROL, 2 << 22);
+    f.kona.stop();
     assert_eq!(handle.load(std::sync::atomic::Ordering::Relaxed), 2);
-    f.kona.load_chunks(&cs, &saved).unwrap();
+    f.kona.restore_snapshot_parts(&metadata, &saved).unwrap();
     assert_eq!(handle.load(std::sync::atomic::Ordering::Relaxed), 5);
     f.kona.power_on();
     assert_eq!(handle.load(std::sync::atomic::Ordering::Relaxed), 9);

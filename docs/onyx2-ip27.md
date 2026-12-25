@@ -5,8 +5,8 @@ Hubs are hosts of the one Crossbow, which carries the BaseIO-G at widget 15 and
 the graphics slot at widget 8. Two nodes are joined by the direct cable. The
 machine runs on the IOC3's first serial port. With no graphics entry
 the graphics slot holds a test widget that answers its
-identification word and nothing else; a `kona` entry with `model = "ir2"`, `"ir2e"` or `"ir3"` puts an
-InfiniteReality2, 2E or 3 pipe there (the 3 is inferred), with `raster_managers` one or two (`iris-kona/src`), whose
+identification word and nothing else; a `kona` entry with `model = "ir2"`, `"ir2e"`, `"ir3"` or `"ir4"` puts an
+InfiniteReality2, 2E, 3 or 4 pipe there (the 3 is inferred), with `raster_managers` one or two (`iris-kona/src`), whose
 window is the machine's display. Its `flash` names a file that keeps the
 pipe's flash EEPROM between runs.
 
@@ -51,7 +51,7 @@ A disk installed on an Onyx2 boots; the machine cannot install without a pipe.
   [Origin 2000 deskside's](origin2000-ip27.md), with its limits.
 - The pipe's interrupt packets and DMA reach the Hub at the widget the guest
   programs into it (widget 9 with two nodes, 10 with one), behind that
-  widget's Crossbow link.
-- Snapshots cover an Onyx2 of one or two nodes without a pipe, as on the
-  [Origin 2000](origin2000-ip27.md). With a pipe a save or load is refused: the pipe can save its own state, but it is not yet part of the
-  machine's snapshot.
+  widget's Crossbow link. That Hub passes an interrupt on to the node its
+  address names.
+- Snapshots cover an Onyx2 of one or two nodes, the pipe included, as on the
+  [Origin 2000](origin2000-ip27.md).

@@ -64,7 +64,7 @@ use crate::defs::*;
 use super::gc::{Gc, Status, Target};
 use super::state::XState;
 use super::fill::{apply, Plan, Refused};
-use crate::back::raster::Surface;
+use crate::back::raster::{deep, Surface};
 
 pub const X_PIXEL_SETUP: u32 = WINDOW_SYSTEM_PIXEL_PATH_SET_UP;
 pub const X_PIXEL_COPY: u32 = WINDOW_SYSTEM_PIXEL_COPY;
@@ -129,7 +129,7 @@ pub const MAX_WRITE_WORDS: usize = 16 << 20;
 const READ_LIMIT: usize = 0x4000 - 8;
 
 /// A write that has announced its rows and waits for them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Pending {
     x: i32,
     y: i32,
@@ -191,13 +191,8 @@ pub struct Pixel {
 }
 
 impl Pixel {
-    /// Whether a write waits for its rows or a read bracket is open, neither of which a
-    /// snapshot carries.
-    pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.read_dma.is_some()
-    }
-
-    /// The set-up, as the stream module reads and writes it (the counters are not saved).
+    /// The set-up, a write waiting for its rows and an open read bracket, as the stream module
+    /// reads and writes them (the counters are not saved).
     pub fn visit<S: crate::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
         let Self { setup: _, pending: _, read_dma: _, counts: _, row: _ } = self;
@@ -206,8 +201,32 @@ impl Pixel {
                 s.u32(w);
             }
         });
-        if s.loading() {
+        s.opt(&mut self.pending, |s, p| {
+            s.i32(&mut p.x);
+            s.i32(&mut p.y);
+            s.usize(&mut p.words);
+            s.bool(&mut p.dma);
+        });
+        s.opt(&mut self.read_dma, |s, d| {
+            s.u32s(&mut d.descriptor);
+            s.bool(&mut d.refused);
+            s.u32s(&mut d.header);
+            s.bool(&mut d.texels);
+            let mut has = d.data.is_some();
+            s.bool(&mut has);
+            if s.loading() {
+                d.data = has.then(Vec::new);
+            }
+            if let Some(v) = &mut d.data {
+                s.vec_u8(v);
+            }
+        });
+        if s.loading() && self.pending.is_some_and(|p| p.words == 0) {
+            s.fail("a saved pixel write waits for no rows");
             self.pending = None;
+        }
+        if s.loading() && self.read_dma.as_ref().is_some_and(|d| !d.refused && d.buffer().is_none()) {
+            s.fail("a saved read bracket names no buffer");
             self.read_dma = None;
         }
     }
@@ -226,7 +245,7 @@ impl Pixel {
 /// A read bracket the kernel opened with select-feed start: where the host
 /// buffer is and how its lines lie, and, once the read inside it has run, the
 /// bytes waiting for the bracket's finish.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct ReadDma {
     descriptor: [u32; 6],
     refused: bool,
@@ -492,6 +511,14 @@ fn walk_kind(p: &Plan<'_>, kind: u8, c: &Conv, g: &Geo, words: &[u32], spans: &m
 fn draw_image<const GX: u32, const NEEDS: bool>(p: &Plan<'_>, kind: u8, c: &Conv, g: &Geo, words: &[u32], spans: &mut Vec<(i64, i64)>, pad: &mut Vec<u32>) {
     let gc = &p.gc;
     walk_kind(p, kind, c, g, words, spans, pad, |i, src| {
+        if let Some(low) = &p.low[0] {
+            if NEEDS {
+                // SAFETY: the walk clips to the bounds, which are inside the managed area.
+                return unsafe { p.write_deep::<GX>(low, i, (src, 0)) };
+            }
+            // SAFETY: as above.
+            unsafe { low.store(i, 0) };
+        }
         let old = if NEEDS {
             // SAFETY: the walk clips to the bounds, which are inside the managed area.
             unsafe { p.array.load(i) }
@@ -525,9 +552,27 @@ fn draw_by_op(p: &Plan<'_>, kind: u8, c: &Conv, g: &Geo, words: &[u32], spans: &
 
 /// Store one row of source words under the logic operation, a constant of the
 /// loop: `row[0]` lands at column `x0`, the spans are the columns the clip lets
-/// through, `dbase` the destination row's first index.
+/// through, `dbase` the destination row's first index. Behind the words of a
+/// buffer that keeps twelve bits come its second words.
 fn copy_row<const GX: u32>(plan: &Plan<'_>, row: &[u32], spans: &[(i64, i64)], dbase: usize, x0: i64) {
     for &(a, c) in spans {
+        if let Some(low) = &plan.low[0] {
+            let (words, rest) = row.split_at(row.len() / 2);
+            let from = (a - x0) as usize..(c - x0) as usize;
+            for (i, (&word, &rest)) in words[from.clone()].iter().zip(&rest[from]).enumerate() {
+                let d = dbase + a as usize + i;
+                // SAFETY: the spans are inside the bounds, which are inside the managed area.
+                unsafe {
+                    if GX == 3 && !plan.needs {
+                        plan.array.store(d, word);
+                        low.store(d, deep::known(rest));
+                    } else {
+                        plan.write_deep::<GX>(low, d, (word, rest));
+                    }
+                }
+            }
+            continue;
+        }
         for x in a..c {
             let d = dbase + x as usize;
             // SAFETY: the spans are inside the bounds, which are inside the managed area.
@@ -593,7 +638,9 @@ fn copy_rows(plan: &Plan<'_>, s: &Setup, [sx, sy, dx, dy]: [i64; 4], spans: &mut
         let (sbase, dbase) = ((top - (sy + j)) as usize * pitch, (top - (dy + j)) as usize * pitch);
         row.clear();
         // SAFETY: as above.
-        row.extend((i0..i1).map(|i| unsafe { array.load(sbase + (sx + i) as usize) }));
+        for a in [Some(array), plan.low[0]].iter().flatten() {
+            row.extend((i0..i1).map(|i| unsafe { a.load(sbase + (sx + i) as usize) }));
+        }
         plan.row_spans(dy + j, dx + i0, dx + i1, spans);
         copy_by_op(plan, row, spans, dbase, dx + i0);
     }
@@ -667,20 +714,21 @@ impl XState {
         self.pixel.counts.unexpected += 1;
     }
 
-    /// The rows of the open write, as the words of the data run or the DMA
-    /// packet. A count that is not what the setup announced draws nothing.
+    /// The rows of the open write, as the data run's or the DMA packet's words. A count that is not what the
+    /// setup announced, or announces now, draws nothing.
     pub fn pixel_rows(&mut self, surface: &Surface<'_>, words: &[u32]) {
         let Some(p) = self.pixel.pending.take() else {
             self.pixel.counts.unexpected += 1;
             return;
         };
-        if words.len() != p.words {
+        // The set-up can change while the rows are on their way: they must fit the image it names now.
+        let setup = self.pixel.setup.filter(|s| s.words().is_some_and(|(_, all)| all == words.len()));
+        let (true, Some(setup)) = (words.len() == p.words, setup) else {
             self.pixel.counts.short += 1;
             return;
-        }
+        };
         self.pixel.counts.writes += 1;
         self.pixel.counts.dma_writes += p.dma as u64;
-        let Some(setup) = self.pixel.setup else { return };
         let Some((stride, _)) = setup.words() else { return };
         let gc = match decode_write(&self.gc, &setup) {
             Ok(gc) => gc,
@@ -778,32 +826,36 @@ impl XState {
         self.pixel.read_dma.is_some()
     }
 
-    /// A read-back's bytes (a texel read-back, token 0x052, or a GL pixel read) for the open
-    /// bracket: the packed image, `rows` rows of `row` bytes. The client's descriptor names the
-    /// image's padded length as one line with no stride, and the bracket's finish
-    /// writes the bytes there from its first byte. A descriptor of `rows` lines of `row` is taken
-    /// too. Any other length refuses the bracket, counted, as an X read's would be. False when no
-    /// bracket is open.
+    /// A read-back's bytes for the open bracket, `rows` rows of `row`; the descriptor must name that length,
+    /// with a gap or as one line, else it completes with zeros. False when no bracket is open.
     pub fn feed_image(&mut self, row: u32, rows: u32, mut data: Vec<u8>) -> bool {
         let Some(mut dma) = self.pixel.read_dma.take() else { return false };
-        let header = [0, 0, row, rows, 1, 0, 0];
-        let d = dma.descriptor;
+        let (d, total) = (dma.descriptor, row as u64 * rows as u64);
+        let lines = d[3] == row || (d[3] == d[2] && d[4] == 0);
+        if dma.refused || dma.data.is_some() || total == 0 || d[2] as u64 != total || !lines {
+            self.pixel.read_dma = Some(dma);
+            self.feed_zeros();
+            return true;
+        }
+        // The packer pads to whole words.
+        data.truncate(total as usize);
+        dma.texels = true;
+        dma.data = Some(data);
+        self.pixel.read_dma = Some(dma);
+        true
+    }
+
+    /// A read-back the model cannot answer: the open bracket completes with zeros for the length its
+    /// descriptor fixes. The kernel kills the pipe if a bracket's finish never comes.
+    pub fn feed_zeros(&mut self) {
+        let Some(dma) = &mut self.pixel.read_dma else { return };
         if dma.refused || dma.data.is_some() {
             dma.refused = true;
             dma.data = None;
-        } else if d[2] as usize == data.len() && d[3] == d[2] && d[4] == 0 && dma.buffer().is_some() {
-            dma.texels = true;
-            dma.data = Some(data);
-        } else if !dma.matches(&header) {
-            dma.refused = true;
-            dma.data = None;
         } else {
-            data.resize(row as usize * rows as usize, 0);
-            dma.header = header;
-            dma.data = Some(data);
+            dma.texels = true;
+            dma.data = Some(vec![0; dma.descriptor[2] as usize]);
         }
-        self.pixel.read_dma = Some(dma);
-        true
     }
 
     /// Select-feed start (0x1f5): a bracket whose read will be written to a
@@ -846,7 +898,8 @@ impl XState {
     /// The bytes of the rectangle at `args`, or why the store cannot answer
     /// it: the setup or context is not a form the X server's reads send, the
     /// rectangle is off the screen or too big for the page, or a source word
-    /// is not a main-plane colour of the width the packing takes.
+    /// is too wide to be an index. A 24-bit reply's fourth byte is zero, not the
+    /// pixel's alpha (inferred; the X server's use of that byte is not known).
     fn read_payload(&mut self, surface: &Surface<'_>, args: &[u32], limit: usize) -> Result<Vec<u8>, &'static str> {
         let &[x, y] = <&[u32; 2]>::try_from(args).map_err(|_| "not two words")?;
         let s = self.pixel.setup.ok_or("no setup loaded")?;
@@ -884,7 +937,7 @@ impl XState {
             return Err("payload exceeds the room for it");
         }
         let array = surface.array();
-        let limit = if rgb { 0xff_ffff } else { 0xffff };
+        let limit = if rgb { u32::MAX } else { 0xffff };
         let at = |c: i64, r: i64| (sh as i64 - 1 - y - r) as usize * array.pitch() + (x + c) as usize;
         // Every source is checked before any of the reply is made.
         for r in 0..height {
@@ -910,7 +963,7 @@ impl XState {
             };
         }
         match bytes {
-            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&word.to_be_bytes())),
+            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&(word & 0xff_ffff).to_be_bytes())),
             2 => rows!(2, |word: u32, px: &mut [u8]| px.copy_from_slice(&(((word >> 4) & 0xfff) as u16).to_be_bytes())),
             _ => rows!(1, |word: u32, px: &mut [u8]| px[0] = (word >> 8) as u8),
         }
@@ -989,6 +1042,9 @@ impl XState {
                     Some(array) => {
                         plan.pitch = array.pitch();
                         plan.array = array;
+                        if back {
+                            plan.low = [plan.low[1], None];
+                        }
                         copy_rows(&plan, s, rect, &mut spans, &mut row)
                     }
                     None => Verdict::Done,
@@ -1034,6 +1090,29 @@ mod tests {
     const GLYPH: [u32; 13] = [0xfff0, 0x123 | 4 << 20, 0, 0, 0xf00fff, 0, 0x180c, 0x40001, 1, 6, 0, 1, 1];
     /// An opaque one-bit image: foreground index 0x1230, background 0x10.
     const OPAQUE_GC: [u32; 13] = [0x1230, 0, 0x10, 0, 0xf00fff, 0, 0x180c, 0x40001, 1, 6, 5, 1, 1];
+
+    /// Every write announces some words, so one saved waiting for none is refused.
+    #[test]
+    fn a_saved_write_that_waits_for_nothing_is_refused() {
+        let refused = |words| {
+            let mut p = Pixel { pending: Some(Pending { words, ..Default::default() }), ..Default::default() };
+            crate::stream::refusal(|w| p.visit(w), |r| Pixel::default().visit(r))
+        };
+        assert_eq!(refused(1), "");
+        assert!(refused(0).contains("waits for no rows"));
+    }
+
+    /// A bracket whose descriptor names no buffer is marked refused when it opens, so a saved one that is not is
+    /// refused: its length would be allocated.
+    #[test]
+    fn a_saved_read_bracket_that_names_no_buffer_is_refused() {
+        let load = |length, refused| {
+            let mut p = Pixel { read_dma: Some(ReadDma { descriptor: [0x100, 0x9000, length, 64, 0, 0], refused, ..Default::default() }), ..Default::default() };
+            crate::stream::refusal(|w| p.visit(w), |r| Pixel::default().visit(r))
+        };
+        assert_eq!([load(128, false), load(u32::MAX, true)], ["", ""]);
+        assert!(load(u32::MAX, false).contains("names no buffer"));
+    }
 
     fn rig(gc: &[u32; 13]) -> (XState, PixelStore) {
         let mut x = XState::default();
@@ -1419,8 +1498,11 @@ mod tests {
         // So is a rectangle off the screen, and a source too wide for the packing.
         cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 2, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[31, 0]), Next::Return(vec![0; READ_LIMIT]));
-        s.write(0, 31, 1, 0x100_0000);
-        cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 1, 1, 0]);
+        s.write(0, 31, 1, 0x1_0000);
+        let mut gc = [0u32; 13];
+        gc[6..].copy_from_slice(&[0x180c, 0x40001, 1, 6, 5, 1, 1]);
+        x.command(0x129, &gc);
+        cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 1, 0, 8, 1, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[0, 0]), Next::Return(vec![0; READ_LIMIT]));
         let c = x.pixel_counts();
         assert_eq!((c.reads, c.reads_refused, c.fb_word_reads), (6, 3, 1));

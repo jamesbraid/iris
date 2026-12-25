@@ -23,6 +23,7 @@ use toml::Value;
 
 use crate::chunk_store::{get_chunks_as_words, put_words_as_chunks, ChunkHash, ChunkStore};
 use crate::machine_state::GuestState;
+use crate::traits::{BoardParts, SaveableBoard};
 use crate::workstation::Workstation;
 
 /// On-disk schema version for the snapshot directory layout. Bumped when a
@@ -668,36 +669,48 @@ impl Image<'_> {
         self.files.iter().find(|f| f.0 == name).map(|f| &f.1[..]).ok_or_else(|| format!("snapshot has no file {name}"))
     }
 
-    pub fn board(&self, state: &str) -> Option<&Board> {
-        self.boards.iter().find(|b| b.state == state)
+    /// Put each board's state back into it.
+    pub fn restore_boards(&self, boards: Vec<BoardRef>) -> Result<(), String> {
+        for (state, list, board) in boards {
+            let saved = self.boards.iter().find(|b| b.state == state)
+                .ok_or_else(|| format!("snapshot has no state for the configured {} board ({state})", list.label()))?;
+            board.restore_snapshot_parts(&saved.metadata, &saved.parts)?;
+        }
+        Ok(())
     }
 }
+
+/// A machine's graphics board: the state its metadata is kept in, the list its parts go in, and the board.
+pub type BoardRef<'a> = (String, BoardList, &'a dyn SaveableBoard);
 
 /// A graphics board's state: its metadata, kept as `<state>.bin`, and its large named parts.
 pub struct Board {
     pub state: String,
     pub list: BoardList,
     pub metadata: String,
-    pub parts: Vec<(String, Vec<u32>)>,
+    pub parts: BoardParts,
 }
 
 impl Board {
-    pub fn new(state: impl Into<String>, list: BoardList, (metadata, parts): (String, Vec<(String, Vec<u32>)>)) -> Self {
-        Self { state: state.into(), list, metadata, parts }
+    pub fn capture(boards: Vec<BoardRef>) -> Result<Vec<Self>, String> {
+        boards.into_iter().map(|(state, list, board)| {
+            let (metadata, parts) = board.snapshot_parts()?;
+            Ok(Self { state, list, metadata, parts })
+        }).collect()
     }
 }
 
 /// The list of `chunks.bin` that holds a kind of board's parts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BoardList { Impact, Vpro, Gr2 }
+pub enum BoardList { Impact, Vpro, Gr2, Kona }
 
 impl BoardList {
     fn label(self) -> &'static str {
-        match self { Self::Impact => "IMPACT", Self::Vpro => "VPro", Self::Gr2 => "GR2" }
+        match self { Self::Impact => "IMPACT", Self::Vpro => "VPro", Self::Gr2 => "GR2", Self::Kona => "InfiniteReality" }
     }
 
     fn of(self, c: &mut ChunksManifest) -> &mut Vec<NamedChunk> {
-        match self { Self::Impact => &mut c.mgras_chunks, Self::Vpro => &mut c.odyssey_chunks, Self::Gr2 => &mut c.gr2_chunks }
+        match self { Self::Impact => &mut c.mgras_chunks, Self::Vpro => &mut c.odyssey_chunks, Self::Gr2 => &mut c.gr2_chunks, Self::Kona => &mut c.kona_chunks }
     }
 }
 
@@ -863,7 +876,7 @@ pub fn read<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str) -> Result<
         (true, None) => return Err("snapshot has no framebuffer for the configured graphics board".into()),
         (false, _) => None,
     };
-    for list in [BoardList::Impact, BoardList::Vpro, BoardList::Gr2] {
+    for list in [BoardList::Impact, BoardList::Vpro, BoardList::Gr2, BoardList::Kona] {
         let label = list.label();
         let saved = std::mem::take(list.of(&mut chunks));
         let wanted: Vec<_> = want.boards.iter().filter(|b| b.1 == list).map(|b| b.0.as_str()).collect();
@@ -974,8 +987,8 @@ pub struct ChunksManifest {
     pub bank_chunks: [Vec<ChunkHash>; 4],
     /// REX3 framebuffer chunks: (rgb, aux). `None` when running headless.
     pub framebuffer_chunks: Option<(Vec<ChunkHash>, Vec<ChunkHash>)>,
-    /// The KONA pipe's pixel store and cursor memory; empty when the machine has none.
-    pub kona_chunks: Vec<crate::dev::kona::KonaChunk>,
+    /// Named InfiniteReality state; empty when the machine has no such pipe.
+    pub kona_chunks: Vec<NamedChunk>,
     /// Named IMPACT architectural state; empty when the machine has no IMPACT board.
     pub mgras_chunks: Vec<NamedChunk>,
     /// Named VPro architectural state and VRAM; empty when the machine has no VPro board.
@@ -1008,13 +1021,7 @@ impl ChunksManifest {
                     .iter()
                     .flat_map(|(rgb, aux)| rgb.iter().chain(aux.iter())),
             )
-            // A zero chunk's place holds the zero hash, which the store never holds.
-            .chain(
-                self.kona_chunks
-                    .iter()
-                    .flat_map(|c| c.hashes.iter())
-                    .filter(|h| **h != [0u8; 32]),
-            )
+            .chain(self.kona_chunks.iter().flat_map(|c| c.hashes.iter()))
             .chain(self.mgras_chunks.iter().flat_map(|c| c.hashes.iter()))
             .chain(self.odyssey_chunks.iter().flat_map(|c| c.hashes.iter()))
             .chain(self.gr2_chunks.iter().flat_map(|c| c.hashes.iter()))
@@ -1039,24 +1046,22 @@ mod tests {
     }
 
     /// The manifest names every chunk an InfiniteReality board saved, so the
-    /// garbage collector keeps them, and not the zero marker; and it round-trips
+    /// garbage collector keeps them; and it round-trips
     /// through postcard as the registry reads it.
     #[test]
     fn the_manifest_keeps_the_kona_boards_chunks_alive() {
-        use crate::dev::kona::KonaChunk;
         let d = crate::test_temp::TempPath::dir("manifest-kona-gc");
         let cs = ChunkStore::new(&*d);
         let a = cs.put(b"texture page").unwrap();
         let b = cs.put(b"frame buffer page").unwrap();
-        let zero = [0u8; 32];
         let list = vec![
-            KonaChunk { name: "texture-g3-1".into(), hashes: vec![a, zero] },
-            KonaChunk { name: "frame-1".into(), hashes: vec![b] },
+            NamedChunk { name: "texture-g3-1".into(), words: 3, hashes: vec![a] },
+            NamedChunk { name: "pixel-1".into(), words: 5, hashes: vec![b] },
         ];
         let orphan = cs.put(b"nothing refers to this").unwrap();
         let m = ChunksManifest { kona_chunks: list.clone(), ..Default::default() };
         let live: std::collections::HashSet<_> = m.referenced_hashes().copied().collect();
-        assert!(live.contains(&a) && live.contains(&b) && !live.contains(&zero));
+        assert!(live.contains(&a) && live.contains(&b));
         cs.gc(&live).unwrap();
         assert!(cs.has(&a) && cs.has(&b), "the board's chunks survive");
         assert!(!cs.has(&orphan), "an unreferenced one does not");
@@ -1069,8 +1074,9 @@ mod tests {
     fn a_chunks_manifest_of_the_current_layout_round_trips_and_garbage_is_refused() {
         let mut m = ChunksManifest::default();
         m.bank_chunks[2].push([7; 32]);
-        m.kona_chunks.push(crate::dev::kona::KonaChunk {
-            name: "state-9".into(),
+        m.kona_chunks.push(NamedChunk {
+            name: "state".into(),
+            words: 9,
             hashes: vec![[9; 32]],
         });
         m.mgras_chunks.push(NamedChunk {

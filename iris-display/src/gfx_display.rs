@@ -337,10 +337,12 @@ pub enum GraphicsBoard {
     /// InfiniteReality2E: GE16-4, RM9, 64 MB texture.
     Ir2e,
     Ir3,
+    /// InfiniteReality4: GE16-4, RM11, 1 GB texture.
+    Ir4,
 }
 
 impl GraphicsBoard {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Newport,
         Self::Xz,
         Self::Elan,
@@ -349,7 +351,7 @@ impl GraphicsBoard {
         Self::HighImpact,
         Self::MaxImpact,
         Self::V6, Self::V8, Self::V10, Self::V12,
-        Self::Ir2, Self::Ir2e, Self::Ir3,
+        Self::Ir2, Self::Ir2e, Self::Ir3, Self::Ir4,
     ];
 
     pub fn label(self) -> &'static str {
@@ -368,6 +370,7 @@ impl GraphicsBoard {
             Self::Ir2 => "InfiniteReality2",
             Self::Ir2e => "InfiniteReality2E",
             Self::Ir3 => "InfiniteReality3",
+            Self::Ir4 => "InfiniteReality4",
         }
     }
 
@@ -387,6 +390,7 @@ impl GraphicsBoard {
             Self::Ir2 => "ir2",
             Self::Ir2e => "ir2e",
             Self::Ir3 => "ir3",
+            Self::Ir4 => "ir4",
         }
     }
 
@@ -396,7 +400,7 @@ impl GraphicsBoard {
             Self::Xz | Self::Elan | Self::Extreme => "express",
             Self::SolidImpact | Self::HighImpact | Self::MaxImpact => "impact",
             Self::V6 | Self::V8 | Self::V10 | Self::V12 => "vpro",
-            Self::Ir2 | Self::Ir2e | Self::Ir3 => "kona",
+            Self::Ir2 | Self::Ir2e | Self::Ir3 | Self::Ir4 => "kona",
         }
     }
 

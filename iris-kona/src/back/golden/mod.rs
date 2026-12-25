@@ -2,8 +2,8 @@
 //! per-pixel module, against pinned hashes, and a tiled run against an inline one.
 
 use super::raster::ops::{BlendEq, BlendFactor, Compare, LogicOp, Ownership, StencilOp};
-use super::store::DID_PLANE;
-use super::raster::{ClearReq, DrawState, Prims, Rect, WVertex};
+use super::store::{DEEP_PLANES, DID_PLANE};
+use super::raster::{BlendState, ClearReq, DrawState, Prims, Rect, WVertex};
 use super::store::PixelStore;
 use super::KonaBackend;
 use crate::KonaConfig;
@@ -738,6 +738,11 @@ fn triangle_fill_rate() {
         d.blend.enabled = true;
         d.blend.src = BlendFactor::SrcAlpha;
         d.blend.dst = BlendFactor::OneMinusSrcAlpha;
+    });
+    scene("12-bit colour only", &|d| (d.depth_test, d.low) = (false, [DEEP_PLANES as u32, 0]));
+    scene("12-bit blended", &|d| {
+        (d.depth_test, d.low) = (false, [DEEP_PLANES as u32, 0]);
+        d.blend = BlendState { enabled: true, src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, ..BlendState::default() };
     });
     scene("polygon stipple", &|d| d.polygon_stipple = Some([0xaaaa_aaaa; 32]));
 }

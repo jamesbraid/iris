@@ -335,7 +335,7 @@ fn pipe_commands(hub: &Arc<Hub>, words: &[u32]) {
 fn a_two_node_onyx2_builds_with_a_pipe_that_answers_its_widget_identity() {
     use crate::config::GraphicsBoard;
     big_stack(|| {
-        for (model, raster_managers) in [(GraphicsBoard::Ir2, 1), (GraphicsBoard::Ir2, 2), (GraphicsBoard::Ir3, 1)] {
+        for (model, raster_managers) in [(GraphicsBoard::Ir2, 1), (GraphicsBoard::Ir2, 2), (GraphicsBoard::Ir3, 1), (GraphicsBoard::Ir4, 2)] {
             let board = crate::devices::BoardConfig { model, raster_managers, ..Default::default() };
             let dir = TempPath::dir("ip27-pipe");
             let m = test_support::machine(&onyx2_with(&dir, 2, board)).unwrap();
@@ -352,6 +352,21 @@ fn a_two_node_onyx2_builds_with_a_pipe_that_answers_its_widget_identity() {
         }
     });
 }
+/// A pipe with `heads` gives the machine a display for each, up to what its display generator drives.
+#[test]
+fn the_pipe_gives_a_display_for_each_head() {
+    use crate::devices::BoardConfig;
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-heads");
+        let board = |heads| BoardConfig { heads: Some(heads), display: Some(crate::dev::kona::KonaDisplay::Dg5_2), ..BoardConfig::new(crate::config::GraphicsBoard::Ir2) };
+        let m = test_support::machine(&onyx2_with(&dir, 1, board(2))).unwrap();
+        let shown: Vec<_> = (0..3).map(|n| crate::workstation::Workstation::display(&m, n).is_some()).collect();
+        assert_eq!(shown, [true, true, false]);
+        drop(m);
+        let e = test_support::machine(&onyx2_with(&dir, 1, board(3))).err().unwrap();
+        assert!(e.contains("2 channels"), "{e}");
+    });
+}
 #[test]
 fn without_a_board_the_graphics_slot_holds_the_test_widget() {
     big_stack(|| {
@@ -364,11 +379,11 @@ fn without_a_board_the_graphics_slot_holds_the_test_widget() {
 fn the_deskside_takes_an_ir2_ir2e_or_ir3_pipe_with_one_or_two_raster_managers() {
     use crate::config::{GraphicsBoard, MachineConfig};
     use crate::devices::{ConfiguredDevice, DeviceModel};
-    for (arg, model, rms) in [("kona,model=ir2", GraphicsBoard::Ir2, 1), ("kona,model=ir2,raster_managers=2", GraphicsBoard::Ir2, 2), ("kona,model=ir2e,raster_managers=2", GraphicsBoard::Ir2e, 2), ("kona,model=ir3", GraphicsBoard::Ir3, 1)] {
+    for (arg, model, rms) in [("kona,model=ir2", GraphicsBoard::Ir2, 1), ("kona,model=ir2,raster_managers=2", GraphicsBoard::Ir2, 2), ("kona,model=ir2e,raster_managers=2", GraphicsBoard::Ir2e, 2), ("kona,model=ir3", GraphicsBoard::Ir3, 1), ("kona,model=ir4", GraphicsBoard::Ir4, 1)] {
         let DeviceModel::Board(b) = ConfiguredDevice::from_arg(arg).unwrap().device else { panic!("{arg}") };
         assert_eq!((b.model, b.raster_managers), (model, rms), "{arg}");
     }
-    assert_eq!(MachineProfile::Onyx2Ip27.graphics_boards(), [GraphicsBoard::Ir2, GraphicsBoard::Ir2e, GraphicsBoard::Ir3]);
+    assert_eq!(MachineProfile::Onyx2Ip27.graphics_boards(), [GraphicsBoard::Ir2, GraphicsBoard::Ir2e, GraphicsBoard::Ir3, GraphicsBoard::Ir4]);
     for other in [MachineProfile::OctaneIp30, MachineProfile::Origin2000Ip27, MachineProfile::Origin200Ip29, MachineProfile::IndyIp24, MachineProfile::Indigo2Ip22] {
         assert!(other.graphics_boards().iter().all(|b| crate::dev::kona::KonaProduct::of_board(*b).is_none()), "{other:?}");
     }
@@ -471,6 +486,56 @@ fn the_pipe_sends_dma_and_interrupts_to_the_hub_the_guest_names() {
             pipe_store(from, INT_CAUSE, 0x20);
             assert_eq!(m.nodes[node].chip.decode.physical().write32(REASON_PAGE, 0), BUS_OK);
         }
+        m.stop();
+    });
+}
+/// Which nodes hold the pipe's interrupt pending once it posts one to `node` through the Hub at `widget`.
+fn pipe_interrupt_heard(m: &Machine<Hub, NodeFlash>, widget: u32, node: u32) -> Vec<bool> {
+    use crate::dev::hub::regs;
+    const VECTOR: u32 = 0x11;
+    let hub = &m.nodes[0].chip;
+    let heard = || m.nodes.iter().map(|n| n.chip.read64(regs::PI_INT_PEND0::OFFSET).data >> VECTOR & 1 != 0).collect::<Vec<_>>();
+    // Widget control, the interrupt destination (I/O view and the node, above the widget), the vectors.
+    for (off, v) in [(0x24, widget << 22), (0x34, widget << 16 | 0x8000 | node << 6), (0x3c, 0x180_0090), (0x5c, 0x3e_2210)] {
+        pipe_store(hub, off, v);
+    }
+    pipe_commands(hub, &[0x1f1, 0x1000_0300, 0, 0x4000, 0x1f8, 0x103]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !heard().contains(&true) {
+        assert!(std::time::Instant::now() < deadline, "the pipe posted nothing");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    heard()
+}
+/// The kernel can place the pipe's interrupts on either node, and names it in the packet's address: the
+/// Hub at the pipe's widget passes them on.
+#[test]
+fn a_pipe_interrupt_reaches_the_node_its_address_names() {
+    use crate::dev::hub::regs;
+    use crate::traits::Device;
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-pipe-node");
+        let board = crate::devices::BoardConfig::new(crate::config::GraphicsBoard::Ir2);
+        let mut m = test_support::machine(&onyx2_with(&dir, 2, board)).unwrap();
+        m.restart_peripherals();
+        // As the PROM numbers an Onyx2: the first slot's node holds 1, the second's, at widget 9, holds 0.
+        for (slot, number) in [(0, 1u64), (1, 0)] {
+            assert_eq!(m.nodes[slot].chip.write64(regs::NI_STATUS_REV_ID::OFFSET, number << 8), BUS_OK);
+        }
+        assert_eq!(pipe_interrupt_heard(&m, 9, 1), [true, false], "node 1 did not hear it");
+        m.stop();
+    });
+}
+/// With one node board the Hub is at widget 10, and the address names its node.
+#[test]
+fn a_pipe_interrupt_reaches_the_only_node() {
+    use crate::traits::Device;
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-pipe-one-node");
+        let board = crate::devices::BoardConfig::new(crate::config::GraphicsBoard::Ir2);
+        let mut m = test_support::machine(&onyx2_with(&dir, 1, board)).unwrap();
+        m.restart_peripherals();
+        assert_eq!(pipe_interrupt_heard(&m, 10, 0), [true]);
         m.stop();
     });
 }
@@ -663,4 +728,18 @@ fn a_restored_two_node_origin_2000_continues_from_the_saved_state() {
 #[test]
 fn a_restored_two_node_onyx2_continues_from_the_saved_state() {
     test_support::a_restored_machine_continues(ONYX2_PROFILE, 2, 1);
+}
+
+/// An Onyx2's InfiniteReality pipe saves and restores with the machine: its registers come back.
+#[test]
+fn a_restored_onyx2_with_a_pipe_continues_from_the_saved_state() {
+    big_stack(|| {
+        let dir = TempPath::dir("ip27-snapshot-pipe");
+        let mut cfg = onyx2_with(&dir, 1, crate::devices::BoardConfig::new(crate::config::GraphicsBoard::Ir2));
+        crate::dev::serial_host::tests::free_ports(&mut cfg);
+        crate::sn::tests::a_restored_machine_continues(cfg, &dir, test_support::machine, |m| {
+            pipe_store(&m.nodes[0].chip, 0x3c, 0x180_0090);
+            pipe_store(&m.nodes[0].chip, 0x5c, 0x3e_2210);
+        });
+    });
 }

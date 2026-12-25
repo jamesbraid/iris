@@ -24,7 +24,6 @@ use super::defs::*;
 use super::flash::FLASH_SIZE;
 use super::front::{Front, Host};
 use parking_lot::Mutex;
-use super::ident;
 use super::back::KonaBackend;
 use super::job::{Job};
 use super::pipe::{Core, LoadSection};
@@ -109,17 +108,13 @@ impl Core {
     }
 
     /// A read that waits for the stream.
-    pub fn read_wait(&mut self, front: &Mutex<Front>, off: u32) -> u32 {
+    pub fn read_wait(&mut self, front: &Mutex<Front>, be: &KonaBackend, off: u32) -> u32 {
         match off {
             PORT_ADDR => return self.port_addr,
             // Does not advance; see the module header.
             PORT_DATA => return self.internal_read(self.port_addr),
             INDIRECT_SELECT => return self.indirect_select,
-            INDIRECT_DATA => {
-                if let Some(w) = ident::class_word(&self.cfg, self.indirect_select) {
-                    return w;
-                }
-            }
+            INDIRECT_DATA => return be.bus_read(self.indirect_select),
             o if (MAPRAM_BASE..MAPRAM_BASE + 4 * MAPRAM_ENTRIES as u32).contains(&o) => {
                 let index = ((o - MAPRAM_BASE) / 4) as usize;
                 let count = front.lock().mapram_count();

@@ -1,22 +1,17 @@
 //! The display's clock: one frame at a time, at the video format's rate.
 //!
-//! At each frame boundary the display completes the retrace requests that are
-//! waiting and raises the video interrupt. The interrupt rises once a frame
-//! even when no request is pending. The back end drains the raster jobs before
-//! it queues a retrace request, so a request is satisfied when it is made (no
-//! tickets: approximated), and the display completes it at the next boundary
-//! (the sequence register changes at the retrace; when a real pipe changes it
-//! is unknown, approximated here as the retrace). In a frame the requests are
-//! completed first and the frame composed after, so a swap applied before a
-//! request shows in the frame that completes it.
+//! At each frame boundary the display raises the video interrupt, once. The
+//! retrace tag is not its business: the back end sets it when it performs the
+//! token (`BackPort::set_retrace_tag`), and the driver reads it in this
+//! interrupt.
 //!
 //! The frames come from the machine's display refresh thread
 //! (`crate::display`), which runs whether or not the pipe works, so they never
 //! mark activity for the driver's watchdog. The head holds only the handle the
-//! front end gave it and what it must complete, nothing of the pipe's state.
+//! front end gave it, nothing of the pipe's state.
 //!
-//! Grades. The frame rate is 60 Hz until a video format's refresh rate can be
-//! parsed from its load (approximated).
+//! The frames run at the rate of the video format loaded
+//! (`Channels::retrace_timing`), 60 Hz until one is.
 
 use super::super::super::handle::DisplayHandle;
 use crate::display::{Composed, Head, HeadHandle, VideoTiming, Want};
@@ -31,12 +26,8 @@ pub const FRAME_PERIOD: Duration = Duration::from_micros(16_667);
 /// What the board and its display thread share.
 #[derive(Default)]
 pub struct Clock {
-    /// Retrace requests waiting for a frame boundary: the epoch each was made in
-    /// and its tag.
-    pending: Mutex<Vec<(u64, u32)>>,
-    /// Frames the display has run, and requests it has completed.
+    /// Frames the display has run.
     frames: AtomicU64,
-    completed: AtomicU64,
     /// The display is to hold still (a snapshot), and the lock every frame
     /// callback runs under, so holding still can wait one out.
     paused: AtomicBool,
@@ -44,35 +35,13 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// A retrace request made in `epoch`, to complete at the next frame.
-    pub fn request(&self, epoch: u64, tag: u32) {
-        self.pending.lock().push((epoch, tag));
-    }
-
-    /// Forget the waiting requests: a reset cancels them.
-    pub fn cancel(&self) {
-        self.pending.lock().clear();
-    }
-
     pub fn frames(&self) -> u64 {
         self.frames.load(Relaxed)
     }
 
-    pub fn completed(&self) -> u64 {
-        self.completed.load(Relaxed)
-    }
-
-    /// One frame boundary: complete what waits, then raise the video
-    /// interrupt if nothing did (completing a request raises it).
+    /// One frame boundary: raise the video interrupt.
     pub fn frame(&self, handle: &DisplayHandle) {
-        let waiting = std::mem::take(&mut *self.pending.lock());
-        if waiting.is_empty() {
-            handle.video_frame(handle.epoch());
-        }
-        for (epoch, tag) in &waiting {
-            handle.retrace_done(*epoch, *tag);
-        }
-        self.completed.fetch_add(waiting.len() as u64, Relaxed);
+        handle.video_frame(handle.epoch());
         self.frames.fetch_add(1, Release);
     }
 
@@ -90,19 +59,20 @@ impl Clock {
     }
 }
 
-/// The board on the refresh thread: the clock, the handle the retraces go
-/// through, and the compositor.
+/// The board on the refresh thread: the clock, the handle the video interrupt
+/// goes through, and the compositor.
 struct Scan {
     clock: Arc<Clock>,
-    handle: DisplayHandle,
+    /// None for an output past the first: the pipe has one video interrupt.
+    handle: Option<DisplayHandle>,
     sink: Mutex<super::Compositor>,
 }
 
 impl Head for Scan {
     fn vblank_start(&self, _field: u32, _t_ns: u64) {
         let _busy = self.clock.busy.lock();
-        if !self.clock.paused.load(Acquire) {
-            self.clock.frame(&self.handle);
+        if let (Some(handle), false) = (&self.handle, self.clock.paused.load(Acquire)) {
+            self.clock.frame(handle);
         }
     }
 
@@ -127,10 +97,11 @@ pub struct DisplayThread {
 }
 
 impl DisplayThread {
-    /// Start frames every `period` on the refresh thread of `sink`'s display.
-    pub fn spawn(clock: Arc<Clock>, handle: DisplayHandle, period: Duration, sink: super::Compositor) -> DisplayThread {
+    /// Start frames every `period` on the refresh thread of `sink`'s display, raising the video
+    /// interrupt when given the handle.
+    pub fn spawn(clock: Arc<Clock>, handle: impl Into<Option<DisplayHandle>>, period: Duration, sink: super::Compositor) -> DisplayThread {
         let head = sink.display().head().clone();
-        let scan = Arc::new(Scan { clock, handle, sink: Mutex::new(sink) });
+        let scan = Arc::new(Scan { clock, handle: handle.into(), sink: Mutex::new(sink) });
         let weak: std::sync::Weak<dyn Head> = Arc::downgrade(&(scan.clone() as Arc<dyn Head>));
         head.attach(weak);
         if period != FRAME_PERIOD {
@@ -171,7 +142,6 @@ mod tests {
 
     const INT_ENABLE: u64 = 0x800230;
     const INT_CAUSE: u64 = 0x800238;
-    const RETRACE_TAG: u64 = 0x800248;
 
     /// A compositor over a tiny store, for a thread that has nothing to show.
     fn quiet() -> crate::back::display::Compositor {
@@ -196,59 +166,28 @@ mod tests {
         (kona, host, handle)
     }
 
-    fn read(kona: &crate::Kona, off: u64) -> u32 {
-        kona.bus_read(off, 4).1 as u32
-    }
-
-    /// A frame completes a waiting request (the tag register changes, one video
-    /// interrupt goes out) and, with nothing waiting, still raises the video
-    /// interrupt once the driver has acknowledged the last.
+    /// A frame raises the video interrupt, again once the driver has acknowledged the last.
     #[test]
-    fn a_frame_completes_requests_and_raises_video() {
+    fn a_frame_raises_video() {
         let (kona, host, h) = board();
         let clock = Clock::default();
-        clock.request(h.epoch(), 0x42);
         clock.frame(&h);
-        assert_eq!(read(&kona, RETRACE_TAG), 0x42);
-        assert_eq!(host.sent().len(), 1);
-        assert_eq!((clock.frames(), clock.completed()), (1, 1));
+        assert_eq!((host.sent().len(), clock.frames()), (1, 1));
         clock.frame(&h);
         assert_eq!(host.sent().len(), 1, "not again before the acknowledge");
         kona.bus_write(INT_CAUSE, 4, 8);
         clock.frame(&h);
         assert_eq!(host.sent().len(), 2);
-        assert_eq!(read(&kona, RETRACE_TAG), 0x42, "a frame with no request leaves the tag");
         kona.stop();
     }
 
-    /// A reset cancels the waiting requests, and one made in an earlier epoch is
-    /// dropped by the front end.
+    /// The thread runs frames by itself; stopping joins it.
     #[test]
-    fn a_reset_cancels_waiting_requests() {
-        let (kona, _host, h) = board();
-        let clock = Clock::default();
-        clock.request(h.epoch(), 0x7);
-        clock.cancel();
-        clock.frame(&h);
-        assert_eq!(read(&kona, RETRACE_TAG), 0);
-        let old = h.epoch();
-        kona.stop();
-        crate::traits::Resettable::power_on(&*kona);
-        clock.request(old, 0x9);
-        clock.frame(&h);
-        assert_eq!(read(&kona, RETRACE_TAG), 0, "a stale epoch is dropped");
-    }
-
-    /// The thread runs frames by itself and completes a request; stopping joins it.
-    #[test]
-    fn the_thread_completes_a_request_and_joins() {
-        let (kona, _host, h) = board();
+    fn the_thread_runs_frames_and_joins() {
+        let (kona, host, h) = board();
         let clock = Arc::new(Clock::default());
-        let mut t = DisplayThread::spawn(clock.clone(), h.clone(), Duration::from_millis(1), quiet());
-        clock.request(h.epoch(), 0x55);
-        assert!(crate::test_board::until(|| read(&kona, RETRACE_TAG) == 0x55));
-        assert_eq!(read(&kona, RETRACE_TAG), 0x55);
-        // The counters follow the completion within the same frame.
+        let mut t = DisplayThread::spawn(clock.clone(), h, Duration::from_millis(1), quiet());
+        assert!(crate::test_board::until(|| !host.sent().is_empty()));
         assert!(crate::test_board::until(|| clock.frames() >= 1));
         t.stop();
         let f = clock.frames();

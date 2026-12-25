@@ -6,11 +6,11 @@
 //! The configuration is a product of the table below, the InfiniteReality2
 //! of the Onyx2 deskside by default: a GE14-4 geometry board, one or two RM7
 //! raster managers each with a TM7 texture board of 64 MB, and a DG5 display
-//! generator of eight channels. The InfiniteReality2E and InfiniteReality3
-//! change the boards, the board set and the texture size; the display
-//! generator is the deskside's DG5-8 for all (a limit: see [`Display`]). The deskside has no second
-//! host-interface record, so the one-wire chain holds the geometry board's
-//! alone. Part numbers, names and revisions are those of the ported model of
+//! generator of eight channels. The InfiniteReality2E, 3 and 4
+//! change the boards, the board set and the texture size. A configuration may
+//! fit the two-channel DG5-2 instead of the DG5-8. The one-wire chain
+//! holds the geometry board's record and, for a graphics module's first pipe,
+//! that of the link board: a Ktown in an Onyx2 rack, a Ktown2 in an Onyx 3000. Part numbers, names and revisions are those of the ported model of
 //! that pipe, or the capture a product's row names; ROM serials and barcodes
 //! are synthetic and marked so (the serial's top 32 bits are the marker
 //! 0x51454d55 and the barcode starts "EMU"; both follow the ported
@@ -18,13 +18,15 @@
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
+use super::back::store::layout::FrameMemory;
 use super::defs::*;
 use crate::w1::sgi::BoardRecord;
 use crate::w1::{slot, Bus, Ds2502};
+use serde::{Deserialize, Serialize};
 
 /// One board of the configuration: the name, part number and revision its
 /// one-wire record carries. A field the ported model leaves blank is empty.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BoardSpec {
     name: &'static str,
     part: &'static str,
@@ -34,20 +36,25 @@ pub(super) struct BoardSpec {
 /// Geometry engines, four on every product the model presents.
 const ENGINES: u32 = 4;
 const OCCUPANCY: u32 = 0xf;
-/// Display generator channels: the DG5-8's.
-pub(super) const CHANNELS: u32 = 8;
+
+/// A video option board on a DG5-2, by the numbers the firmware and the setup tools give it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OptionBoard {
+    /// Its one-wire record, the last of the pipe's (`DGOPT`).
+    board: BoardSpec,
+    /// The physical channel its video output chip answers as.
+    pub channel: u32,
+    /// Its bit in the board configuration reply.
+    pub mask: u32,
+    /// Its number in the combination checker's hardware description.
+    checker: u32,
+}
 
 /// What a display generator board reports about itself. The identity word the
 /// configuration block ends its raster group with is built from these: the high
 /// byte and the 0x1002 low half-word are constant for a DG5 board (inferred
 /// from the captures), bits 18 to 16 are the channel count less one, 21 to 19
 /// the display option, bit 22 the colour-map size and bit 23 external gamma.
-///
-/// Limit: the display model has a compile-time channel count (`CHANNELS`), so
-/// every product presents the DG5-8. The word of a DG5-2 with a GVO option, as
-/// the Onyx2 rack capture reads it, is checked in a test and the board is not
-/// presented: that would need the channel arrays in `back::display` sized by
-/// the board.
 pub(super) struct Display {
     pub channels: u32,
     /// 3 TVO, 4 DPLEX, 5 DVP, 6 GVO, 7 none.
@@ -57,6 +64,7 @@ pub(super) struct Display {
     /// Bits 31 to 24 of the identity word.
     high: u32,
     pub board: BoardSpec,
+    pub option_board: Option<OptionBoard>,
 }
 
 impl Display {
@@ -79,12 +87,58 @@ pub(super) const DG5_8: Display = Display {
     external_gamma: true,
     high: 0x51,
     board: BoardSpec { name: "", part: "030-1087-001", revision: "" },
+    option_board: None,
 };
+/// The plain DG5-2 of the InfiniteReality2 captures: two channels, no external
+/// gamma and no display option.
+pub(super) const DG5_2: Display = Display {
+    channels: 2,
+    option: 7,
+    colour_map: false,
+    external_gamma: false,
+    high: 0xf9,
+    board: BoardSpec { name: "DG5-2", part: "030-1055-001", revision: "" },
+    option_board: None,
+};
+/// The DG5-2 with the graphics-to-video option of the Onyx2 rack capture.
+pub(super) const DG5_2_GVO: Display = Display {
+    option: 6,
+    board: BoardSpec { name: "DG5-2", part: "030-1242-001", revision: "D" },
+    option_board: Some(OptionBoard {
+        board: BoardSpec { name: "GVO", part: "030-1184-002", revision: "B" },
+        channel: 0xc6,
+        mask: OPTION_GVO,
+        checker: 3,
+    }),
+    ..DG5_2
+};
+
+/// The display generators a pipe can carry, by the name a `kona` entry's `display` uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayBoard {
+    #[serde(rename = "dg5-8")]
+    Dg5_8,
+    #[serde(rename = "dg5-2")]
+    Dg5_2,
+    #[serde(rename = "dg5-2-gvo")]
+    Dg5_2Gvo,
+}
+
+impl DisplayBoard {
+    pub(super) fn spec(self) -> &'static Display {
+        match self {
+            DisplayBoard::Dg5_8 => &DG5_8,
+            DisplayBoard::Dg5_2 => &DG5_2,
+            DisplayBoard::Dg5_2Gvo => &DG5_2_GVO,
+        }
+    }
+}
+
 /// "4MB external" FIFO RAM, as the ported model reports.
 const FIFO_RAM_4MB_EXTERNAL: u32 = 1;
 
-/// The chassis a pipe installs in. Iris builds the Onyx2 deskside alone; the
-/// others are recorded so a row says where its product shipped.
+/// The chassis a pipe installs in. A product row lists where it shipped, and
+/// the chassis can change the part a board presents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
     Onyx2Deskside,
@@ -104,12 +158,25 @@ impl Host {
     }
 }
 
+/// The identification words of a raster manager's chips, in the configuration block's order: pixel and
+/// texture-address generators, texture filters, texture memory controllers, image processors.
+#[derive(Clone, Copy)]
+struct RasterChips {
+    pg: u32,
+    tg: u32,
+    tf: u32,
+    tm: u32,
+    imp: u32,
+    imps: usize,
+}
+
 /// The products of the pipe the model presents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Product {
     Ir2,
     Ir2e,
     Ir3,
+    Ir4,
 }
 
 /// One row of the product table: everything the model reports that
@@ -123,8 +190,8 @@ pub struct ProductSpec {
     pub label: &'static str,
     /// The board-set word at the start of the configuration block.
     board_set: u32,
-    /// The display generator the product presents.
-    display: &'static Display,
+    /// The display generator the product presents unless the configuration names another.
+    display: DisplayBoard,
     /// What the pipe answers when the driver's attach reads the product
     /// selector (`SELECT_PRODUCT`): the low bits class the pipe.
     class_word: u32,
@@ -138,6 +205,9 @@ pub struct ProductSpec {
     /// The geometry board's identity word and the raster manager's.
     board_word: u32,
     raster_word: u32,
+    chips: RasterChips,
+    /// The pixel memory on each raster manager.
+    pub(super) frame_memory: FrameMemory,
     /// Where the product shipped.
     pub hosts: &'static [Host],
 }
@@ -169,7 +239,7 @@ impl ProductSpec {
 }
 
 /// The product table, in the order of [`Product`].
-pub const PRODUCTS: [ProductSpec; 3] = [
+pub const PRODUCTS: [ProductSpec; 4] = [
     // The Onyx2 deskside's InfiniteReality2 (GE14-4 with RM7 and TM7): the
     // deskside capture's values.
     ProductSpec {
@@ -177,7 +247,7 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         name: "ir2",
         label: "InfiniteReality2",
         board_set: 1,
-        display: &DG5_8,
+        display: DisplayBoard::Dg5_8,
         class_word: 0,
         geometry: BoardSpec { name: "GE14-4", part: "030-1129-002", revision: "F" },
         raster: BoardSpec { name: "RM7", part: "030-1054-001", revision: "G" },
@@ -186,6 +256,8 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         texture_code: 2,
         board_word: 0x8016_0a04,
         raster_word: IR2_RASTER_WORD,
+        chips: IR2_CHIPS,
+        frame_memory: FrameMemory::Mb80,
         hosts: &[Host::Onyx2Deskside],
     },
     // InfiniteReality2E: the GE16-4 geometry board with RM9 raster managers
@@ -202,7 +274,7 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         name: "ir2e",
         label: "InfiniteReality2E",
         board_set: 4,
-        display: &DG5_8,
+        display: DisplayBoard::Dg5_8,
         class_word: 0,
         geometry: GE16_4,
         raster: BoardSpec { revision: "", ..RM9 },
@@ -211,6 +283,8 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         texture_code: 2,
         board_word: GE16_BOARD_WORD,
         raster_word: IR2_RASTER_WORD,
+        chips: IR2_CHIPS,
+        frame_memory: FrameMemory::Mb80,
         hosts: &[Host::Onyx2Deskside, Host::Onyx2Rack, Host::Onyx300],
     },
     // InfiniteReality3: the GE16-4 and RM9 records with a 256 MB TM8 texture
@@ -223,7 +297,7 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         name: "ir3",
         label: "InfiniteReality3",
         board_set: 5,
-        display: &DG5_8,
+        display: DisplayBoard::Dg5_8,
         class_word: 1,
         geometry: GE16_4,
         raster: RM9,
@@ -232,7 +306,29 @@ pub const PRODUCTS: [ProductSpec; 3] = [
         texture_code: 4,
         board_word: GE16_BOARD_WORD,
         raster_word: IR3_RASTER_WORD,
+        chips: IR2_CHIPS,
+        frame_memory: FrameMemory::Mb80,
         // The deskside is inferred: the Onyx2 upgrade errata name no chassis, and the IR4 addendum fits GE16-4 boards there.
+        hosts: &[Host::Onyx2Deskside, Host::Onyx2Rack, Host::Onyx300, Host::Onyx3000],
+    },
+    // InfiniteReality4: board set 6 and class 2, the RM11's record reading RM10, as published Onyx 350
+    // captures have it. The display board is not theirs, a 030-1242-001 rev K with a TVO, but the plain DG5-2.
+    ProductSpec {
+        product: Product::Ir4,
+        name: "ir4",
+        label: "InfiniteReality4",
+        board_set: 6,
+        display: DisplayBoard::Dg5_2,
+        class_word: 2,
+        geometry: BoardSpec { name: "GE16-4", part: "030-1398-002", revision: "B" },
+        raster: BoardSpec { name: "RM10", part: "030-1651-004", revision: "A" },
+        texture: BoardSpec { name: "TM9-1024", part: "030-1650-004", revision: "B" },
+        texture_mb: 1024,
+        texture_code: 6,
+        board_word: GE16_BOARD_WORD,
+        raster_word: 0x0306_1c04,
+        chips: RasterChips { pg: 0x0503_2057, tg: 0x3543_1057, tf: 0x3463_1057, tm: 0x34d3_1057, imp: 0x5493_8057, imps: 10 },
+        frame_memory: FrameMemory::Gb2_5,
         hosts: &[Host::Onyx2Deskside, Host::Onyx2Rack, Host::Onyx300, Host::Onyx3000],
     },
 ];
@@ -245,6 +341,7 @@ const GE16_BOARD_WORD: u32 = 0x80f6_1806;
 /// type 0xb (a TM8) with code 4 (the 3).
 const IR2_RASTER_WORD: u32 = 0x0302_0c06;
 const IR3_RASTER_WORD: u32 = 0x0304_1606;
+const IR2_CHIPS: RasterChips = RasterChips { pg: 0x1503_2057, tg: 0x1543_1057, tf: 0x2463_1057, tm: 0x24d3_1057, imp: 0x5493_8057, imps: 20 };
 
 impl Product {
     /// The InfiniteReality product a configured board model names, if it
@@ -255,6 +352,7 @@ impl Product {
             GraphicsBoard::Ir2 => Some(Product::Ir2),
             GraphicsBoard::Ir2e => Some(Product::Ir2e),
             GraphicsBoard::Ir3 => Some(Product::Ir3),
+            GraphicsBoard::Ir4 => Some(Product::Ir4),
             _ => None,
         }
     }
@@ -277,8 +375,14 @@ impl Product {
 pub struct KonaConfig {
     /// The product the pipe is, a row of `PRODUCTS`.
     pub product: Product,
-    /// Raster managers: the deskside holds one or two.
+    /// The chassis: how many raster managers fit, and which part the GE16-4 is.
+    pub host: Host,
+    /// Raster managers: one or two, or four in a graphics module.
     pub rm_count: u32,
+    /// The display generator, when not the product's usual one.
+    pub display: Option<DisplayBoard>,
+    /// Video outputs with a window of their own, from channel 0 up. One shows the managed area up to 2048x2048.
+    pub heads: u32,
     /// Which pipe slot the machine puts this on, 0 to 3: each slot's
     /// records take sixteen synthetic serial instances.
     pub identity_index: u8,
@@ -295,7 +399,7 @@ pub struct KonaConfig {
     /// The value the probe register reads. Its bits 5:3 size the map RAM: `N << 15`
     /// entries, zero meaning 8.
     pub probe: u32,
-    /// The managed area in pixels, until a video format combination sets another.
+    /// The managed area in pixels, until the firmware starts and sets the one its video combination names.
     pub managed: (u32, u32),
     /// The tile workers and the tile size in pixels, `[graphics] threads` and
     /// `tile`. Zero workers runs every job inline.
@@ -304,14 +408,22 @@ pub struct KonaConfig {
 }
 
 impl KonaConfig {
-    /// A `product` pipe with `rm_count` raster managers in pipe slot 0.
+    /// A `product` pipe with `rm_count` raster managers in pipe slot 0 of an Onyx2 deskside.
     pub fn new(product: Product, rm_count: u32) -> Result<Self, String> {
-        if rm_count != 1 && rm_count != 2 {
-            return Err(format!(
-                "kona: rm-count {rm_count}: an Onyx2 deskside pipe holds one or two raster managers"
-            ));
+        KonaConfig { product, ..KonaConfig::default() }.with_raster_managers(rm_count)
+    }
+
+    /// `rm_count` raster managers, as many as `host` holds: name the chassis first.
+    pub fn with_raster_managers(mut self, rm_count: u32) -> Result<Self, String> {
+        // The first pipe of a graphics module has four raster manager slots, the deskside two.
+        match (self.host, rm_count) {
+            (_, 1 | 2) => {}
+            (Host::Onyx2Deskside, _) => return Err(format!("kona: rm-count {rm_count}: an Onyx2 deskside pipe holds one or two raster managers")),
+            (_, 4) => {}
+            _ => return Err(format!("kona: rm-count {rm_count}: an {} pipe holds one, two or four raster managers", self.host.name())),
         }
-        Ok(KonaConfig { product, rm_count, ..KonaConfig::default() })
+        self.rm_count = rm_count;
+        Ok(self)
     }
 
     /// An InfiniteReality2 with `rm_count` RM7 boards in pipe slot 0.
@@ -324,12 +436,45 @@ impl KonaConfig {
         self.product.spec()
     }
 
+    /// The display generator board; none leaves the product's usual one.
+    pub fn with_display(mut self, display: Option<DisplayBoard>) -> Self {
+        self.display = display;
+        self
+    }
+
+    /// A window for each of the first `heads` channels, an option board's after the display's own; none is
+    /// one window over the managed area.
+    pub fn with_heads(mut self, heads: Option<u8>) -> Result<Self, String> {
+        self.heads = heads.unwrap_or(1).into();
+        let channels = self.display().channels + self.display().option_board.is_some() as u32;
+        if !(1..=channels).contains(&self.heads) {
+            return Err(format!("kona: heads {}: the display generator has {channels} channels", self.heads));
+        }
+        Ok(self)
+    }
+
+    /// The display generator board fitted: the one named, or the product's usual one.
+    pub fn display_board(&self) -> DisplayBoard {
+        self.display.unwrap_or(self.spec().display)
+    }
+
+    /// The display generator the pipe presents.
+    pub(super) fn display(&self) -> &'static Display {
+        self.display_board().spec()
+    }
+
     pub fn in_slot(mut self, index: u8) -> Result<Self, String> {
         if index >= 4 {
             return Err(format!("kona: identity index {index}: each pipe slot's records use sixteen serial instances, 0 to 3"));
         }
         self.identity_index = index;
         Ok(self)
+    }
+
+    /// The chassis the pipe is in.
+    pub fn with_host(mut self, host: Host) -> Self {
+        self.host = host;
+        self
     }
 
     /// The widget the pipe's DMA goes to out of reset (bits 25:22 of the
@@ -363,9 +508,14 @@ impl KonaConfig {
         self
     }
 
-    /// The most words a pixel's record may take at the managed size.
+    /// The most words a pixel's record may take in the managed area it starts with.
     pub fn record_words(&self) -> u32 {
-        super::back::store::layout::record_words(self.rm_count, self.managed.0, self.managed.1)
+        self.record_words_at(self.managed)
+    }
+
+    /// As `record_words`, in a managed area of `width` x `height`.
+    pub(super) fn record_words_at(&self, (width, height): (u32, u32)) -> u32 {
+        super::back::store::layout::record_words(self.spec().frame_memory, self.rm_count, width, height)
     }
 
     /// Texture memory on each raster manager's texture board, in bytes.
@@ -380,7 +530,7 @@ impl KonaConfig {
 
 impl Default for KonaConfig {
     fn default() -> Self {
-        KonaConfig { product: Product::Ir2, rm_count: 2, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
+        KonaConfig { product: Product::Ir2, host: Host::Onyx2Deskside, rm_count: 2, display: None, heads: 1, identity_index: 0, host_widget: 0, widget: 0, probe: 0, managed: (1280, 1024), threads: 2, tile: 32 }
     }
 }
 
@@ -406,7 +556,13 @@ fn barcode(letter: char, n: u32) -> String {
     format!("EMU{letter}{n:0w$}", w = width - 4)
 }
 
-/// The identity bus: the geometry board's record on a DS2502.
+/// The Ktown of an Onyx2 rack, which carries the pipe's link to its host.
+const KTOWN: BoardRecord<'static> = BoardRecord { barcode: "EMUK00", part: "030-1067-001", revision: "F", name: "KTOWN" };
+
+/// The Ktown2 of an Onyx 3000's graphics module, which does the same.
+const KTOWN2: BoardRecord<'static> = BoardRecord { barcode: "EMUK00", part: "030-1593-001", revision: "H", name: "KTOWN2" };
+
+/// The identity bus: the geometry board's record on a DS2502, and the link board's on a graphics module's first pipe.
 pub(super) struct Identity {
     pub bus: Bus,
 }
@@ -414,7 +570,10 @@ pub(super) struct Identity {
 impl Identity {
     pub fn new(cfg: &KonaConfig) -> Self {
         let n = cfg.base();
-        let geometry = &cfg.spec().geometry;
+        let mut geometry = cfg.spec().geometry;
+        if cfg.host == Host::Onyx3000 && geometry.part == GE16_4.part {
+            geometry = BoardSpec { part: "030-1398-002", revision: "B", ..geometry };
+        }
         let record = BoardRecord {
             barcode: &barcode('G', n),
             part: geometry.part,
@@ -423,6 +582,15 @@ impl Identity {
         };
         let mut bus = Bus::new();
         bus.add(Box::new(Ds2502::new(ONEWIRE_FAMILY, synthetic_serial(b'G', n), &record.image())));
+        // The two pipes of a graphics module share one, which only the first shows.
+        let link = match (cfg.host, cfg.identity_index) {
+            (Host::Onyx2Rack, 0) => Some(KTOWN),
+            (Host::Onyx3000, 0) => Some(KTOWN2),
+            _ => None,
+        };
+        if let Some(link) = link {
+            bus.add(Box::new(Ds2502::new(ONEWIRE_FAMILY, synthetic_serial(b'K', n), &link.image())));
+        }
         Identity { bus }
     }
 
@@ -497,6 +665,9 @@ const CFG_GAMMA: usize = 0x20;
 const CFG_RM_PRESENT: usize = 0x24;
 const CFG_RM_TEXTURE: usize = 0x28;
 const CFG_DG_CHANNEL_COUNT: usize = 0x44;
+/// Bits 4 to 1 of the display board's identity word, whose meaning is unknown.
+const CFG_DG_LOW_BITS: usize = 0x48;
+const CFG_DG_OPTION: usize = 0x4c;
 const CFG_ACTIVE_ENGINES: usize = 0x54;
 const CFG_ACTIVE_RMS: usize = 0x58;
 const CFG_OCCUPANCY: usize = 0x5c;
@@ -513,6 +684,7 @@ const CFG_DG_CHANNELS: usize = 0x35c;
 const CFG_NIC_RM: usize = 0x3e8;
 const CFG_NIC_TM: usize = 0x564;
 const CFG_NIC_DG: usize = 0x6e0;
+const CFG_NIC_DGOPT: usize = 0x72c;
 
 /// The block's size in bytes, and where the answer puts it on the return
 /// page.
@@ -548,29 +720,34 @@ fn pools(cfg: &KonaConfig) -> [Pool; 4] {
 /// The configuration block the pipe answers a configuration request with:
 /// every field at the offset the driver's board report reads it from.
 /// `width` and `height` are the managed area's, 1280x1024 until a video
-/// format combination sets up another.
-pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8> {
+/// format combination sets up another, and `depth` its pixel depth's code.
+pub(super) fn config_block(cfg: &KonaConfig, (width, height): (u32, u32), depth: u32) -> Vec<u8> {
     let mut b = vec![0u8; CONFIG_SIZE];
     let base = cfg.base();
     let spec = cfg.spec();
+    let display = cfg.display();
 
     put(&mut b, CFG_BOARD_SET, spec.board_set);
     put(&mut b, CFG_ENGINES, ENGINES);
     put(&mut b, CFG_RMS, cfg.rm_count);
     put(&mut b, CFG_FIFO_RAM, FIFO_RAM_4MB_EXTERNAL);
-    put(&mut b, CFG_CHANNELS, CHANNELS);
-    put(&mut b, CFG_VIDEO_OPTION, 0);
-    put(&mut b, CFG_GAMMA, spec.display.external_gamma as u32);
+    put(&mut b, CFG_CHANNELS, display.channels);
+    put(&mut b, CFG_VIDEO_OPTION, display.option);
+    if let Some(option) = &display.option_board {
+        put(&mut b, CFG_DG_OPTION, option.checker);
+        put_record(&mut b[CFG_NIC_DGOPT..][..0x4c], &option.board, base + 11);
+    }
+    put(&mut b, CFG_GAMMA, display.external_gamma as u32);
     // The display generator's own channel count, which the combination
     // checker compares a combination's enabled channels against.
-    put(&mut b, CFG_DG_CHANNEL_COUNT, CHANNELS);
+    put(&mut b, CFG_DG_CHANNEL_COUNT, display.channels);
+    put(&mut b, CFG_DG_LOW_BITS, (display.word() >> 1) & 0xf);
     put(&mut b, CFG_ACTIVE_ENGINES, ENGINES);
     put(&mut b, CFG_ACTIVE_RMS, cfg.rm_count);
     put(&mut b, CFG_OCCUPANCY, OCCUPANCY);
     put(&mut b, CFG_WIDTH, width);
     put(&mut b, CFG_HEIGHT, height);
-    // Small pixel depth.
-    put(&mut b, CFG_PIXEL_DEPTH, 0);
+    put(&mut b, CFG_PIXEL_DEPTH, depth);
 
     for (i, p) in pools(cfg).iter().enumerate() {
         let at = CFG_POOLS + 0x1c * i;
@@ -591,19 +768,19 @@ pub(super) fn config_block(cfg: &KonaConfig, width: u32, height: u32) -> Vec<u8>
         put(&mut b, CFG_RM_PRESENT + 8 * i, 1);
         put(&mut b, CFG_RM_TEXTURE + 8 * i, spec.texture_code);
         put(&mut b, chips, spec.raster_word);
-        put(&mut b, chips + 0x04, 0x1503_2057);
-        put(&mut b, chips + 0x08, 0x1543_1057);
-        put_words(&mut b, chips + 0x0c, 4, 0x2463_1057);
-        put_words(&mut b, chips + 0x1c, 8, 0x24d3_1057);
-        put_words(&mut b, chips + 0x3c, 20, 0x5493_8057);
+        put(&mut b, chips + 0x04, spec.chips.pg);
+        put(&mut b, chips + 0x08, spec.chips.tg);
+        put_words(&mut b, chips + 0x0c, 4, spec.chips.tf);
+        put_words(&mut b, chips + 0x1c, 8, spec.chips.tm);
+        put_words(&mut b, chips + 0x3c, spec.chips.imps, spec.chips.imp);
         put_record(&mut b[CFG_NIC_RM + 0x4c * i..][..0x4c], &spec.raster, base + 2 + i as u32);
         put_record(&mut b[CFG_NIC_TM + 0x4c * i..][..0x4c], &spec.texture, base + 6 + i as u32);
     }
-    put(&mut b, CFG_TRAILING_WORD, spec.display.word());
+    put(&mut b, CFG_TRAILING_WORD, display.word());
     put(&mut b, CFG_DG_WORDS, 0x0553_2057);
     put_words(&mut b, CFG_DG_WORDS + 4, 4, 0x1583_8057);
-    put_words(&mut b, CFG_DG_CHANNELS, CHANNELS as usize, 0x1563_1057);
-    put_record(&mut b[CFG_NIC_DG..][..0x4c], &spec.display.board, base + 10);
+    put_words(&mut b, CFG_DG_CHANNELS, display.channels as usize, 0x1563_1057);
+    put_record(&mut b[CFG_NIC_DG..][..0x4c], &display.board, base + 10);
     b
 }
 
@@ -655,7 +832,7 @@ pub(in crate) mod tests {
     fn the_configuration_block_matches_the_deskside_layout() {
         for (rms, want) in [(2, include_str!("tests/data/config-ir2-2rm.hex")), (1, include_str!("tests/data/config-ir2-1rm.hex"))] {
             let cfg = KonaConfig::ir2(rms).unwrap();
-            let block = config_block(&cfg, 1280, 1024);
+            let block = config_block(&cfg, (1280, 1024), 1);
             let want = parse_hex(want);
             assert_eq!(block.len(), want.len());
             if let Some(i) = (0..block.len()).step_by(4).find(|&i| block[i..i + 4] != want[i..i + 4]) {
@@ -677,20 +854,20 @@ pub(in crate) mod tests {
         assert!(e.contains("ir2"), "{e}");
     }
 
-    /// The display word is built from the board: the DG5-8's and the DG5-2 with
-    /// a GVO option's match the words the captures read.
+    /// The display word is built from the board: the DG5-8's, the DG5-2's and that of
+    /// a DG5-2 with a GVO option match the words the captures read.
     #[test]
     fn the_display_word_follows_the_display_board() {
         assert_eq!(DG5_8.word(), 0x51bf_1002);
-        let dg5_2_gvo = Display { channels: 2, option: 6, colour_map: false, external_gamma: false, high: 0xf9, board: BoardSpec { name: "", part: "030-1242-001", revision: "D" } };
-        assert_eq!(dg5_2_gvo.word(), 0xf931_1002);
-        assert_eq!(Display { option: 7, ..dg5_2_gvo }.word(), 0xf939_1002);
+        assert_eq!(DG5_2.word(), 0xf939_1002);
+        assert_eq!(DG5_2_GVO.word(), 0xf931_1002);
     }
 
     #[test]
-    fn the_managed_size_is_reported() {
-        let block = config_block(&KonaConfig::default(), 640, 480);
+    fn the_managed_size_and_depth_are_reported() {
+        let block = config_block(&KonaConfig::default(), (640, 480), 2);
         assert_eq!(u32::from_be_bytes(block[0x84..0x88].try_into().unwrap()), 640);
         assert_eq!(u32::from_be_bytes(block[0x88..0x8c].try_into().unwrap()), 480);
+        assert_eq!(u32::from_be_bytes(block[0x8c..0x90].try_into().unwrap()), 2, "the depth");
     }
 }

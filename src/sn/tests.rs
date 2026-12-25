@@ -430,28 +430,20 @@ fn a_machine_starts_its_board_devices_in_order_and_stops_them_in_reverse() {
     });
 }
 
-/// A snapshot is refused with the reason, in both directions, rather than saved from a machine
-/// that cannot be restored from it yet: an InfiniteReality pipe keeps no saved state, on a
-/// two-node Onyx2 or on an Onyx 3000.
+/// A machine with an I/O device that has no saved state refuses a snapshot with the reason, in both
+/// directions.
 #[test]
 fn a_snapshot_is_refused_with_a_reason() {
-    use crate::config::{GraphicsBoard, MachineProfile};
-    use crate::test_temp::TempPath;
-    let dir = TempPath::dir("sn-snapshot");
-    let mut onyx2 = crate::ip27::test_support::config(MachineProfile::Onyx2Ip27, &dir, 2);
-    onyx2.monitor_port = Some(0);
-    onyx2.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Ir2)));
-    let mut onyx3000 = headless(&dir, MachineProfile::Onyx3000Ip35);
-    onyx3000.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Ir3)));
-    onyx3000.onyx3000.l1_port = Some(0);
-    fn refused<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + NodeSnapshot + 'static>(m: &mut Machine<C, F>, product: &str, reason: &str) {
+    let dir = crate::test_temp::TempPath::dir("sn-snapshot");
+    let mut cfg = crate::ip27::test_support::config(crate::config::MachineProfile::Onyx2Ip27, &dir, 2);
+    cfg.monitor_port = Some(0);
+    with_machine(cfg, crate::ip27::test_support::machine, |m| {
+        m.io.snapshot.as_mut().unwrap().refusal = Some("its test device has no saved state".into());
         for result in [Workstation::save_snapshot(m, "s"), Workstation::load_snapshot(m, "s")] {
             let why = result.unwrap_err();
-            assert!(why.contains(product) && why.contains("not supported yet") && why.contains(reason), "{why}");
+            assert!(why.contains("Onyx2") && why.contains("not supported yet") && why.contains("its test device"), "{why}");
         }
-    }
-    with_machine(onyx2, crate::ip27::test_support::machine, |m| refused(m, "Onyx2", "InfiniteReality pipe"));
-    with_machine(onyx3000, crate::ip35::test_support::machine, |m| refused(m, "Onyx 3000", "InfiniteReality pipe"));
+    });
 }
 
 /// A dropped machine frees every processor and node chip, the second node numbered one so each
@@ -557,7 +549,7 @@ pub(crate) fn a_restored_machine_continues<C, F>(
     mut cfg: MachineConfig,
     dir: &std::path::Path,
     build: fn(&MachineConfig) -> Result<Machine<C, F>, String>,
-    prepare: fn(&Machine<C, F>),
+    prepare: impl Fn(&Machine<C, F>),
 )
 where
     C: Device + Resettable + NodeSnapshot + 'static,
@@ -583,6 +575,7 @@ where
         (m.cpus().map(|c| c.save_state()).collect::<Vec<_>>(), h.finalize())
     };
     let board = |m: &Machine<C, F>| m.capture().unwrap().state("board").unwrap().clone();
+    let graphics = |m: &Machine<C, F>| -> Vec<_> { m.io.snapshot.as_ref().unwrap().boards.iter().map(|(_, _, b)| b.snapshot_parts().unwrap()).collect() };
     let mut a = build(&cfg).unwrap();
     prepare(&a);
     assert_eq!(a.snapshot_refusal(), None);
@@ -604,6 +597,7 @@ where
     b.apply_image(&snap.image).unwrap();
     assert_eq!(first_difference("board", &board(&b), &saved.1), None, "the restore puts back every device");
     assert_eq!(all(&b).1, saved.0.1, "the restore puts back memory");
+    assert!(graphics(&b) == graphics(&a), "the restore puts back the graphics boards");
     for (n, (b, a)) in all(&b).0.iter().zip(&saved.0.0).enumerate() {
         assert_eq!(first_difference(&format!("cpu{n}"), b, a), None, "the restore puts back each processor");
     }

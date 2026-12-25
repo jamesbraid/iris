@@ -40,7 +40,6 @@ const KERNEL_INT_VECTORS: u32 = 0x3e2210;
 const KERNEL_INT_DEST_UPPER: u32 = 0x98000;
 const KERNEL_INT_DEST_LOWER: u32 = 0x180_0090;
 const GE_VECTOR: u8 = 0x11;
-const GENERAL_VECTOR: u8 = 0x10;
 
 const REASON_PAGE: u64 = 0x30_0000;
 const OTHER_PAGE: u64 = 0x31_0000;
@@ -1034,6 +1033,34 @@ fn swaps_complete_at_once() {
     assert_eq!(f.r(MAILBOX), 0x102);
 }
 
+/// New: a swap whose size, granule and copies multiply to 32 past 2^64 is no swap of 32 bytes: a swap-out leaves the
+/// buffer alone, and neither it nor a swap-in, by DMA or inline, completes. The pipe goes on.
+#[test]
+fn a_swap_whose_size_overflows_is_not_completed() {
+    let f = Fixture::new();
+    f.program_interrupts();
+    f.reason_page(REASON_PAGE);
+    let buf = 0x70_0000u64;
+    f.map(0x1c0, buf);
+    f.host.put(buf, &[0xaa; 64]);
+    let (size, granule, copies) = (1_824_726_041, 105_305_443, 96);
+    assert_eq!(size as u128 * granule as u128 * copies as u128, (1 << 64) + 32);
+    let swap = |token, rest: &[u32]| f.cmd(&[&[token, 0, 0, size, granule, copies, (0x1c0 << 14) >> 12][..], rest].concat());
+    let mailbox = || {
+        let v = f.r(MAILBOX);
+        f.w(MAILBOX, 0);
+        f.w(INT_CAUSE, CAUSE_MAILBOX);
+        v
+    };
+    swap(0x1e3, &[0x9000, 0x102]);
+    let out = (f.host.word(REASON_PAGE), f.host.bytes(buf, 64) == [0xaa; 64]);
+    swap(0x1e2, &[0x9000, 0x102]);
+    let by_dma = mailbox();
+    swap(0x1e2, &[u32::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0x102]);
+    assert_eq!((out, by_dma, mailbox()), ((0, true), 0, 0), "reason and untouched buffer, then the two swap-ins' mailboxes");
+    f.assert_probe_answers();
+}
+
 /// New: a swap-in ended by the wrong word is not completed and the word is
 /// taken afresh.
 #[test]
@@ -1054,26 +1081,19 @@ fn a_suspend_answers_with_no_words() {
     assert_eq!(f.host.word(REASON_PAGE + 4), 0);
 }
 
-/// New: a retrace request completes through the back end: the tag register
-/// reads the tag, the video cause rises and, once the driver enabled it, one
-/// interrupt goes out on the general vector, not another until the cause is
-/// acknowledged.
+/// New: the pipe stores each retrace token's word in the tag register as it reaches the token, a
+/// lower word over a higher one too, and raises nothing.
 #[test]
-fn a_retrace_completes_the_tag_and_raises_video_once() {
+fn a_retrace_token_sets_the_tag_and_raises_nothing() {
     let f = Fixture::hooked();
     f.program_interrupts();
     f.w(INT_ENABLE, 0xf7c);
-    f.cmd(&[0x1e7, 0x77]);
-    assert_eq!(f.r(RETRACE_TAG), 0x77);
-    assert_eq!(f.r(INT_CAUSE) & 8, 8);
-    assert_eq!(f.host.sent().len(), 1);
-    assert_eq!(f.host.sent()[0].vector, GENERAL_VECTOR);
-    f.cmd(&[0x1e7, 0x78]);
-    assert_eq!(f.r(RETRACE_TAG), 0x78);
-    assert_eq!(f.host.sent().len(), 1, "not again before the acknowledge");
-    f.w(INT_CAUSE, 8);
-    f.cmd(&[0x1e7, 0x79]);
-    assert_eq!(f.host.sent().len(), 2);
+    for tag in [0x77, 0x78, 0x20, 0xffff_ffff] {
+        f.cmd(&[0x1e7, tag]);
+        assert_eq!(f.r(RETRACE_TAG), tag);
+    }
+    assert_eq!(f.r(INT_CAUSE) & 8, 0);
+    assert!(f.host.sent().is_empty());
 }
 
 /// New: the GL grammar. Once a context is active, a word whose low 16 bits are

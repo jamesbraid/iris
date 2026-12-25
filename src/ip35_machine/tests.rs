@@ -291,6 +291,21 @@ fn the_configuration_refuses_what_the_onyx_does_not_hold() {
     assert_eq!(cfg.graphics_board(), Some(GraphicsBoard::Ir3), "the default");
 }
 
+/// The G-brick's pipe takes four raster managers, and no other count above two.
+#[test]
+fn the_pipe_takes_four_raster_managers() {
+    let dir = TempPath::dir("o3k-ir-rms");
+    let mut cfg = onyx_config(&dir, GraphicsBoard::Ir3);
+    let board = |raster_managers| crate::devices::BoardConfig { raster_managers, ..crate::devices::BoardConfig::new(GraphicsBoard::Ir3) };
+    for model in [GraphicsBoard::Ir3, GraphicsBoard::Ir4] {
+        cfg.set_graphics(Some(crate::devices::BoardConfig { model, ..board(4) }));
+        with_machine(cfg.clone(), |m| assert!(crate::workstation::Workstation::get_display(m).is_some()));
+    }
+    cfg.set_graphics(Some(board(3)));
+    let err = std::thread::Builder::new().stack_size(64 << 20).spawn(move || crate::ip35::test_support::machine(&cfg).err()).unwrap().join().unwrap();
+    assert!(err.is_some_and(|e| e.contains("one, two or four raster managers")));
+}
+
 /// The V12 reads back at widget 8 of the second C-brick's crossbar; the first
 /// C-brick has no such widget, and carries no pipe at widget 11.
 #[test]

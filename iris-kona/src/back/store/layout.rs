@@ -5,8 +5,9 @@
 //! count, depth bits, stencil bits, accumulation bits and auxiliary buffers.
 //! From them the planes follow one another in a pixel's record in this order:
 //! colour buffers, depth, 8-bit stencil, multisample colour, accumulation.
-//! Sizes are in words; `S` is the sample count. The layout is the same for 1,
-//! 2 and 4 raster managers.
+//! An auxiliary buffer follows them; the model gives it no words. Sizes are in
+//! words; `S` is the sample count. The layout is the same for 1, 2 and 4
+//! raster managers.
 //!
 //! Grades. The order, the word counts per plane and the worked check below
 //! are established from the pipe's firmware as software expectation; that the
@@ -25,8 +26,8 @@
 //! guessed: a depth width other than 16, 24 or 32 bits once rounded up to a
 //! multiple of 8, a sample count other than 0, 1, 4 or 8, a stencil width
 //! other than 0, 1 or 8, a colour size above 11 bits other than 12 or 16, a
-//! level below 0, an auxiliary buffer, and an accumulation buffer on a 16-bit
-//! colour size (its words depend on a firmware mode value nothing defines).
+//! level below 0, and an accumulation buffer on a 16-bit colour size (its
+//! words depend on a firmware mode value nothing defines).
 
 use std::ops::Range;
 
@@ -84,8 +85,6 @@ pub enum Refusal {
     DepthWidth,
     /// A stencil width other than 0, 1 or 8.
     StencilWidth,
-    /// An auxiliary buffer: the hardware documents give it no words.
-    Auxiliary,
     /// An accumulation buffer on a 16-bit colour size.
     Accumulation16,
     /// A colour size of 13 to 15 bits, or above 16.
@@ -95,12 +94,11 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 8] = [
+    pub const ALL: [Refusal; 7] = [
         Refusal::Underlay,
         Refusal::Samples,
         Refusal::DepthWidth,
         Refusal::StencilWidth,
-        Refusal::Auxiliary,
         Refusal::Accumulation16,
         Refusal::ColourWidth,
         Refusal::OverBudget,
@@ -114,7 +112,8 @@ impl Refusal {
 // the managed area's pixels (the width rounded up to a multiple of 160, times
 // the height), divides a budget of 32-bit words by that count and maps the
 // quotient to a class of 64, 32, 16, 8 or 4 words. The budget is
-// `rm_count * 5 * 2^22` words on an InfiniteReality. That the budget counts
+// `rm_count * 5 * 2^22` words on an InfiniteReality and 5 * 2^27 a manager on
+// an InfiniteReality4. That the budget counts
 // 32-bit words is inferred; the worked case agrees with it: one raster manager
 // at 1280 x 1024 gives 20,971,520 words over 1,310,720 pixels, 16 words, the
 // published 512 bits per pixel. The back end does not report a class (the guest
@@ -127,24 +126,36 @@ const WIDTH_UNIT: u32 = 160;
 /// The classes, in words per pixel, largest first.
 const CLASSES: [u32; 5] = [64, 32, 16, 8, 4];
 
-/// The budget in 32-bit words for `rm_count` raster managers.
-fn budget_words(rm_count: u32) -> u64 {
-    (5u64 << 22) * rm_count as u64
+/// The pixel memory a raster manager has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameMemory {
+    /// 80 MB: the InfiniteReality2, 2E and 3.
+    Mb80,
+    /// 2.5 GB: the InfiniteReality4's RM11.
+    Gb2_5,
+}
+
+impl FrameMemory {
+    /// The 32-bit words `rm_count` raster managers have for each of `pixels`, 0 for no pixels.
+    pub fn words_each(self, rm_count: u32, pixels: u64) -> u64 {
+        let rms = rm_count as u64;
+        match self {
+            FrameMemory::Mb80 => (rms * (5 << 22)).checked_div(pixels).unwrap_or(0),
+            // The firmware divides before it multiplies here, which drops a remainder.
+            FrameMemory::Gb2_5 => (rms << 23).checked_div(pixels).unwrap_or(0) * 80,
+        }
+    }
 }
 
 /// The managed area's pixels as the host counts them.
-fn managed_pixels(width: u32, height: u32) -> u64 {
+pub fn managed_pixels(width: u32, height: u32) -> u64 {
     width.div_ceil(WIDTH_UNIT) as u64 * WIDTH_UNIT as u64 * height as u64
 }
 
 /// The words a pixel's record may take, or 0 when the budget gives less than the
 /// smallest class (which the hardware documents do not cover).
-pub fn record_words(rm_count: u32, width: u32, height: u32) -> u32 {
-    let pixels = managed_pixels(width, height);
-    if pixels == 0 {
-        return 0;
-    }
-    let quotient = budget_words(rm_count) / pixels;
+pub fn record_words(memory: FrameMemory, rm_count: u32, width: u32, height: u32) -> u32 {
+    let quotient = memory.words_each(rm_count, managed_pixels(width, height));
     CLASSES.into_iter().find(|&c| quotient >= c as u64).unwrap_or(0)
 }
 
@@ -156,8 +167,12 @@ pub struct Layout {
     pub stencil: Range<u32>,
     pub multisample: Range<u32>,
     pub accumulation: Range<u32>,
+    /// The colour buffers have twelve bits a component.
+    pub deep: bool,
     /// The last word the window uses.
     pub last: u32,
+    /// Auxiliary buffers the visual has; the model keeps no planes for them.
+    pub aux: u32,
 }
 
 impl Layout {
@@ -166,15 +181,28 @@ impl Layout {
         self.last + 1
     }
 
+    /// Whether a main-plane configuration with this buffering and sample count gives this layout.
+    pub fn is_configured(&self, double_buffer: bool, samples: u32) -> bool {
+        [8, 12, 16].into_iter().any(|colour_bits| {
+            [false, true].into_iter().any(|stereo| {
+                [0, 16, 24].into_iter().any(|depth_bits| {
+                    [0, 1, 8].into_iter().any(|stencil_bits| {
+                        [0, 1].into_iter().any(|accum_bits| {
+                            let cfg = BufferConfig { level: 0, colour_bits, index_bits: 0, double_buffer, stereo, samples, depth_bits, stencil_bits, accum_bits, aux: self.aux };
+                            Layout::new(&cfg, 0, CLASSES[0]).as_ref() == Ok(self)
+                        })
+                    })
+                })
+            })
+        })
+    }
+
     /// The layout of `cfg` for a window at `window_offset` words, or why not.
     /// `bound` is the most words a pixel may take (`record_words`):
     /// a layout needing more is refused.
     pub fn new(cfg: &BufferConfig, window_offset: u32, bound: u32) -> Result<Layout, Refusal> {
         if cfg.level < 0 {
             return Err(Refusal::Underlay);
-        }
-        if cfg.aux != 0 {
-            return Err(Refusal::Auxiliary);
         }
         if cfg.colour_bits >= 12 && !matches!(cfg.colour_bits, 12 | 16) {
             return Err(Refusal::ColourWidth);
@@ -239,7 +267,7 @@ impl Layout {
         let accumulation = multisample.end..multisample.end + accum_words;
 
         let last = accumulation.end - 1;
-        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, last };
+        let layout = Layout { colour, depth: depth_range, stencil, multisample, accumulation, deep: wide, last, aux: cfg.aux };
         if layout.words() > bound {
             return Err(Refusal::OverBudget);
         }
@@ -249,16 +277,17 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    use super::FrameMemory::{Gb2_5, Mb80};
     use super::*;
 
     /// The worked case: one raster manager, 1280 x 1024, 16 words, 512 bits.
     #[test]
     fn one_raster_manager_at_1280_by_1024_is_sixteen_words() {
-        assert_eq!(budget_words(1), 20_971_520);
+        assert_eq!(Mb80.words_each(1, 1), 20_971_520);
         assert_eq!(managed_pixels(1280, 1024), 1_310_720);
-        assert_eq!(record_words(1, 1280, 1024), 16);
-        assert_eq!(record_words(2, 1280, 1024), 32);
-        assert_eq!(record_words(4, 1280, 1024), 64);
+        assert_eq!(record_words(Mb80, 1, 1280, 1024), 16);
+        assert_eq!(record_words(Mb80, 2, 1280, 1024), 32);
+        assert_eq!(record_words(Mb80, 4, 1280, 1024), 64);
     }
 
     /// The width rounds up to a multiple of 160 before the division, and a
@@ -270,10 +299,19 @@ mod tests {
         assert_eq!(managed_pixels(1920, 1080), 1920 * 1080);
         assert_eq!(managed_pixels(1921, 1080), 2080 * 1080);
         // 2048 rounds up to 2080: 20,971,520 / 4,259,840 = 4.9, the 4-word class.
-        assert_eq!(record_words(1, 2048, 2048), 4);
+        assert_eq!(record_words(Mb80, 1, 2048, 2048), 4);
         // 1920 x 1200: 20,971,520 / 2,304,000 = 9, so the 8-word class.
-        assert_eq!(record_words(1, 1920, 1200), 8);
-        assert_eq!(record_words(1, 0, 1024), 0);
+        assert_eq!(record_words(Mb80, 1, 1920, 1200), 8);
+        assert_eq!(record_words(Mb80, 1, 0, 1024), 0);
+    }
+
+    /// Two InfiniteReality4 raster managers at 1920 x 1200: 1,342,177,280 / 2,304,000 is 582, which the
+    /// firmware's order of division makes 560.
+    #[test]
+    fn an_infinitereality4_raster_manager_has_thirty_two_times_the_memory() {
+        assert_eq!(Gb2_5.words_each(2, managed_pixels(1920, 1200)), 560);
+        assert_eq!((Gb2_5.words_each(1, 1), Mb80.words_each(1, 1)), (5 << 27, 5 << 22));
+        assert_eq!((record_words(Gb2_5, 1, 1920, 1200), record_words(Mb80, 1, 1920, 1200)), (64, 8));
     }
 
     fn cfg(w: [u32; 10]) -> BufferConfig {
@@ -350,6 +388,14 @@ mod tests {
         assert_eq!(overlay.words(), 1);
     }
 
+    /// An auxiliary buffer gets no words: the planes lie as they do without it.
+    #[test]
+    fn an_auxiliary_buffer_takes_no_words() {
+        let plain = Layout::new(&cfg([0, 10, 0, 1, 0, 0, 23, 8, 0, 0]), 0, 16).unwrap();
+        let aux = Layout::new(&cfg([0, 10, 0, 1, 0, 0, 23, 8, 0, 1]), 0, 16).unwrap();
+        assert_eq!(Layout { aux: 0, ..aux }, plain);
+    }
+
     #[test]
     fn what_the_documents_do_not_cover_is_refused() {
         let r = |w: [u32; 10]| Layout::new(&cfg(w), 0, 64).unwrap_err();
@@ -357,7 +403,6 @@ mod tests {
         assert_eq!(r([0, 8, 0, 0, 0, 2, 0, 0, 0, 0]), Refusal::Samples);
         assert_eq!(r([0, 8, 0, 0, 0, 0, 8, 0, 0, 0]), Refusal::DepthWidth);
         assert_eq!(r([0, 8, 0, 0, 0, 0, 0, 4, 0, 0]), Refusal::StencilWidth);
-        assert_eq!(r([0, 8, 0, 0, 0, 0, 0, 0, 0, 1]), Refusal::Auxiliary);
         assert_eq!(r([0, 16, 0, 0, 0, 0, 0, 0, 25, 0]), Refusal::Accumulation16);
         for bits in [13, 15, 17, 32] {
             assert_eq!(r([0, bits, 0, 0, 0, 0, 0, 0, 0, 0]), Refusal::ColourWidth, "{bits}");

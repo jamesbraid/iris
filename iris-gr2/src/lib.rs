@@ -22,7 +22,7 @@
 
 // The modules here were written as part of `iris` and name the layers
 // below through `crate::`; these keep those paths.
-pub(crate) use iris_base::{devlog, gfifo, gl, host_simd, state_toml, trace_sink, traits};
+pub(crate) use iris_base::{chunk_store, devlog, gfifo, gl, host_simd, trace_sink, traits};
 #[cfg(feature = "perfetto")]
 pub(crate) use iris_base::perfetto;
 #[cfg(test)]
@@ -45,8 +45,6 @@ pub mod re3_jit;
 mod snapshot;
 pub mod vc1;
 pub mod xmap5;
-
-pub use snapshot::Gr2SnapshotParts;
 
 #[cfg(test)]
 #[path = "re3_tests.rs"]
@@ -72,8 +70,7 @@ use crate::disp::Screen;
 use crate::gfifo::GFifo;
 use crate::traits::CyclesPtr;
 use crate::display::Renderer;
-use crate::state_toml::{get_field, hex_u32, load_u32_slice, load_u8_slice, toml_u32, u32_slice_to_toml, u8_slice_to_toml};
-use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, Saveable, BUS_BUSY, BUS_OK};
+use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, BUS_BUSY, BUS_OK};
 
 use bt457::Bt457;
 use ge7::Ge7;
@@ -122,9 +119,9 @@ pub const TP_PROBE_ID: usize = 0x7fff;
 
 pub const HQ_FIFO_DEPTH: usize = 65536;
 pub const RE3_FIFO_DEPTH: usize = 65536;
-/// Words the HQ2_GEDMA read port holds ahead of its reader (power of two).
+/// Words the HQ2_GEDMA read port holds ahead of its reader (power of two), a size of ours.
 pub const GEDMA_OUT_WORDS: usize = 16384;
-/// How long the HQ2 waits for a reader when the read port is full.
+/// How long the HQ2 waits for a reader when the read port is full, a limit of ours.
 const GEDMA_OUT_STALL_LIMIT_NS: u64 = 2_000_000_000;
 
 /// Which board is installed. Same hardware family; only the probe answers differ.
@@ -473,15 +470,15 @@ impl Gr2 {
         }
     }
 
-    /// HQ2 thread: a new HQ2_GEDMA read transfer starts. Words an earlier
-    /// one left unread would shift this one, so drop them.
+    /// HQ2 thread: a new HQ2_GEDMA read transfer starts, or one is given
+    /// up. Words left unread would shift the next one, so drop them.
     fn gedma_begin(&self) {
         let head = self.gedma_out_head.load(Ordering::Relaxed);
-        let tail = self.gedma_out_tail.load(Ordering::Acquire);
+        // A swap: a compare fails when a reader takes a word meanwhile, and leaves the rest.
+        let tail = self.gedma_out_tail.swap(head, Ordering::AcqRel);
         if head != tail {
             crate::dlog_dev!(crate::devlog::LogModule::Gr2,
                 "GR2: GEDMA: {} words of the previous transfer never read, dropped", head.wrapping_sub(tail));
-            let _ = self.gedma_out_tail.compare_exchange(tail, head, Ordering::AcqRel, Ordering::Relaxed);
         }
     }
 
@@ -500,6 +497,8 @@ impl Gr2 {
                 since = now;
             } else if now - since > GEDMA_OUT_STALL_LIMIT_NS {
                 crate::dlog_dev!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read port full, no reader: transfer dropped");
+                // Emptied before FIN2 rises, or the next read takes these words for its own.
+                self.gedma_begin();
                 return false;
             }
             thread::yield_now();
@@ -970,13 +969,15 @@ impl Gr2 {
                 };
                 match dest {
                     hq2::ReadDest::Shram(base) => {
-                        req.pack(read, &mut self.g.regs().shram[base..]);
+                        let mut dst = self.g.regs().shram[base..].iter_mut();
+                        req.pack(read, |w| dst.next().map(|d| *d = w).is_some());
                         self.g.regs().hq.fin[hq2::FIN3].store(1, Ordering::Release);
                     }
                     hq2::ReadDest::Gedma => {
-                        let mut words = vec![0u32; req.rows as usize * req.words_per_row as usize];
-                        req.pack(read, &mut words);
-                        self.gedma_out(&words);
+                        // The size is the guest's, so the words are not built first: they go out as
+                        // the reader takes them, and stop when it does.
+                        self.g.gedma_begin();
+                        req.pack(read, |w| self.g.gedma_push(w));
                         // The kernel polls FIN2 once its VDMA has read them.
                         self.g.regs().hq.fin[hq2::FIN2].store(1, Ordering::Release);
                     }
@@ -1330,61 +1331,6 @@ impl Device for Gr2 {
             _ => return Err(format!("unknown gr2 command: {cmd}")),
         }
         .map_err(|e| e.to_string())
-    }
-}
-
-impl Saveable for Gr2 {
-    // Registers, microcode, SRAMs and colour tables. VRAM is not saved yet.
-    fn save_state(&self) -> toml::Value {
-        let r = self.regs();
-        let mut t = toml::map::Map::new();
-        t.insert("shram".into(), u32_slice_to_toml(&r.shram));
-        t.insert("hq_ucode".into(), u32_slice_to_toml(&r.hq.ucode));
-        t.insert("hq_attrjmp".into(), u32_slice_to_toml(&r.hq.attrjmp));
-        t.insert("hq_gepc".into(), hex_u32(r.hq.gepc));
-        t.insert("hq_numge".into(), hex_u32(r.hq.numge));
-        t.insert("hq_running".into(), hex_u32(r.hq.running));
-        t.insert("vc1_regs".into(), u8_slice_to_toml(&r.vc1.regs));
-        t.insert("vc1_sram".into(), u8_slice_to_toml(&r.vc1.sram));
-        t.insert("vc1_sysctl".into(), hex_u32(r.vc1.sysctl as u32));
-        for (i, x) in r.xmap.iter().enumerate() {
-            t.insert(format!("xmap{i}_mode"), u32_slice_to_toml(&x.mode));
-            t.insert(format!("xmap{i}_clut"), u32_slice_to_toml(&x.clut));
-            t.insert(format!("xmap{i}_misc"), u8_slice_to_toml(&x.misc));
-        }
-        for (i, d) in r.dac.iter().enumerate() {
-            t.insert(format!("dac{i}_palette"), u8_slice_to_toml(&d.palette));
-            t.insert(format!("dac{i}_ctrl"), u8_slice_to_toml(&[d.readmask, d.blinkmask, d.cmd, d.test]));
-        }
-        toml::Value::Table(t)
-    }
-
-    fn load_state(&self, v: &toml::Value) -> Result<(), String> {
-        let r = self.regs();
-        if let Some(x) = get_field(v, "shram") { load_u32_slice(x, &mut r.shram); }
-        if let Some(x) = get_field(v, "hq_ucode") { load_u32_slice(x, &mut r.hq.ucode); }
-        if let Some(x) = get_field(v, "hq_attrjmp") { load_u32_slice(x, &mut r.hq.attrjmp); }
-        if let Some(x) = get_field(v, "hq_gepc") { r.hq.gepc = toml_u32(x).unwrap_or(0); }
-        if let Some(x) = get_field(v, "hq_numge") { r.hq.numge = toml_u32(x).unwrap_or(0); }
-        if let Some(x) = get_field(v, "hq_running") { r.hq.running = toml_u32(x).unwrap_or(0); }
-        if let Some(x) = get_field(v, "vc1_regs") { load_u8_slice(x, &mut r.vc1.regs); }
-        if let Some(x) = get_field(v, "vc1_sram") { load_u8_slice(x, &mut r.vc1.sram); }
-        if let Some(x) = get_field(v, "vc1_sysctl") { r.vc1.sysctl = toml_u32(x).unwrap_or(0) as u8; }
-        for (i, xm) in r.xmap.iter_mut().enumerate() {
-            if let Some(x) = get_field(v, &format!("xmap{i}_mode")) { load_u32_slice(x, &mut xm.mode); }
-            if let Some(x) = get_field(v, &format!("xmap{i}_clut")) { load_u32_slice(x, &mut xm.clut); }
-            if let Some(x) = get_field(v, &format!("xmap{i}_misc")) { load_u8_slice(x, &mut xm.misc); }
-        }
-        for (i, d) in r.dac.iter_mut().enumerate() {
-            if let Some(x) = get_field(v, &format!("dac{i}_palette")) { load_u8_slice(x, &mut d.palette); }
-            if let Some(x) = get_field(v, &format!("dac{i}_ctrl")) {
-                let mut c = [0u8; 4];
-                load_u8_slice(x, &mut c);
-                (d.readmask, d.blinkmask, d.cmd, d.test) = (c[0], c[1], c[2], c[3]);
-            }
-        }
-        self.head.damage();
-        Ok(())
     }
 }
 

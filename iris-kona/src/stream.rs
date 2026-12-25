@@ -11,9 +11,6 @@
 //! contexts' state. Counters, scratch buffers and caches are not, so a restored
 //! board counts from zero and saving it again gives the same bytes.
 
-/// The most items a saved length may claim, so a corrupt snapshot cannot ask for
-/// gigabytes.
-const LIMIT: usize = 1 << 26;
 
 pub trait Stream {
     fn loading(&self) -> bool;
@@ -73,14 +70,10 @@ pub trait Stream {
         v.iter_mut().for_each(|x| self.f32(x));
     }
 
-    /// A length: written as given, read as saved (and refused past `LIMIT`).
+    /// A length: written as given, read as saved.
     fn len(&mut self, n: usize) -> usize {
         let mut x = n as u64;
         self.u64(&mut x);
-        if self.loading() && x as usize > LIMIT {
-            self.fail("a saved length is past the limit");
-            return 0;
-        }
         // Every item takes a byte at least: a length past what is left is corrupt, and is not allocated.
         if self.remaining().is_some_and(|r| x as usize > r) {
             self.fail("a saved length is past the bytes left");
@@ -220,6 +213,16 @@ impl Stream for Reader<'_> {
     }
 }
 
+/// Why `load` refuses what `save` writes; empty when it takes it.
+#[cfg(test)]
+pub fn refusal(save: impl FnOnce(&mut Writer), load: impl FnOnce(&mut Reader<'_>)) -> String {
+    let mut w = Writer::default();
+    save(&mut w);
+    let mut r = Reader::new(&w.out);
+    load(&mut r);
+    r.finish().err().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +233,15 @@ mod tests {
         s.opt(c, |s, v| s.u64(v));
         s.string(d);
         s.f32(e);
+    }
+
+    /// A pixel draw may have taken this many words before the save, so only the bytes there are bound a length.
+    #[test]
+    fn a_long_list_is_read_back() {
+        let mut long = vec![7u8; (1 << 26) + 1];
+        let mut back = Vec::new();
+        assert_eq!(refusal(|w| w.vec_u8(&mut long), |r| r.vec_u8(&mut back)), "");
+        assert!(back == long);
     }
 
     #[test]
@@ -252,7 +264,7 @@ mod tests {
         let mut r = Reader::new(&long);
         visit(&mut r, &mut a2, &mut b2, &mut c2, &mut d2, &mut e2);
         assert!(r.finish().unwrap_err().contains("unread"));
-        // A length past the limit is refused, not allocated.
+        // A length past the bytes there are is refused, not allocated.
         let mut huge = Writer::default();
         huge.u64(&mut (u64::MAX / 2));
         let mut v = Vec::new();
