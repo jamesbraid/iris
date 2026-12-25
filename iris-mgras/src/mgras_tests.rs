@@ -4533,3 +4533,17 @@ fn a_stop_and_start_keeps_the_picture() {
     m.blank_screen();
     assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "power-on");
 }
+
+#[test]
+fn xmap_index_4_reads_pp1_revision_a() {
+    use crate::gfx_display::GraphicsBoard;
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let m = Mgras::new(GraphicsBoard::SolidImpact, lines, crate::status::MachineStatus::detached());
+    let base = crate::MGRAS_SLOT_GFX_BASE as u64;
+    m.write8(base + 0x61c88, 4);
+    m.write32(base + 0x61d00, 7);
+    assert_eq!(m.read32(base + 0x61d00).data, 0);
+    // Index 8 answers 1, so these addresses do reach the XMAP.
+    m.write8(base + 0x61c88, 8);
+    assert_eq!(m.read32(base + 0x61d00).data, 1);
+}
