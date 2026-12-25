@@ -157,6 +157,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- An IMPACT no longer fails at its first draw when software Vulkan takes over 30 seconds to compile its shaders.
 - IMPACT block fills and VPro drawing are faster on small hosts: fills store whole tile rows at once instead of a
   pixel at a time, and the VPro raster setup does less work per quad. Octane, Indigo2 and the other IMPACT/VPro machines.
 - IMPACT textured drawing is faster in both the raster JIT and the interpreter: the JIT steps its colour and

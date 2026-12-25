@@ -123,6 +123,14 @@ pub struct Gpu {
     failed: Arc<std::sync::atomic::AtomicBool>,
     /// Writes waiting for the next submission (`write`).
     uploads: Mutex<Uploads>,
+    /// How long a wait gives this GPU (`wait_limit`).
+    pub(super) limit: Duration,
+}
+
+/// How long a wait gives a GPU before it counts as hung. Our choices, not a driver's. A software
+/// renderer may compile kernels at their first draw: IMPACT's took lavapipe up to 79 seconds.
+fn wait_limit(device: wgpu::DeviceType) -> Duration {
+    Duration::from_secs(if device == wgpu::DeviceType::Cpu { 300 } else { 30 })
 }
 
 /// The writes queued by `Gpu::write` and `Gpu::write_texture`: copies out
@@ -268,7 +276,7 @@ impl Uploads {
                 gpu.submit_locked(self, None);
                 *bulk = true;
             } else if *bulk {
-                let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(30)) });
+                let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(gpu.limit) });
             } else {
                 self.slots.push(UploadSlot::new(&gpu.device, n));
                 self.cur = n;
@@ -286,7 +294,7 @@ impl Drop for Gpu {
     /// The upload ring's host memory is ours to free, once the GPU is done
     /// with it.
     fn drop(&mut self) {
-        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(30)) });
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(self.limit) });
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         for s in &mut self.uploads.get_mut().slots {
             if let Some(raw) = s.raw.take() {
@@ -506,7 +514,8 @@ impl Gpu {
             VULKAN.get_or_init(|| instance.clone());
         }
         let uploads = Mutex::new(Uploads::new(&device));
-        Ok(Arc::new(Gpu { instance, adapter, device, queue, caps, error, failed, uploads }))
+        let limit = wait_limit(info.device_type);
+        Ok(Arc::new(Gpu { instance, adapter, device, queue, caps, error, failed, uploads, limit }))
     }
 
     /// The first asynchronous error, if any. Kernels that misbehave are
@@ -629,7 +638,7 @@ impl Gpu {
     /// Block until `submission` has finished (or everything, with None).
     pub fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
         crate::pf_scope!(crate::perfetto::events::WGPU_WAIT);
-        let waited = self.device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: Some(Duration::from_secs(30)) });
+        let waited = self.device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: Some(self.limit) });
         // wgpu cannot wait for a submission it refused (a pipeline that
         // failed to build, a lost device); the error that refused it is
         // the one to report.
@@ -689,5 +698,11 @@ mod tests {
             let gpu = crate::wgpu::test_gpu::gpu().unwrap_or_else(|| panic!("open {i} found none"));
             assert_eq!(gpu.caps.adapter, adapter, "open {i}");
         }
+    }
+
+    #[test]
+    fn a_software_renderer_gets_time_to_compile_at_the_first_draw() {
+        assert!(wait_limit(wgpu::DeviceType::Cpu) > Duration::from_secs(79));
+        assert_eq!(wait_limit(wgpu::DeviceType::DiscreteGpu), Duration::from_secs(30));
     }
 }
