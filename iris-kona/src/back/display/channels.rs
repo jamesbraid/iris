@@ -353,8 +353,8 @@ impl Channels {
     }
 
     /// Whether a piece of an option board's logic loads: the clear (a count of -1) and up to sixteen bytes
-    /// for the GVO, the one board whose logic the X server sends. What the logic does is unknown and it is dropped.
-    fn takes_logic(&self, data: &[u32]) -> bool {
+    /// for the GVO, the one board whose logic the X server sends.
+    pub fn takes_logic(&self, data: &[u32]) -> bool {
         let gvo = self.option.is_some_and(|o| o.mask == OPTION_GVO);
         gvo && matches!(data, [0, u32::MAX | 0..=16, ..])
     }

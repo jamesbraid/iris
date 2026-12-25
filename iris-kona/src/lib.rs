@@ -732,11 +732,11 @@ impl Kona {
     /// cut short or has bytes left. Returns the managed area its pixels are of.
     fn check_state(p: &Pipe, blob: &[u8]) -> Result<(u32, u32), String> {
         let cfg = p.core.cfg.clone();
-        let channels = cfg.display().channels;
+        let display = cfg.display();
         let mut r = stream::Reader::new(blob);
         Front::new(&cfg).visit(&mut r);
         Core::new(cfg, flash::Flash::fresh()).visit(&mut r);
-        let area = KonaBackend::check_small(&mut r, channels);
+        let area = KonaBackend::check_small(&mut r, display);
         r.finish()?;
         Ok(area)
     }
