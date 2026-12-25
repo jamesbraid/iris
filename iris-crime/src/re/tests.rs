@@ -1645,6 +1645,51 @@ fn the_direct_scanout_is_the_renderer_s() {
     }
 }
 
+/// A 128 x 2 screen of `bpp`-byte pixels over `ram`, mode-table entry 0
+/// `mode` with gamma off. Returns what both scan-outs show of its first
+/// `n` pixels, as 0xRRGGBB.
+fn first_pixels(ram: &Arc<O2Memory>, g: &Gbe, bpp: usize, mode: u32, n: usize) -> Vec<u32> {
+    let list = 0x0020_0000u32;
+    ram.write(list as usize, &0x0010u16.to_be_bytes());
+    for (off, v) in [
+        (CTRLSTAT, 0x300a_a000u32),
+        (DOTCLOCK, 0x0010_020f),
+        (VT_XYMAX, 0x0042_9690),
+        (FRM_CONTROL_SHADOW, list | 1),
+        (VT_XY, 0),
+        (VT_HCMAP, 128 << 12),
+        (VT_VCMAP, 2 << 12),
+        (FRM_SIZE_TILE, bpp.trailing_zeros() << 13 | 4 * bpp as u32),
+        (FRM_SIZE_PIXEL, 2 << 16),
+        (MODE, mode | 1 << 10),
+    ] {
+        g.write32((0x1600_0000 + off) as u64, v);
+    }
+    let (mut slow, mut fast) = (vec![0u8; 128 * 2 * 4], vec![0u32; 128 * 2]);
+    assert_eq!(g.render_from(ram, &mut slow), Some((128, 2)));
+    assert!(g.render_direct(&mut ram.window(), &mut fast, 128, &mut ScanMemo::default()).is_some());
+    let slow: Vec<u32> = slow.chunks(4).take(n).map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect();
+    let fast: Vec<u32> = fast.iter().take(n).map(|v| v.swap_bytes() >> 8).collect();
+    assert_eq!(slow, fast, "the two scan-outs differ");
+    slow
+}
+
+/// Buf 11 is both halves of the pixel (GBE spec 2.4), so a 16-bit frame
+/// buffer's RGB5 and I12 pixels keep their top bytes. IRIX's X server
+/// loads 0x013 and 0x007 for those windows.
+#[test]
+fn a_16_bit_pixel_shown_whole_keeps_its_top_byte() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let g = gbe();
+    ram.write(0x0010_0000, &[0x7c, 0x00, 0x03, 0xe0, 0x00, 0x1f, 0x0a, 0xbc]);
+    assert_eq!(first_pixels(&ram, &g, 2, 0x013, 3), [0xff0000, 0x00ff00, 0x0000ff]);
+    g.write32((0x1600_0000 + CMAP + 4 * 0xabc) as u64, 0x1234_5600);
+    assert_eq!(first_pixels(&ram, &g, 2, 0x007, 4)[3], 0x123456);
+    // One half of a 32-bit word is unchanged.
+    assert_eq!(first_pixels(&ram, &g, 4, 0x012, 2), [0xff0000, 0x0000ff]);
+    assert_eq!(first_pixels(&ram, &g, 4, 0x011, 2)[0], 0x00ff00);
+}
+
 /// A scan that remembers the last frame leaves what a scan of the whole
 /// frame leaves, whatever changed in between: pixels, a tile of the
 /// list, the overlay, the window-ID tables, the cursor's place and
