@@ -587,6 +587,7 @@ impl Gbe {
 
     /// The hardware cursor when enabled: its glyph's top-left on screen and
     /// one opaque-pixel mask word per row (bit `c` = column `c`), 32x32.
+    /// None for the crosshair, which has no glyph.
     pub fn cursor(&self) -> Option<(i32, i32, Vec<u64>)> {
         let r = {
             let mut s = self.s.lock().unwrap();
@@ -596,7 +597,7 @@ impl Gbe {
                 .chain((0..64).map(|i| Self::get(&s.r, CRS_GLYPH + 4 * i)))
                 .collect::<Vec<u32>>()
         };
-        if r[0] & 1 == 0 {
+        if r[0] & 3 != 1 {
             return None;
         }
         let (x, y) = Self::cursor_xy(r[1]);
@@ -823,7 +824,7 @@ impl Gbe {
             }
             Show::Table { shift, mask }
         };
-        let crs_on = crs_ctl & 1 != 0;
+        let (crs_on, cross) = (crs_ctl & 1 != 0, crs_ctl & 2 != 0);
         let (cx, cy) = Self::cursor_xy(crs_pos);
         // Whether a line of the screen is a run of whole pixels in one line
         // of the stream, so a span is a run of words in each tile it crosses.
@@ -856,7 +857,7 @@ impl Gbe {
                     k = ScanMemo::hash(k, &[s.0 as u32 | (s.1 as u32) << 16]);
                 }
                 k = ScanMemo::hash(k, &rows[y0..y1]);
-                if crs_on && cy < y1 as i32 && cy + 32 > y0 as i32 {
+                if crs_on && (cross || cy < y1 as i32 && cy + 32 > y0 as i32) {
                     k = ScanMemo::hash(k, &[crs_pos]);
                 }
                 Some(k | 1)
@@ -926,7 +927,14 @@ impl Gbe {
                         }
                     }
                 }
-                if crs_on && (0..32).contains(&(y as i32 - cy)) {
+                if crs_on && cross {
+                    let c = pack(crs[0] >> 24, (crs[0] >> 16) & 0xff, (crs[0] >> 8) & 0xff);
+                    if y as i32 == cy {
+                        row.fill(c);
+                    } else if let Some(o) = usize::try_from(cx).ok().and_then(|x| row.get_mut(x)) {
+                        *o = c;
+                    }
+                } else if crs_on && (0..32).contains(&(y as i32 - cy)) {
                     let dy = (y as i32 - cy) as usize;
                     for dx in 0..32usize {
                         let x = cx + dx as i32;
@@ -1062,7 +1070,7 @@ impl Gbe {
         let mut frame_i = 0u32;
         let cmap = |i: u32| g(CMAP + 4 * (i % 6144));
         let gmap = |v: u32, shift: u32| (g(GMAP + 4 * (v & 0xff)) >> shift) & 0xff;
-        let crs_on = g(CRS_CTL) & 1 != 0;
+        let (crs_on, cross) = (g(CRS_CTL) & 1 != 0, g(CRS_CTL) & 2 != 0);
         let crs = g(CRS_POS);
         let probe_at = self.probe.lock().unwrap().0;
         let (cx, cy) = Self::cursor_xy(crs);
@@ -1149,13 +1157,17 @@ impl Gbe {
                 }
                 if crs_on {
                     let (dx, dy) = (x as i32 - cx, y as i32 - cy);
-                    if (0..32).contains(&dx) && (0..32).contains(&dy) {
+                    let v = if cross {
+                        (dx == 0 || dy == 0) as u32
+                    } else if (0..32).contains(&dx) && (0..32).contains(&dy) {
                         let word = g(CRS_GLYPH + 4 * (2 * dy as u32 + (dx as u32 / 16)));
-                        let v = (word >> (30 - 2 * (dx as u32 % 16))) & 3;
-                        if v != 0 {
-                            let c = g(CRS_CMAP1 + 4 * (v - 1));
-                            (rr, gg, bb) = (c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff);
-                        }
+                        (word >> (30 - 2 * (dx as u32 % 16))) & 3
+                    } else {
+                        0
+                    };
+                    if v != 0 {
+                        let c = g(CRS_CMAP1 + 4 * (v - 1));
+                        (rr, gg, bb) = (c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff);
                     }
                 }
                 let o = (y * w + x) * 4;
