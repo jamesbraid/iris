@@ -31,7 +31,7 @@ use crate::rex3_shape;
 use crate::vc2::{
     Vc2, VC2_CTRL_BLACKOUT, VC2_CTRL_CURSOR_EN, VC2_CTRL_CURSOR_SIZE, VC2_CTRL_DID_EN,
     VC2_CTRL_VIDEO_TIMING_EN, VC2_REG_CURRENT_CURSOR_X, VC2_REG_CURSOR_ENTRY_PTR,
-    VC2_REG_CURSOR_Y_LOC, VC2_REG_DID_ENTRY_PTR, VC2_REG_DISPLAY_CONTROL, VC2_REG_SCANLINE_LEN,
+    VC2_REG_CURSOR_X_LOC, VC2_REG_CURSOR_Y_LOC, VC2_REG_DID_ENTRY_PTR, VC2_REG_DISPLAY_CONTROL, VC2_REG_SCANLINE_LEN,
     VC2_REG_VIDEO_ENTRY_PTR, VC2_REG_WORKING_CURSOR_Y, VT_CBLANK_XMAP_N,
 };
 use crate::xmap9::Xmap9;
@@ -60,16 +60,25 @@ fn direct_ng1_scanout_display_generations_track_real_changes() {
     display.refresh();
     assert_eq!(display.screen.display_state().generations, first);
 
+    move_cursor(&display.vc2, 28, 35);
+    display.refresh();
+    let cursor = display.screen.display_state().generations;
+    assert!(cursor.cursor > first.cursor);
+    assert_eq!(cursor.vc2_regs, first.vc2_regs, "a mouse move is not a new window-id table");
+    assert_eq!(cursor.vc2_ram, first.vc2_ram);
+    assert_eq!(cursor.did, first.did, "cursor movement must not upload unchanged DID");
+
+    // The same move as two 16-bit writes, which also leave their high bytes in the config register.
     {
         let mut vc2 = display.vc2.lock();
-        vc2.regs[VC2_REG_CURRENT_CURSOR_X as usize] += 1;
-        vc2.dirty = true;
+        for (register, value) in [(VC2_REG_CURSOR_X_LOC, 0x0140), (VC2_REG_CURSOR_Y_LOC, 0x0123)] {
+            vc2.write(0, register as u32, 16);
+            vc2.write(1, value, 16);
+        }
     }
     display.refresh();
     let cursor = display.screen.display_state().generations;
-    assert!(cursor.vc2_regs > first.vc2_regs);
-    assert_eq!(cursor.vc2_ram, first.vc2_ram);
-    assert_eq!(cursor.did, first.did, "cursor movement must not upload unchanged DID");
+    assert_eq!(cursor.vc2_regs, first.vc2_regs, "a mouse move is not a new window-id table");
 
     {
         let mut vc2 = display.vc2.lock();
@@ -80,6 +89,13 @@ fn direct_ng1_scanout_display_generations_track_real_changes() {
     let did = display.screen.display_state().generations;
     assert!(did.vc2_ram > cursor.vc2_ram);
     assert!(did.did > cursor.did);
+
+    // Losing the resident raster zeroes the size; the next refresh must find it again.
+    let width = display.screen.width;
+    assert_ne!(width, 0);
+    display.screen.width = 0;
+    display.refresh();
+    assert_eq!(display.screen.width, width);
 
     display.screen.topscan = 1023;
     let scroll = display.screen.display_state().generations;
@@ -250,6 +266,14 @@ fn direct_ng1_scanout_gpu_reuses_planes_and_caches_display_state() {
             let cursor = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut staging, &rgb, &aux);
             assert_ne!(cursor, gamma, "cursor changes must affect the composed frame");
             assert_eq!(scan.traffic().did_expansions.submitted, 2);
+
+            let before_move = scan.traffic();
+            move_cursor(&display.vc2, 100, 35);
+            display.refresh();
+            let moved = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut staging, &rgb, &aux);
+            assert_ne!(moved, cursor, "the cursor moved");
+            assert_eq!(scan.traffic().did_expansions, before_move.did_expansions);
+            assert_eq!(scan.traffic().display.submitted_bytes, before_move.display.submitted_bytes + 16);
 
             display.screen.topscan = 1023;
             let scroll = compare_frame(&mut scan, &mut resident, &mut display, &mut legacy, &mut sw, &mut staging, &rgb, &aux);

@@ -10,7 +10,7 @@ use super::bt445::Bt445;
 use super::cmap::Cmap;
 use super::rex3::Rex3;
 use super::vc2::{
-    Vc2, VC2_CTRL_BLACKOUT, VC2_CTRL_CURSOR_EN, VC2_CTRL_CURSOR_SIZE, VC2_CTRL_DID_EN,
+    Vc2, VC2_CONFIG_TEMP_HI_MASK, VC2_REG_CONFIG, VC2_REG_CURSOR_X_LOC, VC2_REG_CURSOR_Y_LOC, VC2_CTRL_BLACKOUT, VC2_CTRL_CURSOR_EN, VC2_CTRL_CURSOR_SIZE, VC2_CTRL_DID_EN,
     VC2_CTRL_VIDEO_TIMING_EN, VC2_REG_CURRENT_CURSOR_X, VC2_REG_CURSOR_ENTRY_PTR,
     VC2_REG_DID_ENTRY_PTR, VC2_REG_DISPLAY_CONTROL, VC2_REG_SCANLINE_LEN, VC2_REG_VIDEO_ENTRY_PTR,
     VC2_REG_WORKING_CURSOR_Y, VT_CBLANK_XMAP_N, VT_DSPLY_EN_RO_N, VT_HPOS_VC_N, VT_VIS_LN_VC_N,
@@ -22,13 +22,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Independent revisions of the cached Newport display state. The source
 /// identifies the screen that issued them, so replacing a screen cannot make
-/// an old compositor cache appear current.
+/// an old compositor cache appear current. `vc2_regs` leaves out the cursor's
+/// registers, so a mouse move does not look like a new window-id table.
 #[cfg(feature = "wgpu")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ng1DisplayGenerations {
     pub(crate) source: u64,
     pub(crate) vc2_ram: u64,
     pub(crate) vc2_regs: u64,
+    pub(crate) cursor: u64,
     pub(crate) xmap: u64,
     pub(crate) cmap: u64,
     pub(crate) ramdac: u64,
@@ -43,7 +45,7 @@ impl Ng1DisplayGenerations {
         let source = NEXT_SOURCE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .expect("Newport display source identifiers exhausted");
-        Self { source, vc2_ram: 0, vc2_regs: 0, xmap: 0, cmap: 0, ramdac: 0, did: 0, geometry: 0 }
+        Self { source, vc2_ram: 0, vc2_regs: 0, cursor: 0, xmap: 0, cmap: 0, ramdac: 0, did: 0, geometry: 0 }
     }
 
     fn bump(generation: &mut u64) {
@@ -114,6 +116,8 @@ pub struct Ng1Screen {
     display_generations: Ng1DisplayGenerations,
     #[cfg(feature = "wgpu")]
     display_geometry: (usize, usize, usize, i32),
+    /// VC2 RAM or a non-cursor register changed since the timings were decoded.
+    timings_stale: bool,
     #[cfg(feature = "wgpu")]
     resident_did: Mutex<Option<crate::wgpu::direct::ResidentDid>>,
 }
@@ -142,6 +146,7 @@ impl Ng1Screen {
             display_generations: Ng1DisplayGenerations::new(),
             #[cfg(feature = "wgpu")]
             display_geometry: (0, 0, 0, 0),
+            timings_stale: true,
             #[cfg(feature = "wgpu")]
             resident_did: Mutex::new(None),
         }
@@ -315,15 +320,24 @@ impl Ng1Screen {
         {
             let mut vc2 = vc2.lock();
             if vc2.dirty {
+                let ram_changed = self.vc2_ram != vc2.ram;
+                let regs_changed = other_regs_differ(&self.vc2_regs, &vc2.regs);
+                // The cursor-gap warning is said at decode time, and only with the cursor on.
+                let control = VC2_REG_DISPLAY_CONTROL as usize;
+                let cursor_enabled = vc2.regs[control] & !self.vc2_regs[control] & VC2_CTRL_CURSOR_EN != 0;
                 #[cfg(feature = "wgpu")]
                 {
-                    if self.vc2_ram != vc2.ram {
+                    if ram_changed {
                         Ng1DisplayGenerations::bump(&mut self.display_generations.vc2_ram);
                     }
-                    if self.vc2_regs != vc2.regs {
+                    if cursor_regs(&self.vc2_regs) != cursor_regs(&vc2.regs) {
+                        Ng1DisplayGenerations::bump(&mut self.display_generations.cursor);
+                    }
+                    if regs_changed {
                         Ng1DisplayGenerations::bump(&mut self.display_generations.vc2_regs);
                     }
                 }
+                self.timings_stale |= ram_changed || regs_changed || cursor_enabled;
                 self.vc2_ram.copy_from_slice(&vc2.ram);
                 self.vc2_regs.copy_from_slice(&vc2.regs);
                 vc2.dirty = false;
@@ -389,16 +403,19 @@ impl Ng1Screen {
         }
 
         // ── 3. Decode video timings and DID ──────────────────────────────────────
-        diag.fetch_or(Rex3::DIAG_LOOP_VID_TIMINGS, Ordering::Relaxed);
-        let (w, h, cursor_x_adjust) = self.decode_video_timings();
-        diag.fetch_and(!Rex3::DIAG_LOOP_VID_TIMINGS, Ordering::Relaxed);
+        // The decode walks the table in VC2 RAM, which a mouse move leaves alone.
+        if std::mem::take(&mut self.timings_stale) || self.width == 0 {
+            diag.fetch_or(Rex3::DIAG_LOOP_VID_TIMINGS, Ordering::Relaxed);
+            let (w, h, cursor_x_adjust) = self.decode_video_timings();
+            diag.fetch_and(!Rex3::DIAG_LOOP_VID_TIMINGS, Ordering::Relaxed);
 
-        self.cursor_x_adjust = cursor_x_adjust;
-        if w > 0 && h > 0 && (w != self.width || h != self.height) {
-            crate::dlog!(crate::devlog::LogModule::Rex3, "Rex3: Resolution changed to {}x{} cursor_x_adjust={}", w, h, cursor_x_adjust);
-            self.width  = w;
-            self.height = h;
-            resized = true;
+            self.cursor_x_adjust = cursor_x_adjust;
+            if w > 0 && h > 0 && (w != self.width || h != self.height) {
+                crate::dlog!(crate::devlog::LogModule::Rex3, "Rex3: Resolution changed to {}x{} cursor_x_adjust={}", w, h, cursor_x_adjust);
+                self.width  = w;
+                self.height = h;
+                resized = true;
+            }
         }
 
         if decode_did {
@@ -581,5 +598,54 @@ impl Ng1Display {
                 None
             }
         }
+    }
+}
+
+/// The registers that place and shape the cursor.
+#[cfg(feature = "wgpu")]
+fn cursor_regs(regs: &[u16; 32]) -> [u16; 4] {
+    [
+        regs[VC2_REG_CURRENT_CURSOR_X as usize],
+        regs[VC2_REG_WORKING_CURSOR_Y as usize],
+        regs[VC2_REG_CURSOR_ENTRY_PTR as usize],
+        regs[VC2_REG_DISPLAY_CONTROL as usize] & (VC2_CTRL_CURSOR_EN | VC2_CTRL_CURSOR_SIZE),
+    ]
+}
+
+/// Whether anything that changes more than the cursor differs. A move writes the location registers,
+/// and a 16-bit register write leaves its high byte in the config register.
+fn other_regs_differ(a: &[u16; 32], b: &[u16; 32]) -> bool {
+    a.iter().zip(b).enumerate().any(|(i, (x, y))| match i as u8 {
+        VC2_REG_CURSOR_X_LOC | VC2_REG_CURSOR_Y_LOC => false,
+        VC2_REG_CURRENT_CURSOR_X | VC2_REG_WORKING_CURSOR_Y | VC2_REG_CURSOR_ENTRY_PTR => false,
+        VC2_REG_CONFIG => (x ^ y) & !VC2_CONFIG_TEMP_HI_MASK != 0,
+        VC2_REG_DISPLAY_CONTROL => (x ^ y) & !(VC2_CTRL_CURSOR_EN | VC2_CTRL_CURSOR_SIZE) != 0,
+        _ => x != y,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_turned_on_after_the_timing_table_still_gets_the_gap_warning() {
+        let control = |bits: u16| (VC2_REG_DISPLAY_CONTROL as u32) << 24 | (bits as u32) << 8;
+        let timing_on = VC2_CTRL_BLACKOUT | VC2_CTRL_VIDEO_TIMING_EN;
+        // One visible line with no HPOS edge, so the decode has a fault to report.
+        let mut vc2 = Vc2::new();
+        vc2.regs[VC2_REG_VIDEO_ENTRY_PTR as usize] = 0x100;
+        vc2.ram[0x100..0x102].copy_from_slice(&[0x200, 1]);
+        vc2.ram[0x200..0x202].copy_from_slice(&[0x8000 | (32 << 8), VT_CBLANK_XMAP_N as u16]);
+        vc2.write(0, control(timing_on), 32);
+        let vc2 = Mutex::new(vc2);
+        let (xmap, cmap, dac) = (Mutex::new(Xmap9::new()), Mutex::new(Cmap::new(0)), Mutex::new(Bt445::new()));
+        let mut screen = Ng1Screen::new();
+        let diag = AtomicU64::new(0);
+        screen.refresh_display_state(&vc2, &xmap, &cmap, &dac, &diag);
+        assert!(screen.cursor_gap_warned.is_none());
+        vc2.lock().write(0, control(timing_on | VC2_CTRL_CURSOR_EN), 32);
+        screen.refresh_display_state(&vc2, &xmap, &cmap, &dac, &diag);
+        assert!(screen.cursor_gap_warned.is_some());
     }
 }
