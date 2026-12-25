@@ -57,9 +57,12 @@ pub(super) const ODSY_GL_PROGRAM_REPORTS: u32 = 16;
 pub(super) const ODSY_GL_PROGRAM_ENTRIES: u32 = 2048;
 pub(super) const ODSY_GL_WINDOW_ENTRIES: u32 = 0xc7;
 
-/// The one modeled mode: the desktop target size.
-pub(super) const ODSY_WIDTH: u32 = 1280;
-pub(super) const ODSY_HEIGHT: u32 = 1024;
+/// The planes' extent, the largest mode modelled: IRIX's 1920x1200_60.
+pub(super) const ODSY_WIDTH: u32 = 1920;
+pub(super) const ODSY_HEIGHT: u32 = 1200;
+/// The mode the board starts in and a reset returns to.
+pub(super) const ODSY_BOOT_WIDTH: u32 = 1280;
+pub(super) const ODSY_BOOT_HEIGHT: u32 = 1024;
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct OpenVertex {
@@ -1009,8 +1012,8 @@ impl Board {
         self.prim.restart_armed = false;
         // The clip box, which is always the scissor: the whole window until
         // the client sends one.
-        self.gl_clip_box[0] = clip::BOX_FIELD_MASK & (ODSY_WIDTH - 1);
-        self.gl_clip_box[1] = clip::BOX_FIELD_MASK & (ODSY_HEIGHT - 1);
+        self.gl_clip_box[0] = clip::BOX_FIELD_MASK & (ODSY_BOOT_WIDTH - 1);
+        self.gl_clip_box[1] = clip::BOX_FIELD_MASK & (ODSY_BOOT_HEIGHT - 1);
         self.gl_fog = [0; 6];
         self.gl_matrix_slot = gl_cmd::SLOT_MODELVIEW;
         self.geom.modelview = [0; 16];
@@ -1260,7 +1263,7 @@ impl Board {
         }
 
         // Setting the mode restarts the retrace at the mode's rate.
-        self.set_scanout_size(ODSY_WIDTH, ODSY_HEIGHT);
+        self.set_scanout_size(ODSY_BOOT_WIDTH, ODSY_BOOT_HEIGHT);
         Ok(())
     }
 
@@ -1288,8 +1291,8 @@ impl Board {
         self.stream.poly_marks.fill(0);
         // Back to the boot size, and restart the phase.
         let mode = self.scanout_mode();
-        if mode.width != ODSY_WIDTH || mode.height != ODSY_HEIGHT {
-            self.set_scanout_size(ODSY_WIDTH, ODSY_HEIGHT);
+        if mode.width != ODSY_BOOT_WIDTH || mode.height != ODSY_BOOT_HEIGHT {
+            self.set_scanout_size(ODSY_BOOT_WIDTH, ODSY_BOOT_HEIGHT);
         }
         self.display.restart_retrace();
     }
@@ -1830,7 +1833,7 @@ impl BoardSnapshot {
             ));
         }
         let expected_marks = ODSY_WIDTH as usize * ODSY_HEIGHT as usize;
-        if self.stream.poly_marks.len() != expected_marks {
+        if ![expected_marks, ODSY_BOOT_WIDTH as usize * ODSY_BOOT_HEIGHT as usize].contains(&self.stream.poly_marks.len()) {
             return Err(format!(
                 "VPro polygon marks have {} entries, expected {expected_marks}",
                 self.stream.poly_marks.len()
@@ -1897,6 +1900,14 @@ impl Board {
         self.cmd = snapshot.cmd;
         self.win = snapshot.win;
         self.stream = snapshot.stream;
+        // A snapshot from when the planes were the boot size: the same rows at the wider pitch.
+        if self.stream.poly_marks.len() == ODSY_BOOT_WIDTH as usize * ODSY_BOOT_HEIGHT as usize {
+            let mut grown = vec![0u8; ODSY_WIDTH as usize * ODSY_HEIGHT as usize];
+            for (row, old) in self.stream.poly_marks.chunks(ODSY_BOOT_WIDTH as usize).enumerate() {
+                grown[row * ODSY_WIDTH as usize..][..old.len()].copy_from_slice(old);
+            }
+            self.stream.poly_marks = grown;
+        }
         self.assembly = snapshot.assembly;
         self.prim = snapshot.prim;
         self.gl_matrix_slot = snapshot.gl_matrix_slot;
