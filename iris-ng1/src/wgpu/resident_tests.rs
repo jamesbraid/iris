@@ -4325,6 +4325,13 @@ fn resident_replay_aggregate_file() {
             use crate::rex3::frame::{ResidentDisplay, ResidentDisplayMode};
             let mut display = ResidentDisplay::new(&board.0, &gpu, ResidentDisplayMode::DirectWgpu)
                 .unwrap_or_else(|_| panic!("cannot create the replay presentation path"));
+            // A frame nobody watches is not composed.
+            *board.0.head.renderer_slot().lock() = Some(Box::new(QueuePresenter {
+                gpu: None,
+                accepts: true,
+                outputs: Arc::new(Mutex::new(Vec::new())),
+                resizes: Arc::new(Mutex::new(Vec::new())),
+            }));
             for _ in 0..frames {
                 display.render(&board.0, std::time::Duration::from_secs(10), |_| {})
                     .unwrap_or_else(|_| panic!("cannot present the replayed resident state"));

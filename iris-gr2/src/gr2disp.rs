@@ -86,4 +86,21 @@ mod tests {
         assert_eq!(telemetry.presentation_frames, 1);
         assert_eq!(telemetry.presentation_host_read_pixels, (FB_W * FB_H) as u64);
     }
+
+    /// With no window and no reader a register write waits for the next one who asks.
+    #[test]
+    fn a_board_nobody_watches_composes_only_the_frame_asked_for() {
+        let g = crate::test_board::TestBoard::new(Gr2::new(Gr2Variant::Xz, crate::status::MachineStatus::detached()));
+        let frames = || g.telemetry_snapshot().presentation_frames;
+        g.head.frame_now();
+        assert_eq!(frames(), 1, "the first frame");
+        g.reg_write(0x6c040, 0);
+        g.head.frame_now();
+        g.head.frame_now();
+        assert_eq!(frames(), 1, "nobody watches");
+        g.head.request_frame();
+        g.head.frame_now();
+        assert_eq!(frames(), 2);
+        assert!(!g.head.frame_pending());
+    }
 }
