@@ -9,7 +9,8 @@ use std::mem::size_of;
 use std::sync::atomic::Ordering;
 
 const GR2_SNAPSHOT_VERSION: u32 = 1;
-const GR2_STATE_MAX_BYTES: usize = 8 << 20;
+// The register and engine images, plus a full read port at postcard's 5 bytes a word.
+const GR2_STATE_MAX_BYTES: usize = (8 << 20) + 5 * GEDMA_OUT_WORDS;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,6 +171,13 @@ impl SaveableBoard for Gr2 {
                 &*self.re3.get(),
             )
         };
+        // Refuse to save what a restore would refuse.
+        // SAFETY: as above, nothing writes these while the workers are stopped.
+        unsafe {
+            validate_regs(&*self.regs.get(), self.variant)?;
+            (*self.hq_engine.get()).validate_snapshot()?;
+        }
+        validate_re3(&re3.ctx)?;
         Hq2Engine::scrub_snapshot_image(&mut hq);
         let state = Gr2State {
             version: GR2_SNAPSHOT_VERSION,
@@ -181,6 +189,7 @@ impl SaveableBoard for Gr2 {
             gedma,
         };
         let state = postcard::to_allocvec(&state).map_err(|e| format!("encode GR2 state: {e}"))?;
+        decode_state(&state)?;
         let metadata = toml::to_string(&Gr2Metadata {
             version: GR2_SNAPSHOT_VERSION,
             variant: variant_name(self.variant).into(),
@@ -486,6 +495,27 @@ mod tests {
             .unwrap_err()
             .contains("outside"));
         assert_eq!(g.vram()[0], 0x00ab_cdef);
+    }
+
+    #[test]
+    fn a_full_read_port_saves_and_loads() {
+        let g = live_gr2(Gr2Variant::Xz);
+        g.stop();
+        g.gedma_out.iter().for_each(|w| w.store(u32::MAX, Ordering::Relaxed));
+        g.gedma_out_head.store(GEDMA_OUT_WORDS as u32, Ordering::Release);
+        let (metadata, parts) = g.snapshot_parts().unwrap();
+        g.power_on();
+        g.restore_snapshot_parts(&metadata, &parts).unwrap();
+        assert_eq!(g.gedma_out_head.load(Ordering::Acquire), GEDMA_OUT_WORDS as u32);
+        assert_eq!(g.gedma_out[GEDMA_OUT_WORDS - 1].load(Ordering::Relaxed), u32::MAX);
+    }
+
+    #[test]
+    fn a_state_a_restore_would_refuse_is_not_saved() {
+        let g = live_gr2(Gr2Variant::Xz);
+        g.stop();
+        unsafe { (*g.re3.get()).ctx.stream = STREAM_WRITE + 1 };
+        assert!(g.snapshot_parts().is_err());
     }
 
     #[test]

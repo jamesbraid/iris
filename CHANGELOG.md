@@ -246,6 +246,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   atlantis, insect, bongo and arena render. GR2 (Indy and Indigo2).
 - IRIX 4.0.5H on the Indigo2 XZ: gr_osview shows its bars and `getcpos`, `getgpos` and `getcolor` answer, and
   the GL `curve` demo draws its curves. GR2.
+- A large screen read no longer returns black if the machine is paused or snapshotted just as it starts. GR2.
 - `gr2 status` and the log name the microcode the kernel loaded (IRIX 4.0.5H, 5.3 or 6.5) by its fingerprint. GR2.
 - Textures that are not subtiled, such as a DM pbuffer used as a texture, no longer come out scrambled in blocks
   (issue 951). O2.
