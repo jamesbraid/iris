@@ -5,7 +5,8 @@ Status: implemented 2026-10-29 on branch `vnc` (phases 1-5): `src/vnc/`,
 tools, docs. Tested on Indy Newport (window and `--ci`), XZ, IP28 IMPACT,
 Octane, O2, with TigerVNC and `tools/vnc-check.py`. VNC password
 authentication landed 2026-11-12 (`1a88ad2d`: `[vnc] password_file`,
-`IRIS_VNC_PASSWORD`). Not done: second head, CI-socket input commands.
+`IRIS_VNC_PASSWORD`). Further screens
+are served on the following ports. Not done: CI-socket input commands.
 Design notes in `clanker/vnc/`.
 
 ## Goal

@@ -235,6 +235,7 @@ pub mod testing {
         renderer: Mutex<Option<Box<dyn Renderer>>>,
         screen: Mutex<Screen>,
         stuck: bool,
+        pub cursor: Option<HwCursor>,
     }
 
     impl FakeDisplay {
@@ -242,7 +243,7 @@ pub mod testing {
         pub fn new(w: usize, h: usize, stuck: bool) -> Self {
             let mut screen = Screen::new();
             (screen.width, screen.height) = (w, h);
-            Self { stop: DisplayStop::default(), renderer: Mutex::new(None), screen: Mutex::new(screen), stuck }
+            Self { stop: DisplayStop::default(), renderer: Mutex::new(None), screen: Mutex::new(screen), stuck, cursor: None }
         }
     }
 
@@ -253,6 +254,7 @@ pub mod testing {
         fn request_screenshot(&self) {}
         fn cycles(&self) -> CyclesPtr { CyclesPtr::dangling() }
         fn frame_pending(&self) -> bool { self.stuck }
+        fn hw_cursor(&self) -> Option<HwCursor> { self.cursor.clone() }
     }
 }
 

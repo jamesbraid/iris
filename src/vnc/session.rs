@@ -130,7 +130,7 @@ pub(crate) fn serve(s: &Arc<Shared>, mut stream: TcpStream) -> Result<(), String
         s.input.key(k, false);
     }
     if c.vnc_buttons & 7 != 0 {
-        s.input.set_buttons(0);
+        s.pointer.release();
     }
     match result {
         Err(e) => Err(e),
