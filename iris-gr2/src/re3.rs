@@ -201,21 +201,22 @@ pub const PIXFMT_RGB8: u32 = 4;
 pub const PIXFMT_RGB4: u32 = 5;
 /// Emulator-private depth control (the enables and write mask have no
 /// documented RE3 register): val = test enable (bit 0) | func (bits 3:1,
-/// GL order NEVER..ALWAYS) | Z write mask << 8 (24 bits). Depth is tested
-/// and written by SHADED spans (the only spans that iterate Z per pixel).
+/// GL order NEVER..ALWAYS) | Z write mask << 8 (24 bits), for SHADED and FLAT spans.
 pub const RE3_OP_ZCTL: u32 = 0xFFFF_1005;
 /// Emulator-private stencil control: val = enable (bit 0) | func << 1 |
-/// ref << 4 (8 bits) | mask << 12 (8) | write mask << 20 (8) | fail << 28 |
+/// ref << 4 | mask << 12 | write mask << 20 (4 bits each) | fail << 28 |
 /// zfail << 32 | zpass << 36 (ops 0 KEEP, 1 INVERT, 2 ZERO, 3 REPLACE,
 /// 4 INCR, 5 DECR; libglcore __glExpPassStencilMode codes).
 pub const RE3_OP_STENCIL: u32 = 0xFFFF_1006;
 /// Emulator-private Z/stencil rectangle fill: RE3_OP_ZFILL_A = x0 | y0 << 16
 /// | x1 << 32 | y1 << 48 (exclusive), RE3_OP_ZFILL_B = value (bits 31:0) |
 /// mask << 32: zbuf = (zbuf & !mask) | (value & mask). Z is bits 23:0,
-/// stencil bits 31:24 of the emulator's zbuf word (layout unverified).
+/// stencil bits 27:24 of the emulator's zbuf word.
 pub const RE3_OP_ZFILL_A: u32 = 0xFFFF_1007;
 pub const RE3_OP_ZFILL_B: u32 = 0xFFFF_1008;
 pub const ZBUF_STENCIL_SHIFT: u32 = 24;
+/// The Elan configuration has 4 stencil planes.
+pub const STENCIL_MASK: u32 = 0xf;
 /// EMULATOR EXTENSION, not RE3 hardware. Real RE3 has no blend unit and no
 /// alpha iterator: on GR2 the GE7 microcode does blending (reading the
 /// destination back through RE3 and writing the result). Doing it here, per
@@ -227,7 +228,7 @@ pub const ZBUF_STENCIL_SHIFT: u32 = 24;
 /// Emulator-private blend control: val = enable (bit 0) | src factor << 1 |
 /// dst factor << 4 (libglcore __glExpPassBlendFunc codes: 0 ZERO, 1 ONE,
 /// 2 DST_COLOR (src) / SRC_COLOR (dst), 3 ONE_MINUS of that, 4 SRC_ALPHA,
-/// 5 ONE_MINUS_SRC_ALPHA). Applied by SHADED spans; the destination is the
+/// 5 ONE_MINUS_SRC_ALPHA). Applied by SHADED and FLAT spans; the destination is the
 /// frame-buffer colour expanded to 8 bits per channel (no alpha planes).
 pub const RE3_OP_BLEND: u32 = 0xFFFF_1009;
 /// Emulator-private source alpha iterator: val = start (8.11, bits 31:0) |
@@ -518,8 +519,8 @@ impl Re3 {
         }
         match self.ctx.reg[REG_IR] {
             IR_SHADED => self.draw_shaded_span(),
-            IR_FLAT => self.draw_flat_span(5),
-            IR_FLAT4 => self.draw_flat_span(20),
+            IR_FLAT => self.draw_flat(5),
+            IR_FLAT4 => self.draw_flat(20),
             IR_READBUF => {
                 self.ctx.stream = STREAM_READ;
                 self.read_buffer();
@@ -552,13 +553,17 @@ impl Re3 {
         self.pack(ch(c.r) | (ch(c.g) << 8) | (ch(c.b) << 16), x, y)
     }
 
-    /// Colour for a SHADED span pixel at `off`, blended with the frame
-    /// buffer when RE3_OP_BLEND is on.
+    /// The blend stage is on for this pixel format: colour indices never blend.
+    #[inline]
+    fn blends_colour(&self) -> bool {
+        self.ctx.blend & 1 != 0 && self.ctx.pixfmt != PIXFMT_CI12 && self.ctx.pixfmt != PIXFMT_CI8
+    }
+
+    /// Colour for a span pixel at `off`, blended when RE3_OP_BLEND is on.
     #[inline]
     fn color_blended(&self, x: i32, y: i32, off: usize) -> u32 {
         let c = &self.ctx;
-        // No blending in colour-index mode (GL).
-        if c.blend & 1 == 0 || c.pixfmt == PIXFMT_CI12 || c.pixfmt == PIXFMT_CI8 {
+        if !self.blends_colour() {
             return self.color(x, y);
         }
         let ch = |v: i64| (v >> 11).clamp(0, 255) as u32;
@@ -712,8 +717,9 @@ impl Re3 {
         let mut pass = true;
         let mut sop = 0u64;
         if st & 1 != 0 {
-            let (func, sref, smask) = ((st >> 1) & 7, (st >> 4) & 0xff, (st >> 12) & 0xff);
-            let sv = (word >> ZBUF_STENCIL_SHIFT) as u64 & 0xff;
+            let sm = STENCIL_MASK as u64;
+            let (func, sref, smask) = ((st >> 1) & 7, (st >> 4) & sm, (st >> 12) & sm);
+            let sv = (word >> ZBUF_STENCIL_SHIFT) as u64 & sm;
             if !cmp(func as u32, (sref & smask) as u32, (sv & smask) as u32) {
                 pass = false;
                 sop = (st >> 28) & 0xf;
@@ -737,16 +743,16 @@ impl Re3 {
             sop = (st >> 36) & 0xf;
         }
         if st & 1 != 0 {
-            let (sref, wmask) = ((st >> 4) & 0xff, ((st >> 20) & 0xff) as u32);
-            let sv = (new >> ZBUF_STENCIL_SHIFT) & 0xff;
+            let (sref, wmask) = ((st >> 4) & STENCIL_MASK as u64, (st >> 20) as u32 & STENCIL_MASK);
+            let sv = (new >> ZBUF_STENCIL_SHIFT) & STENCIL_MASK;
             let nv = match sop {
                 1 => !sv,
                 2 => 0,
                 3 => sref as u32,
-                4 => (sv + 1).min(0xff),
+                4 => (sv + 1).min(STENCIL_MASK),
                 5 => sv.saturating_sub(1),
                 _ => sv,
-            } & 0xff;
+            };
             let sv2 = (sv & !wmask) | (nv & wmask);
             new = (new & 0x00ff_ffff) | (sv2 << ZBUF_STENCIL_SHIFT);
         }
@@ -790,8 +796,18 @@ impl Re3 {
         }
     }
 
+    fn draw_flat(&mut self, n: u32) {
+        if self.ctx.zctl & 1 != 0 || self.ctx.stencil & 1 != 0 || self.blends_colour() {
+            self.flat_span_tested(n);
+        } else {
+            self.draw_flat_span(n);
+        }
+    }
+
     /// Flat span: `numpix` consecutive pixels from (x, y). Colour steps once
     /// per `n` pixels.
+    // Out of line so the untested pixel loop compiles as it did before draw_flat.
+    #[inline(never)]
     fn draw_flat_span(&mut self, n: u32) {
         let (aux, mask) = self.aux_and_mask();
         let x0 = (self.ctx.x >> 14) as i32;
@@ -812,6 +828,28 @@ impl Re3 {
             if (i + 1) % n == 0 {
                 self.step_iterators();
                 c = self.color(x + 1, y);
+            }
+        }
+        self.ctx.numpix = 0;
+    }
+
+    /// A flat span with depth, stencil or blend on: Z and alpha step with the colour.
+    #[inline(never)]
+    fn flat_span_tested(&mut self, n: u32) {
+        let (aux, mask) = self.aux_and_mask();
+        let x0 = (self.ctx.x >> 14) as i32;
+        let y = (self.ctx.y >> 14) as i32;
+        for i in 0..self.ctx.numpix {
+            let x = x0 + i as i32;
+            if self.clip(x, y) && self.pattern(x, i) {
+                let off = y as usize * FB_W + x as usize;
+                if self.wid_ok(IR_FLAT, off) && self.zs_test(off) {
+                    let c = self.color_blended(x, y, off);
+                    self.store(off, aux | c, mask);
+                }
+            }
+            if (i + 1) % n == 0 {
+                self.step_iterators();
             }
         }
         self.ctx.numpix = 0;

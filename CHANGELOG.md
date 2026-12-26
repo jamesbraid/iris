@@ -222,6 +222,12 @@ hashes are given where a change is easiest to understand by reading the commit.
   rebuilds the window-ID table. Indy and Indigo2.
 - A screenshot or IMPACT frame dump that fails to write (a full disk) now reports the error and leaves the earlier
   file alone, instead of replacing it with a truncated PNG.
+- GR2: the stencil buffer is 4 bits wide, as on the board, not 8.
+- GR2 (XZ/Elan/Extreme): points, bitmaps, characters and IRIS GL boxes are now depth-tested, stencilled and
+  blended like filled polygons; pixel rows (glDrawPixels, lrectwrite) are stencilled and blended, not depth-tested.
+- GR2: the bottom screen line is shown in its window's display mode, not in mode 0.
+- GR2: points drawn by the X server (point lists, thin arcs) now appear.
+- GR2 under IRIX 6.2: setting the OpenGL raster position no longer swallows the command that follows it.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
