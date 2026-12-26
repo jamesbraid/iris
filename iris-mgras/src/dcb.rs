@@ -28,6 +28,8 @@ pub struct Txn {
     pub crs: u32,
     /// Transfer width in bytes, 1-4.
     pub width: u32,
+    /// The access starts at an odd address: a byte in a halfword's second half.
+    pub odd: bool,
 }
 
 impl Txn {
@@ -35,7 +37,7 @@ impl Txn {
     pub fn decode(off: u32) -> Self {
         let w = off & 0x3FF;
         let width = match (w >> 3) & 3 { 0 => 4, n => n };
-        Txn { dev: (off - 0x60000) >> 10, crs: (w >> 7) & 7, width }
+        Txn { dev: (off - 0x60000) >> 10, crs: (w >> 7) & 7, width, odd: off & 1 != 0 }
     }
 
     /// The data a CPU store of `bits` carries for this transaction.
@@ -112,6 +114,9 @@ pub struct Dac {
 
 /// DAC register: the pixel read mask; zero blanks the screen.
 pub const DAC_PIXMASK: u32 = 4;
+/// DAC registers: the part's ID and revision, read only.
+const DAC_ID: u32 = 0x03;
+const DAC_REVISION: u32 = 0x0B;
 /// DAC registers: the pixel clock PLL's control, reference divider and
 /// feedback divider.
 const DAC_PLL_CONTROL: u32 = 0x09;
@@ -144,6 +149,8 @@ impl Dac {
 
     fn write(&mut self, t: Txn, d: u32) {
         match t.crs {
+            // A byte at +1 sets the register number; the other byte stays.
+            0 if t.odd => { self.addr = (self.addr & 0xFF00) | (d & 0xFF); self.gamma_comp = 0; }
             // 16 bits, low byte first; a single byte sets the low half.
             0 if t.width >= 2 => { self.addr = ((d & 0xFF) << 8) | (d >> 8 & 0xFF); self.gamma_comp = 0; }
             0 => { self.addr = d & 0xFF; self.gamma_comp = 0; }
@@ -157,7 +164,8 @@ impl Dac {
                 self.gamma_comp += 1;
                 if self.gamma_comp == 3 {
                     self.gamma_comp = 0;
-                    self.addr = self.addr.wrapping_add(1);
+                    // The address returns to 0 after 0xff (ADV7162 data sheet, p. 24).
+                    self.addr = if self.addr == 0xFF { 0 } else { self.addr.wrapping_add(1) };
                 }
             }
             2 => self.regs.insert(self.addr, d & 0xFF),
@@ -168,8 +176,8 @@ impl Dac {
 
     /// The pixel clock the PLL is programmed for; None before it is.
     pub fn pixel_clock_hz(&self) -> Option<u64> {
-        // The kernel names these registers in the address's second byte,
-        // the PROM (as it does the others) in its first: whichever is set.
+        // State saved before the byte at +1 set the register number may hold
+        // these in the address's other byte: whichever is set.
         let reg = |r: u32| match self.regs.get(r << 8) {
             0 => self.regs.get(r),
             v => v,
@@ -180,7 +188,11 @@ impl Dac {
 
     fn read(&self, t: Txn) -> u32 {
         match t.crs {
-            0 => self.addr,
+            // The halfword reads as it is written, register number in bits 15:8.
+            0 => (self.addr & 0xFF) << 8 | (self.addr >> 8 & 0xFF),
+            // The pair IRIX's diagnostic accepts without a warning: an ADV7162.
+            2 if self.addr == DAC_ID => 0x79,
+            2 if self.addr == DAC_REVISION => 1,
             2 => self.regs.get(self.addr),
             3 => self.mode,
             _ => 0,
@@ -216,6 +228,13 @@ pub struct Xmap {
     config: u32,
     /// Register files, keyed by `key(select, index)`.
     regs: RegMap<1024>,
+}
+
+impl Xmap {
+    /// A read of the PP1 revision, which the board's identity answers.
+    pub fn at_revision(&self, t: &Txn) -> bool {
+        t.dev == DEV_XMAP && t.crs == xmap::CONFIG && self.index == XMAP_REV_INDEX
+    }
 }
 
 /// An XMAP register file key: the select in the top byte, the index below.
@@ -289,10 +308,11 @@ impl Xmap {
                 let v = self.config >> (8 * (4 - self.index - n));
                 if n == 4 { v } else { v & ((1 << (8 * n)) - 1) }
             }
-            xmap::CONFIG if self.index == XMAP_REV_INDEX => 1,
-            // Polled nonzero before every display-mode write: room for a
-            // mode update.
-            xmap::CONFIG if self.index == XMAP_MODE_ROOM_INDEX => 0x10,
+            // PP1 rev A, as `gfxinfo` prints for every board modelled here.
+            xmap::CONFIG if self.index == XMAP_REV_INDEX => 0,
+            // Polled nonzero before every display-mode write (room for a mode
+            // update); IRIX's diagnostic requires 1 in the low nibble.
+            xmap::CONFIG if self.index == XMAP_MODE_ROOM_INDEX => 1,
             crs => self.regs.get(key(crs, self.index)),
         };
         if t.crs >= xmap::CONFIG { self.autoinc(t); }
@@ -374,12 +394,19 @@ pub struct Vc3 {
     pub regs: [u16; 32],
     pub sram: [u16; 0x8000],
     line_counter: u16,
+    /// Register 0xb holds what was written until the display is enabled.
+    line_held: bool,
 }
 
 pub const VC3_SRAM_POINTER: usize = 7;
 /// Line table, a run's first word: the line is in the picture.
 const VC3_LINE_VISIBLE: u8 = 1 << 5;
 const VC3_CURRENT_LINE: usize = 0xB;
+/// VC3 register: the cursor X the beam last latched.
+const CURSOR_X_LATCH_REG: usize = 0xE;
+/// VC3 display control, and its bit that starts the display.
+const VC3_DISPLAY_CONTROL: usize = 0x1E;
+const VC3_DISPLAY_ENABLE: u16 = 1 << 2;
 
 impl Vc3 {
     /// The hardware cursor, when shown: the screen position of its top-left
@@ -467,19 +494,30 @@ impl Vc3 {
         self.sram[a]
     }
 
+    fn store(&mut self, v: u16) {
+        let index = self.index as usize;
+        self.regs[index] = v;
+        // The board latches it at the next frame; a guest waits two before reading.
+        if index == CURSOR_X_REG {
+            self.regs[CURSOR_X_LATCH_REG] = v;
+        }
+        if index == VC3_CURRENT_LINE {
+            self.line_held = self.regs[VC3_DISPLAY_CONTROL] & VC3_DISPLAY_ENABLE == 0;
+        } else if index == VC3_DISPLAY_CONTROL && v & VC3_DISPLAY_ENABLE != 0 {
+            self.line_held = false;
+        }
+        crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_WRITE, (index as u64) << 16 | v as u64);
+    }
+
     fn write(&mut self, t: Txn, d: u32) {
         match (t.crs, t.width) {
             (0, 1) => self.index = d & 0x1F,
             // Index and 16-bit value in one three-byte transfer.
             (0, _) => {
                 self.index = (d >> 16) & 0x1F;
-                self.regs[self.index as usize] = d as u16;
-                crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_WRITE, (self.index as u64) << 16 | (d & 0xFFFF) as u64);
+                self.store(d as u16);
             }
-            (1, _) => {
-                self.regs[self.index as usize] = d as u16;
-                crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_WRITE, (self.index as u64) << 16 | (d & 0xFFFF) as u64);
-            }
+            (1, _) => self.store(d as u16),
             (3, 4) => { self.sram_write((d >> 16) as u16); self.sram_write(d as u16); }
             (3, _) => self.sram_write(d as u16),
             _ => {}
@@ -489,7 +527,7 @@ impl Vc3 {
     fn read(&mut self, t: Txn) -> u32 {
         match (t.crs, t.width) {
             (0, _) => self.index,
-            (1, _) if self.index as usize == VC3_CURRENT_LINE => {
+            (1, _) if self.index as usize == VC3_CURRENT_LINE && !self.line_held => {
                 // Keep moving so vertical-blank polls terminate.
                 self.line_counter = (self.line_counter + 1) % 1066;
                 crate::pf_instant!(crate::perfetto::events::MGRAS_VC3_LINE, self.line_counter);
@@ -526,6 +564,11 @@ impl Dcb {
         self.cmap[1].rev = cmap_rev[1];
         self.dac.init();
         self.bdvers = bdvers;
+    }
+
+    /// What `init` was last given.
+    pub(crate) fn identity(&self) -> ([u32; 2], [u32; 2]) {
+        (self.bdvers, [self.cmap[0].rev, self.cmap[1].rev])
     }
 
     /// The video timing the guest programmed: the VC3's totals and the
@@ -676,5 +719,99 @@ mod tests {
         assert_eq!((t.h_total, t.v_total, t.pixel_clock_hz, t.vblank_lines, t.fields), (1680, 1064, 107_250_000, 40, 2));
         assert_eq!(t.refresh_mhz(), 59_999);
         assert_eq!(t.field_period_ns(), 8_333_426);
+    }
+
+    /// A CPU store of `bits` at slot offset `off`, and a halfword load there.
+    fn store(dcb: &mut Dcb, off: u32, bits: u32, val: u64) {
+        let t = Txn::decode(off);
+        dcb.write(t, t.store_data(bits, val));
+    }
+
+    fn load16(dcb: &mut Dcb, off: u32) -> u64 {
+        let t = Txn::decode(off);
+        let d = dcb.read(t);
+        t.load_value(16, d)
+    }
+
+    const DAC_ADDR: u32 = 0x61810;
+    const DAC_PAL: u32 = 0x61890;
+    const DAC_DATA: u32 = 0x61910;
+
+    #[test]
+    fn a_full_gamma_load_leaves_the_dac_address_at_0() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        store(&mut dcb, DAC_ADDR, 16, 0);
+        for _ in 0..256 * 3 {
+            store(&mut dcb, DAC_PAL, 16, 0x8002);
+        }
+        assert_eq!(load16(&mut dcb, DAC_ADDR), 0);
+    }
+
+    #[test]
+    fn the_dac_register_number_is_a_byte_at_plus_1_and_reads_back_in_the_high_byte() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        for pattern in [0x0100, 0x8000, 0x5500, 0xAA00] {
+            store(&mut dcb, DAC_ADDR + 1, 8, pattern >> 8);
+            assert_eq!(load16(&mut dcb, DAC_ADDR), pattern, "byte");
+            store(&mut dcb, DAC_ADDR, 16, pattern);
+            assert_eq!(load16(&mut dcb, DAC_ADDR), pattern, "halfword");
+        }
+        // The X server's screen saver: register 4, the pixel mask, then 0.
+        store(&mut dcb, DAC_ADDR, 16, 0);
+        store(&mut dcb, DAC_ADDR + 1, 8, DAC_PIXMASK as u64);
+        store(&mut dcb, DAC_DATA, 8, 0);
+        assert_eq!(dcb.dac.pixmask(), 0);
+    }
+
+    #[test]
+    fn the_dac_answers_its_id_and_revision() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        for (number, want) in [(DAC_ID, 0x79), (DAC_REVISION, 1)] {
+            store(&mut dcb, DAC_ADDR, 16, (number << 8) as u64);
+            store(&mut dcb, DAC_DATA, 8, 0);
+            let t = Txn::decode(DAC_DATA);
+            assert_eq!(dcb.read(t) & 0xFF, want, "register {number:#x}");
+        }
+    }
+
+    #[test]
+    fn the_xmap_fifo_capacity_has_1_in_its_low_nibble() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        store(&mut dcb, 0x61C88, 8, XMAP_MODE_ROOM_INDEX as u64);
+        let t = Txn::decode(0x61D00);
+        assert_eq!(dcb.read(t) & 0xF, 1);
+    }
+
+    /// A byte to the VC3's index port, then 16 bits to or from its data port.
+    fn vc3_write(dcb: &mut Dcb, index: u64, v: u64) {
+        store(dcb, 0x62008, 8, index);
+        store(dcb, 0x620B0, 16, v);
+    }
+
+    fn vc3_read(dcb: &mut Dcb, index: u64) -> u64 {
+        store(dcb, 0x62008, 8, index);
+        load16(dcb, 0x620B0)
+    }
+
+    #[test]
+    fn a_stopped_vc3_reads_registers_0_to_0x13_back_whole() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        for pattern in [1, 0xFFFE, 0, 0xFFFF] {
+            for index in 0..=0x13 {
+                vc3_write(&mut dcb, index, pattern);
+                assert_eq!(vc3_read(&mut dcb, index), pattern, "register {index:#x}");
+            }
+        }
+        vc3_write(&mut dcb, 0x1E, VC3_DISPLAY_ENABLE as u64);
+        assert_ne!(vc3_read(&mut dcb, 0xB), vc3_read(&mut dcb, 0xB), "the line count runs again");
+        vc3_write(&mut dcb, 0xB, 5);
+        assert_ne!(vc3_read(&mut dcb, 0xB), vc3_read(&mut dcb, 0xB), "a running display keeps counting");
+    }
+
+    #[test]
+    fn vc3_register_0xe_reads_the_written_cursor_x() {
+        let mut dcb = plain::boxed_zeroed::<Dcb>();
+        vc3_write(&mut dcb, CURSOR_X_REG as u64, 671);
+        assert_eq!(vc3_read(&mut dcb, 0xE), 671);
     }
 }

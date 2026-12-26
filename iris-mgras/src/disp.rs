@@ -433,10 +433,8 @@ impl crate::display::Head for Mgras {
     }
 
     fn vblank_end(&self, _field: u32, _t_ns: u64) {
+        self.drop_retrace();
         let mut scan = self.scan.lock();
-        if std::mem::take(&mut scan.retrace) {
-            self.set_line(Line::Retrace, false);
-        }
         if scan.last_rec_flush.elapsed() >= std::time::Duration::from_millis(500) {
             if let Some(rec) = self.mem_rec.lock().clone() {
                 rec.lock().flush();
@@ -510,18 +508,27 @@ impl Mgras {
         None
     }
 
+    /// Lower the retrace line if the display left it up.
+    pub(crate) fn drop_retrace(&self) {
+        if std::mem::take(&mut self.scan.lock().retrace) {
+            self.set_line(Line::Retrace, false);
+        }
+    }
+
     /// Start the engines and the display.
     pub fn start_display(self: &Arc<Self>) {
         self.start_engines();
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
-        {
-            let mut screen = self.head.screen().lock();
-            (screen.width, screen.height) = frame::DEFAULT_SIZE;
-            screen.fb_rgb.fill(0xFF00_0000);
-        }
         self.head.start();
+    }
+
+    /// A black screen at the default size: how the board powers on. A stop and start keeps the picture.
+    pub fn blank_screen(&self) {
+        let mut screen = self.head.screen().lock();
+        (screen.width, screen.height) = frame::DEFAULT_SIZE;
+        screen.fb_rgb.fill(0xFF00_0000);
     }
 
     pub fn stop_display(&self) {

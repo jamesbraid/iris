@@ -83,7 +83,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as IoWrite;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::mem::MaybeUninit;
 use std::ptr::addr_of_mut;
 use std::sync::Arc;
@@ -177,6 +177,8 @@ struct Front {
     /// The GE revision a started engine reports; 0 for the Indigo2
     /// boards' 1.
     ge_revision: u32,
+    /// XMAP index 4. Last, in what was padding, so older snapshots load and read 0.
+    pp1_revision: u32,
 }
 
 /// `Front` borrowed under its lock.
@@ -222,7 +224,9 @@ impl Front {
             host::UCODE..=0x45FFF => self.hq.ucode[((off - host::UCODE) / 4) as usize] as u64,
             0x60000..=0x67FFF => {
                 let t = dcb::Txn::decode(off);
+                let revision = self.dcb.xmap.at_revision(&t);
                 let d = self.dcb.read(t);
+                let d = if revision { self.pp1_revision } else { d };
                 t.load_value(bits, d)
             }
             0x68000..=0x6803F => {
@@ -396,6 +400,8 @@ pub struct Mgras {
     /// must not wait on `submit`: its holder may be waiting for idle).
     mem_rec: SpinLock<Option<record::RecHandle>>,
     engines: AtomicBool,
+    /// `set_dma_format`, as bits: wide, long, refused.
+    dma_format: AtomicU8,
     /// `bound_busy_status`: STATUS reads idle once the board has been busy
     /// for `BUSY_STATUS_BOUND` without a break.
     busy_bound: AtomicBool,
@@ -523,6 +529,10 @@ impl Hq3Sink for HqSink<'_> {
     fn readback_probe(&self, addr: u32) -> Option<u32> {
         self.0.probe_answer(addr)
     }
+    fn dma_format(&self) -> hq3::DmaFormat {
+        let bits = self.0.dma_format.load(Ordering::Acquire);
+        hq3::DmaFormat { wide: bits & 1 != 0, long: bits & 2 != 0, refused: bits & 4 != 0 }
+    }
     fn sys_mem(&mut self) -> Option<Arc<dyn BusDevice>> {
         let mem = self.0.mem.lock().clone()?;
         Some(match self.0.mem_rec.lock().clone() {
@@ -554,6 +564,14 @@ impl Mgras {
         }
         #[cfg(not(feature = "wgpu"))]
         let _ = sender;
+    }
+
+    /// The GPU raster's sticky fault, in a build that has a GPU raster.
+    pub fn gpu_fault(&self) -> Option<Arc<crate::gpu_fault::GpuFault>> {
+        #[cfg(feature = "wgpu")]
+        return Some(self.gpu_fault.clone());
+        #[cfg(not(feature = "wgpu"))]
+        None
     }
 
     /// The `mgras probe` answer for GE readback address `addr`, if any.
@@ -685,6 +703,7 @@ impl Mgras {
         };
         let head: Arc<dyn crate::display::Head> = m.clone();
         m.head.attach(Arc::downgrade(&head));
+        m.blank_screen();
         Ok(m)
     }
 }
@@ -1003,8 +1022,9 @@ impl Mgras {
         }
     }
 
-    /// Wait until the board is idle. Holding `submit` keeps it idle.
-    fn wait_idle(&self) {
+    /// Wait until all queued work has run; the board stays idle only while nothing writes to it.
+    /// Never returns if work is queued with the engines stopped, or after an engine thread died.
+    pub fn wait_idle(&self) {
         let backoff = crossbeam_utils::Backoff::new();
         while !self.idle() {
             backoff.snooze();
@@ -1361,10 +1381,11 @@ impl Mgras {
     /// the two board-version bytes, the colormaps' revision registers and
     /// the GE revision, which the readback registers hold from now until
     /// the first state query or engine start replaces it.
-    pub fn set_identity(&self, bdvers: [u32; 2], cmap_rev: [u32; 2], ge_revision: u32) {
+    pub fn set_identity(&self, bdvers: [u32; 2], cmap_rev: [u32; 2], ge_revision: u32, pp1_revision: u32) {
         let mut f = self.front();
         f.dcb.init(bdvers, cmap_rev);
         f.ge_revision = ge_revision;
+        f.pp1_revision = pp1_revision;
         f.hq.ge_readback = [0, ge_revision];
     }
 
@@ -1392,6 +1413,11 @@ impl Mgras {
         assert!(!self.engines.load(Ordering::Acquire), "set before the engines start");
         // SAFETY: the HQ3 thread is not running.
         unsafe { &mut *self.eng.get() }.board = Some(board);
+    }
+
+    /// How the next DMA reads its page tables (`hq3::DmaFormat`).
+    pub(crate) fn set_dma_format(&self, f: hq3::DmaFormat) {
+        self.dma_format.store(u8::from(f.wide) | u8::from(f.long) << 1 | u8::from(f.refused) << 2, Ordering::Release);
     }
 
     /// Give the board its path to system memory, for DMA.
@@ -2118,6 +2144,64 @@ impl Device for Mgras {
     }
 }
 
+/// Memories and registers as `with_raster_at` left them; the slot's identity and wiring stay.
+impl crate::traits::Resettable for Mgras {
+    fn power_on(&self) {
+        debug_assert!(!self.engines.load(Ordering::Acquire));
+        let _submit = self.submit.lock();
+        let (bdvers, cmap_rev, ge_revision, pp1_revision) = {
+            let _front = self.front_lock.lock();
+            // SAFETY: Front is plain data; cleared in place so a reset cannot overflow the stack.
+            unsafe {
+                let f = self.front.get();
+                let (bdvers, cmap_rev) = (*f).dcb.identity();
+                let (ge_revision, pp1_revision) = ((*f).ge_revision, (*f).pp1_revision);
+                std::ptr::write_bytes(f, 0, 1);
+                (*f).init(self.kind);
+                (bdvers, cmap_rev, ge_revision, pp1_revision)
+            }
+        };
+        self.set_identity(bdvers, cmap_rev, ge_revision, pp1_revision);
+        // SAFETY: the engine threads are stopped and submit excludes producers. Planes is valid zeroed.
+        unsafe {
+            (*self.eng.get()).power_on(if self.kind == GraphicsBoard::MaxImpact { 2 } else { 1 });
+            let planes = self.planes.get();
+            std::ptr::write_bytes(planes, 0, 1);
+            for id in 0..self.nrss {
+                (*self.engine_cell(id).get()).power_on();
+            }
+            #[cfg(feature = "wgpu")]
+            if let Some(unit) = (*self.gpu_unit.get()).as_mut() {
+                unit.attach(&(*planes).mem, &(*planes).cid, &mut (*planes).te);
+                (*self.rss.get()).gpu = wgpu::GpuLink::new(unit);
+                (*self.rss.get()).gpu_fault = Arc::as_ptr(&self.gpu_fault);
+            }
+        }
+        for word in [&self.fifo_cfg, &self.flags] {
+            word.store(0, Ordering::Release);
+        }
+        for word in [&self.pio_advances, &self.busy_since, &self.frame_start] {
+            word.store(0, Ordering::Release);
+        }
+        for word in &self.ge_upload_fingerprint {
+            word.store(0, Ordering::Release);
+        }
+        for busy in std::iter::once(&self.hq_busy).chain(&self.rss_busy) {
+            busy.store(false, Ordering::Release);
+        }
+        if std::mem::take(&mut *self.fifo_line.lock()) {
+            self.set_line(Line::Fifo, false);
+        }
+        self.fifo_asserted.store(false, Ordering::Release);
+        self.drop_retrace();
+        self.refresh_general();
+        self.timing_stale.store(true, Ordering::Release);
+        self.marks.mark_all();
+        self.head.damage();
+        self.blank_screen();
+    }
+}
+
 fn read_status(v: Option<u64>) -> (u32, u64) {
     match v {
         Some(v) => (BUS_OK, v),
@@ -2187,5 +2271,25 @@ impl iris_hostcall::Display for ImpactScreen {
 
     fn present_index_at(&self, _window: u32, x: i32, y: i32, bgra: &[u8], stride: usize, width: usize, height: usize, overlay: bool) -> bool {
         self.0.composite_index(x, y, bgra, stride, width, height, overlay)
+    }
+}
+
+#[cfg(test)]
+mod front_layout {
+    use super::*;
+
+    /// `Front` as snapshots saved it before the PP1 revision.
+    #[repr(C)]
+    struct Before {
+        hq: Hq3Regs,
+        ge: Ge11,
+        dcb: dcb::Dcb,
+        ge_revision: u32,
+    }
+
+    #[test]
+    fn the_pp1_revision_keeps_the_saved_layout() {
+        assert_eq!(std::mem::size_of::<Front>(), std::mem::size_of::<Before>());
+        assert_eq!(std::mem::offset_of!(Front, ge_revision), std::mem::offset_of!(Before, ge_revision));
     }
 }

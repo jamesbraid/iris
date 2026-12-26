@@ -239,6 +239,77 @@ fn a_fresh_board_saves_what_it_loaded() {
 }
 
 #[test]
+fn power_on_returns_every_impact_product_to_a_new_boards_state() {
+    for kind in [GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact, GraphicsBoard::MaxImpact] {
+        let irqs = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+        let new = Mgras::new(kind, irqs, crate::status::MachineStatus::detached());
+        let m = live_board_of(kind);
+        x_server(&m);
+        direct_rss(&m, FILLMODE, FILL_FAST, false);
+        direct_rss(&m, FILL_COLOR_R, 0x12, false);
+        block(&m, 30, 40, 30, 40);
+        write(&m, 32, 0x40000, 1); // HQ microcode RAM
+        write(&m, 32, CFIFO, (((0x1000 | FILL_COLOR_R) << 8) | 4) as u64); // half a packet
+        assert_eq!(m.fb_pixel(30, 40), 0x12, "{kind:?}");
+        m.stop_engines();
+        let (_, dirty) = m.snapshot_parts().unwrap();
+
+        crate::traits::Resettable::power_on(&*m);
+        let (metadata, parts) = m.snapshot_parts().unwrap();
+        let (want_metadata, want) = new.snapshot_parts().unwrap();
+        assert_eq!(metadata, want_metadata, "{kind:?}");
+        for ((name, got), ((_, want), (_, before))) in parts.iter().zip(want.iter().zip(&dirty)) {
+            assert!(got == want, "{kind:?} {name} kept state");
+            if ["front", "hq3", "rss0", "pixmem"].contains(&name.as_str()) {
+                assert!(before != want, "{kind:?} {name} was never dirtied");
+            }
+        }
+    }
+}
+
+#[test]
+fn power_on_lowers_the_general_interrupt() {
+    #[derive(Default)]
+    struct Levels(AtomicU64);
+    impl crate::irq::InterruptController for Levels {
+        fn set_line(&self, line: u32, level: bool) {
+            let bit = 1 << line;
+            if level { self.0.fetch_or(bit, Ordering::SeqCst); } else { self.0.fetch_and(!bit, Ordering::SeqCst); }
+        }
+    }
+    let levels = Arc::new(Levels::default());
+    let irqs = std::array::from_fn(|i| crate::irq::IrqLine::new(levels.clone(), i as u32));
+    let m = Mgras::new(GraphicsBoard::HighImpact, irqs, crate::status::MachineStatus::detached());
+    m.start_engines();
+    write(&m, 32, 0x50018, 1); // INTERRUPT_ENABLE_SET
+    write(&m, 32, FLAGS, 1);
+    poll_until(|| (levels.0.load(Ordering::SeqCst) == 2).then_some(())).expect("the general line never rose");
+    m.stop_engines();
+    crate::traits::Resettable::power_on(&*m);
+    assert_eq!(levels.0.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn wgpu_power_on_clears_the_resident_mirror() {
+    let Some(m) = super::record::tests::gpu_board(GraphicsBoard::HighImpact) else { return };
+    x_server(&m);
+    direct_rss(&m, FILLMODE, FILL_FAST, false);
+    direct_rss(&m, FILL_COLOR_R, 0x21, false);
+    block(&m, 45, 55, 45, 55);
+    assert_eq!(m.fb_pixel(45, 55), 0x21);
+    m.stop_engines();
+    crate::traits::Resettable::power_on(&*m);
+    m.start_engines();
+    x_server(&m);
+    direct_rss(&m, FILLMODE, FILL_FAST, false);
+    direct_rss(&m, FILL_COLOR_R, 0x65, false);
+    block(&m, 46, 55, 46, 55);
+    assert_eq!((m.fb_pixel(45, 55), m.fb_pixel(46, 55)), (0, 0x65));
+    m.stop_engines();
+}
+
+#[test]
 fn snapshot_preserves_a_partial_command_fifo_packet() {
     let m = live_board();
     x_server(&m);
@@ -2393,6 +2464,31 @@ fn gl_draw_pixels_rows_are_send_pixels_words_0_and_1() {
     m.stop_engines();
 }
 
+/// A row narrower than one pixel (one word of 8-byte pixels): the draw takes
+/// the word's bytes then zeros, without subtracting from a zero width.
+#[test]
+fn gl_draw_pixels_row_narrower_than_a_pixel() {
+    // The underflow panics an engine thread and the board stops answering: give the draw a deadline.
+    let (done, drawn) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let m = live_board();
+        x_server(&m);
+        gl_window_400x300(&m);
+        fifo_token(&m, 0x15, &[]);
+        fifo_token(&m, 0x7F, &[1, 2]);
+        write(&m, 32, CFIFO, 0x8000_0008);
+        write(&m, 32, CFIFO, 0x159);
+        write(&m, 32, CFIFO, 0x00C0_0081);
+        fifo_token(&m, 0x38, &[f(10.0), f(20.0), f(0.0)]);
+        fifo_token(&m, 0x8D, &[1, 0, 0, 1, 0, 1, 0x49D0, 0x18]);
+        fifo_pixel_data(&m, &[0x1122_3344]);
+        done.send([gl_px(&m, 10, 20), gl_px(&m, 11, 20), gl_px(&m, 10, 21)]).ok();
+        m.stop_engines();
+    });
+    let drawn = drawn.recv_timeout(std::time::Duration::from_secs(20)).expect("the draw did not finish");
+    assert_eq!(drawn, [0x00_3311, 0, 0]);
+}
+
 /// glPixelZoom(1, -1) (Mirai's splash, traced): the GE pixel state 0xDA8
 /// gives the first row at y -1 and the last at y -rows, so the image runs
 /// down from the raster position, first row on top. The same image drawn
@@ -4496,4 +4592,76 @@ fn real_board_fogtest() {
     }
     m.stop_engines();
     assert!(bad.is_empty(), "more than 3 levels from the board: {bad:?}");
+}
+
+#[test]
+fn a_stop_and_start_keeps_the_picture() {
+    use crate::gfx_display::GraphicsBoard;
+    use std::sync::atomic::Ordering;
+    // A refresh with no thread: no retrace comes until the test moves the clock.
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let c = clock.clone();
+    let refresh = crate::display::Refresh::manual(move || c.load(Ordering::SeqCst));
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let status = crate::status::MachineStatus::with_refresh(Arc::default(), refresh.clone());
+    let m = Mgras::new(GraphicsBoard::HighImpact, lines, status);
+    let shown = |m: &Mgras| {
+        let screen = m.head.screen().lock();
+        ((screen.width, screen.height), screen.fb_rgb[0])
+    };
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "a new board");
+    m.start_display();
+    m.stop_display();
+    {
+        let mut screen = m.head.screen().lock();
+        (screen.width, screen.height) = (640, 480);
+        screen.fb_rgb[0] = 0xFF12_3456;
+    }
+    m.start_display();
+    refresh.step();
+    assert_eq!(shown(&m), ((640, 480), 0xFF12_3456), "before the first retrace");
+    // One frame and its blank.
+    let until = clock.load(Ordering::SeqCst) + 25_000_000;
+    while let Some(next) = refresh.step().filter(|&next| next <= until) {
+        clock.fetch_max(next, Ordering::SeqCst);
+    }
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "the first frame replaces the old picture");
+    m.stop_display();
+    {
+        let mut screen = m.head.screen().lock();
+        screen.fb_rgb[0] = 0xFF12_3456;
+    }
+    m.blank_screen();
+    assert_eq!(shown(&m), ((1280, 1024), 0xFF00_0000), "power-on");
+}
+
+#[test]
+fn xmap_index_4_reads_pp1_revision_a() {
+    use crate::gfx_display::GraphicsBoard;
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let m = Mgras::new(GraphicsBoard::SolidImpact, lines, crate::status::MachineStatus::detached());
+    let base = crate::MGRAS_SLOT_GFX_BASE as u64;
+    m.write8(base + 0x61c88, 4);
+    m.write32(base + 0x61d00, 7);
+    assert_eq!(m.read32(base + 0x61d00).data, 0);
+    // Index 8 answers 1, so these addresses do reach the XMAP.
+    m.write8(base + 0x61c88, 8);
+    assert_eq!(m.read32(base + 0x61d00).data, 1);
+}
+
+#[test]
+fn set_identity_answers_a_later_boards_pp1_revision() {
+    use crate::gfx_display::GraphicsBoard;
+    use crate::traits::Resettable;
+    let lines = std::array::from_fn(|_| crate::irq::IrqLine::unconnected());
+    let m = Mgras::new(GraphicsBoard::SolidImpact, lines, crate::status::MachineStatus::detached());
+    let base = crate::MGRAS_SLOT_GFX_BASE as u64;
+    let revision = || {
+        m.write8(base + 0x61c88, 4);
+        m.read32(base + 0x61d00).data
+    };
+    m.set_identity([0, 0], [0, 0], 2, 7);
+    assert_eq!(revision(), 7);
+    m.power_on();
+    assert_eq!(revision(), 7, "power-on");
 }

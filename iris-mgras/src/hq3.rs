@@ -277,7 +277,7 @@ mod dma {
     pub const DL_PUSH: usize = 0x37;
     pub const DL_RETURN: usize = 0x39;
     /// Page-table base of pool `p`: eight bytes at `TABLE_BASE + 2p`, the
-    /// address in the low word.
+    /// address in the low word, its bits 39:32 in the high word.
     pub const TABLE_BASE: usize = 0x20;
     /// The display-list space's page table (eight bytes, address in the low
     /// word) and its last valid offset.
@@ -296,26 +296,61 @@ const DL_PORT: usize = 2;
 const DL_MAX_DEPTH: usize = 64;
 const DL_MAX_SEGMENTS: u32 = 1 << 20;
 
+/// The DMA set-up the host's mode registers give. The default, before the guest
+/// writes them: 4-byte entries and 32-bit addresses.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct DmaFormat {
+    /// 8-byte page-table entries.
+    pub wide: bool,
+    /// Table and page addresses past 4 GB.
+    pub long: bool,
+    /// The registers name a widget the board cannot reach: no DMA.
+    pub refused: bool,
+}
+
+/// A page table in host memory, one big-endian entry per 4 KB page.
+#[derive(Clone, Copy)]
+struct PageTable {
+    base: u64,
+    fmt: DmaFormat,
+}
+
+impl PageTable {
+    /// The table a register pair names.
+    fn new(hi: u32, lo: u32, fmt: DmaFormat) -> Self {
+        let high = if fmt.long { u64::from(hi & 0xFF) << 32 } else { 0 };
+        Self { base: high | u64::from(lo & if fmt.wide { !7 } else { !3 }), fmt }
+    }
+
+    /// The byte address of the frame of page `idx`.
+    fn frame(&self, mem: &dyn BusDevice, idx: u32) -> Option<u64> {
+        // Our choice of width: 28 bits (all of a 40-bit address, in the second word) of an 8-byte entry,
+        // and the 22 bits IRIX uses of a 4-byte one. Higher bits come from DMA mode B, which it writes 0.
+        let at = if self.fmt.wide { self.base + 8 * u64::from(idx) + 4 } else { self.base + 4 * u64::from(idx) };
+        let r = mem.read32(if self.fmt.long { at } else { at & 0xFFFF_FFFF });
+        let used = if self.fmt.wide { 0x0FFF_FFFF } else if self.fmt.long { 0x003F_FFFF } else { u32::MAX };
+        let pfn = u64::from(r.data & used);
+        r.is_ok().then_some(if self.fmt.long { pfn << 12 } else { (pfn << 12) & 0xFFFF_FFFF })
+    }
+}
+
 /// A display-list segment's words from host memory: `offset` in the
 /// display-list space, through `table`.
-fn fetch_dl_segment(mem: &dyn BusDevice, table: u32, offset: u32, words: u32) -> Option<Vec<u32>> {
+fn fetch_dl_segment(mem: &dyn BusDevice, table: PageTable, offset: u32, words: u32) -> Option<Vec<u32>> {
     let mut out = Vec::with_capacity(words as usize);
-    let mut cached: Option<(u32, u32)> = None;
+    let mut cached: Option<(u32, u64)> = None;
     for i in 0..words {
         let l = offset.wrapping_add(4 * i);
         let page = l >> 12;
         let frame = match cached {
             Some((p, f)) if p == page => f,
             _ => {
-                let r = mem.read32(table.wrapping_add(4 * page) as u64);
-                if !r.is_ok() {
-                    return None;
-                }
-                cached = Some((page, r.data << 12));
-                r.data << 12
+                let f = table.frame(mem, page)?;
+                cached = Some((page, f));
+                f
             }
         };
-        let w = mem.read32((frame | (l & 0xFFF)) as u64);
+        let w = mem.read32(frame | u64::from(l & 0xFFF));
         out.push(if w.is_ok() { w.data } else { 0 });
     }
     Some(out)
@@ -382,6 +417,10 @@ pub trait Hq3Sink {
     fn gl_bracket(&mut self, _enter: bool) {}
     /// Wait until the raster engines have drawn everything queued so far.
     fn finish_raster(&mut self) {}
+    /// How the DMA reads its page tables.
+    fn dma_format(&self) -> DmaFormat {
+        DmaFormat::default()
+    }
     /// System memory for DMA, if connected.
     fn sys_mem(&mut self) -> Option<Arc<dyn BusDevice>>;
     /// Something not modelled yet (reported once).
@@ -757,6 +796,12 @@ impl Hq3Engine {
             return Err(format!("HQ3 ERAM write targets GE {}", s.eram_write_ge.unwrap()));
         }
         Ok(s)
+    }
+
+    /// As `new` built it, keeping what the board was configured with.
+    pub(super) fn power_on(&mut self, ges: usize) {
+        let board = self.board.take();
+        *self = Hq3Engine { board, kick_starts_read: self.kick_starts_read, ..Hq3Engine::new(ges) };
     }
 
     pub(super) fn apply_snapshot(&mut self, s: Hq3Snapshot) {
@@ -1432,7 +1477,12 @@ impl Hq3Engine {
     /// materials in lists; long lists chain segments of about 1 K words.
     fn run_display_list(&mut self, offset: u32, words: u32, sink: &mut dyn Hq3Sink) {
         let Some(mem) = sink.sys_mem() else { return };
-        let table = self.dma_regs[dma::DL_TABLE_BASE + 1] & !3;
+        let fmt = sink.dma_format();
+        if fmt.refused {
+            sink.note("display list through a widget the host cannot reach: dropped".into());
+            return;
+        }
+        let table = PageTable::new(self.dma_regs[dma::DL_TABLE_BASE], self.dma_regs[dma::DL_TABLE_BASE + 1], fmt);
         let saved = std::mem::replace(&mut self.cfifo[DL_PORT], Cfifo::EMPTY);
         let mut stack: Vec<(u32, u32)> = Vec::new();
         let mut cur = Some((offset, words));
@@ -1503,12 +1553,17 @@ impl Hq3Engine {
         let def = if read { &crate::perfetto::events::MGRAS_DMA_TO_HOST } else { &crate::perfetto::events::MGRAS_DMA_TO_BOARD };
         crate::pf_scope!(*def, word);
         let pool = ((word >> 1) & 3) as usize;
-        let table = self.dma_regs[dma::TABLE_BASE + 2 * pool + 1] & !3;
+        let fmt = sink.dma_format();
+        if fmt.refused {
+            sink.note(format!("host DMA {word:#x} through a widget the host cannot reach: dropped"));
+            return;
+        }
+        let table = PageTable::new(self.dma_regs[dma::TABLE_BASE + 2 * pool], self.dma_regs[dma::TABLE_BASE + 2 * pool + 1], fmt);
         // Between transfers the kernel parks a pool's table at a dummy
         // value (0x1, 0x5, 0x9: no page table). A DMA through it would take
         // frame numbers from low memory and scribble over the kernel.
-        if table < 0x1000 {
-            sink.note(format!("host DMA {word:#x} through pool {pool} with no page table ({table:#x}): dropped"));
+        if table.base < 0x1000 {
+            sink.note(format!("host DMA {word:#x} through pool {pool} with no page table ({:#x}): dropped", table.base));
             return;
         }
         // List mode (the texture manager's restores): the page list holds
@@ -1547,8 +1602,9 @@ impl Hq3Engine {
         self.stats.dma_bytes += lines as u64 * len as u64;
         let (pglist, peer_name) = (self.dma_regs[dma::PAGE_LIST], peer.name());
         let desc = || format!(
-            "DMA {} pool {pool} table {table:#x} base {base:#x} stride {stride} lines {lines} bytes {len} pglist {pglist:#x} with {peer_name}",
+            "DMA {} pool {pool} table {:#x} base {base:#x} stride {stride} lines {lines} bytes {len} pglist {pglist:#x} with {peer_name}",
             if read { "read" } else { "write" },
+            table.base,
         );
         if sink.tracing() {
             sink.trace(desc());
@@ -1566,7 +1622,7 @@ impl Hq3Engine {
         // vectors (IP28's low-memory alias).
         let window = self.dma_regs[dma::MAX_PTR_OFFSET + pool];
         let stop_logged = std::cell::Cell::new(false);
-        let frame_of = |page: u32| -> Option<u32> {
+        let frame_of = |page: u32| -> Option<u64> {
             let idx = if list.is_empty() { page } else { *list.get(page as usize)? };
             if window != 0 && idx >= window {
                 if !stop_logged.replace(true) {
@@ -1574,14 +1630,14 @@ impl Hq3Engine {
                 }
                 return None;
             }
-            let r = mem.read32(table.wrapping_add(4 * idx) as u64);
-            if r.is_ok() && r.data == 0 && !stop_logged.replace(true) {
+            let r = table.frame(&*mem, idx);
+            if r == Some(0) && !stop_logged.replace(true) {
                 eprintln!("mgras: {} reaches page {page} (table entry {idx}) = frame 0", desc());
             }
-            r.is_ok().then_some(r.data << 12)
+            r
         };
-        let mut cached: Option<(u32, u32)> = None;
-        let mut phys = |l: u32| -> Option<u32> {
+        let mut cached: Option<(u32, u64)> = None;
+        let mut phys = |l: u32| -> Option<u64> {
             let page = l >> 12;
             let f = match cached {
                 Some((p, f)) if p == page => f,
@@ -1591,7 +1647,7 @@ impl Hq3Engine {
                     f
                 }
             };
-            Some(f | (l & 0xFFF))
+            Some(f | u64::from(l & 0xFFF))
         };
         // A read from the raster engine is a byte stream across its lines:
         // the host may take it a row per DMA line, or all rows in one
@@ -1625,7 +1681,7 @@ impl Hq3Engine {
                 format_pixels(self.formatter, &mut bytes);
                 for (k, b) in bytes.iter().take(len as usize).enumerate() {
                     let Some(pa) = phys(a + k as u32) else { return };
-                    mem.write8(pa as u64, *b);
+                    mem.write8(pa, *b);
                 }
             } else {
                 let mut bytes = vec![0u8; len as usize];
@@ -1656,12 +1712,12 @@ impl Hq3Engine {
 /// maps directly is read a doubleword at a time; anything else (and the
 /// record/replay wrappers, whose recordings are byte reads) a byte at a
 /// time, 0 where a read fails.
-fn read_host(mem: &dyn BusDevice, pa: u32, out: &mut [u8]) {
+fn read_host(mem: &dyn BusDevice, pa: u64, out: &mut [u8]) {
     let base = pa & !7;
-    if mem.mem_ptr(base as u64).is_some() {
+    if mem.mem_ptr(base).is_some() {
         let skip = (pa - base) as usize;
         let mut buf = vec![0u64; (skip + out.len()).div_ceil(8)];
-        if mem.read_block(base as u64, &mut buf) == crate::traits::BUS_OK {
+        if mem.read_block(base, &mut buf) == crate::traits::BUS_OK {
             for (i, b) in out.iter_mut().enumerate() {
                 let at = skip + i;
                 *b = (buf[at / 8] >> (56 - 8 * (at % 8))) as u8;
@@ -1670,7 +1726,7 @@ fn read_host(mem: &dyn BusDevice, pa: u32, out: &mut [u8]) {
         }
     }
     for (i, b) in out.iter_mut().enumerate() {
-        let r = mem.read8((pa + i as u32) as u64);
+        let r = mem.read8(pa + i as u64);
         *b = if r.is_ok() { r.data } else { 0 };
     }
 }
@@ -2020,7 +2076,7 @@ mod tests {
         for pa in [0x1000u32, 0x1001, 0x1003, 0x1007, 0x1008, 0x10F5] {
             for len in [0usize, 1, 5, 7, 8, 9, 16, 23, 64, 0x100] {
                 let mut fast = vec![0u8; len];
-                read_host(&ram, pa, &mut fast);
+                read_host(&ram, pa.into(), &mut fast);
                 let slow: Vec<u8> = (0..len as u32).map(|i| ram.read8((pa + i) as u64).data).collect();
                 assert_eq!(fast, slow, "pa {pa:#x} len {len}");
             }

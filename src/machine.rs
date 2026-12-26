@@ -1424,6 +1424,8 @@ impl Machine {
         if let Some(rex3) = &self.board.rex3 { rex3.power_on(); }
         if let Some(rex3) = &self.board.rex3_head1 { rex3.power_on(); }
         if let Some(gr2) = &self.board.gr2 { gr2.power_on(); }
+        if let Some(mgras) = &self.board.mgras { mgras.power_on(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.power_on(); }
         if let Some(td) = &self.board.testdev { td.power_on(); }
         if let Some(v) = &self.board.virtio { v.power_on(); }
         if let Some(v) = &self.board.virtio_9p { v.power_on(); }
@@ -1795,6 +1797,24 @@ mod controller_lifetime_tests {
         machine.restore_live_checkpoint(&live).unwrap();
         assert!(!queue.is_current(sent), "a restore");
         machine.stop();
+    }
+
+    #[test]
+    fn a_reset_clears_the_indigo2_impact_board() {
+        let dir = TempPath::dir("indigo2-impact-reset");
+        let nv = dir.to_path_buf();
+        std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            let mut cfg = crate::bench_runner::bench_config([64, 0, 0, 0], &parts::R4400_150);
+            cfg.machine.profile = crate::config::MachineProfile::Indigo2Ip22;
+            cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact)));
+            nvram_in(&mut cfg, &nv);
+            let mut machine = Box::new(Machine::new(cfg));
+            let board = machine.board.mgras.clone().expect("an IMPACT board");
+            crate::machine::impact_test::draw_one_pixel(&board);
+            machine.reset();
+            assert_eq!(board.fb_pixel(25, 35), 0);
+            machine.stop();
+        }).unwrap().join().unwrap();
     }
 
     /// The Indy's console log adds to an existing file, and starts it over
@@ -2689,5 +2709,41 @@ mod headless_tests {
             let dir = scratch(name);
             assert!(build(&dir, profile).board.rex3.is_some(), "{profile:?}");
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod impact_test {
+    use crate::traits::BusDevice;
+
+    /// Raster registers that fill pixel (25, 35) with colour index 0x12, as (register, value).
+    const FILL_ONE_PIXEL: [(u32, u32); 10] = [
+        (0x112, 0xCAC),           // CONFIG: both pixel engines
+        (0x115, 1023 << 16),      // XYWIN: origin at the top row
+        (0x16E, 0x31E),           // DRBSIZE
+        (0x16D, 0x240),           // DRBPOINTERS: main buffer page
+        (0x163, 0xFFF),           // write mask
+        (0x161, 0x0C00_4504),     // PP1 fill mode: colour index
+        (0x110, 1 << 20),         // FILLMODE: fast fill
+        (0x176, 0x12),            // fill colour
+        (0x045, 0x18),            // instruction: block
+        (0x046, 25 << 16 | 35),   // block start
+    ];
+
+    /// Draw that pixel on a stopped board and leave the board stopped.
+    pub(crate) fn draw_one_pixel(board: &std::sync::Arc<crate::dev::mgras::Mgras>) {
+        board.start_engines();
+        let write = |reg: u32, value: u32, exec: u32| {
+            let addr = crate::dev::mgras::MGRAS_SLOT_GFX_BASE + 0x7C000 + 4 * reg + exec;
+            while board.write32(addr as u64, value) == crate::traits::BUS_BUSY {
+                std::thread::yield_now();
+            }
+        };
+        for (reg, value) in FILL_ONE_PIXEL {
+            write(reg, value, 0);
+        }
+        write(0x047, 25 << 16 | 35, 0x1000); // block end, execute
+        assert_eq!(board.fb_pixel(25, 35), 0x12);
+        board.stop_engines();
     }
 }
