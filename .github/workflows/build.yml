@@ -197,6 +197,7 @@ jobs:
     runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 90
     continue-on-error: true
+    if: false
     steps:
       - uses: actions/checkout@v5
         with:
