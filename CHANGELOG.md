@@ -235,6 +235,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   comparators it checks.
 - VPro: images sent to the screen or drawn with glDrawPixels (software video, PutImage) are stored a row at a time,
   which takes less host CPU time for each frame.
+- VPro GPU raster (`raster = "wgpu"`): a picture that stands still is no longer composed again for every frame, which
+  saves host CPU and GPU time with a window or a VNC client open.
 - VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
 - Losing the host GPU during an upload no longer crashes iris (Metal, Direct3D 12 and software Vulkan).
 - A host GPU that makes no progress for 30 seconds counts as hung (a software renderer: 5 minutes). It then stops the
