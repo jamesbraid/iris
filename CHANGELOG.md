@@ -198,6 +198,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   one for each IMPACT and VPro.
 - When the `iris` window loses a GPU that no board draws on, its title says that the picture has stopped and the machine
   keeps running.
+- The last drawing of a burst no longer stays off a Newport screen until the guest draws again. Indy and Indigo2.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
