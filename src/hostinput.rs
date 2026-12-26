@@ -517,6 +517,18 @@ impl HostInput {
     }
 }
 
+/// The programmed rate, not a measured one: 60 Hz, or the last mode, while the board has none it
+/// can decode from the guest; always 60 Hz on InfiniteReality.
+fn rate(d: &dyn GfxDisplay) -> String {
+    let t = d.head().timing();
+    let frames = t.refresh_mhz() as f64 / 1000.0;
+    let hz = match t.fields {
+        1 => format!("{frames:.3} Hz"),
+        n => format!("{frames:.3} frames/s, {:.3} retraces/s", frames * n as f64),
+    };
+    format!(" at {hz} ({}x{} total)", t.h_total, t.v_total)
+}
+
 /// blake3 of a frame: width and height as little-endian `u32`s, then each
 /// pixel's red, green and blue bytes.
 fn frame_hash(w: usize, h: usize, px: &[u32]) -> String {
@@ -596,7 +608,7 @@ impl crate::traits::Device for HostInput {
             ("screen", "list") => {
                 for (n, d) in self.displays.iter().enumerate() {
                     let (sw, sh) = { let s = d.screen().lock(); (s.width, s.height) };
-                    out(&mut w, format!("{n}: {sw}x{sh}"));
+                    out(&mut w, format!("{n}: {sw}x{sh}{}", rate(&**d)));
                 }
                 if self.displays.is_empty() {
                     out(&mut w, "no screens (headless)".into());
@@ -605,8 +617,8 @@ impl crate::traits::Device for HostInput {
             }
             ("screen", "info") | ("screen", "") => {
                 let (sw, sh) = self.screen_size();
-                let seq = self.display().map(|d| d.screen().lock().frame_seq).unwrap_or(0);
-                out(&mut w, format!("screen {sw}x{sh} frame {seq}"));
+                let (seq, rate) = self.display().map(|d| (d.screen().lock().frame_seq, rate(&**d))).unwrap_or_default();
+                out(&mut w, format!("screen {sw}x{sh} frame {seq}{rate}"));
                 match self.cursor() {
                     Some(c) => {
                         let (hx, hy) = self.hotspot(&c);
@@ -897,8 +909,12 @@ mod tests {
             hi.execute_command("screen", args, Box::new(out.clone()))
                 .map(|()| String::from_utf8(out.0.lock().unwrap().clone()).unwrap())
         };
-        assert_eq!(run(&["list"]).unwrap(), "0: 4x2\n1: 6x3\n");
-        assert!(run(&["info"]).unwrap().starts_with("screen 4x2 frame "));
+        let hz76 = crate::display::VideoTiming { h_total: 1712, v_total: 1079, pixel_clock_hz: 140_250_000, vblank_lines: 55, fields: 1 };
+        assert!(hi.displays[1].head().set_timing(hz76));
+        assert_eq!(run(&["list"]).unwrap(), "0: 4x2 at 60.000 Hz (1688x1066 total)\n1: 6x3 at 75.923 Hz (1712x1079 total)\n");
+        assert!(hi.displays[1].head().set_timing(crate::display::VideoTiming { fields: 2, ..hz76 }));
+        assert!(run(&["list"]).unwrap().ends_with("1: 6x3 at 75.923 frames/s, 151.846 retraces/s (1712x1079 total)\n"));
+        assert_eq!(run(&["info"]).unwrap().lines().next(), Some("screen 4x2 frame 0 at 60.000 Hz (1688x1066 total)"));
         assert!(run(&["1", "info"]).unwrap().starts_with("screen 6x3 frame "));
         assert!(run(&["1", "pix", "5", "2"]).unwrap().starts_with("5,2 = "));
         assert!(run(&["pix", "5", "2"]).unwrap_err().contains("outside the 4x2 screen"));
