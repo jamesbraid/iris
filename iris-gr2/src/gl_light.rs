@@ -61,8 +61,11 @@ pub const T_NORMALIZE: u32 = 0x0e3;
 pub const T_NORMALIZE_B: u32 = 0x082;
 pub const T_FOG_ON: u32 = 0x027;
 pub const T_FOG: u32 = 0x028;
-/// Scale libglcore applies to the EXP fog density (__glExpPassFog).
+/// Scales libglcore applies to the EXP and EXP2 fog densities.
 const FOG_EXP_SCALE: f32 = 0.180_464_26;
+const FOG_EXP2_SCALE: f32 = 0.424_810_85;
+/// The step of the GE7's fog table, exp(-FOG_STEP * i).
+const FOG_STEP: f32 = 0.086_582_24;
 
 
 /// Where the GE's lighting loads are going: the selected light (0x080 5),
@@ -87,6 +90,29 @@ fn light_mut(lt: &mut Lighting, i: i32) -> Option<&mut Light> {
 fn refold(lt: &mut Lighting) {
     let per_light = lt.local_viewer != 0 || lt.two_sided != 0 || lt.enabled().any(|l| l.pos[3] != 0.0);
     lt.ambient_folded = (!per_light) as u32;
+}
+
+/// EXP and EXP2 fog read a table, not exp(): linear between entries and 0 from index 63.
+fn table_factor(x: f32) -> f32 {
+    let i = (x / FOG_STEP).max(0.0).min(63.0);
+    let at = |n: u32| if n >= 63 { 0.0 } else { (-FOG_STEP * n as f32).exp() };
+    let n = i as u32;
+    at(n) + (i - n as f32) * (at(n + 1) - at(n))
+}
+
+/// Fog a vertex colour. The GE7 takes -eye z, with no divide or abs (inferred), unlike the shared core.
+pub fn fog_color(lt: &Lighting, eye: [f32; 4], c: [f32; 4]) -> [f32; 4] {
+    if lt.fog_on == 0 {
+        return c;
+    }
+    let d = lt.fog_a * -eye[2];
+    let f = match lt.fog_mode {
+        0 => lt.fog_factor(-eye[2]),
+        1 => table_factor(d),
+        _ => table_factor(d * d),
+    };
+    let fc = lt.fog_color;
+    [f * c[0] + (1.0 - f) * fc[0], f * c[1] + (1.0 - f) * fc[1], f * c[2] + (1.0 - f) * fc[2], c[3]]
 }
 
 /// Words a lighting/fog port takes (None: not a lighting port).
@@ -186,8 +212,11 @@ impl Loader {
             T_FOG => {
                 lt.fog_mode = b[0];
                 let a = f(b[1]);
-                // EXP2: density scale constant not yet confirmed (unverified).
-                lt.fog_a = if b[0] == 0 { a } else { a / FOG_EXP_SCALE };
+                lt.fog_a = match b[0] {
+                    0 => a,
+                    1 => a / FOG_EXP_SCALE,
+                    _ => a / FOG_EXP2_SCALE,
+                };
                 lt.fog_b = f(b[2]);
                 lt.fog_color = v3(&b[3..]);
             }
@@ -280,5 +309,67 @@ mod tests {
         for k in 0..3 {
             assert!((c[k] - want[k]).abs() < 1e-4, "channel {k}: {c:?} vs {want:?}");
         }
+    }
+
+    #[test]
+    fn fog_uses_the_signed_undivided_eye_z() {
+        let mut lt: Lighting = unsafe { std::mem::zeroed() };
+        lt.init();
+        (lt.fog_on, lt.fog_mode, lt.fog_a, lt.fog_b, lt.fog_color) = (1, 0, 3.0, 0.5, [1.0; 3]);
+        let red = |z: f32, w: f32| fog_color(&lt, [0.0, 0.0, z, w], [0.0, 0.0, 0.0, 1.0])[0];
+        assert_eq!(red(-2.0, 1.0), 0.5);
+        assert_eq!(red(2.0, 1.0), 0.0);
+        assert_eq!(red(-2.0, 2.0), 0.5);
+    }
+
+    #[test]
+    fn exp2_fog_undoes_its_own_density_scale() {
+        let mut lt: Lighting = unsafe { std::mem::zeroed() };
+        let mut ld: Loader = unsafe { std::mem::zeroed() };
+        lt.init();
+        ld.init(&mut lt);
+        ld.port(&mut lt, T_FOG, &[2, fw(0.5 * 0.424_810_85), 0, 0, 0, 0]);
+        for z in [0.5f32, 1.0, 2.0] {
+            lt.fog_on = 1;
+            let red = fog_color(&lt, [0.0, 0.0, -z, 1.0], [1.0; 4])[0];
+            assert!((red - (-(0.5 * z).powi(2)).exp()).abs() < 2e-3, "z {z}");
+        }
+    }
+
+    /// Each mode as libglcore sends it, a black vertex fogged to white: red is 1 - factor.
+    #[test]
+    fn fog_modes_at_three_distances_and_both_ends() {
+        let red = |mode: u32, w1: f32, w2: f32, z: f32| {
+            let mut lt: Lighting = unsafe { std::mem::zeroed() };
+            let mut ld: Loader = unsafe { std::mem::zeroed() };
+            lt.init();
+            ld.init(&mut lt);
+            lt.fog_on = 1;
+            ld.port(&mut lt, T_FOG, &[mode, fw(w1), fw(w2), fw(1.0), fw(1.0), fw(1.0)]);
+            fog_color(&lt, [0.0, 0.0, -z, 1.0], [0.0, 0.0, 0.0, 1.0])[0]
+        };
+        // Linear from 1 to 3: exact, and clamped before the start and at the end.
+        for (z, f) in [(0.5, 1.0), (1.5, 0.7515), (2.0, 0.501), (2.5, 0.2505), (3.0, 0.0f32)] {
+            assert!((red(0, 3.0, 1.002 / 2.0, z) - (1.0 - f)).abs() < 1e-5, "linear z {z}");
+        }
+        for (mode, w1, zs) in [(1, 0.3 * 0.180_464_26, [1.0f32, 4.0, 8.0]), (2, 0.2 * 0.424_810_85, [1.0, 3.0, 6.0])] {
+            for z in zs {
+                let f = if mode == 1 { (-0.3 * z).exp() } else { (-(0.2 * z) * (0.2 * z)).exp() };
+                assert!((red(mode, w1, 0.0, z) - (1.0 - f)).abs() < 2e-3, "mode {mode} z {z}");
+            }
+            assert_eq!((red(mode, w1, 0.0, 0.0), red(mode, w1, 0.0, 1000.0)), (0.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn exp_fog_reads_the_ge7_table() {
+        let mut lt: Lighting = unsafe { std::mem::zeroed() };
+        lt.init();
+        (lt.fog_on, lt.fog_mode, lt.fog_a, lt.fog_color) = (1, 1, 1.0, [0.0; 3]);
+        let red = |i: f32| fog_color(&lt, [0.0, 0.0, -i * FOG_STEP, 1.0], [1.0; 4])[0];
+        let entry = |i: f32| (-i * FOG_STEP).exp();
+        assert!((red(3.5) - (entry(3.0) + entry(4.0)) / 2.0).abs() < 1e-6);
+        assert!((red(62.5) - entry(62.0) / 2.0).abs() < 1e-6);
+        assert_eq!(red(1000.0), 0.0);
     }
 }
