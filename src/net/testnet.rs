@@ -15,6 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::packet::{self, Ether, Ipv4Route, MacAddr, TcpFlags, TcpHeader, TCP_MSS};
+use super::engine::{make_room, MAX_TCP_FLOWS, MAX_UDP_FLOWS};
+use super::nat_udp::{note_peer, MAX_PEERS};
 use super::{GatewayConfig, NatControl, NatEngine};
 use crate::config::{ForwardBind, ForwardProto, PortForwardConfig};
 
@@ -630,6 +632,104 @@ fn udp_echo_host() -> (u16, thread::JoinHandle<()>) {
     (port, h)
 }
 
+fn isolated() -> GatewayConfig {
+    GatewayConfig { isolate_host: true, ..Default::default() }
+}
+
+/// The host's address on its own network, when it has one.
+fn host_interface_address() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+/// Every way of naming this machine that a guest can put in a packet.
+fn addresses_of_the_host(gw: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mut v = vec![gw, Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::UNSPECIFIED];
+    match host_interface_address() {
+        Some(ip) => v.push(ip),
+        None => eprintln!("skipped: no interface address to test as the host's own"),
+    }
+    v
+}
+
+#[test]
+fn an_isolated_guest_cannot_connect_to_the_host() {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut net = TestNet::new(isolated());
+    for (i, ip) in addresses_of_the_host(net.gw_ip).into_iter().enumerate() {
+        let (_, flags) = GuestTcp::connect(&mut net, ip, port, 40000 + i as u16);
+        assert!(flags.rst(), "connected to {ip}");
+    }
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn an_isolated_guest_cannot_send_to_the_host() {
+    let host = UdpSocket::bind("0.0.0.0:0").unwrap();
+    host.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let port = host.local_addr().unwrap().port();
+    let mut net = TestNet::new(isolated());
+    for ip in addresses_of_the_host(net.gw_ip) {
+        let id = net.next_id();
+        let f = net.route_to(ip).udp(id, 40000, port, b"hi");
+        net.send(f);
+    }
+    assert!(host.recv_from(&mut [0; 8]).is_err());
+    assert!(net.e.udp_nat.is_empty());
+}
+
+#[test]
+fn an_isolated_guest_cannot_ping_the_host() {
+    let mut net = TestNet::new(isolated());
+    for ip in addresses_of_the_host(net.gw_ip) {
+        send_big_ping(&mut net, ip, 64);
+    }
+    assert!(net.e.icmp_nat.is_empty());
+}
+
+#[test]
+fn only_this_machine_counts_as_the_host() {
+    for ip in ["192.0.2.1", "198.51.100.7", "8.8.8.8"] {
+        assert!(!super::nat_udp::is_this_host(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in ["224.0.0.251", "255.255.255.255", "169.254.169.254", "0.1.2.3", "127.255.0.1"] {
+        assert!(super::nat_udp::is_this_host(ip.parse().unwrap()), "{ip}");
+    }
+}
+
+/// The gateway's own services, the DNS relay and forwards still work.
+#[test]
+fn an_isolated_guest_keeps_the_gateway_services_and_forwards() {
+    let (resolver, h) = dns_responder();
+    let port = free_port();
+    let mut net = TestNet::new(GatewayConfig {
+        isolate_host: true,
+        dns_upstream: Some(resolver),
+        ..forward_config(ForwardProto::Tcp, port, 23)
+    });
+    let gw = net.gw_ip;
+    let id = net.next_id();
+    let f = net.route_to(gw).udp(id, 40000, 53, b"query");
+    net.send(f);
+    assert_eq!(net.wait_udp(40000).0, gw);
+    h.join().unwrap();
+    let id = net.next_id();
+    let f = net.route_to(gw).udp(id, 40001, 37, b"");
+    net.send(f);
+    assert_eq!(net.wait_udp(40001).2.len(), 4);
+    send_big_ping(&mut net, gw, 64);
+    assert_eq!(big_ping_reply(&mut net, gw, 64), 1);
+    // The forward learnt the guest's MAC from the frames above.
+    let _host = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    net.wait_for("the forwarded SYN", |f| tcp_of(f).is_some_and(|t| t.dport() == 23 && t.flags().syn()));
+}
+
 #[test]
 fn udp_echo_through_the_gateway() {
     let (port, h) = udp_echo_host();
@@ -990,7 +1090,9 @@ fn bootp_names_the_boot_file_and_answers_the_client() {
 
 #[test]
 fn dhcp_offer_advertises_the_fallback_resolver() {
-    let mut net = TestNet::default();
+    // A forwarder on the host's loopback would be the guest's own address.
+    let nat_dns = "127.0.0.1:5353".parse().unwrap();
+    let mut net = TestNet::new(GatewayConfig { dns_upstream: Some(nat_dns), ..Default::default() });
     let mut req = vec![0u8; 244];
     req[0] = 1;
     req[28..34].copy_from_slice(&GUEST_MAC);
@@ -1355,6 +1457,27 @@ fn udp_reply_from_another_port_keeps_its_source() {
     assert_eq!((src, sport, got.as_slice()), (gw, new_port, &b"rrq"[..]));
 }
 
+#[test]
+fn udp_from_an_address_the_guest_never_sent_to_is_dropped() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut net = TestNet::default();
+    let id = net.next_id();
+    let gw = net.gw_ip;
+    let f = net.route_to(gw).udp(id, 40000, host.local_addr().unwrap().port(), b"hi");
+    net.send(f);
+    let (_, mapped) = host.recv_from(&mut [0; 8]).unwrap();
+    let to = (Ipv4Addr::LOCALHOST, mapped.port());
+    // macOS has only 127.0.0.1 on loopback: nothing to send from there.
+    let Ok(stranger) = UdpSocket::bind("127.0.0.3:0") else {
+        eprintln!("skipped: no 127.0.0.3 to send from");
+        return;
+    };
+    stranger.send_to(b"stranger", to).unwrap();
+    host.send_to(b"answer", to).unwrap();
+    assert_eq!(net.wait_udp(40000).2, b"answer");
+}
+
 /// One guest port, two peers: one host socket, each reply from its own peer.
 #[test]
 fn udp_one_guest_port_two_peers() {
@@ -1637,4 +1760,84 @@ fn rsh_refuses_a_malformed_request() {
     assert_eq!(c.received, b"\x01rshd: protocol failure in circuit setup\n");
     c.close(&mut net);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_port_scan_keeps_only_the_addresses_sent_to_last() {
+    let mut peers = VecDeque::new();
+    let ip = |i: usize| Ipv4Addr::from(0x0a00_0000 + i as u32);
+    for i in 0..MAX_PEERS {
+        note_peer(&mut peers, ip(i));
+    }
+    note_peer(&mut peers, ip(0));
+    note_peer(&mut peers, ip(MAX_PEERS));
+    assert_eq!(peers.len(), MAX_PEERS);
+    assert!(peers.contains(&ip(0)), "sent to again, so kept");
+    assert!(!peers.contains(&ip(1)));
+}
+
+#[test]
+fn a_failed_bind_proves_nothing_unless_the_address_is_not_ours() {
+    use std::io::{Error, ErrorKind};
+    // EMFILE, or WSAEMFILE on Windows.
+    let no_descriptors = Error::from_raw_os_error(if cfg!(windows) { 10024 } else { 24 });
+    assert!(super::nat_udp::may_be_ours::<()>(Err(no_descriptors)));
+    assert!(super::nat_udp::may_be_ours(Ok(())));
+    assert!(!super::nat_udp::may_be_ours::<()>(Err(Error::from(ErrorKind::AddrNotAvailable))));
+}
+
+/// Each flow holds a host socket, so their number is bounded.
+#[test]
+fn udp_flows_give_way_to_newer_ones() {
+    let (port, h) = udp_echo_host();
+    let (resolver, dns) = dns_responder();
+    let mut net = TestNet::new(GatewayConfig { dns_upstream: Some(resolver), ..Default::default() });
+    let gw = net.gw_ip;
+    for i in 0..MAX_UDP_FLOWS as u16 + 8 {
+        let id = net.next_id();
+        let f = net.route_to(gw).udp(id, 40000 + i, port, b"hi");
+        net.send(f);
+        assert_eq!(net.wait_udp(40000 + i).2, b"hi");
+    }
+    assert_eq!(net.e.udp_nat.len(), MAX_UDP_FLOWS);
+    // A full table still takes a DNS query.
+    let id = net.next_id();
+    let f = net.route_to(gw).udp(id, 30001, 53, b"query");
+    net.send(f);
+    net.wait_udp(30001);
+    dns.join().unwrap();
+    let id = net.next_id();
+    let f = net.route_to(gw).udp(id, 30000, port, b"quit");
+    net.send(f);
+    h.join().unwrap();
+}
+
+#[test]
+fn a_tcp_connection_past_the_limit_is_refused() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (mut net, forwarded) = forward_net(ForwardProto::Tcp, 23);
+    let gw = net.gw_ip;
+    let mut held = Vec::new();
+    for i in 0..MAX_TCP_FLOWS as u16 {
+        let (_, flags) = GuestTcp::connect(&mut net, gw, port, 40000 + i);
+        assert!(!flags.rst(), "connection {i}");
+        held.push(listener.accept().unwrap());
+    }
+    assert!(GuestTcp::connect(&mut net, gw, port, 30000).1.rst());
+    // A port forward into the guest is not refused.
+    let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, forwarded)).unwrap();
+    net.wait_for("the forward's SYN", |f| {
+        Ether::parse(f).and_then(|e| e.ipv4()).and_then(|i| i.tcp()).is_some_and(|t| t.dport() == 23 && t.flags().syn())
+    });
+}
+
+#[test]
+fn make_room_drops_the_flow_used_longest_ago() {
+    let now = Instant::now();
+    let mut flows: HashMap<u8, Instant> = (0..3).map(|i| (i, now + Duration::from_secs(u64::from(i)))).collect();
+    make_room(&mut flows, 3, |t| *t);
+    let mut left: Vec<u8> = flows.into_keys().collect();
+    left.sort();
+    assert_eq!(left, [1, 2]);
 }

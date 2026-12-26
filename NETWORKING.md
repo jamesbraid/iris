@@ -13,6 +13,48 @@ capture interface to automatic selection also survives a backend restart.
 These are runtime choices; saving the configuration for a later emulator
 launch remains the frontend's responsibility.
 
+## Keeping the guest away from the host (`nat_isolate_host`)
+
+Under NAT the gateway address stands for the host: a connection or datagram to
+it goes to `127.0.0.1` on the same port. The guest therefore reaches whatever
+listens on the host, including iris's own monitor and serial ports, and can
+also name the host by its loopback or LAN addresses. IRIX is old, unpatched
+software. If you run programs in it that you do not trust, set, at the top
+level of the configuration:
+
+```toml
+nat_isolate_host = true
+```
+
+NAT then refuses TCP, resets the connection, and drops UDP and pings aimed at:
+
+- the gateway address, apart from the services below;
+- any address of this host, and `127.0.0.0/8` and `0.0.0.0/8`;
+- multicast, broadcast and `169.254.0.0/16` (link-local, which includes the
+  metadata service of cloud machines).
+
+What still works, because iris serves it or you asked for it:
+
+- DHCP, BOOTP, ping, time and NTP at the gateway;
+- DNS: UDP queries to port 53 of any address still go to the host's resolver,
+  or to `nat_dns`, even when that resolver runs on the host. The guest can send
+  it datagrams and can look up any name the host can;
+- `[nfs]`, `tftp_dir` and `rsh_dir`, which give the guest the files in those
+  directories (NFS can write them). The NFS server follows symbolic links
+  already in its directory, wherever they point;
+- `[[port_forward]]`: the host and, with `bind = "any"`, the LAN can open
+  connections into the guest, and the guest answers on them. An XDMCP forward
+  also lets the guest connect to the X display that asked for the session,
+  even one on the host;
+- the monitor and serial ports stay open to programs on the host, not to the
+  guest.
+
+**This is not a sandbox.** The guest still reaches the internet and your LAN,
+including your router, other machines, and containers or virtual machines on
+this host that have addresses of their own. A service elsewhere that forwards
+back to this host, such as a router port forward to it, is reachable too. The
+setting covers only iris's NAT: a `pcap` or `stream` network is refused with it.
+
 ## PCAP bridged networking (`--features pcap`)
 
 By default IRIS gives the guest networking through a built-in software NAT

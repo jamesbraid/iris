@@ -36,6 +36,15 @@ hashes are given where a change is easiest to understand by reading the commit.
   IMPACT, VPro, InfiniteReality and Newport's CPU raster.
 - The Origin 2000 takes a Solid IMPACT board (SGI's SI Viz Console) in an XIO slot.
 - On the Origin 2000, IMPACT DMA reads the 8-byte page tables that IRIX builds there; on an Octane it reaches memory above 4 GB.
+### Settings
+
+- `no_monitor` serves no monitor console.
+- `nat_dns` names the server NAT sends the guest's UDP DNS queries to.
+
+### Machines
+
+- Linux: guest RAM no longer depends on the size of `/dev/shm`; a small one
+  ended the emulator with SIGBUS.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
@@ -321,6 +330,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Storage
 
+- A SCSI disk or DaynaPort that cannot be set up is returned as an error by
+  `Machine::try_new`; it ended the process (all machines).
 - A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.
@@ -344,6 +355,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - Debug builds no longer name Vulkan objects or log Vulkan validation messages by default, which stops a crash in
   parallel GPU tests. `WGPU_DEBUG=1` restores both.
+- Linux: `kill -SEGV` on a running Octane takes it down; the first signal was
+  lost.
 - The real-time clocks' calendar arithmetic is a crate of its own,
   `iris-time`, which `iris::config` re-exports; `cargo test -p iris-time`
   runs it without building the emulator. No behaviour change.
@@ -354,6 +367,11 @@ hashes are given where a change is easiest to understand by reading the commit.
 ### Networking
 
 - `mkdir` of a directory that already exists on the NFS share says "File exists" instead of "I/O error". All machines.
+- `nat_isolate_host = true` keeps the guest from reaching the host through NAT: loopback and the host's own
+  addresses. The internet and LAN stay reachable.
+- NAT passes the guest UDP only from addresses it has sent to.
+- NAT limits the guest's flows and TFTP transfers on each network card (256 UDP, 256 TCP, 16 ping, 16 TFTP; 64 UDP
+  and TCP on macOS and iPad), so one card can no longer use up the emulator's file descriptors.
 - Live subnet, port-forward and capture-interface changes survive network-backend restarts, including
   guest resets. All machines using the shared network link.
 - IRIX 5.3 no longer freezes during NFS writes or other heavy transmit traffic. A packet could go out before

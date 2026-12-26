@@ -380,6 +380,10 @@ pub struct NetworkConfig {
     pub port_forward: Vec<PortForwardConfig>,
     /// Parsed subnet; None means use the built-in default (192.168.0.0/24).
     pub nat_subnet:   Option<NatSubnet>,
+    /// Where NAT sends guest DNS queries; None follows the host's DNS server.
+    pub dns_upstream: Option<std::net::SocketAddr>,
+    /// Refuse guest traffic that NAT would relay to this machine.
+    pub isolate_host: bool,
     /// Backend selection: NAT (default), PCAP, stream segment or disconnected.
     pub mode:         NetMode,
     /// Host interface name to bridge onto when `mode == Pcap`. None = auto-pick
@@ -410,6 +414,8 @@ impl Default for NetworkConfig {
             nfs: None,
             port_forward: Vec::new(),
             nat_subnet: None,
+            dns_upstream: None,
+            isolate_host: false,
             mode: NetMode::default(),
             pcap_interface: None,
             nfs_pcap_ip: None,
@@ -2264,6 +2270,11 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_port: Option<u16>,
 
+    /// Serve no monitor console at all: it has no password, and on some hosts
+    /// (Android) every other program can reach a loopback port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_monitor: bool,
+
     /// Physical host keyboard: `ansi` (default), `iso` or `jis`. Set `jis`
     /// with a Japanese keyboard and the PROM's `keybd` set to Japanese. See
     /// [`KeyboardLayout`].
@@ -2306,6 +2317,14 @@ pub struct MachineConfig {
     /// Defaults to "192.168.0.0/24" if not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nat_subnet: Option<String>,
+
+    /// The DNS server NAT sends guest queries to, as `IP:PORT`, instead of the host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nat_dns: Option<std::net::SocketAddrV4>,
+    /// Keep the guest from reaching this machine through NAT: no loopback and
+    /// no address of the host's own. NAT only. See NETWORKING.md.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nat_isolate_host: bool,
 
     /// CI mode: opens a control socket for automation, applies speed-favoring
     /// fidelity shortcuts. Hides the host window unless ci_display is set;
@@ -2688,6 +2707,7 @@ impl Default for MachineConfig {
             no_audio: false,
             gdb_port: None,
             monitor_port: None,
+            no_monitor: false,
             keyboard: KeyboardLayout::default(),
             load_elf: None,
             perfetto: None,
@@ -2698,6 +2718,8 @@ impl Default for MachineConfig {
             test_device_run_config: None,
             cheritest_dump_hook: false,
             nat_subnet: None,
+            nat_dns: None,
+            nat_isolate_host: false,
             ci: false,
             ci_socket: default_ci_socket(),
             ci_display: false,
@@ -3175,6 +3197,11 @@ impl MachineConfig {
         boards
     }
 
+    /// The loopback port the monitor serves, or `None` with `no_monitor`.
+    pub fn monitor_listen_port(&self) -> Option<u16> {
+        (!self.no_monitor).then(|| self.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT))
+    }
+
     /// The GPU raster contract every board with one shares
     /// (`clanker/plans/gpu-hardening.md`, phase 1), checked on its own so
     /// that checked machine construction enforces it even without full
@@ -3584,6 +3611,10 @@ impl MachineConfig {
                 return Err(format!("nat_subnet \"{}\": {}", s, e));
             }
         }
+        // A bridged guest or a stream peer gets no NAT for this to restrict.
+        if self.nat_isolate_host && matches!(self.net_end().end()?.0, NetMode::Pcap | NetMode::Stream) {
+            return Err("nat_isolate_host applies only to the NAT: the net entry's backend is not nat".into());
+        }
         let emu_id = self.machine.emu_id;
         if emu_id > crate::identity::EMU_ID_MAX {
             return Err(format!("machine identity: emu_id must be 0 to {}, not {emu_id}", crate::identity::EMU_ID_MAX));
@@ -3730,6 +3761,8 @@ impl MachineConfig {
             nfs:          self.nfs.clone(),
             port_forward: self.port_forward.clone(),
             nat_subnet,
+            dns_upstream: self.nat_dns.map(Into::into),
+            isolate_host: self.nat_isolate_host,
             mode,
             pcap_interface: arg.filter(|_| mode == NetMode::Pcap).map(String::from),
             nfs_pcap_ip:  self.network.nfs_pcap_ip,
@@ -5106,6 +5139,15 @@ newport_mode = \"readback\"
         assert!(cfg.validate().unwrap_err().contains("daynaport"));
     }
 
+    #[test]
+    fn nat_isolate_host_reaches_the_gateway_and_needs_the_nat() {
+        let mut cfg = MachineConfig::from_toml_str("nat_isolate_host = true").unwrap();
+        cfg.validate().unwrap();
+        assert!(crate::net::GatewayConfig::from_network(&cfg.network()).isolate_host);
+        cfg.set_net(NetMode::Stream, Some("tcp:127.0.0.1:7000"));
+        assert!(cfg.validate().unwrap_err().contains("nat_isolate_host"));
+    }
+
     /// A `stream:` backend needs a parseable peer, on every machine.
     #[test]
     fn stream_mode_needs_a_peer() {
@@ -6079,6 +6121,18 @@ mod tezro_config_tests {
         cfg.set_cpu(&parts::R16000_700_EARLY);
         cfg.devices.clear();
         cfg
+    }
+
+    #[test]
+    fn nat_dns_takes_no_ipv6_server() {
+        assert!(toml::from_str::<MachineConfig>("nat_dns = \"[::1]:53\"").is_err());
+    }
+
+    #[test]
+    fn nat_dns_reaches_the_gateway() {
+        let cfg: MachineConfig = toml::from_str("nat_dns = \"127.0.0.1:5353\"").unwrap();
+        let gateway = crate::net::GatewayConfig::from_network(&cfg.network());
+        assert_eq!(gateway.dns_upstream, Some("127.0.0.1:5353".parse().unwrap()));
     }
 
     /// The audio controller is off unless an `ice1724` entry adds it, and survives a save.
