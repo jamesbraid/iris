@@ -921,6 +921,7 @@ impl OctaneMachine {
     }
 
     pub fn start(&mut self) {
+        self.monitor.set_power_off(None);
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to start machine after fatal device failure: {fault}");
             return;
@@ -958,6 +959,7 @@ impl OctaneMachine {
     /// flash keep their contents, the cached flash lines are lost, every
     /// PCI function's header returns to power-up (RST#).
     pub fn reset(&mut self) {
+        self.monitor.set_power_off(None);
         self.stop();
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to reset machine after fatal device failure: {fault}");

@@ -158,6 +158,14 @@ fn an_ip35_machine_says_which_host_id_its_guest_will_print() {
     assert_eq!(host_id_line(&cfg("[machine]\nprofile = \"indy_ip24\"\n")), None);
 }
 
+/// A power-off the guest made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerOff {
+    /// Both of the power-off's own flushes succeeded. A failure that the
+    /// background sync thread meets on its own is not counted here.
+    pub flushed: bool,
+}
+
 /// An emulated machine as the front ends see it. See the module header.
 pub trait Workstation: Send {
     // ---- lifecycle ----
@@ -174,6 +182,11 @@ pub trait Workstation: Send {
     fn cpu_start(&self);
     /// Whether the CPU thread is running. False after a guest power-off.
     fn cpu_is_running(&self) -> bool;
+    /// The guest's power-off, from when the machine has stopped for it until it
+    /// is started, reset or restored. A CPU stopped for anything else reports none.
+    fn guest_power_off(&self) -> Option<PowerOff> {
+        self.monitor().power_off()
+    }
 
     /// The shared, nullable pointer slot for this machine (see
     /// [`MachineSlot`]), created on first use. Call it only once the machine
@@ -253,6 +266,7 @@ pub trait Workstation: Send {
             self.set_lifecycle(starting);
             Some(GuestState::Starting)
         };
+        self.monitor().set_power_off(None);
         // Peripherals are idempotently startable; do it even from `Starting`
         // in case a previous stop left one of them down.
         self.restart_peripherals();
@@ -589,9 +603,15 @@ pub type MachineSlot = Arc<Mutex<MachineRef>>;
 /// without dropping the machine does first. A failed flush is reported, not
 /// fatal, since the process is going away either way.
 pub fn stop_and_flush(machine: &mut dyn Workstation, at: &str) -> Flushed {
-    stop_flushing(machine, |m| m.stop(), |m| m.flush_disks(), at);
-    crate::devlog::DEVLOG.sync();
+    stop_and_flush_checked(machine, at);
     Flushed(())
+}
+
+/// [`stop_and_flush`], saying whether the flushes before and after the stop both succeeded.
+fn stop_and_flush_checked(machine: &mut dyn Workstation, at: &str) -> bool {
+    let flushed = stop_flushing(machine, |m| m.stop(), |m| m.flush_disks(), at);
+    crate::devlog::DEVLOG.sync();
+    flushed
 }
 
 /// What [`exit_process`] asks its caller's work to return, so that handing it
@@ -619,15 +639,14 @@ fn stop_flushing<M: ?Sized>(
     stop: impl FnOnce(&mut M),
     flush: impl Fn(&M) -> std::io::Result<()>,
     at: &str,
-) {
+) -> bool {
     let report = |r: std::io::Result<()>| {
-        if let Err(e) = r {
-            eprintln!("iris: disk flush at {at} failed: {e} (guest writes may be lost)");
-        }
+        r.inspect_err(|e| eprintln!("iris: disk flush at {at} failed: {e} (guest writes may be lost)")).is_ok()
     };
-    report(flush(machine));
+    let before = report(flush(machine));
     stop(machine);
-    report(flush(machine));
+    // A write-back error is reported once, so a later success does not clear it.
+    report(flush(machine)) && before
 }
 
 #[cfg(test)]
@@ -966,23 +985,37 @@ pub(crate) fn register_system_controller(
                         }
                     }
                     MachineEvent::PowerOff => {
-                        println!("Machine: soft power-off");
-                        // The process may exit below without dropping the
-                        // disks, and an overlay's sector record is only
-                        // written out on a flush.
-                        let flush = || stop_and_flush_slot(&ctrl.machine, "power-off");
-                        // Hosts that embed iris as a library (e.g. iris-gui)
-                        // turn IRIS_EXIT_ON_POWEROFF off so a guest halt
-                        // does not kill the host process.
-                        #[cfg(not(feature = "developer"))]
-                        exit_process("power-off", 0, flush);
-                        // A developer build stays up after a power-off; the count
-                        // still tells tests the flush is done.
-                        #[cfg(feature = "developer")]
-                        {
-                            let _ = flush();
-                            #[cfg(test)]
-                            EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // One hold of the slot for the check and the stop, so no reset fits between.
+                        let done = with_machine_slot(&ctrl.machine, |m| {
+                            // A reset or restore since then replaced the machine that asked.
+                            if !rx.is_current(sent) {
+                                return;
+                            }
+                            println!("Machine: soft power-off");
+                            // The process may exit below without dropping the
+                            // disks, and an overlay's sector record is only
+                            // written out on a flush.
+                            let flush = || {
+                                let flushed = stop_and_flush_checked(m, "power-off");
+                                m.monitor().set_power_off(Some(PowerOff { flushed }));
+                                Flushed(())
+                            };
+                            // Hosts that embed iris as a library (e.g. iris-gui)
+                            // turn IRIS_EXIT_ON_POWEROFF off so a guest halt
+                            // does not kill the host process.
+                            #[cfg(not(feature = "developer"))]
+                            exit_process("power-off", 0, flush);
+                            // A developer build stays up after a power-off; the count
+                            // still tells tests the flush is done.
+                            #[cfg(feature = "developer")]
+                            {
+                                let _ = flush();
+                                #[cfg(test)]
+                                EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        });
+                        if let Err(e) = done {
+                            eprintln!("iris: could not stop the machine to flush its disks at power-off: {e}");
                         }
                     }
                 }
@@ -1184,4 +1217,20 @@ mod placement_tests {
             assert!(!keyboard, "{p:?}: headless leaves the keyboard unplugged");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_flush_that_fails_after_the_stop_is_reported() {
+    let calls = std::cell::Cell::new(0);
+    let failing_on = |bad: u32| {
+        calls.set(0);
+        stop_flushing(&mut (), |_| {}, |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() == bad { Err(std::io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+        }, "test")
+    };
+    assert!(failing_on(0));
+    assert!(!failing_on(2));
+    assert!(!failing_on(1));
 }

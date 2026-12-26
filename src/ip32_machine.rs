@@ -437,6 +437,7 @@ impl O2Machine {
     }
 
     pub fn start(&mut self) {
+        self.monitor.set_power_off(None);
         // Publish "starting" before the monitor binds, so a caller polling
         // readiness can tell "not started" from "startup under way".
         if let Ok(starting) = self.lifecycle.transition(crate::machine_state::GuestState::Starting) {
@@ -528,6 +529,7 @@ impl O2Machine {
     /// The hardware as at power-on, with the CPU stopped: what a CRIME cold
     /// reset does, less the restart.
     pub fn reset(&mut self) {
+        self.monitor.set_power_off(None);
         self.stop();
         crate::traits::Resettable::power_on(&*self.cpu);
         self.bus.power_on();

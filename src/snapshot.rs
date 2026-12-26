@@ -921,6 +921,7 @@ pub fn restore<W: Workstation + ?Sized>(m: &mut W, kept: &Kept, run: bool) -> Re
         return Err(why);
     }
     m.stop();
+    m.monitor().set_power_off(None);
     m.apply_image(&kept.image)?;
     m.with_disk_buses(&mut |buses| import_overlays(&kept.dir, buses, &kept.overlays))?;
     m.restart_peripherals();

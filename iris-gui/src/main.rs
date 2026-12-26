@@ -1696,10 +1696,8 @@ impl App {
             // After a soft power-off the core stops the CPU but keeps the window
             // running, so the last frame stays frozen on screen. Dim it with a
             // translucent grey scrim + label so it reads as inactive, not live.
-            // Keyed on `cpu_stopped` (a real CPU stop), NOT `cpu_halted` — the
-            // latter also trips on 0-MIPS idle at the PROM, which would wrongly
-            // dim a machine that's only paused. The frame underneath stays visible.
-            if self.app.session().handle().status.cpu_stopped {
+            // Only the guest's own power-off: a paused or idle machine is not off.
+            if self.app.session().handle().status.guest_power_off.is_some() {
                 let p = ui.painter_at(fb_rect);
                 p.rect_filled(fb_rect, 0.0, Color32::from_rgba_unmultiplied(40, 42, 48, 130));
                 p.text(

@@ -26,6 +26,8 @@ pub struct Monitor {
     /// The address actually bound, once the server thread has bound it —
     /// `shutdown` connects here to wake the blocking `accept`.
     bound: Mutex<Option<std::net::SocketAddr>>,
+    /// The guest's power-off; here because every machine type has one monitor.
+    power_off: Mutex<Option<crate::workstation::PowerOff>>,
 }
 
 impl Monitor {
@@ -35,6 +37,7 @@ impl Monitor {
             config: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(AtomicBool::new(false)),
             bound: Mutex::new(None),
+            power_off: Mutex::new(None),
         }
     }
 
@@ -49,6 +52,14 @@ impl Monitor {
         if let Some(addr) = self.bound.lock().take() {
             let _ = TcpStream::connect(addr); // wake the blocking accept()
         }
+    }
+
+    pub(crate) fn power_off(&self) -> Option<crate::workstation::PowerOff> {
+        *self.power_off.lock()
+    }
+
+    pub(crate) fn set_power_off(&self, power_off: Option<crate::workstation::PowerOff>) {
+        *self.power_off.lock() = power_off;
     }
 
     /// The address the server bound, once it has.
