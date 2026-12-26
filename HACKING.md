@@ -745,7 +745,12 @@ frame for every board:
 3. **vblank end** (`Head::vblank_end`): the board drops its level.
 4. **capture** (`Head::capture`) and **compose** (`Head::compose`), only
    when the picture changed (`HeadHandle::damage`, or `Head::changed` for a
-   board that finds out by looking).
+   board that finds out by looking) and someone watches: a renderer is
+   installed, or a screenshot, a frame or capture is asked for
+   (`HeadHandle::watched`). Otherwise only the first frame is composed, and
+   the damage and the board's marks keep until someone does. So
+   `screen()` can hold an old picture and an old size: code that reads it
+   without capture on calls `wait_fresh_frame` first.
 5. **present** through the renderer in the head's slot, then screenshots
    and frame requests.
 

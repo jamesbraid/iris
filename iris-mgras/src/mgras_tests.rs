@@ -96,6 +96,24 @@ fn fifo_fast_fill_lands_top_down() {
     m.stop_engines();
 }
 
+/// With no window and no reader, drawing keeps its marks for the next one who asks.
+#[test]
+fn a_board_nobody_watches_composes_only_the_frame_asked_for() {
+    let m = live_board();
+    let first = || m.head.screen().lock().fb_rgb[0];
+    m.head.frame_now();
+    m.head.screen().lock().fb_rgb[0] = 0x1234_5678;
+    m.marks.mark_all();
+    m.head.frame_now();
+    m.head.frame_now();
+    assert_eq!(first(), 0x1234_5678, "nobody watches");
+    m.head.request_frame();
+    m.head.frame_now();
+    assert_ne!(first(), 0x1234_5678);
+    assert!(!m.head.frame_pending());
+    m.stop_engines();
+}
+
 #[test]
 fn narrow_reads_return_part_of_the_32_bit_register() {
     // OpenBSD's GIO probe takes the ID word only if reads at +2 (16-bit) and

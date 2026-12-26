@@ -20,6 +20,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - VNC: a viewer that disconnects in the middle of a click no longer leaves the mouse button held down. All machines.
 - The serial ports implement local loopback (WR14 bit 4), so a driver or diagnostic that tests the SCC gets its
   characters back instead of sending them to the host. Indy and Indigo2.
+- With no window, VNC viewer or screenshot, no graphics board composes frames any more, which frees host CPU. New on GR2,
+  IMPACT, VPro, InfiniteReality and Newport's CPU raster.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
