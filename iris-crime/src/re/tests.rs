@@ -1793,7 +1793,7 @@ fn the_direct_scanout_is_the_renderer_s() {
             (FRM_SIZE_TILE, (bpp.trailing_zeros() << 13) | (wt as u32) << 5 | rhs as u32),
             (FRM_SIZE_PIXEL, (h as u32 - trial as u32 % 3) << 16),
             (OVR_WIDTH_TILE, (w as u32 / 512) << 5 | (w as u32 % 512).div_ceil(32)),
-            (CRS_CTL, (trial % 2) as u32),
+            (CRS_CTL, [0, 1, 0, 3][trial % 4]),
             (CRS_POS, [0x0ffa_0ffa, (h as u32 - 10) << 16 | (w as u32 - 10), 0x0020_0030][trial % 3]),
         ] {
             g.write32((0x1600_0000 + off) as u64, v);
@@ -1827,6 +1827,90 @@ fn the_direct_scanout_is_the_renderer_s() {
     }
 }
 
+/// A 128 x 2 screen of `bpp`-byte pixels over `ram`, mode-table entry 0
+/// `mode` with gamma off. Returns what both scan-outs show of its first
+/// `n` pixels, as 0xRRGGBB.
+fn first_pixels(ram: &Arc<O2Memory>, g: &Gbe, bpp: usize, mode: u32, n: usize) -> Vec<u32> {
+    let list = 0x0020_0000u32;
+    ram.write(list as usize, &0x0010u16.to_be_bytes());
+    for (off, v) in [
+        (CTRLSTAT, 0x300a_a000u32),
+        (DOTCLOCK, 0x0010_020f),
+        (VT_XYMAX, 0x0042_9690),
+        (FRM_CONTROL_SHADOW, list | 1),
+        (VT_XY, 0),
+        (VT_HCMAP, 128 << 12),
+        (VT_VCMAP, 2 << 12),
+        (FRM_SIZE_TILE, bpp.trailing_zeros() << 13 | 4 * bpp as u32),
+        (FRM_SIZE_PIXEL, 2 << 16),
+        (MODE, mode | 1 << 10),
+    ] {
+        g.write32((0x1600_0000 + off) as u64, v);
+    }
+    let (mut slow, mut fast) = (vec![0u8; 128 * 2 * 4], vec![0u32; 128 * 2]);
+    assert_eq!(g.render_from(ram, &mut slow), Some((128, 2)));
+    assert!(g.render_direct(&mut ram.window(), &mut fast, 128, &mut ScanMemo::default()).is_some());
+    let slow: Vec<u32> = slow.chunks(4).take(n).map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect();
+    let fast: Vec<u32> = fast.iter().take(n).map(|v| v.swap_bytes() >> 8).collect();
+    assert_eq!(slow, fast, "the two scan-outs differ");
+    slow
+}
+
+/// Buf 11 is both halves of the pixel (GBE spec 2.4), so a 16-bit frame
+/// buffer's RGB5 and I12 pixels keep their top bytes. IRIX's X server
+/// loads 0x013 and 0x007 for those windows.
+#[test]
+fn a_16_bit_pixel_shown_whole_keeps_its_top_byte() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let g = gbe();
+    ram.write(0x0010_0000, &[0x7c, 0x00, 0x03, 0xe0, 0x00, 0x1f, 0x0a, 0xbc]);
+    assert_eq!(first_pixels(&ram, &g, 2, 0x013, 3), [0xff0000, 0x00ff00, 0x0000ff]);
+    g.write32((0x1600_0000 + CMAP + 4 * 0xabc) as u64, 0x1234_5600);
+    assert_eq!(first_pixels(&ram, &g, 2, 0x007, 4)[3], 0x123456);
+    // One half of a 32-bit word is unchanged.
+    assert_eq!(first_pixels(&ram, &g, 4, 0x012, 2), [0xff0000, 0x0000ff]);
+    assert_eq!(first_pixels(&ram, &g, 4, 0x011, 2)[0], 0x00ff00);
+}
+
+/// RGB4 is R in bits 15:12, G in 11:8 and B in 7:4 (GBE spec 2.1), in a
+/// 16-bit frame buffer and in either half of a 32-bit one.
+#[test]
+fn an_rgb4_pixel_is_in_the_top_12_bits() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let g = gbe();
+    ram.write(0x0010_0000, &[0x12, 0x3f, 0xab, 0xc0]);
+    assert_eq!(first_pixels(&ram, &g, 2, 0x00f, 2), [0x112233, 0xaabbcc]);
+    assert_eq!(first_pixels(&ram, &g, 4, 0x00e, 1), [0x112233]);
+    assert_eq!(first_pixels(&ram, &g, 4, 0x00d, 1), [0xaabbcc]);
+}
+
+/// With CRS_CTL bit 1 set the cursor is a crosshair centred on CRS_POS in
+/// cursor colour 1, and the glyph is ignored (GBE spec 2.10).
+#[test]
+fn the_crosshair_crosses_the_screen_at_the_cursor_position() {
+    let (ram, g) = desktop(false, false, 1024);
+    let reg = |off: u32, v: u32| g.write32((0x1600_0000 + off) as u64, v);
+    let shot = || {
+        let mut out = vec![0u32; 1280 * 1024];
+        assert!(g.render_direct(&mut ram.window(), &mut out, 1280, &mut ScanMemo::default()).is_some());
+        out
+    };
+    reg(CRS_CTL, 0);
+    let plain = shot();
+    reg(CRS_CMAP1, 0x1234_5600);
+    for i in 0..64 {
+        reg(CRS_GLYPH + 4 * i, 0xffff_ffff);
+    }
+    reg(CRS_POS, 700 << 16 | 300);
+    reg(CRS_CTL, 3);
+    let cross = shot();
+    for (i, (&c, &p)) in cross.iter().zip(&plain).enumerate() {
+        let (x, y) = (i % 1280, i / 1280);
+        assert_eq!(c, if x == 300 || y == 700 { 0xff56_3412 } else { p }, "({x}, {y})");
+    }
+    assert_eq!(g.cursor(), None, "no glyph to report");
+}
+
 /// A scan that remembers the last frame leaves what a scan of the whole
 /// frame leaves, whatever changed in between: pixels, a tile of the
 /// list, the overlay, the window-ID tables, the cursor's place and
@@ -1850,6 +1934,8 @@ fn a_remembered_scan_is_a_whole_one() {
     let reg = |off: u32, v: u32| g.write32((0x1600_0000 + off) as u64, v);
     for trial in 0..60 {
         let what = trial % 10;
+        // The glyph for the first half, the crosshair for the second.
+        reg(CRS_CTL, if trial < 30 { 1 } else { 3 });
         match what {
             // One pixel of the frame, anywhere.
             0 | 1 => { ram.write(0x0100_0000 + (rnd() as usize % (10 * 8 << 16)), &[rnd() as u8 | 1]); }

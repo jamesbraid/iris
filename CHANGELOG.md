@@ -296,6 +296,9 @@ hashes are given where a change is easiest to understand by reading the commit.
   the guest kept running against a board that answered only bus errors.
 - IMPACT with `raster = "wgpu"`: a pixel read (`glReadPixels`, `XGetImage`) wider or longer than its block no longer
   returns stale pixels for the part outside it. Indigo2 and Octane.
+- A 16-bit GBE frame buffer shows RGB5 and 12-bit indexed pixels in their own colours; the top byte was dropped. O2.
+- GBE's 4-bit-a-channel RGB pixels show the right colours. O2.
+- GBE's crosshair cursor is drawn. O2.
 
 ### Machines
 
