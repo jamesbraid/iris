@@ -36,7 +36,7 @@ impl Renderer for MainBoundRenderer {
 }
 
 fn board() -> Arc<Odyssey> {
-    super::octane_board(11, "v12", crate::gfx_display::RasterUnit::Cpu).expect("board")
+    super::octane_board(11, "v12", None).expect("board")
 }
 
 /// Queue the self-test preamble twice behind the board's thread.

@@ -8,14 +8,14 @@
 //! reason, rather than passing it with nothing run. `IRIS_TEST_GPU=software`
 //! requires one too, and asks `gpu` for wgpu's fallback adapter (WARP on
 //! D3D12, lavapipe or SwiftShader on Vulkan) even where a hardware one
-//! exists. Boards opened through their configuration (`gate::open_raster_gpu`)
-//! take what `auto` finds, which on a CI runner is the software adapter.
+//! exists. A machine built from a configuration opens what `auto` finds.
 //! `IRIS_TEST_GPU=skip` makes every device open fail, so the GPU tests skip
 //! even on a host that has a GPU (CI jobs that leave them to the GPU job).
 
 use std::sync::Arc;
 
 use super::device::{Gpu, GpuOptions};
+use super::gate::{check_device, RasterBoard};
 
 fn mode() -> String {
     iris_env::TEST_GPU.get().unwrap_or_default().to_ascii_lowercase()
@@ -51,8 +51,15 @@ pub fn gpu() -> Option<Arc<Gpu>> {
     }
 }
 
-/// `f`'s value, or None after `skip` with its error (a board opened on the
-/// GPU raster: the gate refusing the backend is a skip too).
+/// `gpu`, or None after `skip` where one of `boards` cannot draw on it.
+pub fn for_boards(boards: &[RasterBoard]) -> Option<Arc<Gpu>> {
+    let gpu = gpu()?;
+    or_skip(boards.iter().try_for_each(|&b| check_device(b, &gpu)))?;
+    Some(gpu)
+}
+
+/// `f`'s value, or None after `skip` with its error (a board given the
+/// tests' device: the gate refusing the backend is a skip too).
 pub fn or_skip<T>(f: Result<T, String>) -> Option<T> {
     match f {
         Ok(v) => Some(v),

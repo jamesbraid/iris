@@ -169,6 +169,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- An IMPACT no longer fails at its first draw when software Vulkan takes over 30 seconds to compile its shaders.
 - IMPACT block fills and VPro drawing are faster on small hosts: fills store whole tile rows at once instead of a
   pixel at a time, and the VPro raster setup does less work per quad. Octane, Indigo2 and the other IMPACT/VPro machines.
 - IMPACT textured drawing is faster in both the raster JIT and the interpreter: the JIT steps its colour and
@@ -182,6 +183,29 @@ hashes are given where a change is easiest to understand by reading the commit.
 - VPro screen clears store whole tile rows at once instead of a pixel at a time (about twice the clear rate on a
   small host). Octane, Fuel, Tezro and the other VPro machines.
 - IMPACT (Indigo2, Octane): a machine reset returns the board to its power-on state.
+- Opening the GPU more than about 26 times in one process no longer fails on NVIDIA (Linux, Vulkan).
+- VPro: reading a colour-index window back (the X server's GetImage) no longer returns zeros when another window's
+  pixel mode was selected last, and reads across windows of different visuals decode each pixel by its own window.
+- VPro: uploads of RGBA32, 5-6-5, 10-10-10-2, BGRA and single-component images into textures store the right texels,
+  16-bit luminance-alpha keeps its alpha, and float colours on integer-vertex primitives are no longer one step off.
+- VPro: a guest store to the board status word no longer crashes the emulator, and a copy or DMA naming
+  field-size code 7 no longer reads and writes the wrong bits (debug builds crashed).
+- VPro GPU raster (`raster = "wgpu"`): a large copy or a surface based past 4 GiB no longer stops the board, and
+  NaN and out-of-range texture coordinates match the CPU raster.
+- Lines and boxes far off the screen, and huge pixel draws, reads and copies, no longer freeze the graphics, hang the
+  program or exhaust host memory. GR2, VPro with the CPU raster unit, and InfiniteReality (Onyx2, Onyx 3000).
+- `glReadPixels` and `glGetTexImage` work when rows have padding between them, as large RGB reads of odd widths do;
+  they killed the graphics pipe. InfiniteReality (Onyx2, Onyx 3000).
+- VPro displays 1920x1200 formats whole; they were cut to 1280x1024. Older snapshots still load.
+- VPro: two-field video formats raise one retrace per frame, so video-sync timed playback runs at the right speed.
+- VPro: `gfxinfo` no longer reports a compositor, and `odydiags` reads back the clock-part registers and DAC
+  comparators it checks.
+- VPro: a fence token or query result reaches guest memory as one write, so a polling program cannot see half of it.
+- Losing the host GPU during an upload no longer crashes iris (Metal, Direct3D 12 and software Vulkan).
+- A host GPU that makes no progress for 30 seconds counts as hung (a software renderer: 5 minutes). It then stops the
+  machine instead of freezing a board in a large upload, or every board when the window is resized.
+- With `[graphics] raster = "wgpu"`, a machine opens one GPU device for all the boards that draw on the GPU, instead of
+  one for each IMPACT and VPro.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
@@ -282,6 +306,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Testing and builds
 
+- Debug builds no longer name Vulkan objects or log Vulkan validation messages by default, which stops a crash in
+  parallel GPU tests. `WGPU_DEBUG=1` restores both.
 - The real-time clocks' calendar arithmetic is a crate of its own,
   `iris-time`, which `iris::config` re-exports; `cargo test -p iris-time`
   runs it without building the emulator. No behaviour change.

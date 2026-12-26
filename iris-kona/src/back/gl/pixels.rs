@@ -36,10 +36,11 @@
 //!   `READ_REPLY_LIMIT` bytes, led by the destination's byte offset in its first word. Its rows
 //!   are the width's own bytes: the client lays them out under the pack alignment, row length and
 //!   skips (inferred from the client). A bigger read comes inside a select-feed bracket and goes
-//!   to the bracket's buffer by DMA in the finished layout, the whole pack record applied
-//!   (`read_dma`, inferred). A bigger read with no bracket, a video-source copy and the
-//!   convolution queries'
-//!   wider replies are not modelled (counted).
+//!   to the bracket's buffer by DMA, packed the same way: the bracket's descriptor carries the
+//!   gap between rows, and its address the skips (`read_dma`). A bigger read with no bracket, a
+//!   video-source copy and the convolution queries' wider replies are not modelled (counted). A
+//!   bare read with no packed form or too big for the page gets zeros (our choice): the client
+//!   waits for a reply with no timeout.
 //! - A colour-index read in a colour-index window takes the indices from the same colour words
 //!   the draw wrote (`Gl::ci`), through the index shift, offset and index map. In a window of
 //!   colours it has nothing to read and is refused.
@@ -87,6 +88,12 @@ impl Default for Record {
 }
 
 impl Record {
+    /// The record a read's reply is packed with: the width's own bytes. The client applies the alignment, row length
+    /// and skips itself, in its copy from the return page or in a DMA's address and gap.
+    pub fn reply(&self) -> Record {
+        Record { alignment: 1, row_length: 0, skip_rows: 0, skip_pixels: 0, ..*self }
+    }
+
     /// The record display-list images are read with: unpadded.
     fn list() -> Record {
         Record { alignment: 1, ..Record::default() }
@@ -311,7 +318,7 @@ pub struct Counts {
     /// Reads delivered by DMA to a select-feed bracket's buffer.
     pub read_by_dma: u64,
     /// Reads too big for the return page that came with no bracket open, so with no buffer to go
-    /// to: not answered.
+    /// to: answered with zeros.
     pub read_no_buffer: u64,
     /// Queries answered with a model choice (overlap, convolution overlap, single component).
     pub queries: u64,
@@ -673,13 +680,28 @@ struct Geometry {
     bit_skip: usize,
 }
 
+/// The most pixels an image may have, a limit of ours and not the board's. An image takes up to 16 bytes a pixel
+/// while it is worked on.
+pub const MAX_IMAGE_PIXELS: u64 = 1 << 26;
+
+/// The width and height to decode from `len` bytes. None for more than the bytes or an image can hold.
+fn image_size(h: &Header, len: usize) -> Option<(usize, usize)> {
+    let (w, ht) = (h.w as usize, h.h as usize);
+    if w == 0 || ht == 0 {
+        return Some((0, 0));
+    }
+    // Every row starts at a byte of its own.
+    (ht <= len && w as u64 * ht as u64 <= MAX_IMAGE_PIXELS).then_some((w, ht))
+}
+
 /// Decode a draw's image from its stream words.
 pub fn unpack(h: &Header, rec: &Record, bytes: &[u8]) -> Option<Image> {
     if matches!(h.format, FORMAT_CMYK | FORMAT_CMYKA) {
         return None;
     }
     let g = h.geometry(rec)?;
-    let (w, ht) = (h.w as usize, h.h as usize);
+    // The header is the guest's: check it against the data before a row table of its height is built.
+    let (w, ht) = image_size(h, bytes.len())?;
     let packed = element_bytes(h.ty).is_some_and(|e| e.1);
     let esize = element_bytes(h.ty).map_or(0, |e| e.0);
     let n = components(h.format)?;
@@ -1000,16 +1022,22 @@ fn emit(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, img: &Image) {
     let pos = p.pos;
     let (rx, ry) = (pos.x.floor() as i64, pos.y.floor() as i64);
     let [zx, zy] = p.zoom;
-    let span = |origin: i64, i: usize, z: f32| {
+    if !zx.is_finite() || !zy.is_finite() {
+        c.refused += 1;
+        return;
+    }
+    // Spans are cut to the clip rectangle, so a huge zoom costs no more than the window.
+    let span = |origin: i64, i: usize, z: f32, lo: i32, hi: i32| {
         let (a, b) = ((origin as f32 + i as f32 * z).floor() as i64, (origin as f32 + (i + 1) as f32 * z).floor() as i64);
-        (a.min(b), a.max(b))
+        (a.min(b).max(lo as i64), a.max(b).min(hi as i64))
     };
+    let (clip, [ox, oy]) = (canvas.ds.clip, canvas.ds.origin);
     let (rc, rz) = (pos.colour, pos.z);
     let index_window = gl.ci.is_some();
     for j in 0..img.h {
-        let (y0, y1) = span(ry, j, zy);
+        let (y0, y1) = span(ry, j, zy, clip.y0 - oy, clip.y1 - oy);
         for i in 0..img.w {
-            let (x0, x1) = span(rx, i, zx);
+            let (x0, x1) = span(rx, i, zx, clip.x0 - ox, clip.x1 - ox);
             let k = j * img.w + i;
             for y in y0..y1.max(y0) {
                 for x in x0..x1.max(x0) {
@@ -1046,7 +1074,13 @@ fn emit(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, img: &Image) {
 }
 
 /// The rectangle of the read buffer, as an image of `kind`. Pixels outside the window read zero.
+/// None for a rectangle of more than `MAX_IMAGE_PIXELS`.
 fn capture(gl: &Gl, canvas: &Canvas<'_>, x: i32, y: i32, w: usize, h: usize, kind: u32) -> Option<Image> {
+    if w as u64 * h as u64 > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    // An empty rectangle has no rows, whatever its other side says.
+    let (w, h) = if w == 0 || h == 0 { (0, 0) } else { (w, h) };
     let ds = &canvas.ds;
     let colour = (kind == COPY_COLOUR).then(|| read_word(gl, ds).and_then(|word| canvas.store.array(word))).flatten();
     let plain = ds.samples.is_none();
@@ -1130,17 +1164,8 @@ fn read_image(gl: &Gl, c: &mut Counts, canvas: &Canvas<'_>, [x, y, w, h]: [u32; 
     Some(img)
 }
 
-/// A read that goes by DMA: the select-feed bracket the kernel opened holds its destination, so the
-/// bytes are packed in the layout the caller's buffer takes, the whole pack record applied, and
-/// delivered by the bracket's finish. The row stride, the row count and the bytes, or None for a
-/// read the model cannot build (counted).
-///
-/// Which side lays the rows out on this route is inferred. The reply of a read that is within the return
-/// page is laid out by the client (see `plane_command`); the bracket's descriptor, by contrast,
-/// names the buffer's whole byte count, one line of it, as the texel read-back's descriptor does,
-/// and nothing sits between the board and the caller's memory, so the board writes the finished
-/// layout. The destination's byte offset is not led by pad bytes: the descriptor carries the
-/// byte address.
+/// A DMA read into the kernel's select-feed bracket: row bytes, row count and the rows end to end, written
+/// at the descriptor's gap. None for a read the model cannot build (counted).
 pub fn read_dma(gl: &Gl, c: &mut Counts, env: &Env<'_>, a: &[u32]) -> Option<(usize, u32, Vec<u8>)> {
     let &[x, y, w, h, format, ty, _low] = a else {
         c.refused += 1;
@@ -1148,14 +1173,16 @@ pub fn read_dma(gl: &Gl, c: &mut Counts, env: &Env<'_>, a: &[u32]) -> Option<(us
     };
     c.reads += 1;
     c.read_by_dma += 1;
-    let canvas = Canvas::new(env.store, env.ds);
-    let img = read_image(gl, c, &canvas, [x, y, w, h], format)?;
-    let (_, stride) = row_bytes(img.w, format, ty, &gl.pix.pack)?;
-    let Some(bytes) = pack(&img, format, ty, 0, &gl.pix.pack) else {
+    let rec = gl.pix.pack.reply();
+    if packed_len(w as usize, h as usize, format, ty, 0, &rec).is_none_or(|n| n > MAX_PACK_BYTES) {
         c.refused += 1;
         return None;
-    };
-    Some((stride, img.h as u32, bytes))
+    }
+    let canvas = Canvas::new(env.store, env.ds);
+    let img = read_image(gl, c, &canvas, [x, y, w, h], format)?;
+    let (row, _) = row_bytes(img.w, format, ty, &rec)?;
+    let bytes = pack(&img, format, ty, 0, &rec)?;
+    Some((row, img.h as u32, bytes))
 }
 
 /// What a plane-touching token needs of the board around it.
@@ -1222,25 +1249,25 @@ pub fn plane_command(gl: &mut Gl, c: &mut Counts, env: &Env<'_>, selector: u32, 
         }
         (READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[x, y, w, h, format, ty, low]) => {
             c.reads += 1;
-            let Some(img) = read_image(gl, c, &canvas, [x, y, w, h], format) else {
-                return Out::Nothing;
-            };
+            // The client waits for a reply with no timeout, so a read the model cannot answer gets zeros.
+            let zeros = || Out::Reply(vec![0; READ_REPLY_LIMIT]);
             // The client library lays the rows out itself: it takes the reply as rows of the
             // width's own bytes and applies the alignment, row length and skips as it copies them
             // to the caller's buffer (inferred from the client: a 13 by 5 RED/UNSIGNED_BYTE read is
             // right under alignment 1 and arrives padded twice under 4; row length and skips
             // misplace the rows the same way). So the reply is packed without them. Byte swapping
             // and bit order stay the board's, which the client's swapped reads show.
-            let rec = Record { alignment: 1, row_length: 0, skip_rows: 0, skip_pixels: 0, ..gl.pix.pack };
-            let Some(bytes) = pack(&img, format, ty, low & 3, &rec) else {
-                c.refused += 1;
-                return Out::Nothing;
-            };
-            if bytes.len() > READ_REPLY_LIMIT {
-                c.read_no_buffer += 1;
-                return Out::Nothing;
+            let rec = gl.pix.pack.reply();
+            // The size first, so that an image too big to answer is never built.
+            match packed_len(w as usize, h as usize, format, ty, low & 3, &rec) {
+                None => c.refused += 1,
+                Some(n) if n > READ_REPLY_LIMIT as u64 => c.read_no_buffer += 1,
+                Some(_) => {
+                    let img = read_image(gl, c, &canvas, [x, y, w, h], format);
+                    return img.and_then(|img| pack(&img, format, ty, low & 3, &rec)).map_or_else(zeros, Out::Reply);
+                }
             }
-            Out::Reply(bytes)
+            zeros()
         }
         (ACCUMULATION_BUFFER_OPERATION, &[op, value]) => {
             c.accumulations += 1;
@@ -1402,6 +1429,29 @@ mod tests {
 
     fn header(w: u32, h: u32, format: u32, ty: u32, row_mode: u32) -> Header {
         Header { w, h, format, ty, offset: 0, dma: false, row_mode, column: 0 }
+    }
+
+    /// A header's size is the guest's. One with more rows than the data has bytes, or more pixels than an image may
+    /// have, is refused before its rows are laid out, and an empty rectangle has no rows.
+    #[test]
+    fn a_header_naming_more_than_the_data_holds_lays_out_no_rows() {
+        let size = |w, h, len| image_size(&header(w, h, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0), len);
+        assert_eq!([size(0, u32::MAX, 8), size(u32::MAX, 0, 8), size(0, 0, 0)], [Some((0, 0)); 3]);
+        assert_eq!([size(2, 8, 8), size(2, 9, 8), size(2, u32::MAX, 8)], [Some((2, 8)), None, None]);
+        assert_eq!([size(8192, 8192, 1 << 26), size(8193, 8192, 1 << 26)], [Some((8192, 8192)), None]);
+        let rec = Record::default();
+        let decode = |w, h, bytes: &[u8]| unpack(&header(w, h, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0), &rec, bytes);
+        assert!(decode(2, u32::MAX, &[0; 8]).is_none());
+        assert_eq!(decode(0, u32::MAX, &[]).map(|i| (i.w, i.h)), Some((0, 0)));
+    }
+
+    /// By DMA the client sends a row's own bytes and the gap between rows, so one row under a longer row length
+    /// has fewer bytes than the stream form counts. It still draws.
+    #[test]
+    fn a_one_row_draw_by_dma_needs_only_its_own_bytes() {
+        let rec = Record { row_length: 2048, ..Record::default() };
+        let h = Header { dma: true, ..header(1024, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0) };
+        assert_eq!(unpack(&h, &rec, &[0xff; 4096]).map(|i| (i.w, i.h)), Some((1024, 1)));
     }
 
     /// The size rule of the table: a 3 x 2 RGB image of bytes is rows of nine bytes padded to

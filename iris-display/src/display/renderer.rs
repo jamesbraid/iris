@@ -27,6 +27,8 @@ pub trait Renderer: Send {
     /// Present a frame of 0x00RRGGBB words (rows of `width`) that is on
     /// [`gpu`](Self::gpu), with `overlay` (stride `FB_STRIDE`, 0xAABBGGRR)
     /// blended over it and the status bar as `present` draws them.
+    /// The board reuses `_frame`: submit any copy of it before returning, and wait for that copy
+    /// only after returning, since the wait would hold up every head's refresh.
     #[cfg(feature = "wgpu")]
     fn present_gpu_frame(&mut self, _frame: &wgpu::Buffer, _width: u32, _height: u32, _overlay: Option<&[u32]>, _bar: &[u32]) {}
 
