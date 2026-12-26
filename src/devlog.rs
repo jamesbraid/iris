@@ -188,7 +188,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(LogModule::ALL.iter().filter(|m| m.dev_only()).count(), 10, "update with the catalogue's `dev` marks");
+        assert_eq!(LogModule::ALL.iter().filter(|m| m.dev_only()).count(), 9, "update with the catalogue's `dev` marks");
         let mut bad = Vec::new();
         // This crate and the ones split out of it.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

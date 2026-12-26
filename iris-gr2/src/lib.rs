@@ -492,7 +492,7 @@ impl Gr2 {
         // A swap: a compare fails when a reader takes a word meanwhile, and leaves the rest.
         let tail = self.gedma_out_tail.swap(head, Ordering::AcqRel);
         if head != tail {
-            crate::dlog_dev!(crate::devlog::LogModule::Gr2,
+            crate::dlog!(crate::devlog::LogModule::Gr2,
                 "GR2: GEDMA: {} words of the previous transfer never read, dropped", head.wrapping_sub(tail));
         }
     }
@@ -511,7 +511,7 @@ impl Gr2 {
             if since == 0 {
                 since = now;
             } else if now - since > GEDMA_OUT_STALL_LIMIT_NS {
-                crate::dlog_dev!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read port full, no reader: transfer dropped");
+                crate::dlog!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read port full, no reader: transfer dropped");
                 // Emptied before FIN2 rises, or the next read takes these words for its own.
                 self.gedma_begin();
                 return false;
@@ -620,7 +620,7 @@ impl Gr2 {
                     // Not produced yet: the request is queued or running.
                     None if working => return BusRead32::busy(),
                     None => {
-                        crate::dlog_dev!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read overrun (HQ2 idle, nothing to read)");
+                        crate::dlog!(crate::devlog::LogModule::Gr2, "GR2: GEDMA read overrun (HQ2 idle, nothing to read)");
                         0
                     }
                 }
