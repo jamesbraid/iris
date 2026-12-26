@@ -592,7 +592,7 @@ impl crate::traits::Device for HostInput {
         let out = |w: &mut Box<dyn Write + Send>, s: String| { let _ = writeln!(w, "{s}"); };
         // With nobody watching, the size and the cursor's position are an old frame's.
         if matches!((cmd, sub), ("screen", "" | "info" | "cursor") | ("ptr", "" | "pos" | "move" | "click" | "drag" | "calibrate")) {
-            if let Some(d) = &self.display {
+            if let Some(d) = self.display() {
                 crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
             }
         }
@@ -607,6 +607,7 @@ impl crate::traits::Device for HostInput {
             }
             ("screen", "list") => {
                 for (n, d) in self.displays.iter().enumerate() {
+                    crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
                     let (sw, sh) = { let s = d.screen().lock(); (s.width, s.height) };
                     out(&mut w, format!("{n}: {sw}x{sh}{}", rate(&**d)));
                 }
@@ -844,14 +845,11 @@ mod tests {
     /// With nobody watching no frame has the size of a new video mode until one is asked for.
     #[test]
     fn screen_info_shows_a_mode_set_while_nobody_watched() {
-        struct Idle { stop: crate::gfx_display::DisplayStop, renderer: Mutex<Option<Box<dyn crate::display::Renderer>>>, screen: Mutex<crate::disp::Screen> }
+        struct Idle(Arc<crate::display::HeadHandle>);
         impl GfxDisplay for Idle {
-            fn display_stop(&self) -> &crate::gfx_display::DisplayStop { &self.stop }
-            fn renderer_slot(&self) -> &Mutex<Option<Box<dyn crate::display::Renderer>>> { &self.renderer }
-            fn screen(&self) -> &Mutex<crate::disp::Screen> { &self.screen }
-            fn request_screenshot(&self) {}
+            fn head(&self) -> &Arc<crate::display::HeadHandle> { &self.0 }
             fn cycles(&self) -> crate::traits::CyclesPtr { crate::traits::CyclesPtr::dangling() }
-            fn request_frame(&self) { let mut s = self.screen.lock(); (s.width, s.height) = (6, 3); }
+            fn request_frame(&self) { let mut s = self.screen().lock(); (s.width, s.height) = (6, 3); }
         }
         #[derive(Clone, Default)]
         struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -860,11 +858,14 @@ mod tests {
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
         use crate::traits::Device;
-        let display = Idle { stop: Default::default(), renderer: Mutex::new(None), screen: Mutex::new(crate::disp::Screen::new()) };
-        let hi = HostInput::new(Some(Arc::new(display)), Arc::new(Ps2Controller::new(None)));
-        let out = Out::default();
-        hi.execute_command("screen", &["info"], Box::new(out.clone())).unwrap();
-        assert!(String::from_utf8_lossy(&out.0.lock().unwrap()).starts_with("screen 6x3 "));
+        for (sub, want) in [("info", "screen 6x3 "), ("list", "0: 6x3")] {
+            let display = Idle(crate::gfx_display::testing::idle_head());
+            let hi = HostInput::new(Some(Arc::new(display)), Arc::new(Ps2Controller::new(None)));
+            let out = Out::default();
+            hi.execute_command("screen", &[sub], Box::new(out.clone())).unwrap();
+            let said = String::from_utf8_lossy(&out.0.lock().unwrap()).into_owned();
+            assert!(said.starts_with(want), "{said}");
+        }
     }
 
     /// Equal frames hash equal and one changed pixel changes the hash.
