@@ -173,16 +173,25 @@ impl Vc1 {
         self.sysctl & (SYSCTL_CURSOR | SYSCTL_CURSOR_DISPLAY) == (SYSCTL_CURSOR | SYSCTL_CURSOR_DISPLAY)
     }
 
-    /// Cursor top-left in display coordinates (0,0 = top-left), undoing the
-    /// host's timing-table offsets. The offsets are inferred from the PROM and
-    /// kernel cursor code; see VC1.h.
+    /// Cursor top-left in display coordinates (0,0 = top-left), less the offsets of the loaded timing
+    /// file, told apart by its picture and total lines. An unknown timing takes 60hz.u's.
     pub fn cursor_pos(&self) -> (i32, i32) {
-        const X_ADJ: i32 = 250;
-        const Y_ADJ: i32 = 35;
+        let (x_adj, y_adj) = match self.totals().map(|t| (t.visible_lines, t.v_total)) {
+            Some((768, _)) => (150, 39),     // iris3k.u
+            Some((769, _)) => (145, 30),     // presenter.u
+            Some((487, _)) => (60, 14),      // ntsc.u
+            Some((578, _)) => (90, 20),      // pal.u
+            Some((961, _)) => (150, 26),     // rs343a.u
+            Some((1022, _)) => (250, 34),    // st492.u
+            Some((1024, 1064)) => (240, 34), // 72hz.u
+            Some((1024, 1131)) => (130, 53), // 30hz.u
+            Some((1025, 1331)) => (250, 168), // 48hz.u
+            _ => (250, 35),                  // 60hz.u, 50hz.u, ccir50.u, ccir60.u
+        };
         let xl = self.reg16(CUR_XL) as i32;
         let yl = self.reg16(CUR_YL) as i32;
-        let x = if self.reg16(VID_EP) == 0x800 { xl - X_ADJ } else { xl };
-        (x, yl - Y_ADJ)
+        let x = if self.reg16(VID_EP) == 0x800 { xl - x_adj } else { xl };
+        (x, yl - y_adj)
     }
 
     /// 2-bit cursor pixel at glyph position (cx, cy), 32x32. Plane 0 lives at
@@ -277,5 +286,48 @@ mod tests {
         v.regs[DID_EP] = 0x0b;
         v.regs[DID_END_EP] = 0x13;
         assert_eq!(v.did_lines(), 1024);
+    }
+
+    /// A timing program at VID_EP 0x800 with `picture` picture lines out of `total`.
+    fn load_timing(v: &mut Vc1, picture: u16, total: u16) {
+        v.sram[0x10..0x13].copy_from_slice(&[0x2c, 0xa4, 0x80 | 100]);
+        v.sram[0x40..0x43].copy_from_slice(&[0x2c, 0xdf, 0x80 | 100]);
+        let mut frame = total.to_be_bytes().to_vec();
+        for (line, mut n) in [(0x40, picture), (0x10, total - picture)] {
+            while n != 0 {
+                let run = n.min(255);
+                frame.extend([0x00, line, run as u8]);
+                n -= run;
+            }
+        }
+        v.sram[0x800..0x800 + frame.len()].copy_from_slice(&frame);
+        v.regs[VID_EP] = 0x08;
+    }
+
+    fn set16(regs: &mut [u8], a: usize, x: u16) {
+        regs[a..a + 2].copy_from_slice(&x.to_be_bytes());
+    }
+
+    #[test]
+    fn the_cursor_takes_the_offsets_of_the_loaded_timing() {
+        // SAFETY: plain data, valid zeroed.
+        let mut v: Box<Vc1> = unsafe { Box::new_zeroed().assume_init() };
+        // Picture lines, total lines, offsets: one row a timing file.
+        for (picture, total, x, y) in [
+            (768, 813, 150, 39), (769, 803, 145, 30), (487, 525, 60, 14), (578, 625, 90, 20), (961, 1023, 150, 26),
+            (1022, 1064, 250, 34), (1024, 1064, 240, 34), (1024, 1131, 130, 53), (1025, 1331, 250, 168),
+            (1025, 1065, 250, 35), (1024, 1065, 250, 35),
+        ] {
+            load_timing(&mut v, picture, total);
+            set16(&mut v.regs, CUR_XL, 1000);
+            set16(&mut v.regs, CUR_YL, 500);
+            assert_eq!(v.cursor_pos(), (1000 - x, 500 - y), "{picture} of {total}");
+        }
+        // Read in IRIX 6.5.22 under presenter.u with X reporting the pointer at (805, 561), hot spot
+        // (17, 1): x agrees, y is the 256 lines the kernel takes off in a 768-line mode.
+        load_timing(&mut v, 769, 803);
+        set16(&mut v.regs, CUR_XL, 933);
+        set16(&mut v.regs, CUR_YL, 334);
+        assert_eq!(v.cursor_pos(), (805 - 17, 561 - 1 - 256));
     }
 }
