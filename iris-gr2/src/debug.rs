@@ -190,7 +190,7 @@ impl Gr2 {
                 writeln!(w, "  fifo_full={} fifo_empty={} timeouts full={} empty={}  intr={:#x} dmasync={:#x}",
                     h.fifo_full, h.fifo_empty, h.fifo_full_timeout, h.fifo_empty_timeout, h.intr, h.dmasync)?;
                 let f = |i: usize| h.fin[i].load(Ordering::Relaxed);
-                writeln!(w, "  fin1..3 = {:#x} {:#x} {:#x}  version={:#010x}", f(0), f(1), f(2), h.read(super::hq2::HQ_VERSION))?;
+                writeln!(w, "  fin1..3 = {:#x} {:#x} {:#x}  version={:#010x}", f(0), f(1), f(2), h.read(super::hq2::HQ_VERSION, self.variant.board_rev()))?;
                 let aj: Vec<String> = h.attrjmp.iter().map(|v| format!("{v:x}")).collect();
                 writeln!(w, "  attrjmp: {}", aj.join(" "))?;
                 // SAFETY: read-only peek at the HQ2 thread's state (may tear).
