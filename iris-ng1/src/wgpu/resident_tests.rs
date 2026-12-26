@@ -4323,6 +4323,7 @@ fn resident_replay_aggregate_file() {
         if let Some(frames) = iris_env::REX_RESIDENT_REPLAY_FRAMES.get() {
 
             use crate::rex3::frame::{ResidentDisplay, ResidentDisplayMode};
+            use crate::wgpu::direct_fixtures::QueuePresenter;
             let mut display = ResidentDisplay::new(&board.0, &gpu, ResidentDisplayMode::DirectWgpu)
                 .unwrap_or_else(|_| panic!("cannot create the replay presentation path"));
             // A frame nobody watches is not composed.
