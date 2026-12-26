@@ -49,7 +49,7 @@ pub(super) struct Dma {
     record_pending: bool,
     record_dest: u32,
     record_bytes: u32,
-    pool: Option<(u64, u32)>,
+    pub pool: Option<(u64, u32)>,
     /// Where the current context's display-list region starts in the list
     /// memory, in bytes.
     pub list_base: u32,
@@ -68,11 +68,6 @@ impl Dma {
 
     /// The display-list memory and the registration the guest made, as the stream
     /// module reads and writes them (a list is not running when it is saved).
-    /// Whether a display list is running.
-    pub fn running(&self) -> bool {
-        self.in_list
-    }
-
     pub fn visit<S: super::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
         let Self { list: _, record_pending: _, record_dest: _, record_bytes: _, pool: _, list_base: _, in_list: _, words: _, bytes: _ } = self;
@@ -86,6 +81,9 @@ impl Dma {
         });
         s.u32(&mut self.list_base);
         if s.loading() {
+            if self.pool.is_some_and(|(base, len)| base >> 44 != 0 || len > DMA_POOL_MAX) {
+                s.fail("a saved DMA pool is not one the pipe registers");
+            }
             self.in_list = false;
         }
     }

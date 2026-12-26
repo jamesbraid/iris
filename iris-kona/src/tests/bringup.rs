@@ -40,7 +40,6 @@ const KERNEL_INT_VECTORS: u32 = 0x3e2210;
 const KERNEL_INT_DEST_UPPER: u32 = 0x98000;
 const KERNEL_INT_DEST_LOWER: u32 = 0x180_0090;
 const GE_VECTOR: u8 = 0x11;
-const GENERAL_VECTOR: u8 = 0x10;
 
 const REASON_PAGE: u64 = 0x30_0000;
 const OTHER_PAGE: u64 = 0x31_0000;
@@ -948,6 +947,34 @@ fn a_forced_bracket_suspends_a_user_command_and_resumes_it() {
     assert!(jobs[0].starts_with("Kernel 0x129 [1, 2, 3, 4, 5, 6, 7, 8, 9, a, b, c, d]"), "{jobs:?}");
 }
 
+/// A context switched out part-way through a command of the kernel table (0x129, thirteen words) and
+/// back in after another context has drawn sends the rest, and the command runs whole.
+#[test]
+fn a_command_cut_by_a_context_switch_completes_after_the_switch_back() {
+    let f = Fixture::hooked();
+    let (save_a, save_b) = (0x1000_0000 | (0x50_0000 >> 12), 0x1000_0000 | (0x51_0000 >> 12));
+    let switch = |from: u32, to: u32| {
+        for (token, args) in [(0x1fc, &[from][..]), (0x1f9, &[0x4b4f_4e41, to, 0, 0xeded_eded])] {
+            f.kick(0x30000);
+            f.w(COMMAND_PORT, token);
+            f.kick(0x10000);
+            args.iter().for_each(|&w| f.w(COMMAND_PORT, w));
+            f.kick(0);
+        }
+    };
+    f.cmd(&[0x1fd, save_b, 0, 0x10000]);
+    f.cmd(&[0x1fd, save_a, 0, 0x10000]);
+    f.cmd(&[0x129, 1, 2, 3, 4, 5]);
+    switch(1, save_b);
+    f.cmd(&[0x12b, 1, 0, 0, 0x500, 0x400]);
+    switch(0, save_a);
+    f.take_jobs();
+    f.cmd(&[6, 7, 8, 9, 10, 11, 12, 13]);
+    let jobs = f.take_jobs();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert!(jobs[0].starts_with("Kernel 0x129 [1, 2, 3, 4, 5, 6, 7, 8, 9, a, b, c, d]"), "{jobs:?}");
+}
+
 /// New: a forced store with a kernel command still open ends it short, and the
 /// next packet frames afresh.
 #[test]
@@ -1082,26 +1109,19 @@ fn a_suspend_answers_with_no_words() {
     assert_eq!(f.host.word(REASON_PAGE + 4), 0);
 }
 
-/// New: a retrace request completes through the back end: the tag register
-/// reads the tag, the video cause rises and, once the driver enabled it, one
-/// interrupt goes out on the general vector, not another until the cause is
-/// acknowledged.
+/// New: the pipe stores each retrace token's word in the tag register as it reaches the token, a
+/// lower word over a higher one too, and raises nothing.
 #[test]
-fn a_retrace_completes_the_tag_and_raises_video_once() {
+fn a_retrace_token_sets_the_tag_and_raises_nothing() {
     let f = Fixture::hooked();
     f.program_interrupts();
     f.w(INT_ENABLE, 0xf7c);
-    f.cmd(&[0x1e7, 0x77]);
-    assert_eq!(f.r(RETRACE_TAG), 0x77);
-    assert_eq!(f.r(INT_CAUSE) & 8, 8);
-    assert_eq!(f.host.sent().len(), 1);
-    assert_eq!(f.host.sent()[0].vector, GENERAL_VECTOR);
-    f.cmd(&[0x1e7, 0x78]);
-    assert_eq!(f.r(RETRACE_TAG), 0x78);
-    assert_eq!(f.host.sent().len(), 1, "not again before the acknowledge");
-    f.w(INT_CAUSE, 8);
-    f.cmd(&[0x1e7, 0x79]);
-    assert_eq!(f.host.sent().len(), 2);
+    for tag in [0x77, 0x78, 0x20, 0xffff_ffff] {
+        f.cmd(&[0x1e7, tag]);
+        assert_eq!(f.r(RETRACE_TAG), tag);
+    }
+    assert_eq!(f.r(INT_CAUSE) & 8, 0);
+    assert!(f.host.sent().is_empty());
 }
 
 /// New: the GL grammar. Once a context is active, a word whose low 16 bits are

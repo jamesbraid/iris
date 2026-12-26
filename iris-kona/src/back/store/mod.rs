@@ -36,6 +36,7 @@ pub mod texture;
 
 use std::alloc::{alloc_zeroed, dealloc, Layout as MemLayout};
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 /// Words in a pixel's record: the largest class.
@@ -113,7 +114,7 @@ pub struct PixelStore {
     height: usize,
     slots: [AtomicPtr<AtomicU32>; POSITIONS],
     /// Texture memory, which a draw reads beside the planes.
-    tex: texture::TextureStore,
+    tex: Arc<texture::TextureStore>,
     /// Set after the pixels, or what they are shown through, may have changed;
     /// the display clears it as it starts a frame. The store is written through
     /// raw word arrays, so it cannot tell a write from a read: whoever finishes
@@ -131,6 +132,15 @@ impl PixelStore {
 
     /// A store whose texture memory is `tex`: a product's own size.
     pub fn with_texture(width: u32, height: u32, tex: texture::TextureStore) -> PixelStore {
+        Self::sharing(width, height, Arc::new(tex))
+    }
+
+    /// An empty store for another managed area, with this one's texture memory.
+    pub fn resized(&self, width: u32, height: u32) -> PixelStore {
+        Self::sharing(width, height, self.tex.clone())
+    }
+
+    fn sharing(width: u32, height: u32, tex: Arc<texture::TextureStore>) -> PixelStore {
         PixelStore { width: width as usize, height: height as usize, slots: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())), tex, touched: AtomicBool::new(true) }
     }
 
@@ -265,6 +275,27 @@ impl PixelStore {
             let all = unsafe { std::slice::from_raw_parts(a.base, a.len()) };
             all.iter().for_each(|e| e.store(0, Relaxed));
         }
+    }
+}
+
+/// The store the display and the monitor read. A firmware start that sets another managed area puts a
+/// new store here; a reader keeps the one it took until its frame is done.
+#[derive(Clone)]
+pub struct ShownStore(Arc<parking_lot::Mutex<Arc<PixelStore>>>);
+
+impl ShownStore {
+    pub fn get(&self) -> Arc<PixelStore> {
+        self.0.lock().clone()
+    }
+
+    pub fn set(&self, store: Arc<PixelStore>) {
+        *self.0.lock() = store;
+    }
+}
+
+impl From<Arc<PixelStore>> for ShownStore {
+    fn from(store: Arc<PixelStore>) -> Self {
+        ShownStore(Arc::new(parking_lot::Mutex::new(store)))
     }
 }
 

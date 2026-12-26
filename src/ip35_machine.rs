@@ -38,7 +38,7 @@
 //! - The I-brick's controller lists the G-brick at port 2 of its attached-brick reply, letter `G`, at
 //!   [`G_BRICK_BAY`] (the model's choice; the PROM needs a name there or takes the port for a second host).
 //! - The status bar's activity bits and clock blink are not wired: the pipe's status has its own counters.
-//! - Which products an Onyx 3000 takes follows `KonaHost::Onyx3000`: InfiniteReality3 only on a G-brick.
+//! - Which products an Onyx 3000 takes follows `KonaHost::Onyx3000`: InfiniteReality3 and 4 on a G-brick.
 //! - The I-brick has no PS/2 path (observed in the PROM run), so without a USB keyboard in its OHCI the
 //!   PROM prints "Cannot connect to keyboard" and the board draws nothing; with one, `console = g` works.
 //!
@@ -347,18 +347,18 @@ const V_BRICK: AttachedBrick = AttachedBrick { bay: 11, type_code: b'X' as u32, 
 
 /// With no slot named a V12 takes the V-brick's port and a pipe the I-brick's; the other boards need the slot named.
 fn graphics_slots(s: &mut Vec<crate::topology::MachineSlot>) {
-    use crate::config::GraphicsBoard::{Ir3, V12};
+    use crate::config::GraphicsBoard::{Ir3, Ir4, V12};
     let at = format!("node1/xio{VPRO_WIDGET}");
     crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &[]);
     crate::topology::boards(s, &at, &[V12], None);
-    crate::topology::named_boards(s, &at, &[Ir3]);
+    crate::topology::named_boards(s, &at, &[Ir3, Ir4]);
     let at = format!("xio{PIPE_WIDGET}");
     crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &["graphics"]);
-    crate::topology::boards(s, &at, &[Ir3], Some(Ir3));
+    crate::topology::boards(s, &at, &[Ir3, Ir4], Some(Ir3));
     for widget in (8..HEAD_E).filter(|&w| w != HOST_WIDGET && w != VPRO_WIDGET) {
         let at = format!("node1/xio{widget}");
         crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &[]);
-        crate::topology::named_boards(s, &at, &[Ir3, V12]);
+        crate::topology::named_boards(s, &at, &[Ir3, Ir4, V12]);
     }
 }
 
@@ -479,7 +479,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
         )
     } else {
         let product = crate::dev::kona::KonaProduct::of_board(board.model).ok_or_else(|| format!("{} is not a board of the Onyx 3000", board.model))?;
-        let pipe = attach_ir3(bedrock, &bridge, cfg, KonaConfig::new(product, board.raster_managers.into())?, &board, &status, widget)?;
+        let pipe = attach_ir3(bedrock, &bridge, cfg, KonaConfig::new(product, 1)?, &board, &status, widget)?;
         eprintln!("iris: {} on the G-brick at widget {widget} of {brick}", product.spec().label);
         // A link reset of the pipe's port resets the widget's Crosstalk registers, not the board.
         let (weak, reset) = (Arc::downgrade(&pipe), pipe.clone());
@@ -492,9 +492,9 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
             Arc::new(move || reset.power_on()),
             Box::new(move |io| {
                 if let Some(s) = io.snapshot.as_mut() {
-                    s.refusal.get_or_insert_with(|| "its InfiniteReality pipe has no saved state wired in".into());
+                    s.boards.push(("kona".into(), BoardList::Kona, pipe.clone()));
                 }
-                io.displays.push(pipe.display());
+                io.displays.extend_from_slice(pipe.displays());
                 io.monitor.push(pipe.clone());
                 io.devices.push(pipe);
             }),
@@ -542,7 +542,7 @@ fn attach_ir3(
     status: &Arc<crate::status::MachineStatus>,
     widget: u8,
 ) -> Result<Arc<Kona>, String> {
-    let kona = kona.with_host_widget(HOST_WIDGET)?.with_widget(widget)?.with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
+    let kona = kona.with_host(crate::dev::kona::KonaHost::Onyx3000).with_raster_managers(board.raster_managers.into())?.with_display(board.display).with_heads(board.heads)?.with_host_widget(HOST_WIDGET)?.with_widget(widget)?.with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
     let flash = board.flash.as_deref().map(|p| crate::dev::kona::flash_file(Path::new(p))).transpose()?;
     // Its interrupt packets are the chip's inbound writes from that widget, to
     // the address the driver programmed.

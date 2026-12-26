@@ -31,7 +31,7 @@
 //! 0x303 and 0x304 (established for the part; the streamed colour and image loads need it); whether it
 //! advances in 0x000 to 0x00f is unknown, and the model does not advance there.
 //!
-//! The model shows channel 0's frame, so the cursor drawn is channel 0's: mode X11 (1) and the
+//! Each output draws its own channel's cursor, channel 0's when there is one: mode X11 (1) and the
 //! enable bit. It goes over the composed frame and its colours skip the gamma RAM, the DAC being
 //! after gamma (established). The position is a signed 16-bit two's-complement top-left in output
 //! pixels with no bias from software or the part (established): the kernel subtracts the hot spot
@@ -186,15 +186,15 @@ impl Dac {
         true
     }
 
-    /// The cursor a frame draws: channel 0's, X11 mode, enabled, with an image loaded.
-    pub fn draw(&self, through: impl Fn([u16; 3]) -> u32) -> Option<DacDraw> {
+    /// The cursor a frame of `channel` draws: its own, X11 mode, enabled, with an image loaded.
+    pub fn draw(&self, channel: usize, through: impl Fn([u16; 3]) -> u32) -> Option<DacDraw> {
         use dac_cursor_control::*;
-        let control = self.control[0];
+        let control = self.control[channel];
         if MODE.get(control) != MODE_X11 || ENABLE.get(control) == 0 {
             return None;
         }
-        let cursor = self.cursors.get(&0)?;
-        let p = &self.position[0];
+        let cursor = self.cursors.get(&(channel as u32))?;
+        let p = &self.position[channel];
         Some(DacDraw {
             x0: i16::from_le_bytes([p[0], p[1]]) as i32,
             y0: i16::from_le_bytes([p[2], p[3]]) as i32,
@@ -362,23 +362,23 @@ mod tests {
     fn channel_0_draws_when_enabled_in_x11_mode() {
         let ones = request(0, 64, &[(&[0xff; 8], &[0xff; 8])]);
         let mut d = Dac::default();
-        assert!(d.draw(|_| 1).is_none());
+        assert!(d.draw(0, |_| 1).is_none());
         d.load(DacCursor::from_request(&ones).unwrap());
-        assert!(d.draw(|_| 1).is_none(), "loaded, control still 0");
+        assert!(d.draw(0, |_| 1).is_none(), "loaded, control still 0");
         set(&mut d, 0, 0x204, &[5]);
         set(&mut d, 0, 0x200, &[0x20, 1, 0x30, 0]);
-        let draw = d.draw(|c| c[0] as u32).unwrap();
+        let draw = d.draw(0, |c| c[0] as u32).unwrap();
         assert_eq!((draw.x0, draw.y0), (0x120, 0x30));
         assert_eq!(draw.foreground, 0x3ff);
         for control in [0u8, 1, 4, 6, 7, 5, 13] {
             set(&mut d, 0, 0x204, &[control]);
-            assert_eq!(d.draw(|_| 0).is_some(), control & 7 == 5, "control {control}");
+            assert_eq!(d.draw(0, |_| 0).is_some(), control & 7 == 5, "control {control}");
         }
         set(&mut d, 0, 0x204, &[5]);
         set(&mut d, 3, 0x204, &[5]);
-        assert!(d.draw(|_| 0).is_some());
+        assert!(d.draw(0, |_| 0).is_some());
         set(&mut d, 0, 0x204, &[0]);
-        assert!(d.draw(|_| 0).is_none(), "another channel's enable does not show");
+        assert!(d.draw(0, |_| 0).is_none(), "another channel's enable does not show");
     }
 
     /// The kernel writes the position as it does every cursor register: the index (low byte then high),
@@ -392,14 +392,14 @@ mod tests {
         for (k, v) in [5u8, 0, 9, 0].into_iter().enumerate() {
             set(&mut d, 0, 0x200 + k as u16, &[v]);
         }
-        let draw = d.draw(|_| 0).unwrap();
+        let draw = d.draw(0, |_| 0).unwrap();
         assert_eq!((draw.x0, draw.y0), (5, 9));
         assert!(!d.write(0x22, 0) && !d.write(0x23, 0) && !d.write(0xb00 + 0x800, 0), "other addresses are not the DAC's");
         // A negative position is two's complement, unbiased.
         for (k, v) in [0xfeu8, 0xff, 0xf0, 0xff].into_iter().enumerate() {
             set(&mut d, 0, 0x200 + k as u16, &[v]);
         }
-        let draw = d.draw(|_| 0).unwrap();
+        let draw = d.draw(0, |_| 0).unwrap();
         assert_eq!((draw.x0, draw.y0), (-2, -16));
     }
 
@@ -450,7 +450,7 @@ mod tests {
         let mut r = Reader::new(&bytes);
         e.visit(&mut r);
         r.finish().unwrap();
-        let (a, b) = (d.draw(|c| c[0] as u32).unwrap(), e.draw(|c| c[0] as u32).unwrap());
+        let (a, b) = (d.draw(0, |c| c[0] as u32).unwrap(), e.draw(0, |c| c[0] as u32).unwrap());
         assert_eq!((a.x0, a.y0, a.foreground), (b.x0, b.y0, b.foreground));
         assert_eq!(a.cursor.census(), b.cursor.census());
     }

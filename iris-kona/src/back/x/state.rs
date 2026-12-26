@@ -81,11 +81,6 @@ impl Default for XState {
 }
 
 impl XState {
-    /// Whether a pixel transfer is part way, which a snapshot does not carry.
-    pub fn busy(&self) -> bool {
-        self.pixel.busy()
-    }
-
     /// The graphics context, position, clip, scissor, waiting data, stipple cache and
     /// pixel set-up, as the stream module reads and writes them. Counters, the scratch
     /// buffers and the refused counts are not saved.

@@ -284,25 +284,8 @@ impl Front {
         None
     }
 
-    /// A retrace the back end counted: the tag register reads the request's
-    /// tag, and the video cause rises.
-    pub fn retrace(&mut self, tag: u32) -> Option<InterruptPacket> {
-        self.retrace_tag = tag;
-        self.int_cause |= CAUSE_VIDEO;
-        self.video_deliver()
-    }
-
-    /// A retrace the back end counted in `epoch`: as `retrace`, unless a
-    /// reset has begun a later epoch.
-    pub fn retrace_in(&mut self, epoch: u64, tag: u32) -> Option<InterruptPacket> {
-        if epoch != self.epoch {
-            return None;
-        }
-        self.retrace(tag)
-    }
-
-    /// A frame the display announced in `epoch`: the video cause rises, with
-    /// no tag, unless a reset has begun a later epoch.
+    /// A frame the display announced in `epoch`: the video cause rises,
+    /// unless a reset has begun a later epoch.
     pub fn video_frame(&mut self, epoch: u64) -> Option<InterruptPacket> {
         if epoch != self.epoch {
             return None;
@@ -465,16 +448,15 @@ pub(super) struct InterruptPacket {
 /// the board's thread both hold.
 pub(super) struct Host {
     pub front: Mutex<Front>,
-    /// Where interrupt packets go: each is one `set_line(vector, true)`, which
-    /// the controller takes as setting pending bit `vector`, never as an edge.
+    /// Where interrupt packets go, each with its address (`InterruptController::packet`). The controller
+    /// sets the pending bit its vector names, and never takes it as an edge.
     pub irq: Arc<dyn InterruptController>,
     /// Host physical memory, as the board's DMA reaches it.
     pub mem: Arc<dyn BusDevice>,
     /// Packets with no receiver. A packet is delivered when it names the widget
     /// the pipe's DMA goes to (the widget control register's field, which host
     /// software fills with its interrupt target); any other is counted and
-    /// dropped. A multi-node machine needs a destination-to-controller map in the
-    /// machine, not in the board.
+    /// dropped. The machine finds the node from the packet's address.
     pub unrouted: AtomicU64,
     /// Words the framers hold of commands still arriving, published by the
     /// board's thread at the end of each run: the credit register's count.

@@ -2,7 +2,7 @@
 //! drawing, scheduling and display they reach.
 
 use super::super::tests::{test_cfg, TestHost};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use super::super::Kona;
 use super::*;
 use std::sync::Arc;
@@ -65,7 +65,7 @@ fn the_config_follows_the_pipe() {
 #[test]
 fn the_texture_store_is_the_products_size() {
     use crate::ident::Product;
-    for (product, mb) in [(Product::Ir2, 64), (Product::Ir2e, 64), (Product::Ir3, 256)] {
+    for (product, mb) in [(Product::Ir2, 64), (Product::Ir2e, 64), (Product::Ir3, 256), (Product::Ir4, 1024)] {
         let be = KonaBackend::new(KonaConfig::new(product, 1).unwrap());
         assert_eq!(be.store.texture().bank_units(), mb << 14, "{product:?}: units of 256 bits in one of two banks");
     }
@@ -95,10 +95,10 @@ fn the_board_routes_the_kona_command() {
     assert!(kona.execute_command("kona", &["frob"], Box::new(out)).is_err());
 }
 
-/// Jobs are counted by kind, a retrace completes at once and the managed
+/// Jobs are counted by kind, a retrace token sets the tag and the managed
 /// area is reported when the firmware starts.
 #[test]
-fn jobs_are_counted_and_retraces_complete() {
+fn jobs_are_counted_and_retrace_tags_stored() {
     let (_host, kona) = board();
     let w = |off: u64, v: u32| assert_eq!(kona.test_write(off, 4, v as u64), crate::traits::BUS_OK);
     w(0xc10000, 1);
@@ -282,25 +282,33 @@ fn a_stipple_is_stored_loaded_and_masks_a_fill() {
     assert_eq!(command(&mut b, Grammar::Kernel, STORE_WINDOW_SYSTEM_STIPPLE, &[4, 2, 0]), Reply::Done);
 }
 
-/// With the board running, a retrace request waits for the display thread's
-/// next frame boundary; the tag register then reads its tag and `status` shows
-/// the thread and its frames.
+/// A retrace token needs no frame to set the tag, and a swap ahead of it has been made by then. The tag
+/// survives a stop and a snapshot before the next frame. A firmware start and a reset clear it.
 #[test]
-fn a_retrace_completes_at_a_frame_boundary_on_a_running_board() {
-    use crate::traits::Device;
+fn a_retrace_tag_needs_no_frame_and_outlives_a_stop_and_a_snapshot() {
+    use crate::traits::{Device, Resettable};
+    let tag = |k: &Kona| k.bus_read(0x800248, 4).1;
+    let bank = |k: &Kona| k.shared.pipe.lock().backend.tables.lock().bank(13);
     let (_host, kona) = board();
     kona.start();
-    for w in [0x1e7u32, 0x77] {
-        assert_eq!(kona.bus_write(0xc10000, 4, w as u64), crate::traits::BUS_OK);
+    kona.shared.pipe.lock().backend.quiesce();
+    for w in [1u32, 2, 7, 0x1e6, 0x3c0001, 13, 1, 0x1e7, 0x76, 0x1e7, 0x77] {
+        assert_eq!(kona.test_write(0xc10000, 4, w as u64), crate::traits::BUS_OK);
     }
-    crate::test_board::until(|| kona.bus_read(0x800248, 4).1 == 0x77);
-    assert_eq!(kona.bus_read(0x800248, 4).1, 0x77);
-    // The counter follows the completion within the same frame.
-    crate::test_board::until(|| monitor(&kona, &["status"]).1.contains("1 retraces completed"));
-    let text = monitor(&kona, &["status"]).1;
-    assert!(text.contains("thread running"), "{text}");
+    assert!(crate::test_board::until(|| tag(&kona) == 0x77), "no frame runs, and the tag is there");
+    assert_eq!(bank(&kona), 1, "the swap ahead of it is made");
+    kona.shared.pipe.lock().backend.resume();
     kona.stop();
     assert!(monitor(&kona, &["status"]).1.contains("thread stopped"));
+    assert_eq!(tag(&kona), 0x77);
+    let blob = kona.state_bytes(&mut kona.shared.pipe.lock());
+    let (_other_host, other) = board();
+    other.load_state(&mut other.shared.pipe.lock(), &blob).unwrap();
+    assert_eq!((tag(&other), bank(&other)), (0x77, 1));
+    other.power_on();
+    assert_eq!(tag(&other), 0);
+    assert_eq!(kona.test_write(0x800328, 4, 1), crate::traits::BUS_OK);
+    assert_eq!(tag(&kona), 0, "the firmware starts");
 }
 
 /// What the pixel tests send jobs through: a front end with a context
@@ -349,8 +357,13 @@ fn a_poisoned_tile_scheduler_makes_the_board_dead() {
         let _ = b.tiles().submit(RasterJob::Clear(ClearJob { req, state }));
         b.drain();
     });
+    // The board's thread marks the board dead when it sees that.
+    kona.shared.dead.store(true, SeqCst);
     let why = kona.failure().expect("poisoned");
     assert!(why.contains("tile worker"), "{why}");
+    let out = Capture::default();
+    crate::traits::Device::execute_command(&*kona, "kona", &["status"], Box::new(out.clone())).unwrap();
+    assert!(out.text().contains(&why), "{}", out.text());
 }
 
 /// The placement's word 9 and the enable in word 10 become the draw state's
@@ -432,6 +445,57 @@ fn a_dma_pixel_write_takes_the_packet_that_follows() {
     assert_eq!(b.store.read(0, 1019, 1), 0);
     let text = run(&mut b, &["status"]).1;
     assert!(text.contains("1 writes (1 by DMA)") && text.contains("1 with no write waiting"), "{text}");
+}
+
+/// GL leaves alpha in the top byte of a pixel's word, 0xff after `glColor3f`. X moves such a pixel whole, keeps its
+/// alpha through a masked fill, an image and a logic operation done twice, and reads back its colour.
+#[test]
+fn x_takes_pixels_that_gl_drew_with_alpha() {
+    use crate::defs::gl::FRONT;
+    use crate::defs::pixel::*;
+    use x::fill::X_BOX;
+    const DRAWN: [u32; 2] = [0xff11_2233, 0xff44_5566];
+    let gc = |mask: u32, logic: u32| [0xf_ff7f, 0xfbff_dffe, 0, 0, mask, 0xff_ffff, 0x2804, 0x60001, 1, 2 * logic, 8, 0, 0];
+    let (mut b, mut r) = (pixel_window(), Rig::new());
+    command(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[FRONT]);
+    at(&mut b, 4, 4);
+    draw_pixels(&mut b, 2, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0x1122_33ff, 0x4455_66ff]);
+    // The two pixels of row 4 at `x`; the X server counts rows from the top.
+    let pair = |b: &KonaBackend, x: u32| [b.store.read(x, 4, 1), b.store.read(x + 1, 4, 1)];
+    assert_eq!(pair(&b, 4), DRAWN);
+    // A window copy and a plain one.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &[0, 0, 0, 0, 0xff_ffff, 0xff_ffff, 0x2804, 0x7c001, 1, 6, 17, 0, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[1, 3, 3, 0, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[4, 1019, 20, 1019]);
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc(0xff_ffff, 3));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[1, 2, 2, 0, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_COPY, &[4, 1019, 30, 1019]);
+    // An exclusive-or box, once and again, and an image.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc(0xff_ffff, 6));
+    r.x(&mut b, X_BOX, &[4 << 16 | 1019, 6 << 16 | 1020]);
+    let once = pair(&b, 4);
+    r.x(&mut b, X_BOX, &[4 << 16 | 1019, 6 << 16 | 1020]);
+    let twice = pair(&b, 4);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[0, 2, 2, 8, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[30, 1019]);
+    let image = [0x00ff_ffff, 0];
+    r.send(&mut b, Job::Data { grammar: Grammar::Kernel, selector: WINDOW_SYSTEM_PIXEL_WRITE, args: &[30, 1019], words: &image });
+    // White through the red planes alone.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &{
+        let mut red = gc(0xfff, 3);
+        red[5] = 0xff_f000;
+        red
+    });
+    r.x(&mut b, X_BOX, &[20 << 16 | 1019, 21 << 16 | 1020]);
+    // The read back.
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc(0xff_ffff, 3));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[2, 2, 2, -8i32 as u32, 2, 1, 0]);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_READ, &[4, 1019]);
+    let read = r.ram.bytes(RETURN_PAGE + 8, 8);
+    assert_eq!(
+        (pair(&b, 20), pair(&b, 30), once, twice, read),
+        ([0xffff_2233, 0xff44_5566], [0xffee_ddcc, DRAWN[1]], [0x00ee_ddcc, 0x00bb_aa99], DRAWN, vec![0, 0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66])
+    );
 }
 
 /// A set-up that arrives between a DMA write and its packet can name an image of another size. The rows of the
@@ -1251,16 +1315,16 @@ fn the_video_channels_are_saved_and_restored_with_the_backend() {
     send(&mut b, Job::Video { command: VIDEO_TEMP_BLANK, data: &[1] });
     send(&mut b, Job::Video { command: VIDEO_RESIZE, data: &[1, 10, 500, 640, 480, 1, 1, 0] });
     let mut w = Writer::default();
-    b.visit_small(&mut w).unwrap();
+    b.visit_small(&mut w);
     let mut back = backend();
     assert_ne!(back.channels, b.channels);
     let mut r = Reader::new(&w.out);
-    back.visit_small(&mut r).unwrap();
+    back.visit_small(&mut r);
     r.finish().unwrap();
     assert_eq!(back.channels, b.channels);
     assert_eq!((back.channels.channel[2].cursor_priority, back.channels.channel[4].blanked, back.channels.blanked, back.channels.channel[1].input), (9, true, true, [10, 500, 640, 480]));
     let mut again = Writer::default();
-    back.visit_small(&mut again).unwrap();
+    back.visit_small(&mut again);
     assert_eq!(again.out, w.out);
 }
 
@@ -1283,6 +1347,77 @@ fn starting_the_firmware_runs_the_built_in_combination_on_the_channels() {
     assert_eq!(words(RETURN_PAGE + 8, 3), [9, 1, 10], "channel 1 is blanked");
     r.send(&mut b, Job::Video { command: VIDEO_GET_CHANNEL_BLANKING, data: &[0] });
     assert_eq!(words(RETURN_PAGE + 8, 3), [9, 0, 9], "and channel 0 is not");
+}
+
+/// A stored combination's managed area is the one the board holds, draws into and shows; the next start
+/// without one goes back to 1280x1024, and so does a reset.
+#[test]
+fn a_stored_combination_sets_the_managed_area() {
+    let (mut b, mut r) = (backend(), Rig::new());
+    let shown = b.pixels();
+    let request = |w: u32, h: u32| {
+        let depth = u32::MAX;
+        [VIDEO_SETUP_FRAME_BUFFER, w, h, depth, VIDEO_SETUP_FRAME_BUFFER.wrapping_add(w).wrapping_add(h).wrapping_add(depth)]
+    };
+    let texture = b.store.texture() as *const _;
+    r.send(&mut b, Job::FirmwareStart { combination: &request(1920, 1200) });
+    assert_eq!((r.core.managed, r.core.pixel_depth), ((1920, 1200), 1));
+    assert!(run(&mut b, &["status"]).1.contains("managed area      1920 x 1200"));
+    assert!(run(&mut b, &["status"]).1.contains("record bound      16 words per pixel"));
+    // A box past the old area's corner lands, and the reader the monitor kept sees the new area.
+    b.store.write(1900, 1100, textport::COLOUR_WORD, 1);
+    assert_eq!(b.store.read(1900, 1100, textport::COLOUR_WORD), 1);
+    assert_eq!(shown.frame().len(), 1920 * 1200);
+    assert_eq!(b.gl.screen().x1, 1920);
+    assert_eq!(b.store.texture() as *const _, texture, "texture memory is the same");
+    // A live request changes nothing until the next start.
+    r.send(&mut b, Job::Video { command: VIDEO_SETUP_FRAME_BUFFER, data: &[1600, 1200, u32::MAX] });
+    assert_eq!((r.core.managed, b.store.width()), ((1920, 1200), 1920));
+    r.send(&mut b, Job::FirmwareStart { combination: &[] });
+    assert_eq!((r.core.managed, b.store.width()), ((1280, 1024), 1280));
+    // Past what the model holds, the built-in combination runs instead.
+    r.send(&mut b, Job::FirmwareStart { combination: &request(8200, 128) });
+    assert_eq!(r.core.managed, (1280, 1024));
+    // Four screens in a row are within what two raster managers and iris hold.
+    r.send(&mut b, Job::FirmwareStart { combination: &request(5120, 1024) });
+    assert_eq!((r.core.managed, b.store.width()), ((5120, 1024), 5120));
+    r.send(&mut b, Job::FirmwareStart { combination: &request(1920, 1200) });
+    b.reset();
+    assert_eq!(b.store.width(), 1280);
+}
+
+/// A whole snapshot loads into a board whose managed area is larger or smaller than the saved one, and a
+/// saved area iris does not hold is refused with the board as it was.
+#[test]
+fn a_snapshot_brings_its_managed_area() {
+    use crate::traits::SaveableBoard;
+    // A board whose flash holds a combination of this area, its firmware started, its last pixel lit.
+    let started = |w: u32, h: u32| {
+        let (_host, kona) = board();
+        let depth = 0;
+        for word in [0x1ec, 1, 1, 5, VIDEO_SETUP_FRAME_BUFFER, w, h, depth, VIDEO_SETUP_FRAME_BUFFER + w + h + depth] {
+            assert_eq!(kona.test_write(0xc10000, 4, word as u64), crate::traits::BUS_OK);
+        }
+        assert_eq!(kona.test_write(0x800328, 4, 1), crate::traits::BUS_OK);
+        kona.with_backend(|b| assert!(b.store.write(w - 1, h - 1, textport::COLOUR_WORD, w)));
+        kona
+    };
+    let (large, small) = (started(1920, 1200), started(1280, 1024));
+    let ((metadata, saved_large), (_, saved_small)) = (large.snapshot_parts().unwrap(), small.snapshot_parts().unwrap());
+    for (into, saved, w, h) in [(small, saved_large, 1920, 1200), (large, saved_small, 1280, 1024)] {
+        into.restore_snapshot_parts(&metadata, &saved).unwrap();
+        into.with_backend(|b| assert_eq!((b.area(), b.store.read(w - 1, h - 1, textport::COLOUR_WORD)), ((w, h), w)));
+        assert!(into.snapshot_parts().unwrap().1 == saved);
+        // The area is the last thing in the state.
+        let mut blob = into.state_bytes(&mut into.shared.pipe.lock());
+        let at = blob.len() - 8;
+        blob[at..at + 4].copy_from_slice(&9000u32.to_le_bytes());
+        let mut bad = saved.clone();
+        bad.last_mut().unwrap().1 = crate::chunk_store::pack_bytes(&blob).unwrap();
+        let refused = into.restore_snapshot_parts(&metadata, &bad).unwrap_err();
+        assert!(refused.contains("managed area"), "{refused}");
+        assert!(into.snapshot_parts().unwrap().1 == saved, "a refused load changed the board");
+    }
 }
 
 /// A Get posts its reply on the return page from byte 8 and the ready word with it (`post_return`
@@ -1331,6 +1466,53 @@ fn vertices(b: &mut KonaBackend, mode: u32, points: &[(f32, f32)]) {
 fn lit_pixels(b: &mut KonaBackend) -> Vec<(u32, u32)> {
     command(b, Grammar::Kernel, WINDOW_SYSTEM_PIXEL_PATH_FINISH, &[0]);
     (0..64).flat_map(|y| (0..64u32).map(move |x| (x, y))).filter(|&(x, y)| b.store.read(x, y, 2) != 0).collect()
+}
+
+/// A backend that loaded `b`'s small state with the primitives and pixel transfers part way.
+fn restored(b: &mut KonaBackend) -> KonaBackend {
+    use crate::stream::{Reader, Writer};
+    let mut w = Writer::default();
+    b.visit_small(&mut w);
+    let mut back = backend();
+    let mut r = Reader::new(&w.out);
+    back.visit_small(&mut r);
+    r.finish().unwrap();
+    back
+}
+
+/// A snapshot taken between two vertices of a primitive draws the same triangle once the rest of
+/// the primitive arrives as an uninterrupted run does.
+#[test]
+fn a_primitive_open_at_a_snapshot_draws_after_the_load() {
+    let draw = |cut: bool| {
+        let mut b = gl_window();
+        command(&mut b, Grammar::Gl, BEGIN_PRIMITIVE_INDEPENDENT_TRIANGLES, &[0]);
+        let vertex = |b: &mut KonaBackend, x: f32, y: f32| command(b, Grammar::Gl, SUBMIT_VERTEX_3_COMPONENTS_SINGLE_FLOAT, &[ndc(x), ndc(y), 0.0f32.to_bits()]);
+        vertex(&mut b, 4.0, 4.0);
+        vertex(&mut b, 60.0, 4.0);
+        if cut {
+            b = restored(&mut b);
+        }
+        vertex(&mut b, 4.0, 60.0);
+        command(&mut b, Grammar::Gl, END_OPEN_PRIMITIVE, &[0]);
+        lit_pixels(&mut b)
+    };
+    let whole = draw(false);
+    assert!(whole.len() > 1000, "the triangle covers about half of the window: {}", whole.len());
+    assert_eq!(draw(true), whole);
+}
+
+/// A write that has announced its rows and waits for them takes them after a load.
+#[test]
+fn a_pixel_write_waiting_for_its_rows_takes_them_after_the_load() {
+    let (mut b, mut r) = (backend(), Rig::new());
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &INDEX_GC);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[0, 0, 1, 8, 3, 2, 0]);
+    assert_eq!(r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[4, 2]), Reply::Data(2));
+    let mut b = restored(&mut b);
+    r.send(&mut b, Job::Data { grammar: Grammar::Kernel, selector: WINDOW_SYSTEM_PIXEL_WRITE, args: &[4, 2], words: &[0x0102_0300, 0x0405_0600] });
+    assert_eq!([b.store.read(4, 1021, 1), b.store.read(6, 1021, 1), b.store.read(5, 1020, 1)], [0x100, 0x300, 0x500]);
+    assert!(run(&mut b, &["status"]).1.contains("1 writes (0 by DMA), 0 copies, 0 reads, 0 finishes"));
 }
 
 /// A texture through the board: a 2 x 2 image loaded inline, bound by its short bind and
@@ -1390,6 +1572,156 @@ fn a_loaded_and_bound_texture_shows_on_a_triangle() {
     assert_eq!(at(&b, 10, 10), 0xffff_ffff);
     let text = run(&mut b, &["status"]).1;
     assert!(text.contains("1 level loads") && text.contains("2 binds (0 refused)"), "{text}");
+}
+
+/// A texture bound before a snapshot shows its own texels on a draw after the load, with no bind between, for a
+/// context whose texture memory is not the first context's and for a level in the other bank.
+#[test]
+fn a_texture_bound_before_a_snapshot_draws_the_same_after_the_load() {
+    use crate::defs::gl::TEXTURE_2D;
+    let draw = |slot: usize, bank: u32, cut: bool| {
+        let (mut b, mut r) = (backend(), Rig::new());
+        r.core.current = Some(slot);
+        r.x(&mut b, WINDOW_CLIP_SETUP, &[0, 0, 64, 64, 0, 0, 64, 64, 0, 13, 0]);
+        let mut hdr = [0u32; 20];
+        hdr[..5].copy_from_slice(&[0x0de1, 2, 2, 5, 1]);
+        hdr[9] = 0x30;
+        (hdr[13], hdr[14], hdr[16], hdr[17]) = (1, 1, 0x11, 0x2200 | bank << 3);
+        hdr[18 + bank as usize] = 0x1000;
+        let mut rec = [0u32; 22];
+        (rec[0], rec[1], rec[6], rec[7]) = (0x44, 0x1010, 0x1000, 0xffff_ffff);
+        let mut gl = |b: &mut KonaBackend, selector: u32, args: &[u32]| r.send(b, Job::Command { grammar: Grammar::Gl, selector, args, packed: 0, handled: false });
+        gl(&mut b, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, 8, 0, 1, 0, 0, 24, 0, 0, 0]);
+        gl(&mut b, SET_VIEWPORT, &[0, 0, 64, 64]);
+        assert_eq!(gl(&mut b, DRAW_TEXELS_INTO_TEXTURE_MEMORY, &hdr), Reply::Data(4));
+        r.send(&mut b, Job::Data { grammar: Grammar::Gl, selector: DRAW_TEXELS_INTO_TEXTURE_MEMORY, args: &hdr, words: &[0xff00_00ff, 0x00ff_00ff, 0x0000_ffff, 0xffff_ffff] });
+        let mut gl = |b: &mut KonaBackend, selector: u32, args: &[u32]| r.send(b, Job::Command { grammar: Grammar::Gl, selector, args, packed: 0, handled: false });
+        gl(&mut b, TEXTURE_LOAD_BY_IDENTIFIER, &[0]);
+        gl(&mut b, BIND_TEXTURE_CURRENT_FORM, &[0xffff_ffff, 2 << 12, bank << 28, 0x0011, 1]);
+        gl(&mut b, BIND_2D_MIP_MAPPED_TEXTURE, &rec);
+        gl(&mut b, SET_TEXTURE_ENVIRONMENT_PARAMETER_FLOAT_FORM, &[0x2200, (0x1e01 as f32).to_bits(), 0, 0, 0]);
+        gl(&mut b, ENABLE_CAPABILITY, &[TEXTURE_2D]);
+        if cut {
+            let parts = b.save_parts();
+            b = restored(&mut b);
+            b.load_parts(&parts).unwrap();
+        }
+        gl(&mut b, BEGIN_PRIMITIVE_INDEPENDENT_TRIANGLES, &[0]);
+        for (x, y, s, t) in [(0.0, 0.0, 0.0, 0.0), (64.0, 0.0, 1.0, 0.0), (0.0, 64.0, 0.0, 1.0), (64.0, 0.0, 1.0, 0.0), (64.0, 64.0, 1.0, 1.0), (0.0, 64.0, 0.0, 1.0)] {
+            gl(&mut b, SET_CURRENT_TEXTURE_COORDINATE_2_COMPONENTS_SINGLE_FLOAT, &[(s as f32).to_bits(), (t as f32).to_bits()]);
+            gl(&mut b, SUBMIT_VERTEX_3_COMPONENTS_SINGLE_FLOAT, &[ndc(x), ndc(y), 0.0f32.to_bits()]);
+        }
+        gl(&mut b, END_OPEN_PRIMITIVE, &[0]);
+        r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_FINISH, &[0]);
+        [(10, 10), (50, 10), (10, 50), (50, 50)].map(|(x, y)| b.store.read(x, y, 2))
+    };
+    for (slot, bank) in [(1, 0), (0, 1), (1, 1)] {
+        let texels = [0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xffff_ffff];
+        assert_eq!(draw(slot, bank, false), texels, "slot {slot} bank {bank}: never saved");
+        assert_eq!(draw(slot, bank, true), texels, "slot {slot} bank {bank}: loaded");
+    }
+}
+
+/// Context state no command leaves is refused before the board takes any of it: each of these would index
+/// past a table or name memory that is not there.
+#[test]
+fn a_saved_context_state_no_command_leaves_is_refused() {
+    use super::gl::{pixels::Map, state::Gl};
+    let refused = |spoil: fn(&mut Gl)| {
+        let mut b = gl_window();
+        spoil(&mut b.contexts.select(None).gl);
+        crate::stream::refusal(|w| b.visit_small(w), |r| { backend().check_small(r); })
+    };
+    assert_eq!(refused(|_| {}), "");
+    assert_eq!(refused(|g| g.ci = Some(4)), "");
+    let rows: [(&str, fn(&mut Gl)); 8] = [
+        ("a buffer it has not got", |g| g.shown = 2),
+        ("a shift no index has", |g| g.ci = Some(32)),
+        ("not one a configuration gives", |g| g.raster.ms.samples = 8),
+        ("not one a configuration gives", |g| g.layout.as_mut().unwrap().accumulation.end += 90),
+        ("no values", |g| drop(g.pix.maps.insert(0xc70, Map::default()))),
+        ("more levels than", |g| g.texture = Some(raster::texel::TexDesc { count: 15, ..Default::default() })),
+        ("outside texture memory", |g| g.texture.insert(Default::default()).levels[0].w = 4),
+        ("outside texture memory", |g| g.texture.insert(Default::default()).levels[13] = raster::texel::TexLevel { off: u32::MAX, pitch: 1, ..Default::default() }),
+    ];
+    let missed: Vec<_> = rows.into_iter().enumerate().map(|(i, (why, spoil))| (i, why, refused(spoil))).filter(|(_, why, got)| !got.contains(why)).collect();
+    assert!(missed.is_empty(), "row, wanted, got: {missed:?}");
+}
+
+/// Every layout the pipe gives a window loads: the check on a saved one knows them all.
+#[test]
+fn every_configured_layout_loads() {
+    let mut b = KonaBackend::new(KonaConfig { rm_count: 4, managed: (64, 64), ..KonaConfig::default() });
+    let mut bad = Vec::new();
+    for n in 0..3 * 2 * 2 * 2 * 4 * 4 * 3 * 2 * 2u32 {
+        let mut n = n;
+        let mut pick = |of: &[u32]| {
+            let v = of[n as usize % of.len()];
+            n /= of.len() as u32;
+            v
+        };
+        let args = [0, pick(&[8, 12, 16]), pick(&[0, 8]), pick(&[0, 1]), pick(&[0, 1]), pick(&[0, 1, 4, 8]), pick(&[0, 16, 24, 32]), pick(&[0, 1, 8]), pick(&[0, 16]), pick(&[0, 1])];
+        command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &args);
+        let gl = &mut b.contexts.select(None).gl;
+        if !crate::stream::refusal(|w| gl.visit(w), |r| super::gl::state::Gl::default().visit(r)).is_empty() {
+            bad.push(args);
+        }
+    }
+    assert!(b.layouts > 1000 && bad.is_empty(), "{} made, refused: {bad:?}", b.layouts);
+}
+
+/// A write announced under one set-up and saved under a taller one, which a guest can do, loads. Its rows then
+/// draw nothing, as on a board that was never saved.
+#[test]
+fn a_saved_pixel_write_whose_set_up_changed_loads_and_draws_nothing() {
+    let (mut a, mut r) = (backend(), Rig::new());
+    r.x(&mut a, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &INDEX_GC);
+    r.x(&mut a, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[0, 0, 1, 8, 3, 2, 0]);
+    assert_eq!(r.x(&mut a, WINDOW_SYSTEM_PIXEL_WRITE, &[4, 2]), Reply::Data(2));
+    r.x(&mut a, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &[0, 0, 1, 8, 3, 9, 0]);
+    let mut b = backend();
+    assert_eq!(crate::stream::refusal(|w| a.visit_small(w), |r| { b.check_small(r); }), "");
+    b = restored(&mut a);
+    r.send(&mut b, Job::Data { grammar: Grammar::Kernel, selector: WINDOW_SYSTEM_PIXEL_WRITE, args: &[4, 2], words: &[0x0102_0304, 0x0506_0708] });
+    assert!(b.save_parts().iter().filter(|p| p.0.starts_with("pixel-")).all(|p| p.1.iter().all(|&w| w == 0)));
+    assert!(run(&mut b, &["status"]).1.contains("0 writes (0 by DMA)"));
+}
+
+/// A draw on a stopped board makes tile workers; the next stop ends them.
+#[test]
+fn a_stop_of_a_stopped_board_leaves_no_tile_workers() {
+    let (_host, kona) = board();
+    kona.with_backend(|b| { b.tiles(); });
+    assert!(kona.with_backend(|b| b.tiles.is_some()));
+    crate::traits::Device::stop(&*kona);
+    assert!(kona.with_backend(|b| b.tiles.is_none()));
+}
+
+/// The last unit of a bank is a place a load can name on every product, so a level there loads again, and is
+/// refused by a board whose banks end before it.
+#[test]
+fn a_level_at_the_end_of_a_bank_is_saved_and_loaded_on_every_product() {
+    use crate::ident::Product;
+    let of = |product| KonaBackend::new(KonaConfig::new(product, 1).unwrap());
+    for product in [Product::Ir2, Product::Ir2e, Product::Ir3, Product::Ir4] {
+        let mut a = of(product);
+        let last = a.store.texture().bank_units() - 1;
+        let mut hdr = [0u32; 20];
+        hdr[..5].copy_from_slice(&[0x0de1, 2, 2, 5, 1]);
+        hdr[9] = 0x30;
+        (hdr[13], hdr[14], hdr[16], hdr[17], hdr[18]) = (1, 1, 0x11, 0x2200, last);
+        assert_eq!(command(&mut a, Grammar::Gl, DRAW_TEXELS_INTO_TEXTURE_MEMORY, &hdr), Reply::Data(4));
+        send(&mut a, Job::Data { grammar: Grammar::Gl, selector: DRAW_TEXELS_INTO_TEXTURE_MEMORY, args: &hdr, words: &[0xff00_00ff; 4] });
+        assert_eq!(a.store.texture().resident_pages(), 1, "{product:?}: the load is taken");
+        let mut b = of(product);
+        assert_eq!(crate::stream::refusal(|w| a.visit_small(w), |r| { b.check_small(r); }), "", "{product:?}");
+        let parts = a.save_parts();
+        b.load_parts(&parts).unwrap();
+        assert!(b.save_parts() == parts, "{product:?}: the texels come back");
+        if product == Product::Ir4 {
+            assert!(crate::stream::refusal(|w| a.visit_small(w), |r| { of(Product::Ir3).check_small(r); }).contains("outside this board's texture memory"));
+        }
+    }
 }
 
 /// A volume through the board: two 2 x 2 slices loaded one command each, bound by the short bind and the
@@ -2081,6 +2413,74 @@ fn a_stop_from_the_main_thread_leaves_the_renderer_alone() {
     assert_eq!(run("other"), 1, "the display thread releases it");
 }
 
+/// A pipe with two outputs shows each channel's rectangle of a two-screen combination, and says so.
+#[test]
+fn a_two_headed_pipe_shows_each_channel() {
+    use display::{Part, Picture};
+    let mut b = KonaBackend::new(test_cfg().with_heads(Some(2)).unwrap());
+    let mut r = Rig::new();
+    let sent = |b: &mut KonaBackend, r: &mut Rig, command, data: &[u32]| {
+        r.send(b, Job::Video { command, data });
+    };
+    let pictures = |b: &KonaBackend| b.outputs.iter().map(|(_, p)| *p.lock()).collect::<Vec<_>>();
+    r.send(&mut b, Job::FirmwareStart { combination: &[] });
+    let first = Picture::Part(Part { x: 0, y: 0, w: 1280, h: 1024 });
+    assert_eq!(pictures(&b), [first, first], "the built-in combination makes channel 1 copy channel 0");
+    sent(&mut b, &mut r, VIDEO_VAMPIRE, &[1, 1]);
+    assert_eq!(pictures(&b), [first, Picture::Black(1280, 1024)], "whose own picture is blanked");
+    b.set_area((2560, 1024));
+    sent(&mut b, &mut r, VIDEO_RESIZE, &[1, 1280, 1023, 1280, 1024, 1, 1, 0]);
+    sent(&mut b, &mut r, VIDEO_CHANNEL_BLANKING, &[1, 0]);
+    assert_eq!(pictures(&b), [first, Picture::Part(Part { x: 1280, y: 0, w: 1280, h: 1024 })]);
+    assert!(run(&mut b, &["status"]).1.contains("output 1          Part"));
+    assert_eq!(*backend().outputs[0].1.lock(), Picture::Whole, "one output shows the whole area");
+    let kona = Kona::new(test_cfg().with_heads(Some(2)).unwrap(), TestHost::new(), TestHost::new(), crate::tests::test_status(), None).unwrap();
+    assert_eq!(kona.displays().len(), 2);
+    assert!(test_cfg().with_heads(Some(0)).is_err() && test_cfg().with_heads(Some(9)).is_err());
+}
+
+/// Each display gives the glyph cursor from its own window's corner, and none while its channel is blanked.
+#[test]
+fn a_display_gives_the_cursor_in_its_own_window() {
+    use crate::gfx_display::GfxDisplay;
+    let mut b = KonaBackend::new(test_cfg().with_heads(Some(2)).unwrap());
+    let mut r = Rig::new();
+    r.send(&mut b, Job::FirmwareStart { combination: &[] });
+    b.set_area((2560, 1024));
+    for (command, data) in [
+        (VIDEO_VAMPIRE, &[1, 1][..]),
+        (VIDEO_RESIZE, &[0, 0, 1023, 1280, 1024, 1, 1, 0]),
+        (VIDEO_RESIZE, &[1, 1280, 973, 1280, 900, 1, 1, 0]),
+        (VIDEO_CHANNEL_BLANKING, &[1, 0]),
+    ] {
+        r.send(&mut b, Job::Video { command, data });
+    }
+    // The registers hold the position plus 32.
+    b.tables.lock().indirect(0x102, 1332 | 132 << 13);
+    b.tables.lock().indirect(XMAP_CURSOR_MODE, 2);
+    let at = |b: &KonaBackend, n: usize| b.outputs[n].0.hw_cursor().map(|c| (c.x, c.y));
+    assert_eq!((at(&b, 0), at(&b, 1)), (Some((1300, 100)), Some((20, 50))));
+    r.send(&mut b, Job::Video { command: VIDEO_RESIZE, data: &[0, 1280, 1023, 1280, 1024, 1, 1, 0] });
+    assert_eq!(at(&b, 0), Some((20, 100)), "the first display follows its channel too");
+    r.send(&mut b, Job::Video { command: VIDEO_CHANNEL_BLANKING, data: &[1, 1] });
+    assert_eq!(at(&b, 1), None);
+}
+
+/// A running board's frames follow a format loaded into its channel.
+#[test]
+fn a_loaded_format_retimes_the_display() {
+    use crate::traits::Device;
+    let host = TestHost::new();
+    let kona = Kona::new(test_cfg(), host.clone(), host.clone(), crate::tests::test_status(), None).unwrap();
+    kona.start();
+    let head = kona.with_backend(|b| b.display()).head().clone();
+    let mut f = [0u32; 383];
+    (f[1], f[19], f[20], f[21], f[22], f[23], f[24]) = (1, 72 << 16, 1, 1065, 1680, 1024, 1280);
+    kona.with_backend(|b| Rig::new().send(b, Job::Video { command: VIDEO_LOAD_FORMAT, data: &f }));
+    assert_eq!(1_000_000_000 / head.timing().field_period_ns(), 72);
+    kona.stop();
+}
+
 /// The machine may take the window before or after wiring in its status
 /// source: it is the same window.
 #[test]
@@ -2421,7 +2821,7 @@ fn a_feedback_pass_collects_records_and_draws_nothing() {
     assert!(run(&mut b, &["gl"]).1.contains("1 passes"));
 }
 
-/// A select pass writes a hit per name change: the marker, the name count, the nearest and farthest depth, the names.
+/// A select pass writes a hit per name change: a tag of its own, the name count, the nearest and farthest depth, the names.
 #[test]
 fn a_select_pass_records_hits_by_name() {
     use crate::back::gl::query::*;
@@ -2443,8 +2843,58 @@ fn a_select_pass_records_hits_by_name() {
     command(&mut b, Grammar::Gl, SWITCH_BETWEEN_RENDER_SELECT_AND_FEEDBACK_MODES, &[RENDER]);
     let (words, _) = b.contexts.select(None).gl.feed.take();
     let z = (0.5f32 * 4_294_967_040.0) as u32;
-    assert_eq!(words, vec![1, 1, z, z, 5, 1, 1, z, z, 7]);
+    assert_ne!(words[0], words[5]);
+    assert_eq!((&words[1..5], &words[6..]), (&[1, z, z, 5][..], &[1, z, z, 7][..]));
     assert!(lit_pixels(&mut b).is_empty());
+}
+
+/// A pass saved between two hits goes on after the load: the hit after it has a tag of its own, or the client
+/// would merge the two.
+#[test]
+fn a_select_pass_saved_part_way_finishes_after_the_load() {
+    use crate::back::gl::query::*;
+    let pass = |cut: bool| {
+        let mut b = gl_window();
+        b.contexts.select(None).gl.feed.start(256);
+        command(&mut b, Grammar::Gl, SWITCH_BETWEEN_RENDER_SELECT_AND_FEEDBACK_MODES, &[SELECT]);
+        command(&mut b, Grammar::Gl, PUSH_SELECTION_NAME, &[5]);
+        vertices(&mut b, BEGIN_PRIMITIVE_POINTS, &[(10.0, 10.0)]);
+        command(&mut b, Grammar::Gl, REPLACE_TOP_SELECTION_NAME, &[6]);
+        if cut {
+            b = restored(&mut b);
+        }
+        vertices(&mut b, BEGIN_PRIMITIVE_POINTS, &[(20.0, 10.0)]);
+        command(&mut b, Grammar::Gl, SWITCH_BETWEEN_RENDER_SELECT_AND_FEEDBACK_MODES, &[RENDER]);
+        b.contexts.select(None).gl.feed.take().0
+    };
+    let whole = pass(false);
+    assert!(whole.len() == 10 && whole[0] != whole[5], "{whole:?}");
+    assert_eq!(pass(true), whole);
+}
+
+/// A raster position keeps the index and texture coordinates it was set under across a load, which a query reads.
+#[test]
+fn a_raster_position_query_after_a_load_reads_what_was_saved() {
+    let ask = |b: &mut KonaBackend| gl::query::answer(&mut b.contexts.select(None).gl, &mut b.query_counts, QUERY_RASTER_POSITION_STATE, &[]);
+    let mut b = gl_window();
+    let g = &mut b.contexts.select(None).gl;
+    (g.index, g.texcoord) = (7.0, [0.1, 0.2, 0.3, 0.4]);
+    command(&mut b, Grammar::Gl, SET_RASTER_POSITION_2_COMPONENTS_FLOAT, &[ndc(8.0), ndc(8.0)]);
+    let saved = ask(&mut b);
+    assert_eq!(saved[4..9], [7.0f32, 0.1, 0.2, 0.3, 0.4].map(f32::to_bits));
+    assert_eq!(ask(&mut restored(&mut b)), saved);
+}
+
+/// A context configured with an auxiliary buffer still has it after a load, and no second one.
+#[test]
+fn an_auxiliary_buffer_can_be_selected_after_a_load() {
+    let mut b = gl_window();
+    command(&mut b, Grammar::Gl, CONFIGURE_FRAME_BUFFER_LAYOUT, &[0, 8, 0, 1, 0, 0, 24, 0, 0, 1]);
+    let mut b = restored(&mut b);
+    for (buffer, error) in [(0, 0), (1, crate::defs::gl::INVALID_OPERATION)] {
+        command(&mut b, Grammar::Gl, SELECT_DRAW_BUFFER, &[crate::defs::gl::AUX0 + buffer]);
+        assert_eq!(b.contexts.select(None).gl.error, error, "GL_AUX{buffer}");
+    }
 }
 
 /// The query tokens reach the context's state: the model-view matrix and the error come back, an
@@ -2463,6 +2913,184 @@ fn queries_are_answered_from_the_contexts_state() {
     command(&mut b, Grammar::Gl, QUERY_HISTOGRAM, &[0]);
     let text = run(&mut b, &["gl"]).1;
     assert!(text.contains("3 answered") && text.contains("0x9999 x 1") && text.contains("0x104 x 1"), "{text}");
+}
+
+/// A program that asks what histogram it set up reads its width, format and sink back, for the proxy too, and
+/// the min/max set-up likewise. Before a set-up they read the power-on values; a wrong name is an error.
+#[test]
+fn the_histogram_and_min_max_set_ups_read_back() {
+    const RGB: u32 = 0x1907;
+    let mut b = gl_window();
+    let ask = |b: &mut KonaBackend, selector, a: &[u32]| {
+        let c = b.contexts.select(None);
+        gl::query::answer(&mut c.gl, &mut b.query_counts, selector, a)
+    };
+    let histogram = |b: &mut KonaBackend, target| (0x8026..=0x802d).map(|name| ask(b, QUERY_HISTOGRAM_PARAMETERS, &[target, name])).collect::<Vec<_>>();
+    let reads = |width: u32, format: u32, sink: Vec<u32>| [vec![vec![width], vec![format]], vec![vec![32]; 5], vec![sink]].concat();
+    assert_eq!(histogram(&mut b, 0x8024), reads(0, 0x1908, vec![0]));
+    assert_eq!(ask(&mut b, QUERY_MIN_MAX_PARAMETERS, &[0x802f]), [0x1908]);
+    command(&mut b, Grammar::Gl, SET_UP_HISTOGRAM, &[0x8024, 256, 255f32.to_bits(), RGB, 1]);
+    command(&mut b, Grammar::Gl, SET_UP_HISTOGRAM, &[0x8025, 4096, 4095f32.to_bits(), RGB, 0]);
+    command(&mut b, Grammar::Gl, SET_UP_MIN_MAX_TRACKING, &[RGB, 1]);
+    assert_eq!(histogram(&mut b, 0x8024), reads(256, RGB, vec![1]));
+    assert_eq!(b.contexts.select(None).gl.error, 0);
+    assert_eq!(histogram(&mut b, 0x8025), reads(4096, RGB, vec![]), "the proxy has no sink");
+    assert_eq!(ask(&mut b, QUERY_PENDING_ERROR, &[]), [crate::defs::gl::INVALID_ENUM]);
+    assert_eq!([0x802f, 0x8030].map(|name| ask(&mut b, QUERY_MIN_MAX_PARAMETERS, &[name])), [[RGB], [1]]);
+    assert!(ask(&mut b, QUERY_MIN_MAX_PARAMETERS, &[0x802e]).is_empty());
+    assert_eq!(ask(&mut b, QUERY_PENDING_ERROR, &[]), [crate::defs::gl::INVALID_ENUM]);
+}
+
+/// A word written by the register pair or by request 1 reads back by both. A snapshot keeps it and a reset
+/// clears it. Status words, indexed ports and what this board lacks read 0.
+#[test]
+fn display_bus_words_read_back() {
+    use crate::traits::Resettable;
+    // Channel 0's tiles per row and pixel blank.
+    const WORDS: [(u32, u32); 2] = [(0x245, 0x5a5a_a5a5), (0x214, 0x1234)];
+    let (mut b, mut r) = (backend(), Rig::new());
+    r.send(&mut b, Job::Indirect { selector: WORDS[0].0, value: WORDS[0].1 });
+    r.send(&mut b, Job::Video { command: VIDEO_BUS_WRITE, data: &[WORDS[1].0, WORDS[1].1] });
+    for (address, word) in [WORDS[0], WORDS[1], (0x246, 0)] {
+        r.send(&mut b, Job::Video { command: VIDEO_BUS_READ, data: &[address] });
+        assert_eq!([0, 4, 8].map(|at| r.ram.word(RETURN_PAGE + VIDEO_REPLY_OFFSET as u64 + at)), [1, word, word + 1], "{address:#x}");
+    }
+    let (_, kona) = board();
+    let w = |off: u64, v: u32| assert_eq!(kona.test_write(off, 4, v as u64), crate::traits::BUS_OK);
+    let read = |k: &Kona, address: u32| {
+        assert_eq!(k.test_write(0x8003c0, 4, address as u64), crate::traits::BUS_OK);
+        k.bus_read(0x8003d0, 4).1 as u32
+    };
+    for (address, word) in WORDS {
+        w(0x8003c0, address);
+        w(0x8003d0, word);
+        assert_eq!(read(&kona, address), word);
+    }
+    for address in [0x05, 0x8d, 0x112, 0x11c, 0x200, 0x309, 0x572, 0x273, 0x973, 0xb02, 0x1802, 0x1803, 0x2000, 0x6031, 0xc831, u32::MAX] {
+        w(0x8003c0, address);
+        w(0x8003d0, 0x77);
+        assert_eq!(read(&kona, address), 0, "{address:#x}");
+    }
+    let blob = kona.state_bytes(&mut kona.shared.pipe.lock());
+    let (_, other) = board();
+    other.load_state(&mut other.shared.pipe.lock(), &blob).unwrap();
+    assert_eq!(WORDS.map(|(address, _)| read(&other, address)), WORDS.map(|(_, word)| word));
+    other.power_on();
+    assert_eq!(read(&other, WORDS[0].0), 0);
+    // A DG5-2 has channels 0 and 1, and no chips for the others.
+    let mut two = KonaBackend::new(KonaConfig { display: Some(crate::ident::DisplayBoard::Dg5_2), ..KonaConfig::default() });
+    for address in [0x345, 0x445, 0xc10, 0xd10] {
+        two.bus_write(address, 0x77);
+    }
+    assert_eq!([0x345, 0x445, 0xc10, 0xd10].map(|address| two.bus_read(address)), [0x77, 0, 0x77, 0]);
+}
+
+/// A state with a word of channel 2 does not load into a two-channel DG5-2, and the refusal comes before
+/// any of the board has changed.
+#[test]
+fn a_bus_word_of_a_channel_the_board_lacks_refuses_the_whole_load() {
+    use crate::traits::SaveableBoard;
+    let (_host, eight) = board();
+    for (off, v) in [(0x8003c0, 0x445), (0x8003d0, 0x77)] {
+        assert_eq!(eight.test_write(off, 4, v), crate::traits::BUS_OK);
+    }
+    let (_, saved) = eight.snapshot_parts().unwrap();
+    let host = TestHost::new();
+    let cfg = KonaConfig { display: Some(crate::ident::DisplayBoard::Dg5_2), ..test_cfg() };
+    let two = Kona::new(cfg, host.clone(), host.clone(), crate::tests::test_status(), None).unwrap();
+    let before = two.snapshot_parts().unwrap();
+    // With the metadata of the smaller board, or that is what refuses it.
+    let refused = two.restore_snapshot_parts(&before.0, &saved).unwrap_err();
+    assert!(refused.contains("display-bus word"), "{refused}");
+    assert!(two.snapshot_parts().unwrap() == before, "a refused load changed the board");
+}
+
+/// The registers the diagnostics' GVO tests write and compare read back: the reset, controls, converter, look-up
+/// table and both video chips, which 0xe800 writes together. Its status is healthy and read-only. What is not
+/// storage or not known reads 0, and so does all of it on a plain DG5-2.
+#[test]
+fn a_gvos_registers_read_back() {
+    use crate::ident::DisplayBoard::{self, Dg5_2, Dg5_2Gvo};
+    const KEPT: [u32; 17] = [0x8400, 0xc000, 0xc001, 0xc003, 0xc006, 0xc007, 0xc100, 0xc104, 0xc200, 0xc216, 0xc801, 0xc831, 0xc832, 0xc931, 0xc932, 0xf000, 0xf3ff];
+    const OTHER: [u32; 13] = [0x8000, 0xc002, 0xc008, 0xc105, 0xc217, 0xc2ff, 0xc400, 0xc401, 0xc600, 0xc800, 0xc973, 0xca31, 0xf400];
+    let on = |display: DisplayBoard| KonaBackend::new(KonaConfig { display: Some(display), ..KonaConfig::default() });
+    let (mut gvo, mut plain) = (on(Dg5_2Gvo), on(Dg5_2));
+    for b in [&mut gvo, &mut plain] {
+        KEPT.iter().chain(&OTHER).for_each(|&address| b.bus_write(address, address ^ 0x5a5a_a5a5));
+        b.bus_write(0xcf00, 0xff);
+    }
+    assert_eq!(KEPT.map(|address| gvo.bus_read(address)), KEPT.map(|address| address ^ 0x5a5a_a5a5));
+    assert_eq!(OTHER.map(|address| gvo.bus_read(address)), [0; 13]);
+    assert_eq!(KEPT.map(|address| plain.bus_read(address)), [0; 17]);
+    assert_eq!((gvo.bus_read(0xcf00), plain.bus_read(0xcf00)), (0xc, 0));
+    gvo.bus_write(0xe831, 0x1234_5678);
+    assert_eq!([0xc831, 0xc931, 0xe831].map(|address| gvo.bus_read(address)), [0x1234_5678, 0x1234_5678, 0]);
+}
+
+/// The logic download, by display request 82 and by bus writes: each byte taken sets bit 7 of the data address and
+/// the clear drops it. A snapshot keeps both words, and a board without the option refuses it.
+#[test]
+fn a_gvos_logic_download_shows_in_its_registers() {
+    use crate::ident::DisplayBoard::{Dg5_2, Dg5_2Gvo};
+    use crate::stream::{Reader, Writer};
+    let on = |display| KonaBackend::new(KonaConfig { display: Some(display), ..KonaConfig::default() });
+    let (mut b, mut r) = (on(Dg5_2Gvo), Rig::new());
+    let mut load = |b: &mut KonaBackend, data: [u32; 6]| {
+        r.send(b, Job::Video { command: VIDEO_LOAD_XILINX, data: &data });
+        let status = r.ram.word(RETURN_PAGE + VIDEO_REPLY_OFFSET as u64 + 4);
+        (status, b.bus_read(0x8900), b.bus_read(0x8a02))
+    };
+    assert_eq!(load(&mut b, [0, 17, 0, 0, 0, 0]), (0, 0, 0));
+    assert_eq!(load(&mut b, [0, u32::MAX, 0, 0, 0, 0]), (1, 1, 0));
+    assert_eq!(load(&mut b, [0, 0, 0, 0, 0, 0]), (1, 1, 0), "no byte, none taken");
+    assert_eq!(load(&mut b, [0, 5, 0x0102_0304, 0x0500_0000, 0, 0]), (1, 1, 0x80));
+    let mut w = Writer::default();
+    b.visit_small(&mut w);
+    let mut other = on(Dg5_2Gvo);
+    other.visit_small(&mut Reader::new(&w.out));
+    assert_eq!((other.bus_read(0x8900), other.bus_read(0x8a02)), (1, 0x80));
+    let mut refused = Reader::new(&w.out);
+    on(Dg5_2).check_small(&mut refused);
+    assert!(refused.finish().unwrap_err().contains("display-bus word"));
+    assert_eq!(load(&mut b, [0, u32::MAX, 0, 0, 0, 0]), (1, 1, 0));
+    b.bus_write(0x8a02, 0x05);
+    assert_eq!(b.bus_read(0x8a02), 0x80);
+    b.bus_write(0x8900, 1);
+    assert_eq!(b.bus_read(0x8a02), 0);
+}
+
+/// A board with the option takes the snapshot of another, its registers with it.
+#[test]
+fn a_gvo_board_loads_its_own_snapshot() {
+    use crate::ident::DisplayBoard::Dg5_2Gvo;
+    use crate::traits::SaveableBoard;
+    let fitted = || {
+        let host = TestHost::new();
+        Kona::new(KonaConfig::default().with_display(Some(Dg5_2Gvo)), host.clone(), host, crate::tests::test_status(), None).unwrap()
+    };
+    let (a, b) = (fitted(), fitted());
+    a.with_backend(|k| [0xc100, 0xc832, 0xf3ff].into_iter().for_each(|address| k.bus_write(address, address ^ 0x5a)));
+    let (metadata, parts) = a.snapshot_parts().unwrap();
+    b.restore_snapshot_parts(&metadata, &parts).unwrap();
+    b.with_backend(|k| assert_eq!([0xc100, 0xc832, 0xf3ff].map(|address| k.bus_read(address)), [0xc15a, 0xc868, 0xf3a5]));
+    assert!(b.snapshot_parts().unwrap().1 == parts);
+}
+
+/// The set-ups are saved with each context.
+#[test]
+fn the_histogram_set_ups_are_saved() {
+    let width = |b: &mut KonaBackend, slot| {
+        let c = b.contexts.select(slot);
+        gl::query::answer(&mut c.gl, &mut b.query_counts, QUERY_HISTOGRAM_PARAMETERS, &[0x8024, 0x8026])
+    };
+    let set = |b: &mut KonaBackend, slot, n: u32| {
+        b.contexts.select(slot).gl.state(SET_UP_HISTOGRAM, &[0x8024, n, 0, 0x1908, 0]);
+    };
+    let mut b = backend();
+    set(&mut b, None, 256);
+    set(&mut b, Some(2), 1024);
+    let mut back = restored(&mut b);
+    assert_eq!([width(&mut back, None), width(&mut back, Some(2))], [[256], [1024]]);
 }
 
 

@@ -129,7 +129,7 @@ pub const MAX_WRITE_WORDS: usize = 16 << 20;
 const READ_LIMIT: usize = 0x4000 - 8;
 
 /// A write that has announced its rows and waits for them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Pending {
     x: i32,
     y: i32,
@@ -191,13 +191,8 @@ pub struct Pixel {
 }
 
 impl Pixel {
-    /// Whether a write waits for its rows or a read bracket is open, neither of which a
-    /// snapshot carries.
-    pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.read_dma.is_some()
-    }
-
-    /// The set-up, as the stream module reads and writes it (the counters are not saved).
+    /// The set-up, a write waiting for its rows and an open read bracket, as the stream module
+    /// reads and writes them (the counters are not saved).
     pub fn visit<S: crate::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
         let Self { setup: _, pending: _, read_dma: _, counts: _, row: _ } = self;
@@ -206,8 +201,32 @@ impl Pixel {
                 s.u32(w);
             }
         });
-        if s.loading() {
+        s.opt(&mut self.pending, |s, p| {
+            s.i32(&mut p.x);
+            s.i32(&mut p.y);
+            s.usize(&mut p.words);
+            s.bool(&mut p.dma);
+        });
+        s.opt(&mut self.read_dma, |s, d| {
+            s.u32s(&mut d.descriptor);
+            s.bool(&mut d.refused);
+            s.u32s(&mut d.header);
+            s.bool(&mut d.texels);
+            let mut has = d.data.is_some();
+            s.bool(&mut has);
+            if s.loading() {
+                d.data = has.then(Vec::new);
+            }
+            if let Some(v) = &mut d.data {
+                s.vec_u8(v);
+            }
+        });
+        if s.loading() && self.pending.is_some_and(|p| p.words == 0) {
+            s.fail("a saved pixel write waits for no rows");
             self.pending = None;
+        }
+        if s.loading() && self.read_dma.as_ref().is_some_and(|d| !d.refused && d.buffer().is_none()) {
+            s.fail("a saved read bracket names no buffer");
             self.read_dma = None;
         }
     }
@@ -226,7 +245,7 @@ impl Pixel {
 /// A read bracket the kernel opened with select-feed start: where the host
 /// buffer is and how its lines lie, and, once the read inside it has run, the
 /// bytes waiting for the bracket's finish.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct ReadDma {
     descriptor: [u32; 6],
     refused: bool,
@@ -851,7 +870,8 @@ impl XState {
     /// The bytes of the rectangle at `args`, or why the store cannot answer
     /// it: the setup or context is not a form the X server's reads send, the
     /// rectangle is off the screen or too big for the page, or a source word
-    /// is not a main-plane colour of the width the packing takes.
+    /// is too wide to be an index. A 24-bit reply's fourth byte is zero, not the
+    /// pixel's alpha (inferred; the X server's use of that byte is not known).
     fn read_payload(&mut self, surface: &Surface<'_>, args: &[u32], limit: usize) -> Result<Vec<u8>, &'static str> {
         let &[x, y] = <&[u32; 2]>::try_from(args).map_err(|_| "not two words")?;
         let s = self.pixel.setup.ok_or("no setup loaded")?;
@@ -889,7 +909,7 @@ impl XState {
             return Err("payload exceeds the room for it");
         }
         let array = surface.array();
-        let limit = if rgb { 0xff_ffff } else { 0xffff };
+        let limit = if rgb { u32::MAX } else { 0xffff };
         let at = |c: i64, r: i64| (sh as i64 - 1 - y - r) as usize * array.pitch() + (x + c) as usize;
         // Every source is checked before any of the reply is made.
         for r in 0..height {
@@ -915,7 +935,7 @@ impl XState {
             };
         }
         match bytes {
-            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&word.to_be_bytes())),
+            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&(word & 0xff_ffff).to_be_bytes())),
             2 => rows!(2, |word: u32, px: &mut [u8]| px.copy_from_slice(&(((word >> 4) & 0xfff) as u16).to_be_bytes())),
             _ => rows!(1, |word: u32, px: &mut [u8]| px[0] = (word >> 8) as u8),
         }
@@ -1039,6 +1059,29 @@ mod tests {
     const GLYPH: [u32; 13] = [0xfff0, 0x123 | 4 << 20, 0, 0, 0xf00fff, 0, 0x180c, 0x40001, 1, 6, 0, 1, 1];
     /// An opaque one-bit image: foreground index 0x1230, background 0x10.
     const OPAQUE_GC: [u32; 13] = [0x1230, 0, 0x10, 0, 0xf00fff, 0, 0x180c, 0x40001, 1, 6, 5, 1, 1];
+
+    /// Every write announces some words, so one saved waiting for none is refused.
+    #[test]
+    fn a_saved_write_that_waits_for_nothing_is_refused() {
+        let refused = |words| {
+            let mut p = Pixel { pending: Some(Pending { words, ..Default::default() }), ..Default::default() };
+            crate::stream::refusal(|w| p.visit(w), |r| Pixel::default().visit(r))
+        };
+        assert_eq!(refused(1), "");
+        assert!(refused(0).contains("waits for no rows"));
+    }
+
+    /// A bracket whose descriptor names no buffer is marked refused when it opens, so a saved one that is not is
+    /// refused: its length would be allocated.
+    #[test]
+    fn a_saved_read_bracket_that_names_no_buffer_is_refused() {
+        let load = |length, refused| {
+            let mut p = Pixel { read_dma: Some(ReadDma { descriptor: [0x100, 0x9000, length, 64, 0, 0], refused, ..Default::default() }), ..Default::default() };
+            crate::stream::refusal(|w| p.visit(w), |r| Pixel::default().visit(r))
+        };
+        assert_eq!([load(128, false), load(u32::MAX, true)], ["", ""]);
+        assert!(load(u32::MAX, false).contains("names no buffer"));
+    }
 
     fn rig(gc: &[u32; 13]) -> (XState, PixelStore) {
         let mut x = XState::default();
@@ -1424,8 +1467,11 @@ mod tests {
         // So is a rectangle off the screen, and a source too wide for the packing.
         cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 2, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[31, 0]), Next::Return(vec![0; READ_LIMIT]));
-        s.write(0, 31, 1, 0x100_0000);
-        cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 1, 1, 0]);
+        s.write(0, 31, 1, 0x1_0000);
+        let mut gc = [0u32; 13];
+        gc[6..].copy_from_slice(&[0x180c, 0x40001, 1, 6, 5, 1, 1]);
+        x.command(0x129, &gc);
+        cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 1, 0, 8, 1, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[0, 0]), Next::Return(vec![0; READ_LIMIT]));
         let c = x.pixel_counts();
         assert_eq!((c.reads, c.reads_refused, c.fb_word_reads), (6, 3, 1));

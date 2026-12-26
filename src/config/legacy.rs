@@ -299,7 +299,7 @@ fn old_board(name: &str) -> Option<Option<(GraphicsBoard, u8)>> {
 /// The entry an old board name stands for: no `at` for a board, `graphics` for none.
 fn board_entry(board: Option<(GraphicsBoard, u8)>, resolution: NewportResolution, flash: Option<String>) -> ConfiguredDevice {
     match board {
-        Some((model, raster_managers)) => ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::Board(BoardConfig { model, raster_managers, resolution, flash })) },
+        Some((model, raster_managers)) => ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::Board(BoardConfig { model, raster_managers, resolution, flash, display: None, heads: None })) },
         None => ConfiguredDevice::new("graphics", DeviceModel::Empty),
     }
 }

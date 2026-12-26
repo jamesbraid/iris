@@ -3162,10 +3162,11 @@ impl MachineConfig {
         });
     }
 
-    /// Whether the machine has a second graphics head: a second Newport or a board beside the machine's own.
+    /// Whether the machine has a second graphics head: a second Newport, a board beside the machine's own, or
+    /// a pipe with a window for more than one of its channels.
     pub fn has_second_head(&self) -> bool {
         let boards = || self.devices.iter().filter(|d| matches!(d.device, DeviceModel::Board(_)) && !Self::is_head(d));
-        self.dual_head() || boards().any(|d| !d.names_graphics(self.machine.profile)) || boards().count() > 1
+        self.dual_head() || boards().any(|d| !d.names_graphics(self.machine.profile)) || boards().count() > 1 || self.graphics_entry().is_some_and(|b| b.heads > Some(1))
     }
 
     fn is_head(d: &ConfiguredDevice) -> bool {
@@ -5414,6 +5415,8 @@ newport_mode = \"readback\"
         assert!(octane(&impact("slot_b")).has_second_head(), "a Solid IMPACT in slot B is a second");
         assert!(!octane(&vpro("at = \"slot_a\"\n")).has_second_head(), "a VPro in slot A takes the IMPACT's place");
         assert!(octane(&format!("{}{}", impact("slot_a"), vpro("at = \"slot_ab\"\n"))).has_second_head(), "an IMPACT with a VPro");
+        let onyx = |heads: &str| MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"onyx2_ip27\"\n[[devices]]\ntype = \"kona\"\nmodel = \"ir2\"\n{heads}")).unwrap();
+        assert!(!onyx("").has_second_head() && onyx("heads = 2\n").has_second_head(), "a pipe with two windows");
         let mut indy = MachineConfig::default();
         assert!(!indy.has_second_head());
         indy.set_dual_head(true);

@@ -247,6 +247,7 @@ pub struct Gl {
     pub feed: super::query::Feed,
     /// How many attribute-stack entries a push has made and a pop has not taken back.
     pub attrib_depth: u32,
+    pub tally: super::tally::Tally,
     /// The draw state built from the above, kept until a state command changes it.
     ds: Option<DrawState>,
 }
@@ -299,6 +300,7 @@ impl Default for Gl {
             pix: Default::default(),
             feed: Default::default(),
             attrib_depth: 0,
+            tally: Default::default(),
             ds: None,
         };
         g.light.init();
@@ -407,16 +409,11 @@ impl Raster {
 }
 
 impl Gl {
-    /// Whether a primitive is open, which a snapshot does not carry.
-    pub fn busy(&self) -> bool {
-        self.in_begin
-    }
-
     /// The context's GL state, as the stream module reads and writes it. The draw state
     /// is made again (`dirty`) on a load.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { mode: _, mv: _, proj: _, tex: _, light: _, normal_stale: _, color: _, index: _, clear_index: _, ci: _, normal: _, texcoord: _, edge_flag: _, user_plane: _, user_on: _, texgen: _, raster: _, in_begin: _, prim: _, error: _, light_bits: _, dirty: _, layout: _, double: _, origin: _, clip: _, placed: _, window_id: _, id_test: _, display_id: _, shown: _, draw: _, clear_colour: _, clear_depth: _, clear_stencil: _, texture: _, pix: _, feed: _, attrib_depth: _, ds: _ } = self;
+        let Self { mode: _, mv: _, proj: _, tex: _, light: _, normal_stale: _, color: _, index: _, clear_index: _, ci: _, normal: _, texcoord: _, edge_flag: _, user_plane: _, user_on: _, texgen: _, raster: _, in_begin: _, prim: _, error: _, light_bits: _, dirty: _, layout: _, double: _, origin: _, clip: _, placed: _, window_id: _, id_test: _, display_id: _, shown: _, draw: _, clear_colour: _, clear_depth: _, clear_stencil: _, texture: _, pix: _, feed: _, attrib_depth: _, tally: _, ds: _ } = self;
         s.u32(&mut self.mode);
         visit_stack(s, &mut self.mv);
         visit_stack(s, &mut self.proj);
@@ -447,7 +444,7 @@ impl Gl {
         let mut has_layout = self.layout.is_some();
         s.bool(&mut has_layout);
         if s.loading() {
-            self.layout = has_layout.then(|| crate::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, last: 0 });
+            self.layout = has_layout.then(|| crate::back::store::layout::Layout { colour: 0..0, depth: 0..0, stencil: 0..0, multisample: 0..0, accumulation: 0..0, last: 0, aux: 0 });
         }
         if let Some(l) = &mut self.layout {
             for r in [&mut l.colour, &mut l.depth, &mut l.stencil, &mut l.multisample, &mut l.accumulation] {
@@ -455,6 +452,7 @@ impl Gl {
                 s.u32(&mut r.end);
             }
             s.u32(&mut l.last);
+            s.u32(&mut l.aux);
         }
         s.bool(&mut self.double);
         s.i32s(&mut self.origin);
@@ -474,8 +472,18 @@ impl Gl {
         self.pix.visit(s);
         self.feed.visit(s);
         s.u32(&mut self.attrib_depth);
+        self.tally.visit(s);
+        s.bool(&mut self.in_begin);
         if s.loading() {
-            self.in_begin = false;
+            if self.layout.as_ref().is_some_and(|l| !l.is_configured(self.double, self.raster.ms.samples)) {
+                s.fail("a saved frame-buffer layout is not one a configuration gives");
+            }
+            if self.shown > 1 {
+                s.fail("a saved window shows a buffer it has not got");
+            }
+            if !matches!(self.ci, None | Some(4 | 8)) {
+                s.fail("a saved colour-index window has a shift no index has");
+            }
             self.dirty = true;
             self.ds = None;
         }
@@ -753,6 +761,10 @@ impl Gl {
                     gl::BACK | gl::BACK_LEFT => 2,
                     gl::FRONT_AND_BACK => 3,
                     0 => 0,
+                    // The firmware takes GL_AUXi below the visual's count. There are no planes for it
+                    // here, so it draws nothing rather than over the colour buffers.
+                    n @ gl::AUX0..=0x40c if self.layout.as_ref().is_some_and(|l| n - gl::AUX0 < l.aux) => 0,
+                    gl::AUX0..=0x40c => return Taken::Error(gl::INVALID_OPERATION),
                     _ => return Taken::Error(gl::INVALID_ENUM),
                 });
             }
@@ -780,6 +792,15 @@ impl Gl {
             (SET_LIGHT_PARAMETER_FLOAT_FORM, 6) | (SET_LIGHT_PARAMETER_INTEGER_FORM, 6) => return self.light(selector == SET_LIGHT_PARAMETER_INTEGER_FORM, a),
             (SET_LIGHTING_MODEL_PARAMETER_FLOAT_FORM, 5) | (SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM, 5) => return self.light_model(selector == SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM, a),
             (SET_MATERIAL_PARAMETER_FLOAT_FORM, 6) => return self.material(a),
+            // Kept for the parameter queries, and counted as unmodelled: nothing tallies the pixels.
+            (SET_UP_HISTOGRAM, 5) => {
+                self.tally.set_up_histogram(a.try_into().expect("five words"));
+                return Taken::Unmodelled;
+            }
+            (SET_UP_MIN_MAX_TRACKING, 2) => {
+                self.tally.set_up_min_max(a[0], a[1]);
+                return Taken::Unmodelled;
+            }
             _ => return Taken::Unmodelled,
         }
         self.dirty = true;
@@ -1267,6 +1288,19 @@ mod tests {
         c.matrix(SELECT_CURRENT_MATRIX_STACK, &[gl::PROJECTION]);
         c.matrix(MULTIPLY_CURRENT_MATRIX_BY_ORTHOGRAPHIC_PROJECTION, &words(&[0.0, 4.0, 0.0, 2.0, -1.0, 1.0]));
         assert_eq!(c.proj.get(), &math::ortho(0.0, 4.0, 0.0, 2.0, -1.0, 1.0));
+    }
+
+    /// GL_AUX0 of a visual that has one selects nothing to draw into; the model has no such planes.
+    #[test]
+    fn an_auxiliary_draw_buffer_draws_nothing() {
+        use crate::back::store::layout::{BufferConfig, Layout};
+        let mut g = Gl::default();
+        g.configure(0, true, Layout::new(&BufferConfig::from_words(&[0, 8, 0, 1, 0, 0, 24, 0, 0, 1]), 0, 64).expect("layout"), 0);
+        g.place([0, 0], Rect { x0: 0, y0: 0, x1: 8, y1: 8 }, 5, 0, false);
+        assert_eq!(g.state(SELECT_DRAW_BUFFER, &[gl::AUX0]), Taken::Yes);
+        g.retarget();
+        assert_eq!(g.raster.target.colours, 0);
+        assert_eq!(g.state(SELECT_DRAW_BUFFER, &[gl::AUX0 + 1]), Taken::Error(gl::INVALID_OPERATION), "the visual has one");
     }
 
     /// The words a double-buffered window draws into are the ones the display

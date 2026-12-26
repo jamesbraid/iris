@@ -29,6 +29,24 @@ pub struct TexLevel {
     pub slice: u32,
 }
 
+impl TexLevel {
+    fn visit<S: crate::stream::Stream>(&mut self, s: &mut S) {
+        // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
+        let Self { plane: _, off: _, pitch: _, ox: _, oy: _, w: _, h: _, d: _, slice: _ } = self;
+        for v in [&mut self.plane, &mut self.pitch, &mut self.ox, &mut self.oy, &mut self.w, &mut self.h, &mut self.d] {
+            s.u16(v);
+        }
+        s.u32(&mut self.off);
+        s.u32(&mut self.slice);
+        // The sampler adds these up in 32 bits.
+        let (pitch, rows) = (self.pitch as u64, self.oy as u64 + self.h as u64 + 1);
+        let end = self.off as u64 + self.d as u64 * self.slice as u64 + rows * pitch;
+        if s.loading() && (self.ox as u32 + self.w as u32 > self.pitch as u32 || end > u32::MAX as u64) {
+            s.fail("a saved texture level is outside texture memory");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Filter {
     #[default]
@@ -164,10 +182,7 @@ impl Combine {
         s.bool(&mut modulate);
         s.u8(&mut scale);
         s.u8(&mut channels);
-        for v in [&mut image.pitch, &mut image.ox, &mut image.oy, &mut image.w, &mut image.h] {
-            s.u16(v);
-        }
-        s.u32(&mut image.off);
+        image.visit(s);
         for w in weights.iter_mut() {
             let mut b = w.to_bits();
             s.u32(&mut b);
@@ -211,13 +226,12 @@ impl TexDesc {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
         let Self { levels: _, count: _, min: _, mag: _, wrap: _, lod_scale: _, volume: _, combine: _, class: _, env: _, env_colour: _ } = self;
         for l in self.levels.iter_mut() {
-            s.u32(&mut l.off);
-            for v in [&mut l.pitch, &mut l.ox, &mut l.oy, &mut l.w, &mut l.h, &mut l.d] {
-                s.u16(v);
-            }
-            s.u32(&mut l.slice);
+            l.visit(s);
         }
         s.u8(&mut self.count);
+        if s.loading() && self.count as usize > MAX_LEVELS {
+            s.fail("a saved texture has more levels than a texture can");
+        }
         for f in [&mut self.min, &mut self.mag] {
             let mut b = f.bits();
             s.u32(&mut b);

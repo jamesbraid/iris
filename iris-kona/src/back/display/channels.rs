@@ -9,8 +9,9 @@
 //!
 //! - DisableChannel [channel]: the channel stops and holds no format until the next LoadFormat.
 //! - LoadFormat [channel, 1, ...]: words 2 to 18 are the format file's name and its datestamp,
-//!   kept for GetChannelConfig; words 23 and 24 are the active lines and pixels, the output
-//!   size. The channel runs.
+//!   kept for GetChannelConfig; words 19 to 22 are the frame rate, fields a frame, total lines and
+//!   total pixels, which with the fields' first lines (words 319 on) time the retraces; words 23
+//!   and 24 are the active lines and pixels, the output size. The channel runs.
 //! - EnableChannel [channel, on, own timing]: word 1 nonzero runs a channel that holds a format.
 //! - Resize [channel, x, top row from the bottom, width, height, 1, flicker, 0]: the input
 //!   rectangle, and GetResize's pan rectangle when word 7 is 0.
@@ -30,7 +31,9 @@
 //! sizes are the server's tables (`tables::VIDEO_REPLY`), and the words not set by `reply_words`
 //! are zero:
 //!
-//! - GetBoardConfig: version 1, the board mask (bit n: physical channel n exists).
+//! - GetBoardConfig: version 1, the board mask (bit n: physical channel n exists), 0, the option
+//!   board's mask.
+//! - LoadXilinx: whether the piece of option-board logic was taken.
 //! - GetChannelConfig: word 0 bit 0x1 present, 0x2 the encoder (channel 0), 0xc enabled and
 //!   active; words 1 to 17 the format's name and datestamp, as LoadFormat gave them; word 18 the
 //!   cursor priority.
@@ -49,28 +52,38 @@
 //! error flag, rebuild again and run the built-in fallback combination. The stored words are
 //! video commands framed as on the command page: the command, its data words and their checksum;
 //! the image is accepted only whole, every command known with the table's data-word count and
-//! every checksum matching. The run records the size SetupFrameBuffer gave (`frame`), but the
-//! board keeps the managed size it was configured with and reports that one to the X server; a
-//! combination that names another is logged and the other size is ignored.
+//! every checksum matching. The run records the size SetupFrameBuffer gave (`frame`) and
+//! the board holds its pixels at that size and reports it to the X server.
+//!
+//! A SetupFrameBuffer the X server sends later changes `frame` alone. The firmware too reports a new
+//! size only from its next start. Approximated: a pipe lays its frame buffer out again at once, where
+//! the model keeps the pixels as they are.
 //!
 //! Approximated: the default-state rebuild is the model's reset channel state with every channel
 //! disabled and blanked and its format name cleared; a command the table gives no length for
 //! rejects the image; a Get in the image runs for no effect; and a system reset runs nothing,
 //! where a pipe's power-up also runs the stored image before the PROM.
 //!
-//! Approximated: a channel that takes another's timing (Vampire), one bound to an X window, the
-//! timing words of LoadFormat are kept or logged and change nothing on the screen; the board shows
-//! one channel's worth of pixels at the managed size. Blanking (ChannelBlanking and
-//! TempBlankAllChannels) blacks the frame when it blanks channel 0 or every channel.
+//! Approximated: a channel bound to an X window is logged and not followed, and the clock and sync
+//! words of LoadFormat change nothing on the screen; a board with one output shows the managed area up
+//! to 2048x2048, black when channel 0 or every channel is blanked (ChannelBlanking and
+//! TempBlankAllChannels). With more, output n shows channel n (`picture`).
 //!
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
+use crate::back::store::layout::{managed_pixels, FrameMemory};
 use crate::defs::*;
+use crate::ident::OptionBoard;
 use crate::stream::Stream;
 use crate::devlog::LogModule;
+use crate::display::VideoTiming;
+use super::{Part, Picture};
 
-/// The channels a display generator drives (the board reports eight).
-pub const CHANNELS: usize = crate::ident::CHANNELS as usize;
+/// The most channels a display generator drives: the DG5-8's. A DG5-2 drives two.
+pub const CHANNELS: usize = 8;
+
+/// The physical channel the encoder shares with the second monitor.
+const ENCODER_CHANNEL: usize = 1;
 
 /// The words a channel's format is named by: sixteen of the file's name and its datestamp.
 pub const NAME_WORDS: usize = 17;
@@ -78,14 +91,27 @@ pub const NAME_WORDS: usize = 17;
 /// The managed area the display generator starts with.
 pub const FB: (u32, u32) = (1280, 1024);
 
+/// The depth the firmware picks for that area when none is named: Medium with any number of raster managers.
+pub const POWER_UP_DEPTH: u32 = 1;
+
+/// The most fields a format's frame has here; other counts get the starting format's timing.
+const MAX_FIELDS: u32 = 8;
+
+/// The timing of the format it starts with, 1280x1024_60.vfo's.
+const FB_TIMING: [u32; 4] = [60 << 16, 1, 1065, 1680];
+
 /// The largest width or height a command may name.
 const MAX_DIM: u32 = 16384;
 
-/// The raster managers' pixel memory, and the width the budget rounds up to: a combination is within budget
-/// when managers x 20,971,520 / (height x width to a multiple of 160) is at least 8 for Small
-/// pixels and 16 for Medium.
-const RM_PIXEL_BYTES: u64 = 20_971_520;
-const TILE_WIDTH: u64 = 160;
+/// The longest side and the most pixels of a managed area iris holds, its own limits. The published
+/// largest screen of a pipe has 10.48 million pixels.
+const MAX_SIDE: u32 = 8192;
+const MAX_PIXELS: u32 = 1 << 24;
+
+/// Whether the model can hold the pixels of `area`.
+pub fn holds_area((width, height): (u32, u32)) -> bool {
+    (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height) && width * height <= MAX_PIXELS
+}
 
 /// One channel's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +121,8 @@ pub struct Channel {
     pub loaded: bool,
     /// The format's active size: pixels, then lines.
     pub format: (u32, u32),
+    /// The format's frames a second in 65536ths, its retraces a frame, total lines and total pixels a line.
+    pub timing: [u32; 4],
     /// The input rectangle: x, the top row counted from the bottom of the managed area, width,
     /// height.
     pub input: [u32; 4],
@@ -118,6 +146,7 @@ impl Channel {
             enabled: false,
             loaded: false,
             format: (0, 0),
+            timing: [0; 4],
             input: [0; 4],
             blanked: false,
             gamma_map: 0,
@@ -131,11 +160,12 @@ impl Channel {
 
     fn visit<S: Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { enabled: _, loaded: _, format: _, input: _, blanked: _, gamma_map: _, cursor_priority: _, source: _, name: _, pan: _, placement: _ } = self;
+        let Self { enabled: _, loaded: _, format: _, timing: _, input: _, blanked: _, gamma_map: _, cursor_priority: _, source: _, name: _, pan: _, placement: _ } = self;
         s.bool(&mut self.enabled);
         s.bool(&mut self.loaded);
         s.u32(&mut self.format.0);
         s.u32(&mut self.format.1);
+        s.u32s(&mut self.timing);
         s.u32s(&mut self.input);
         s.bool(&mut self.blanked);
         s.u32(&mut self.gamma_map);
@@ -144,20 +174,38 @@ impl Channel {
         s.u32s(&mut self.name);
         s.u32s(&mut self.pan);
         s.u32s(&mut self.placement);
+        // A window is made this big, and the retrace rate is a product of the timing.
+        if s.loading() && ([self.format.0, self.format.1].iter().chain(&self.input).any(|&v| v > MAX_DIM) || self.timing[1] > MAX_FIELDS) {
+            s.fail("a saved video channel is outside the sizes presented");
+        }
     }
+}
+
+/// A reply's bytes: its id, the data words and the sum of both.
+pub fn framed(id: u32, words: &[u32]) -> Vec<u8> {
+    let sum = words.iter().fold(id, |s, w| s.wrapping_add(*w));
+    std::iter::once(&id).chain(words).chain([&sum]).flat_map(|w| w.to_be_bytes()).collect()
 }
 
 /// The display generator's video state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Channels {
-    pub channel: [Channel; CHANNELS],
+    /// The display's channels, then the option board's.
+    pub channel: [Channel; CHANNELS + 1],
     /// TempBlankAllChannels' last word.
     pub blanked: bool,
     /// The managed area SetupFrameBuffer last named.
     pub frame: (u32, u32),
+    /// The pixel depth it picked: 0 Small, 1 Medium, 2 Large, 3 Extra-Large.
+    pub depth: u32,
     /// A setter raised the error flag, which stops a stored combination.
     pub error: bool,
     rm_count: u32,
+    /// The pixel memory each raster manager has.
+    memory: FrameMemory,
+    /// The board's channels: those past it do not exist.
+    count: usize,
+    option: Option<OptionBoard>,
 }
 
 impl Channels {
@@ -168,54 +216,129 @@ impl Channels {
     /// power-up; the board runs one only when the firmware is released (`start`), so a reset
     /// starts the single-channel state every captured pipe can show.
     pub fn new(rm_count: u32) -> Channels {
-        let mut channel: [Channel; CHANNELS] = std::array::from_fn(Channel::off);
+        let mut channel: [Channel; CHANNELS + 1] = std::array::from_fn(Channel::off);
         let c = &mut channel[0];
         c.enabled = true;
         c.loaded = true;
         c.format = FB;
+        c.timing = FB_TIMING;
         c.input = [0, FB.1 - 1, FB.0, FB.1];
-        Channels { channel, blanked: false, frame: FB, error: false, rm_count }
+        Channels { channel, blanked: false, frame: FB, depth: POWER_UP_DEPTH, error: false, rm_count, memory: FrameMemory::Mb80, count: CHANNELS, option: None }
+    }
+
+    /// The channels of a board that drives `count`.
+    pub fn with_count(mut self, count: usize) -> Channels {
+        self.count = count.min(CHANNELS);
+        self
+    }
+
+    pub fn with_memory(mut self, memory: FrameMemory) -> Channels {
+        self.memory = memory;
+        self
+    }
+
+    /// The option board, whose channel is known by its own physical number.
+    pub fn with_option(mut self, option: Option<OptionBoard>) -> Channels {
+        self.option = option;
+        self.channel[CHANNELS].source = self.physical(CHANNELS);
+        self
+    }
+
+    /// The board's channels, each with its physical number.
+    pub fn present(&self) -> impl Iterator<Item = (u32, &Channel)> {
+        (0..self.count).chain(self.option.map(|_| CHANNELS)).map(|i| (self.physical(i), &self.channel[i]))
+    }
+
+    /// The physical number of the channel at `index`.
+    fn physical(&self, index: usize) -> u32 {
+        match &self.option {
+            Some(option) if index == CHANNELS => option.channel,
+            _ => index as u32,
+        }
+    }
+
+    /// Where the channel a request names by its physical number is, None when the board lacks it.
+    fn slot(&self, physical: u32) -> Option<usize> {
+        match &self.option {
+            Some(option) if physical == option.channel => Some(CHANNELS),
+            _ => Some(physical as usize).filter(|&n| n < self.count),
+        }
     }
 
     pub fn reset(&mut self) {
-        *self = Channels::new(self.rm_count);
+        *self = Channels::new(self.rm_count).with_count(self.count).with_memory(self.memory).with_option(self.option);
     }
 
     /// The state, as the stream module reads and writes it.
     pub fn visit<S: Stream>(&mut self, s: &mut S) {
-        let Self { channel: _, blanked: _, frame: _, error: _, rm_count: _ } = self;
+        let Self { channel: _, blanked: _, frame: _, depth: _, error: _, rm_count: _, memory: _, count: _, option: _ } = self;
         self.channel.iter_mut().for_each(|c| c.visit(s));
         s.bool(&mut self.blanked);
         s.u32(&mut self.frame.0);
         s.u32(&mut self.frame.1);
+        s.u32(&mut self.depth);
         s.bool(&mut self.error);
     }
 
-    /// Raster-manager pixel budget at a managed size: how many bytes a pixel may take.
-    fn budget(&self, width: u32, height: u32) -> u64 {
-        let area = (width as u64).div_ceil(TILE_WIDTH) * TILE_WIDTH * height as u64;
-        if area == 0 {
-            0
-        } else {
-            self.rm_count.max(1) as u64 * RM_PIXEL_BYTES / area
-        }
-    }
-
-    /// SetupFrameBuffer [width, height, pixel depth], as the firmware runs it: a budget below
-    /// Small's, or a named depth (0 to 3) the budget does not cover, raises the error flag; -1,
-    /// -2 and other values pick a depth within budget. It never replies.
+    /// SetupFrameBuffer [width, height, pixel depth], as the firmware runs it: depth 0 to 3, -1 for Medium or
+    /// else Small, -2 for the deepest that fits. Past the budget it raises the error flag and still keeps them.
     fn setup_frame_buffer(&mut self, width: u32, height: u32, depth: u32) {
         const NEED: [u64; 4] = [8, 16, 32, 64];
-        let budget = self.budget(width, height);
-        if budget < NEED[0] {
-            crate::dlog!(LogModule::Kona, "kona: not enough raster managers for Small pixels at {width}x{height}");
+        let budget = self.memory.words_each(self.rm_count.max(1), managed_pixels(width, height));
+        let deepest = NEED.iter().rposition(|&need| budget >= need).unwrap_or(0) as u32;
+        self.depth = match depth {
+            0..=3 => depth,
+            u32::MAX => deepest.min(1),
+            _ => deepest,
+        };
+        if !holds_area((width, height)) || budget < NEED[self.depth as usize] {
+            crate::dlog!(LogModule::Kona, "kona: not enough raster managers for {width}x{height} at depth {}", self.depth);
             self.error = true;
-        } else if let Some(&need) = NEED.get(depth as usize) {
-            if budget < need {
-                self.error = true;
-            }
         }
         self.frame = (width, height);
+    }
+
+    /// The video interrupt's timing: the lowest running channel's, None when none runs or its totals make no
+    /// rate. Approximated: a pipe has one interrupt for all of its channels, and which it follows is unknown.
+    pub fn retrace_timing(&self) -> Option<VideoTiming> {
+        let first = self.channel.iter().position(|c| c.enabled && c.loaded)?;
+        let c = &self.channel[self.shown(first)];
+        let [rate, retraces, lines, pixels] = c.timing;
+        if lines > 2 * MAX_DIM || pixels > 2 * MAX_DIM {
+            return None;
+        }
+        let clock = (rate as u64 * lines as u64 * pixels as u64) >> 16;
+        let timing = VideoTiming { h_total: pixels, v_total: lines, pixel_clock_hz: clock * retraces as u64, vblank_lines: lines.saturating_sub(c.format.1).max(1), fields: 1 };
+        timing.valid().then_some(timing)
+    }
+
+    /// The channel whose picture and timing channel `n` has: the one Vampire named, if it is on, else its own.
+    /// One hop: a source that copies another shows its own.
+    fn shown(&self, n: usize) -> usize {
+        self.slot(self.channel[n].source).filter(|&source| self.channel[source].enabled).unwrap_or(n)
+    }
+
+    /// What output `n` shows of a managed area `area`: its channel's input rectangle, or black of that size while
+    /// off or blanked. Approximated: a pipe scales it to the format's size, with a filter no source describes.
+    pub fn picture(&self, n: usize, area: (u32, u32)) -> Picture {
+        // The option board's output is the one after the display's.
+        let n = if n < self.count { n } else { CHANNELS };
+        let c = &self.channel[self.shown(n)];
+        let [x, top, w, h] = c.input;
+        // The rectangle names its top row from the bottom of the area.
+        let y = (area.1 - 1).saturating_sub(top);
+        let (w, h) = (w.min(area.0.saturating_sub(x)), h.min(area.1 - y));
+        if w == 0 || h == 0 {
+            let (w, h) = if c.loaded { c.format } else { FB };
+            return Picture::Black(w as usize, h as usize);
+        }
+        // While the encoder copies, its blank is for the monitor on the same channel, not its own output (inferred).
+        let own = &self.channel[n];
+        let blanked = c.blanked || self.blanked || own.blanked && n != ENCODER_CHANNEL;
+        if !own.enabled || !c.enabled || blanked {
+            return Picture::Black(w as usize, h as usize);
+        }
+        Picture::Part(Part { x: x as usize, y: y as usize, w: w as usize, h: h as usize })
     }
 
     /// The reply to a video Get, as the bytes that go on the return page from byte 8: the reply id,
@@ -223,19 +346,24 @@ impl Channels {
     /// one past the table, or a per-channel Get naming a channel the board lacks (logged).
     pub fn reply(&self, command: u32, data: &[u32]) -> Option<Vec<u8>> {
         let (id, bytes) = crate::tables::VIDEO_REPLY.get(command as usize).copied().flatten()?;
-        let channel = if names_channel(command) { data.first().copied().unwrap_or(0) as usize } else { 0 };
-        if channel >= CHANNELS {
-            crate::dlog!(LogModule::Kona, "kona: unsupported video channel {channel} for {command:#x}");
+        let named = if names_channel(command) { data.first().copied().unwrap_or(0) } else { 0 };
+        let Some(channel) = self.slot(named) else {
+            crate::dlog!(LogModule::Kona, "kona: unsupported video channel {named} for {command:#x}");
             return None;
-        }
+        };
         let mut words = vec![0u32; bytes as usize / 4];
         self.reply_words(command, channel, &mut words);
-        let sum = words.iter().fold(id as u32, |s, w| s.wrapping_add(*w));
-        let mut out = Vec::with_capacity(8 + bytes as usize);
-        out.extend_from_slice(&(id as u32).to_be_bytes());
-        out.extend(words.iter().flat_map(|w| w.to_be_bytes()));
-        out.extend_from_slice(&sum.to_be_bytes());
-        Some(out)
+        if command == VIDEO_LOAD_XILINX {
+            words[0] = self.takes_logic(data) as u32;
+        }
+        Some(framed(id as u32, &words))
+    }
+
+    /// Whether a piece of an option board's logic loads: the clear (a count of -1) and up to sixteen bytes
+    /// for the GVO, the one board whose logic the X server sends.
+    pub fn takes_logic(&self, data: &[u32]) -> bool {
+        let gvo = self.option.is_some_and(|o| o.mask == OPTION_GVO);
+        gvo && matches!(data, [0, u32::MAX | 0..=16, ..])
     }
 
     /// The data words of a Get's reply, from the channel state.
@@ -249,7 +377,7 @@ impl Channels {
             }
         };
         match command {
-            VIDEO_GET_BOARD_CONFIG => put(0, &[1, (1u32 << CHANNELS) - 1]),
+            VIDEO_GET_BOARD_CONFIG => put(0, &[1, (1u32 << self.count) - 1, 0, self.option.map_or(0, |o| o.mask)]),
             VIDEO_GET_CHANNEL_CONFIG => {
                 put(0, &[1 | if channel == 0 { 2 } else { 0 } | if ch.enabled { 0xc } else { 0 }]);
                 put(1, &ch.name);
@@ -273,10 +401,11 @@ impl Channels {
     /// words and the cursor priority keep their values. Then every channel is blanked, as the
     /// display set-up that follows does.
     fn default_state(&mut self) {
-        for (i, ch) in self.channel.iter_mut().enumerate() {
+        let numbers: [u32; CHANNELS + 1] = std::array::from_fn(|i| self.physical(i));
+        for (ch, number) in self.channel.iter_mut().zip(numbers) {
             ch.enabled = false;
             ch.loaded = false;
-            ch.source = i as u32;
+            ch.source = number;
             ch.name[0] = 0;
             ch.name[NAME_WORDS - 1] = 0;
             ch.pan = [0, 0, FB.0, FB.1];
@@ -292,6 +421,9 @@ impl Channels {
         let ran = !stored.is_empty() && image_valid(stored) && self.run(stored);
         if !ran {
             if !stored.is_empty() {
+                if !holds_area(self.frame) {
+                    eprintln!("iris: kona: the stored video combination's {}x{} frame buffer is past the {MAX_SIDE} pixels a side and {MAX_PIXELS} in all iris holds; running the built-in combination", self.frame.0, self.frame.1);
+                }
                 crate::dlog!(LogModule::Kona, "kona: stored combination of {} words failed to load; running the built-in one", stored.len());
                 self.default_state();
             }
@@ -329,11 +461,10 @@ impl Channels {
             }
             VIDEO_SETUP_FRAME_BUFFER => self.setup_frame_buffer(d(0), d(1), d(2)),
             VIDEO_DISABLE_CHANNEL | VIDEO_LOAD_FORMAT | VIDEO_ENABLE_CHANNEL | VIDEO_RESIZE | VIDEO_CHANNEL_BLANKING | VIDEO_CHANNEL_GAMMA_MAP | VIDEO_CURSOR_PRIORITY | VIDEO_VAMPIRE | VIDEO_BIND_TO_X_WINDOW | VIDEO_PLACEMENT_RES => {
-                let channel = d(0) as usize;
-                if channel >= CHANNELS {
-                    crate::dlog!(LogModule::Kona, "kona: unsupported video channel {channel} for {command:#x}");
+                let Some(channel) = self.slot(d(0)) else {
+                    crate::dlog!(LogModule::Kona, "kona: unsupported video channel {} for {command:#x}", d(0));
                     return;
-                }
+                };
                 self.set_channel(command, channel, data);
             }
             _ => {}
@@ -354,6 +485,13 @@ impl Channels {
                     return;
                 }
                 ch.format = (d(24), d(23));
+                // Words 319 on are the line each field starts on. Interlaced fields differ there and each is a
+                // retrace; stereo, field-sequential and repeated ones do not, and the frame is one (inferred).
+                let starts = |i: &u32| (0..*i).all(|j| d(319 + j as usize) != d(319 + *i as usize));
+                ch.timing = match d(20) {
+                    fields @ 1..=MAX_FIELDS => [d(19), (0..fields).filter(starts).count() as u32, d(21), d(22)],
+                    _ => FB_TIMING,
+                };
                 for (i, w) in ch.name.iter_mut().enumerate() {
                     *w = d(2 + i);
                 }
@@ -394,8 +532,8 @@ impl Channels {
             VIDEO_CURSOR_PRIORITY => ch.cursor_priority = d(1),
             VIDEO_VAMPIRE => {
                 ch.source = d(1);
-                if d(1) as usize != channel {
-                    crate::dlog!(LogModule::Kona, "kona: channel {channel} taking channel {}'s timing is not modelled", d(1));
+                if self.slot(d(1)).is_none() {
+                    crate::dlog!(LogModule::Kona, "kona: channel {channel} copies channel {}, which the board lacks: it shows its own", d(1));
                 }
             }
             VIDEO_BIND_TO_X_WINDOW => {
@@ -600,7 +738,7 @@ mod tests {
         c.set(VIDEO_SETUP_FRAME_BUFFER, &[1280, 1024, u32::MAX]);
         assert!(!c.error);
         assert_eq!(c.frame, (1280, 1024));
-        // Two managers hold 1280x1024 at a budget of 32 bytes a pixel: depth 2 is within it, depth 3 is not.
+        // Two managers hold 1280x1024 at a budget of 32 words a pixel: depth 2 is within it, depth 3 is not.
         c.set(VIDEO_SETUP_FRAME_BUFFER, &[1280, 1024, 2]);
         assert!(!c.error);
         c.set(VIDEO_SETUP_FRAME_BUFFER, &[1280, 1024, 3]);
@@ -608,6 +746,27 @@ mod tests {
         let mut one = Channels::new(1);
         one.set(VIDEO_SETUP_FRAME_BUFFER, &[4096, 4096, u32::MAX]);
         assert!(one.error, "not even Small pixels are within budget");
+        // An InfiniteReality4's raster manager holds 1920x1200 at the deepest pixels.
+        let mut ir4 = Channels::new(1).with_memory(FrameMemory::Gb2_5);
+        ir4.set(VIDEO_SETUP_FRAME_BUFFER, &[1920, 1200, 3]);
+        assert!(!ir4.error);
+    }
+
+    #[test]
+    fn the_request_picks_the_pixel_depth() {
+        let depth = |rms, w, h, asked| {
+            let mut c = Channels::new(rms);
+            c.set(VIDEO_SETUP_FRAME_BUFFER, &[w, h, asked]);
+            (c.depth, c.error)
+        };
+        const DEFAULT: u32 = -1i32 as u32;
+        const DEEPEST: u32 = -2i32 as u32;
+        // 16, 32 and 64 words a pixel at 1280x1024: the default stops at Medium, the deepest does not.
+        assert_eq!([1, 2, 4].map(|rms| depth(rms, 1280, 1024, DEFAULT)), [(POWER_UP_DEPTH, false); 3]);
+        assert_eq!([1, 2, 4].map(|rms| depth(rms, 1280, 1024, DEEPEST)), [(1, false), (2, false), (3, false)]);
+        // 9 words a pixel at 1920x1200.
+        assert_eq!(depth(1, 1920, 1200, DEFAULT), (0, false));
+        assert_eq!(depth(1, 1920, 1200, 1), (1, true), "a named depth is kept though it does not fit");
     }
 
     #[test]
@@ -628,6 +787,47 @@ mod tests {
         // Reply id 6, five data words (version, board mask, three zeros), id plus data.
         assert_eq!(words(&r), [6, 1, 0xff, 0, 0, 0, 0x106]);
         assert_eq!(r.len(), 28);
+    }
+
+    #[test]
+    fn a_two_channel_board_has_no_third_channel() {
+        let mut c = Channels::new(2).with_count(2);
+        assert_eq!(words(&c.reply(VIDEO_GET_BOARD_CONFIG, &[0]).unwrap())[2], 3, "the board mask");
+        assert!(c.reply(VIDEO_GET_CHANNEL_CONFIG, &[1]).is_some());
+        assert_eq!(c.reply(VIDEO_GET_CHANNEL_CONFIG, &[2]), None);
+        c.set(VIDEO_LOAD_FORMAT, &format(2, "a.vfo", 0, 640, 486));
+        assert!(!c.channel[2].enabled);
+        c.reset();
+        assert_eq!(c.present().count(), 2, "a reset does not change the board");
+    }
+
+    /// A GVO adds its channel, known by its physical number and its own source until told otherwise, says so
+    /// in the board configuration, and takes its logic; its picture is the output after the display's.
+    #[test]
+    fn a_gvo_adds_a_channel_of_its_own_number() {
+        use crate::ident::{DG5_2, DG5_2_GVO};
+        let mut c = Channels::new(2).with_count(2).with_option(DG5_2_GVO.option_board);
+        assert_eq!(&words(&c.reply(VIDEO_GET_BOARD_CONFIG, &[0]).unwrap())[1..5], &[1, 0x3, 0, 0x10]);
+        c.set(VIDEO_LOAD_FORMAT, &format(0xc6, "CCIR601_525_DGO.vfo", 1, 720, 486));
+        c.set(VIDEO_RESIZE, &[0xc6, 0, 1023, 720, 486, 1, 1, 0]);
+        let config = words(&c.reply(VIDEO_GET_CHANNEL_CONFIG, &[0xc6]).unwrap());
+        assert_eq!((config[1], config[2]), (0xd, u32::from_be_bytes(*b"CCIR")));
+        assert_eq!(words(&c.reply(VIDEO_GET_VAMPIRE, &[0xc6]).unwrap())[1], 0xc6);
+        assert_eq!(c.picture(2, FB), Picture::Part(Part { x: 0, y: 0, w: 720, h: 486 }));
+        c.set(VIDEO_VAMPIRE, &[0xc6, 0]);
+        assert_eq!(c.picture(2, FB), c.picture(0, FB));
+        c.set(VIDEO_CHANNEL_BLANKING, &[0xc6, 1]);
+        assert_eq!(c.picture(2, FB), Picture::Black(FB.0 as usize, FB.1 as usize), "its own blank counts while it copies");
+        assert_eq!(c.present().map(|(n, _)| n).collect::<Vec<_>>(), [0, 1, 0xc6]);
+        c.start(&[]);
+        assert_eq!((c.channel[CHANNELS].source, c.channel[CHANNELS].enabled), (0xc6, false));
+        let took = |c: &Channels, data: &[u32]| words(&c.reply(VIDEO_LOAD_XILINX, data).unwrap());
+        assert_eq!(took(&c, &[0, u32::MAX, 0, 0, 0, 0]), [27, 1, 28]);
+        assert_eq!((took(&c, &[0, 16, 1, 2, 3, 4])[1], took(&c, &[0, 17, 0, 0, 0, 0])[1], took(&c, &[1, 1, 0, 0, 0, 0])[1]), (1, 0, 0));
+        // A plain DG5-2 has neither the channel nor the logic.
+        let plain = Channels::new(2).with_count(2).with_option(DG5_2.option_board);
+        assert!(plain.reply(VIDEO_GET_CHANNEL_CONFIG, &[0xc6]).is_none());
+        assert_eq!(took(&plain, &[0, u32::MAX, 0, 0, 0, 0])[1], 0);
     }
 
     #[test]
@@ -727,6 +927,93 @@ mod tests {
         assert_eq!(&two[9..17], &[4, 1, 4, 1, 2048, 2048, 640, 486], "PlacementRes of channel 1");
     }
 
+    /// The retraces run at the loaded format's rate, one a field when interlaced and one a frame when every
+    /// field is a whole picture. The words are those of formats SGI shipped, but for the pixels a line. Some
+    /// words make no rate.
+    #[test]
+    fn the_loaded_format_sets_the_retrace_rate() {
+        let hz = |c: &Channels| c.retrace_timing().map(|t| (1e11 / t.field_period_ns() as f64).round() / 100.0);
+        let mut c = Channels::new(2);
+        assert_eq!(hz(&c), Some(60.0));
+        let mut load = |rate: f64, starts: &[u32], lines: u32, pixels: u32| {
+            let mut f = format(0, "x.vfo", 1, 640, 480);
+            (f[19], f[20], f[21], f[22]) = ((rate * 65536.0) as u32, starts.len() as u32, lines, pixels);
+            f[319..][..starts.len()].copy_from_slice(starts);
+            c.set(VIDEO_LOAD_FORMAT, &f);
+            hz(&c)
+        };
+        for (name, rate, starts, lines, hz) in [
+            ("1280x1024_72", 72.0, &[0][..], 1065, 72.0),
+            ("640x486_30i", 29.97, &[1, 0], 525, 59.94),
+            ("768x576_25i", 25.0, &[0, 1], 625, 50.0),
+            ("1920x1080_24psf", 24.0, &[0, 540], 1125, 48.0),
+            ("1280x1024_30r2", 29.97, &[0, 0], 2130, 29.97),
+            ("1280x1024_25r3", 25.0, &[0, 0, 0], 3195, 25.0),
+            ("1024x768_96s", 48.0, &[0, 0], 1614, 48.0),
+            ("1280x1024_120s", 60.0, &[0, 0], 2186, 60.0),
+            ("640x480_180q", 60.0, &[0, 0, 0], 1560, 60.0),
+            ("1280x1024_180qi", 30.0, &[1, 1, 1, 0, 0, 0], 3270, 60.0),
+        ] {
+            assert_eq!(load(rate, starts, lines, 1680), Some(hz), "{name}");
+        }
+        assert_eq!(load(0.0, &[0], 1065, 1680), None);
+        assert_eq!(load(60.0, &[0], u32::MAX, u32::MAX), None);
+        c.set(VIDEO_DISABLE_CHANNEL, &[0]);
+        assert_eq!(hz(&c), None);
+    }
+
+    /// `ircombine`'s two-screen combination: each output shows its half, a channel past them is off, and a
+    /// blank of one or of all keeps its size.
+    #[test]
+    fn an_output_shows_its_channels_rectangle() {
+        let mut c = Channels::new(2);
+        let area = (2560, 1024);
+        c.set(VIDEO_LOAD_FORMAT, &format(1, "1280x1024_60.vfo", 1, 1280, 1024));
+        c.set(VIDEO_RESIZE, &[1, 1280, 1023, 1280, 1024, 1, 1, 0]);
+        let half = |x| Picture::Part(Part { x, y: 0, w: 1280, h: 1024 });
+        assert_eq!([c.picture(0, area), c.picture(1, area), c.picture(2, area)], [half(0), half(1280), Picture::Black(1280, 1024)]);
+        // Rows count from the bottom, and a rectangle past the area is cut to it.
+        c.set(VIDEO_RESIZE, &[1, 2000, 99, 1280, 1024, 1, 1, 0]);
+        assert_eq!(c.picture(1, area), Picture::Part(Part { x: 2000, y: 924, w: 560, h: 100 }));
+        c.set(VIDEO_RESIZE, &[1, 2560, 1023, 1280, 1024, 1, 1, 0]);
+        assert_eq!(c.picture(1, area), Picture::Black(1280, 1024));
+        c.set(VIDEO_RESIZE, &[0, 0, 1023, 720, 576, 1, 1, 0]);
+        c.set(VIDEO_CHANNEL_BLANKING, &[0, 1]);
+        assert_eq!(c.picture(0, area), Picture::Black(720, 576));
+        c.set(VIDEO_CHANNEL_BLANKING, &[0, 0]);
+        c.set(VIDEO_TEMP_BLANK, &[1]);
+        assert_eq!(c.picture(0, area), Picture::Black(720, 576));
+    }
+
+    /// A channel copying another shows that one's rectangle and blanking, until it names itself or its source
+    /// stops. The encoder's own blanking does not matter then; another channel's does.
+    #[test]
+    fn a_dependent_channel_shows_its_source() {
+        let mut c = Channels::new(2);
+        let area = (1280, 1024);
+        let part = |x, w| Picture::Part(Part { x, y: 0, w, h: 1024 });
+        c.set(VIDEO_LOAD_FORMAT, &format(1, "640x486_30i.vfo", 1, 640, 486));
+        c.set(VIDEO_RESIZE, &[1, 640, 1023, 640, 1024, 1, 1, 0]);
+        assert_eq!(c.picture(1, area), part(640, 640));
+        c.set(VIDEO_VAMPIRE, &[1, 0, 640, 486, 1, 5, 3]);
+        c.set(VIDEO_CHANNEL_BLANKING, &[1, 1]);
+        assert_eq!(c.picture(1, area), part(0, 1280));
+        c.set(VIDEO_CHANNEL_BLANKING, &[0, 1]);
+        assert_eq!(c.picture(1, area), Picture::Black(1280, 1024));
+        c.set(VIDEO_CHANNEL_BLANKING, &[1, 0]);
+        c.set(VIDEO_DISABLE_CHANNEL, &[0]);
+        assert_eq!(c.picture(1, area), part(640, 640));
+        c.set(VIDEO_VAMPIRE, &[1, 9]);
+        assert_eq!(c.picture(1, area), part(640, 640));
+        c.start(&[]);
+        c.set(VIDEO_LOAD_FORMAT, &format(2, "a.vfo", 1, 640, 486));
+        c.set(VIDEO_CHANNEL_BLANKING, &[2, 0]);
+        c.set(VIDEO_VAMPIRE, &[2, 0]);
+        assert_eq!(c.picture(2, area), part(0, 1280));
+        c.set(VIDEO_CHANNEL_BLANKING, &[2, 1]);
+        assert_eq!(c.picture(2, area), Picture::Black(1280, 1024));
+    }
+
     #[test]
     fn a_whole_stored_combination_replaces_the_built_in_one() {
         let mut image = framed(&[(VIDEO_SETUP_FRAME_BUFFER, vec![1280, 1024, u32::MAX])]);
@@ -796,5 +1083,21 @@ mod tests {
         assert_eq!(back, c);
         back.reset();
         assert_eq!(back, Channels::new(2));
+    }
+
+    /// A command naming these sizes is ignored, and a window would be made this big: a load refuses them.
+    #[test]
+    fn a_saved_channel_no_command_makes_is_refused() {
+        let refused = |spoil: fn(&mut Channel)| {
+            let mut c = Channels::new(2);
+            spoil(&mut c.channel[1]);
+            crate::stream::refusal(|w| c.visit(w), |r| Channels::new(2).visit(r))
+        };
+        assert_eq!(refused(|c| (c.format, c.input) = ((MAX_DIM, MAX_DIM), [MAX_DIM; 4])), "");
+        assert_eq!(refused(|c| c.timing[1] = MAX_FIELDS), "", "a format whose fields all start on lines of their own");
+        let rows: [fn(&mut Channel); 4] = [|c| c.format.0 = MAX_DIM + 1, |c| c.format.1 = u32::MAX, |c| c.input[2] = MAX_DIM + 1, |c| c.timing[1] = MAX_FIELDS + 1];
+        for (i, row) in rows.into_iter().enumerate() {
+            assert!(refused(row).contains("outside the sizes"), "row {i}");
+        }
     }
 }

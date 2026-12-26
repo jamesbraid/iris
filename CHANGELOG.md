@@ -49,6 +49,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   ended the emulator with SIGBUS.
 - `log gr2 on` now works in a normal build and reports the HQ2 commands and GEDMA transfers the model does not
   support. GR2 (Indy and Indigo2).
+- An Onyx2 or Onyx 3000 with an InfiniteReality pipe saves and restores snapshots; both were refused before. Not yet
+  tried with IRIX running.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
@@ -201,6 +203,31 @@ hashes are given where a change is easiest to understand by reading the commit.
 ### Graphics
 
 - An IMPACT no longer fails at its first draw when software Vulkan takes over 30 seconds to compile its shaders.
+- Moving or copying an X window that GL drew in moves its picture, and a screenshot shows it, on a Kona pipe; the place stayed as it was and the screenshot came back black.
+- `glDrawPixels` of byte images blended by their alpha is about one and a half times faster on a Kona pipe.
+- `glDrawPixels` of RGB and RGBA bytes at zoom 1 is 25 to 50 times faster on a Kona pipe.
+- The registers of a Kona pipe's graphics-to-video option read back what was written to them, which SGI's `irsaudit -gvo` diagnostic tests.
+- A Kona pipe's display-generator registers read back what was written to them, which SGI's InfiniteReality diagnostics test.
+- Programs that ask a Kona pipe for the histogram or min/max set-up they made (`glGetHistogramParameterivEXT`, `glGetMinmaxParameterivEXT`) get it back instead of nothing. The results are still not computed.
+- A Kona pipe can carry the graphics-to-video option board: `display = "dg5-2-gvo"` on the `kona` entry.
+- A Kona pipe can show each video channel in a window of its own: `heads = 2` (up to 8 with the DG5-8) on the `kona` entry, on the Onyx2 and the Onyx 3000.
+- Kona pipes run at the refresh rate of the video format `setmon` or `ircombine` loads, not always at 60 Hz.
+- A video combination stored in the pipe's flash (`setmon -x`, `ircombine -destination eeprom`) sets the screen size when the graphics next start; keep the flash with `flash = "FILE"`. InfiniteReality.
+- The X server on an InfiniteReality pipe is told the frame buffer's real pixel depth, Medium on a 1280x1024 screen, not always Small.
+- `hinv -v` on an Onyx 3000 with an InfiniteReality pipe lists the KTOWN2 link board.
+- `model = "ir4"` puts an InfiniteReality4 pipe (1 GB of texture per Raster Manager) in the Onyx2 or Onyx 3000. IRIX 6.5.17 or later drives it.
+- `raster_managers = 4` on a `kona` entry gives an Onyx 3000 pipe four Raster Managers.
+- `display = "dg5-2"` on a `kona` entry fits the two-channel display generator most InfiniteReality pipes had, not the DG5-8. Onyx2, Onyx 3000.
+- On an Onyx2 with two node boards, a Kona pipe's interrupts reach the node IRIX assigned them to.
+- After `machine-stop` and `machine-start`, a program on an InfiniteReality pipe can no longer hang in a buffer swap for up to a minute, until IRIX logs "swapbuffer timeout". Swaps also no longer wait an extra frame when several finish together.
+- `kona status` says why a Kona pipe stopped taking commands. It was only in the log.
+- X on an InfiniteReality pipe no longer loses or misreads a drawing command when the pipe switches between programs in the
+  middle of it. Onyx2 and Onyx 3000.
+- `hinv` and `gfxinfo` on the Onyx 3000 list geometry board 030-1398-002, not the Onyx2's -001.
+- GL visuals with an auxiliary buffer draw; windows using one stayed blank. InfiniteReality.
+- GL picking reports every hit of a selection pass; only the first came back. InfiniteReality.
+- `glGet` of the raster position's colour index and texture coordinates returns them instead of 0. InfiniteReality.
+- `glGet` of the current colour index returns it instead of 0. InfiniteReality (Onyx2, Onyx 3000).
 - IMPACT block fills and VPro drawing are faster on small hosts: fills store whole tile rows at once instead of a
   pixel at a time, and the VPro raster setup does less work per quad. Octane, Indigo2 and the other IMPACT/VPro machines.
 - IMPACT textured drawing is faster in both the raster JIT and the interpreter: the JIT steps its colour and
@@ -365,10 +392,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.
 - The Fuel and the Tezro save and restore snapshots, VPro included, and so do two-node machines: the Origin 2000,
-  the Origin 3200, and the Onyx2 and Onyx 3000 without an InfiniteReality pipe (an Onyx 3000 with a V12). A snapshot
-  loads only with the processor count it was taken with. Fuel, Tezro, Origin 2000, Onyx2, Origin 3200, Onyx 3000.
-- A one-node Origin 2000, and a one-node Onyx2 without a graphics pipe, save and restore snapshots, with one or two
-  processors. Origin 2000, Onyx2.
+  the Origin 3200, the Onyx2 and the Onyx 3000. A snapshot loads only with the processor count it was taken with.
+  Fuel, Tezro, Origin 2000, Onyx2, Origin 3200, Onyx 3000.
+- A one-node Origin 2000 and a one-node Onyx2 save and restore snapshots, with one or two processors.
+  Origin 2000, Onyx2.
 - A snapshot saved while the PROM still ran from processor cache is refused at the save with the reason; before, the
   save succeeded and its load was refused. All MIPS machines.
 - Saved states, and the iPad's resume, load again for a machine whose uncompressed CHD the guest wrote to; they were

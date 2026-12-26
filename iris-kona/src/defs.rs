@@ -335,6 +335,12 @@ pub const XMAP_ID_TABLE_DATA: u32 = 0x11c;
 /// Channel set-up word (the channel is in `XMAP_INDEX`).
 pub const XMAP_CHANNEL_SETUP_DATA: u32 = 0x11d;
 
+/// The display requests that write and read one display-bus word: address, value; and address.
+pub const VIDEO_BUS_WRITE: u32 = 1;
+pub const VIDEO_BUS_READ: u32 = 2;
+/// The id of the read's reply, which has one word.
+pub const BUS_READ_REPLY: u32 = 1;
+
 /// The display request that loads the DAC cursor (263 words; established: the channel, the six
 /// colours as 10-bit values, and 256 image words of two bits a pixel, `pixel = mask << 1 | source`).
 /// The model decodes and keeps the load (`display::dac_cursor`) and does not draw it.
@@ -361,6 +367,9 @@ pub const VIDEO_GET_CHANNEL_ENABLES: u32 = 0x42;
 pub const VIDEO_PLACEMENT_RES: u32 = 0x43;
 pub const VIDEO_GET_FORMAT_INFO: u32 = 0x4a;
 pub const VIDEO_VAMPIRE: u32 = 0x4f;
+pub const VIDEO_LOAD_XILINX: u32 = 0x52;
+/// The GVO's bit in GetBoardConfig's option mask.
+pub const OPTION_GVO: u32 = 0x10;
 
 /// The gamma-map word that means the linear map.
 pub const VIDEO_GAMMA_MAP_LINEAR: u32 = 0xffff_fffe;
@@ -424,6 +433,7 @@ pub mod gl {
     pub const BACK: u32 = 0x405;
     pub const RIGHT: u32 = 0x406;
     pub const FRONT_AND_BACK: u32 = 0x408;
+    pub const AUX0: u32 = 0x409;
     pub const INVALID_ENUM: u32 = 0x500;
     pub const INVALID_OPERATION: u32 = 0x502;
     pub const STACK_OVERFLOW: u32 = 0x503;
@@ -2200,6 +2210,7 @@ pub mod reply {
     /// (the client truncates it to an integer, so set is 1.0), its exact bit pattern inferred.
     pub const CURRENT_WORDS: usize = 13;
     pub const CURRENT_COLOUR: usize = 0;
+    pub const CURRENT_INDEX: usize = 4;
     pub const CURRENT_NORMAL: usize = 5;
     pub const CURRENT_TEXTURE: usize = 8;
     pub const CURRENT_EDGE_FLAG: usize = 12;
@@ -2209,6 +2220,8 @@ pub mod reply {
     /// handler's push order is not separately decoded.
     pub const RASTER_WORDS: usize = 15;
     pub const RASTER_COLOUR: usize = 0;
+    pub const RASTER_INDEX: usize = 4;
+    pub const RASTER_TEXTURE: usize = 5;
     pub const RASTER_POSITION: usize = 9;
     pub const RASTER_VALID: usize = 13;
     /// Feedback vertices: the pipe's formatter scales window x and y by 0.0625 after subtracting

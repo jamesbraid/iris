@@ -1,195 +1,97 @@
-//! The back end's bulk state in the chunk store, for a snapshot.
+//! The back end's bulk state as a snapshot's named parts.
 //!
 //! Every allocated word array of the pixel store (the colour, depth, stencil and
 //! the other words of a pixel's record, and the display-ID, overlay and popup
-//! planes beside them) and the cursor's glyph memory are written as 64 KiB chunks
-//! of big-endian words. A chunk of all zeros is not written: its place in the
-//! list holds `ZERO`, so a mostly empty array costs a list of markers. An
-//! allocated array that is all zero still gets its entry, so a restored store
+//! planes beside them) is a part, `pixel-<position>`, and so are the cursor's
+//! glyph memory, `cursor-ram`, and each texture page held, `texture-g<plane>-<page>`.
+//! An allocated array that is all zero still gets its part, so a restored store
 //! allocates what the saved one had (the store's hash tells an unallocated array
 //! from a zero one).
 //!
 //! Not saved here: the tile ring and the draw-state table (the board is
-//! quiesced, so both are empty), the composed frame and the baked display tables
-//! (rebuilt from the tables as loaded). The small state (the pipe's registers,
-//! the display tables, the contexts) is the machine's `Saveable` part, which
-//! this module does not cover. A snapshot loads only into the build that saved it.
+//! stopped, so both are empty), the composed frame and the baked display tables
+//! (rebuilt from the tables as loaded), and the small state (the pipe's registers,
+//! the display tables, the contexts), which is the board's `state` part.
 
 use super::display::tables::Tables;
-use super::store::texture::{Page, PAGE_WORDS, PLANES};
+use super::store::texture::{Page, PLANES};
 use super::store::{PixelStore, POSITIONS};
-use crate::chunk_store::{ChunkHash, ChunkStore, CHUNK_SIZE};
-use serde::{Deserialize, Serialize};
-use std::io;
+use crate::traits::BoardParts;
 
-/// The hash a zero chunk's place holds; the store never holds a chunk by it.
-pub const ZERO: ChunkHash = [0; 32];
-
-/// One saved memory: its name and its chunks, in order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KonaChunk {
-    pub name: String,
-    pub hashes: Vec<ChunkHash>,
-}
-
-const WORDS: usize = CHUNK_SIZE / 4;
-
-/// Bytes as chunks, with a zero chunk's place holding `ZERO`.
-pub fn put_bytes(cs: &ChunkStore, bytes: &[u8]) -> io::Result<Vec<ChunkHash>> {
-    bytes.chunks(CHUNK_SIZE).map(|c| if c.iter().all(|&b| b == 0) { Ok(ZERO) } else { cs.put(c) }).collect()
-}
-
-/// What `put_bytes` wrote, `len` bytes of it.
-pub fn get_bytes(cs: &ChunkStore, hashes: &[ChunkHash], len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(len);
-    for (i, h) in hashes.iter().enumerate() {
-        let want = (len.saturating_sub(i * CHUNK_SIZE)).min(CHUNK_SIZE);
-        if *h == ZERO {
-            out.resize(out.len() + want, 0);
-        } else {
-            let b = cs.get(h).map_err(|e| format!("chunk {i}: {e}"))?;
-            if b.len() != want {
-                return Err(format!("chunk {i} holds {} bytes, not {want}", b.len()));
-            }
-            out.extend_from_slice(&b);
-        }
-    }
-    if out.len() != len {
-        return Err(format!("{} bytes saved, {len} expected", out.len()));
-    }
-    Ok(out)
-}
-
-fn put(cs: &ChunkStore, words: &[u32]) -> io::Result<Vec<ChunkHash>> {
-    let mut bytes = Vec::with_capacity(CHUNK_SIZE);
-    words
-        .chunks(WORDS)
-        .map(|c| {
-            if c.iter().all(|&w| w == 0) {
-                return Ok(ZERO);
-            }
-            bytes.clear();
-            c.iter().for_each(|w| bytes.extend_from_slice(&w.to_be_bytes()));
-            cs.put(&bytes)
-        })
-        .collect()
-}
-
-fn get(cs: &ChunkStore, hashes: &[ChunkHash], len: usize) -> Result<Vec<u32>, String> {
-    // A manifest is data: more or fewer chunks than the array needs is refused before any is read.
-    if hashes.len() != len.div_ceil(WORDS) {
-        return Err(format!("{} chunks for {len} words", hashes.len()));
-    }
-    let mut words = Vec::with_capacity(len);
-    for (i, h) in hashes.iter().enumerate() {
-        let want = (len - i * WORDS).min(WORDS);
-        if *h == ZERO {
-            words.resize(words.len() + want, 0);
-            continue;
-        }
-        let bytes = cs.get(h).map_err(|e| format!("chunk {i}: {e}"))?;
-        if bytes.len() != want * 4 {
-            return Err(format!("chunk {i} holds {} bytes, not {}", bytes.len(), want * 4));
-        }
-        words.extend(bytes.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])));
-    }
-    if words.len() != len {
-        return Err(format!("{} words saved, {len} expected", words.len()));
-    }
-    Ok(words)
-}
-
-/// Save the store's allocated arrays and the cursor memory.
-pub fn save(store: &PixelStore, tables: &Tables, cs: &ChunkStore) -> io::Result<Vec<KonaChunk>> {
-    let mut out = Vec::new();
+/// Save the store's allocated arrays, the cursor memory and the texture pages held.
+pub fn save(store: &PixelStore, tables: &Tables) -> BoardParts {
+    let mut out = BoardParts::new();
     for w in store.allocated() {
         let a = store.array(w).expect("allocated");
         // SAFETY: `i` is below the array's length.
-        let words: Vec<u32> = (0..a.len()).map(|i| unsafe { a.load(i) }).collect();
-        out.push(KonaChunk { name: format!("pixel-{w}"), hashes: put(cs, &words)? });
+        out.push((format!("pixel-{w}"), (0..a.len()).map(|i| unsafe { a.load(i) }).collect()));
     }
-    out.push(KonaChunk { name: "cursor-ram".into(), hashes: put(cs, tables.cursor_words())? });
-    // Texture memory: each plane that holds pages, by its number and the length of its page table (both in the
-    // name), one chunk to a page and a zero marker where the table has no page. A page is one chunk long.
+    out.push(("cursor-ram".into(), tables.cursor_words().to_vec()));
     let tex = store.texture();
     for (plane, pages) in tex.used() {
-        let hashes = (0..pages)
-            .map(|pg| match tex.page(plane, pg) {
-                Some(p) => Ok(put(cs, p)?.remove(0)),
-                None => Ok(ZERO),
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        out.push(KonaChunk { name: format!("texture-g{plane}-{pages}"), hashes });
+        out.extend((0..pages).filter_map(|n| Some((format!("texture-g{plane}-{n}"), tex.page(plane, n)?.to_vec()))));
     }
-    Ok(out)
+    out
 }
 
-/// A snapshot's bulk state read into memory and checked, ready to apply.
-pub struct Prepared {
-    data: Vec<(usize, Vec<u32>)>,
-    cursor: Vec<u32>,
+/// A snapshot's bulk state, checked and ready to apply.
+pub struct Prepared<'a> {
+    data: Vec<(usize, &'a [u32])>,
+    cursor: &'a [u32],
     /// Texture memory's planes, by number.
     planes: Vec<(u16, Vec<Option<Box<Page>>>)>,
 }
 
-/// Read and check every chunk `save` wrote for a store and tables of the same configuration, and
-/// change nothing.
-pub fn prepare(store: &PixelStore, tables: &Tables, cs: &ChunkStore, list: &[KonaChunk]) -> Result<Prepared, String> {
-    let mut arrays = Vec::new();
-    let mut cursor = None;
-    let mut texture = Vec::new();
-    for c in list {
-        if let Some((p, n)) = c.name.strip_prefix("texture-g").and_then(|r| r.split_once('-')).and_then(|(p, n)| Some((p.parse::<u16>().ok()?, n.parse::<usize>().ok()?))) {
-            if p as usize >= PLANES || texture.iter().any(|&(q, _, _)| q == p) {
-                return Err(format!("chunk {} names no texture plane or repeats one", c.name));
-            }
-            if n > store.texture().plane_pages() || c.hashes.len() != n {
-                return Err(format!("{}: the saved plane is past a bank of one raster manager's memory", c.name));
-            }
-            texture.push((p, n, c));
-            continue;
-        }
-        match c.name.strip_prefix("pixel-").map(str::parse::<usize>) {
-            Some(Ok(w)) if w < POSITIONS => arrays.push((w, c)),
-            Some(_) => return Err(format!("chunk {} names no word position", c.name)),
-            None if c.name == "cursor-ram" => cursor = Some(c),
-            None => return Err(format!("unknown chunk {}", c.name)),
-        }
-    }
-    let entries = store.width() as usize * store.height() as usize;
-    let mut data = Vec::new();
-    for (w, c) in arrays {
-        data.push((w, get(cs, &c.hashes, entries).map_err(|e| format!("{}: {e}", c.name))?));
-    }
-    let cursor = match cursor {
-        Some(c) => get(cs, &c.hashes, tables.cursor_words().len()).map_err(|e| format!("cursor-ram: {e}"))?,
-        None => vec![0; tables.cursor_words().len()],
-    };
-    let mut planes = Vec::new();
+/// Check every part `save` made of a board whose managed area is `area`, for the texture memory and tables
+/// of the same configuration, and change nothing.
+pub fn prepare<'a>(store: &PixelStore, area: (u32, u32), tables: &Tables, parts: &'a [(String, Vec<u32>)]) -> Result<Prepared<'a>, String> {
+    let entries = area.0 as usize * area.1 as usize;
+    let (mut data, mut cursor) = (Vec::new(), None);
+    let mut planes: Vec<(u16, Vec<Option<Box<Page>>>)> = Vec::new();
     let mut held = 0;
-    for (p, n, c) in texture {
-        let mut pages = Vec::with_capacity(n);
-        for (i, h) in c.hashes.iter().enumerate() {
-            if *h == ZERO {
-                pages.push(None);
-                continue;
+    for (name, words) in parts {
+        let sized = |n: usize| if words.len() == n { Ok(()) } else { Err(format!("{name}: {} words saved, {n} expected", words.len())) };
+        if name == "cursor-ram" {
+            sized(tables.cursor_words().len())?;
+            if cursor.replace(&words[..]).is_some() {
+                return Err(format!("part {name} is there twice"));
             }
-            let words = get(cs, std::slice::from_ref(h), PAGE_WORDS).map_err(|e| format!("{} page {i}: {e}", c.name))?;
-            pages.push(Some(Box::<Page>::try_from(words.into_boxed_slice()).map_err(|_| "a page is not PAGE_WORDS long".to_string())?));
+        } else if let Some(w) = name.strip_prefix("pixel-") {
+            let w = w.parse::<usize>().ok().filter(|&w| w < POSITIONS && data.iter().all(|&(o, _)| o != w)).ok_or_else(|| format!("part {name} names no word position or repeats one"))?;
+            sized(entries)?;
+            data.push((w, &words[..]));
+        } else if let Some((p, n)) = name.strip_prefix("texture-g").and_then(|r| r.split_once('-')) {
+            let (Ok(p), Ok(n)) = (p.parse::<u16>(), n.parse::<usize>()) else { return Err(format!("unknown part {name}")) };
+            if p as usize >= PLANES || n >= store.texture().plane_pages() {
+                return Err(format!("part {name} is outside one raster manager's texture memory"));
+            }
+            let at = planes.iter().position(|&(q, _)| q == p).unwrap_or_else(|| {
+                planes.push((p, Vec::new()));
+                planes.len() - 1
+            });
+            let pages = &mut planes[at].1;
+            if pages.len() <= n {
+                pages.resize_with(n + 1, || None);
+            }
+            let page = Box::<Page>::try_from(words.clone().into_boxed_slice()).map_err(|_| format!("part {name} is not a page long"))?;
+            if pages[n].replace(page).is_some() {
+                return Err(format!("part {name} is there twice"));
+            }
             held += 1;
+        } else {
+            return Err(format!("unknown part {name}"));
         }
-        planes.push((p, pages));
     }
     if held > store.texture().cap_pages() {
         return Err(format!("{held} texture pages saved, past the {} the product's memory holds", store.texture().cap_pages()));
     }
-    Ok(Prepared { data, cursor, planes })
+    Ok(Prepared { data, cursor: cursor.ok_or("the cursor memory is missing")?, planes })
 }
 
 /// Put what `prepare` read into the store and tables: every array the snapshot names is allocated
 /// and filled, and the others are zeroed, so the store reads as it did when saved.
 pub fn apply(store: &PixelStore, tables: &mut Tables, p: Prepared) -> Result<(), String> {
-    // SAFETY: the caller drained the back end's tiles (`apply_chunks`), and nothing draws until this returns.
+    // SAFETY: the caller drained the back end's tiles (`apply_parts`), and nothing draws until this returns.
     unsafe { store.reset() };
     // SAFETY: as above.
     let mut texture = unsafe { store.texture().exclusive() };
@@ -200,11 +102,11 @@ pub fn apply(store: &PixelStore, tables: &mut Tables, p: Prepared) -> Result<(),
     }
     for (w, words) in p.data {
         store.ensure(w);
-        let a = store.array(w).ok_or("no array after ensure")?;
+        let a = store.array(w).filter(|a| a.len() == words.len()).ok_or("the pixel store is not the size saved")?;
         // SAFETY: the array holds `entries` words.
         words.iter().enumerate().for_each(|(i, &v)| unsafe { a.store(i, v) });
     }
-    tables.load_cursor_words(&p.cursor);
+    tables.load_cursor_words(p.cursor);
     Ok(())
 }
 
@@ -213,13 +115,8 @@ mod tests {
     use super::*;
     use crate::back::store::{DID_PLANE, POPUP_PLANE};
     use crate::back::KonaBackend;
+    use crate::back::store::texture::PAGE_WORDS;
     use crate::KonaConfig;
-    use crate::test_temp::TempPath;
-
-    /// A chunk store's directory that goes with the test, however it ends.
-    fn dir(tag: &str) -> TempPath {
-        TempPath::dir(&format!("kona-snap-{tag}"))
-    }
 
     fn board() -> KonaBackend {
         KonaBackend::new(KonaConfig { managed: (200, 100), ..KonaConfig::default() })
@@ -239,60 +136,41 @@ mod tests {
 
     /// Save, load into a fresh board, save again: the store reads the same, the
     /// arrays allocated are the same (an allocated zero array too), and the second save
-    /// writes the same chunk lists.
+    /// makes the same parts.
     #[test]
     fn a_saved_store_restores_into_a_fresh_board_and_saves_the_same() {
-        let d = dir("round");
-        let cs = ChunkStore::new(&*d);
         let mut a = drawn();
-        let first = a.save_chunks(&cs).unwrap();
+        let first = a.save_parts();
         let mut b = board();
-        b.load_chunks(&cs, &first).unwrap();
+        b.load_parts(&first).unwrap();
         assert_eq!(b.store.checksum(), a.store.checksum());
         assert_eq!(b.store.allocated(), a.store.allocated());
         assert_eq!(b.store.read(7, 9, 1), 0xff12_3456);
-        assert_eq!(b.save_chunks(&cs).unwrap(), first, "save, load, save");
+        assert_eq!(b.save_parts(), first, "save, load, save");
     }
 
-    /// A chunk of zeros is not written, and its place holds the zero hash.
-    #[test]
-    fn zero_chunks_are_not_stored() {
-        let d = dir("zero");
-        let cs = ChunkStore::new(&*d);
-        let mut a = drawn();
-        let list = a.save_chunks(&cs).unwrap();
-        let popup = list.iter().find(|c| c.name == format!("pixel-{POPUP_PLANE}")).unwrap();
-        assert!(popup.hashes.iter().all(|h| *h == ZERO), "an all-zero array is all zero markers");
-        assert!(!cs.has(&ZERO));
-        let colour = list.iter().find(|c| c.name == "pixel-1").unwrap();
-        assert!(colour.hashes.iter().any(|h| *h != ZERO) && colour.hashes.iter().all(|h| *h == ZERO || cs.has(h)));
-    }
-
-    /// A missing chunk is refused and the board is left as it was; so is a name no
-    /// store position has.
+    /// A part of the wrong length, a missing cursor memory and an unknown name are refused, and the
+    /// board is left as it was.
     #[test]
     fn a_bad_snapshot_leaves_the_board_alone() {
-        let d = dir("bad");
-        let cs = ChunkStore::new(&*d);
         let mut a = drawn();
-        let list = a.save_chunks(&cs).unwrap();
+        let list = a.save_parts();
         let mut b = board();
         b.store.write(1, 1, 1, 77);
         let before = b.store.checksum();
-        let gone = list.iter().find(|c| c.name == "pixel-1").unwrap().hashes.iter().find(|h| **h != ZERO).copied().unwrap();
-        std::fs::remove_file(cs.path_for(&gone)).unwrap();
-        assert!(b.load_chunks(&cs, &list).is_err());
+        let mut short = list.clone();
+        short.iter_mut().find(|p| p.0 == "pixel-1").unwrap().1.pop();
+        assert!(b.load_parts(&short).unwrap_err().contains("pixel-1"));
+        assert!(b.load_parts(&list[..0]).unwrap_err().contains("cursor"));
+        for odd in ["pixel-9999", "nonsense"] {
+            assert!(b.load_parts(&[(odd.into(), vec![])]).unwrap_err().contains(odd));
+        }
         assert_eq!(b.store.checksum(), before);
-        let odd = [KonaChunk { name: "pixel-9999".into(), hashes: vec![] }];
-        assert!(b.load_chunks(&cs, &odd).unwrap_err().contains("no word position"));
-        assert!(b.load_chunks(&cs, &[KonaChunk { name: "nonsense".into(), hashes: vec![] }]).is_err());
     }
 
     /// The cursor memory comes back with its registers: the glyph the host sees is the same.
     #[test]
     fn the_cursor_memory_is_restored() {
-        let d = dir("cursor");
-        let cs = ChunkStore::new(&*d);
         let mut a = board();
         {
             let mut t = a.tables.lock();
@@ -303,7 +181,7 @@ mod tests {
             t.indirect(0x102, 34 | 33 << 13);
             t.indirect(0x103, 2);
         }
-        let list = a.save_chunks(&cs).unwrap();
+        let list = a.save_parts();
         let mut b = board();
         {
             // The registers are the small state, saved elsewhere; set as a restore would.
@@ -312,43 +190,38 @@ mod tests {
             t.indirect(0x102, 34 | 33 << 13);
             t.indirect(0x103, 2);
         }
-        b.load_chunks(&cs, &list).unwrap();
-        assert_eq!(b.tables.lock().snapshot().hw_cursor(), a.tables.lock().snapshot().hw_cursor());
-        assert!(b.tables.lock().snapshot().hw_cursor().is_some());
+        b.load_parts(&list).unwrap();
+        assert_eq!(b.tables.lock().snapshot().hw_cursor(0, (0, 0)), a.tables.lock().snapshot().hw_cursor(0, (0, 0)));
+        assert!(b.tables.lock().snapshot().hw_cursor(0, (0, 0)).is_some());
     }
 
     #[test]
     fn texture_memory_is_restored_by_page() {
-        let d = dir("texture");
-        let cs = ChunkStore::new(&*d);
         let mut a = board();
         let t = a.store.texture();
         assert!(t.ex().set(2, 0, 0xff01_0203) && t.ex().set(2, 69_999, 0xff0a_0b0c) && t.ex().set(5, 17, 7));
-        let list = a.save_chunks(&cs).unwrap();
-        let named = |n: &str| list.iter().find(|c| c.name == n).map(|c| c.hashes.iter().filter(|h| **h != ZERO).count());
-        assert_eq!((named("texture-g2-5"), named("texture-g5-1")), (Some(2), Some(1)), "a chunk to a held page, a marker to the rest");
+        let list = a.save_parts();
+        let pages: Vec<_> = list.iter().map(|p| &p.0[..]).filter(|n| n.starts_with("texture")).collect();
+        assert_eq!(pages, ["texture-g2-0", "texture-g2-4", "texture-g5-0"], "a part to a held page");
         let mut b = board();
-        b.load_chunks(&cs, &list).unwrap();
+        b.load_parts(&list).unwrap();
         let t = b.store.texture();
         assert_eq!((t.used(), t.get(2, 0), t.get(2, 69_999), t.get(5, 17), t.resident_pages()), (vec![(2, 5), (5, 1)], 0xff01_0203, 0xff0a_0b0c, 7, 3));
-        assert_eq!(b.save_chunks(&cs).unwrap(), list);
+        assert_eq!(b.save_parts(), list);
     }
 
-    /// A plane that is not one, is repeated or is longer than a bank, a table of the wrong length, pages past the
-    /// ceiling, and the older layouts' chunks, are refused.
+    /// A plane or a page that is not one, a page there twice or of the wrong length, and pages past the ceiling are
+    /// refused.
     #[test]
-    fn texture_planes_from_a_snapshot_are_checked() {
-        let d = dir("texture-planes");
-        let cs = ChunkStore::new(&*d);
+    fn texture_pages_from_a_snapshot_are_checked() {
         let mut a = board();
         assert!(a.store.texture().ex().set(1, 0, 1));
-        let list = a.save_chunks(&cs).unwrap();
-        let h = put(&cs, &[0; PAGE_WORDS]).unwrap();
-        let with = |name: &str, n: usize| -> Vec<KonaChunk> { list.iter().cloned().chain([KonaChunk { name: name.into(), hashes: h.iter().cycle().take(n).copied().collect() }]).collect() };
-        let past = format!("texture-g3-{}", a.store.texture().plane_pages() + 1);
-        for (name, n) in [("texture-g1-1", 1), (&format!("texture-g{PLANES}-1"), 1), ("texture-g3-2", 1), (past.as_str(), a.store.texture().plane_pages() + 1), ("texture-g9-999999999999", 1), ("texture-p3-8", 1), ("texture-8", 1)] {
-            assert!(board().load_chunks(&cs, &with(name, n)).is_err(), "{name}");
+        let list = a.save_parts();
+        let with = |name: &str, words: usize| -> BoardParts { list.iter().cloned().chain([(name.into(), vec![0; words])]).collect() };
+        let past = format!("texture-g3-{}", a.store.texture().plane_pages());
+        for (name, words) in [("texture-g1-0", PAGE_WORDS), (&format!("texture-g{PLANES}-0"), PAGE_WORDS), ("texture-g3-2", 1), (past.as_str(), PAGE_WORDS), ("texture-p3-8", PAGE_WORDS), ("texture-8", PAGE_WORDS)] {
+            assert!(board().load_parts(&with(name, words)).is_err(), "{name}");
         }
-        assert!(board().load_chunks(&cs, &with("texture-g3-1", 1)).is_ok());
+        assert!(board().load_parts(&with("texture-g3-0", PAGE_WORDS)).is_ok());
     }
 }

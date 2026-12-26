@@ -121,6 +121,11 @@ impl InterruptController for PipeHosts {
             h.irq.set_line(line, level);
         }
     }
+
+    /// The Hub forwards the packet to the node its address names.
+    fn packet(&self, source: u8, address: u64, line: u32, level: bool) -> bool {
+        self.host().is_some_and(|h| h.irq.packet(source, address, line, level))
+    }
 }
 
 impl PipeHosts {
@@ -461,6 +466,8 @@ fn onyx2(
         Some((product, board)) => {
             let pipe_hosts = Arc::new(PipeHosts { widget: OnceLock::new(), up: upstream() });
             let kona_cfg = KonaConfig::new(product, board.raster_managers.into())?
+                .with_display(board.display)
+                .with_heads(board.heads)?
                 .with_host_widget(owner_widget)?
                 .with_widget(GRAPHICS_WIDGET)?
                 .with_pool(cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile);
@@ -502,15 +509,13 @@ fn onyx2(
     let mut leaves = flash_part(flash);
     leaves.extend(attach_mediaio(timers, cfg, &pci_bridge, &mut io)?);
     add_snapshot_parts(&mut io, leaves, vec![("xbow".into(), xbow.clone())]);
-    if pipe.is_some() {
-        if let Some(s) = io.snapshot.as_mut() {
-            s.refusal.get_or_insert_with(|| "its InfiniteReality pipe has no saved state wired in".into());
-        }
+    if let (Some(s), Some(p)) = (io.snapshot.as_mut(), &pipe) {
+        s.boards.push(("kona".into(), crate::snapshot::BoardList::Kona, p.clone()));
     }
     status.set_scsi_wide(true);
     io.status = Some(status);
     if let Some(p) = pipe {
-        io.displays.push(p.display());
+        io.displays.extend_from_slice(p.displays());
         io.devices.push(p.clone());
         io.monitor.push(p.clone());
         let reset = std::mem::replace(&mut io.reset, Box::new(|| {}));

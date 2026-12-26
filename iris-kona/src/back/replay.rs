@@ -27,10 +27,10 @@
 use crate::tests::TestHost;
 use crate::test_temp::TempPath;
 use super::super::defs::{ACTIVITY, CAUSE_VIDEO, CREDIT, INT_CAUSE, PROBE};
-use super::super::ident::{KonaConfig, Product};
+use super::super::ident::{KonaConfig, Product, CONFIG_SIZE};
 use super::super::Kona;
 use super::census::Census;
-use crate::traits::{Resettable, BUS_BUSY, BUS_OK};
+use crate::traits::{Resettable, SaveableBoard, BUS_BUSY, BUS_OK};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -320,6 +320,27 @@ pub(super) struct Report {
     pub exact_runs_lost: Vec<(u64, usize)>,
 }
 
+/// Words of the configuration reply that this board answers otherwise than the recorder, which left them 0.
+const REPLY_WORDS: &[(usize, u32)] = &[
+    // The option type of a DG5 with no option board, as the display firmware's init_config stores it.
+    (0x18, 7),
+    (0x48, 1),
+    // Medium pixel depth, which the display firmware's SetupFrameBuffer picks at its start.
+    (0x8c, 1),
+];
+
+/// The writes to guest memory the recording shows, with `REPLY_WORDS` as this board answers them.
+fn expected_writes(records: &[Rec]) -> Vec<(u8, u64, Vec<u8>)> {
+    let mut writes: Vec<_> = records.iter().filter_map(|r| if let Rec::DmaWrite { src, addr, bytes } = r { Some((*src, *addr, bytes.clone())) } else { None }).collect();
+    for (_, _, bytes) in writes.iter_mut().filter(|(_, _, b)| b.len() == CONFIG_SIZE) {
+        for &(at, word) in REPLY_WORDS {
+            assert_eq!(bytes[at..at + 4], [0; 4], "the recorder's word at {at:#x}");
+            bytes[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+    }
+    writes
+}
+
 /// Merge consecutive writes that touch end to start into runs.
 fn runs(writes: impl IntoIterator<Item = (u64, Vec<u8>)>) -> Vec<(u64, Vec<u8>)> {
     let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -473,11 +494,7 @@ pub(super) fn replay_into(rec: &Recording, behind: Behind) -> Result<(Report, Ce
 
     // Writes: as byte maps, so chunking does not matter, and as runs, so
     // order does.
-    let recorded: Vec<(u8, u64, Vec<u8>)> = rec
-        .records
-        .iter()
-        .filter_map(|r| if let Rec::DmaWrite { src, addr, bytes } = r { Some((*src, *addr, bytes.clone())) } else { None })
-        .collect();
+    let recorded = expected_writes(&rec.records);
     let board_all = host.recorded().writes.lock().clone();
     let board: Vec<(u64, Vec<u8>)> = board_all.iter().map(|(_, a, d)| (*a, d.clone())).collect();
     let mut rec_final: BTreeMap<u64, (u8, u8)> = BTreeMap::new();
@@ -548,10 +565,7 @@ pub(super) fn replay_into(rec: &Recording, behind: Behind) -> Result<(Report, Ce
     rep.exact_until = census.first_long_drop.unwrap_or(rep.records);
     let before = |at: usize| at < rep.exact_until;
     let exact_board = runs(board_all.iter().filter(|(at, ..)| before(*at)).map(|(_, a, d)| (*a, d.clone())));
-    let exact_rec = runs(rec.records.iter().enumerate().filter(|(at, _)| before(*at)).filter_map(|(_, r)| match r {
-        Rec::DmaWrite { addr, bytes, .. } => Some((*addr, bytes.clone())),
-        _ => None,
-    }));
+    let exact_rec = runs(expected_writes(&rec.records[..rep.exact_until]).into_iter().map(|(_, a, d)| (a, d)));
     let mut at = 0;
     for run in &exact_board {
         rep.exact_runs.1 += 1;
@@ -682,9 +696,8 @@ pub(super) fn play<'a>(kona: &Kona, records: impl Iterator<Item = &'a Rec>) {
 }
 
 /// The GL demo recording played into a second board loaded from a snapshot of the first at each of `splits`
-/// (record numbers; the snapshot is taken at the first record from there on where the stream is between
-/// commands) and driven from then on with it. At each of `checks` (record numbers; the first record from
-/// there on, once every snapshot is taken, where the stream is between commands) every second board is compared with the first: the chunks
+/// (record numbers) and driven from then on with it. At each of `checks` (record numbers; the first record
+/// from there on once every snapshot is taken) every second board is compared with the first: the parts
 /// it saves (the store, the texture arena and the small state) and its hash. Returns the record each snapshot
 /// was taken at, and for each check the record it was made at and the boards that differed.
 pub(super) fn gl_resume(path: &std::path::Path, splits: &[usize], checks: &[usize]) -> Result<(Vec<usize>, Vec<(usize, Vec<usize>)>), String> {
@@ -708,8 +721,6 @@ pub(super) fn gl_resume(path: &std::path::Path, splits: &[usize], checks: &[usiz
         Ok((Kona::new(KonaConfig { probe: probe.unwrap_or(0), ..cfg.clone() }, host.clone(), host.clone(), crate::tests::test_status(), None)?, host))
     };
     let (a, a_host) = make()?;
-    let saves = TempPath::dir("kona-gl-resume");
-    let cs = crate::chunk_store::ChunkStore::new(&*saves);
     let mut seconds: Vec<Arc<Kona>> = Vec::new();
     let (mut taken, mut done) = (Vec::new(), Vec::new());
     let mut stream = open()?;
@@ -722,29 +733,26 @@ pub(super) fn gl_resume(path: &std::path::Path, splits: &[usize], checks: &[usiz
             play(b, std::iter::once(&r));
         }
         for (k, &split) in splits.iter().enumerate() {
-            // A snapshot is refused between the words of a command; the next record that is not.
             if index >= split && taken.len() == k {
-                if let Ok(saved) = a.save_chunks(&cs) {
-                    let (b, b_host) = make()?;
-                    b.load_chunks(&cs, &saved)?;
-                    // The second board's memory reads continue where the first's have got to.
-                    b_host.recorded().continue_from(a_host.recorded());
-                    taken.push(index);
-                    seconds.push(b);
-                }
+                let (metadata, saved) = a.snapshot_parts()?;
+                let (b, b_host) = make()?;
+                b.restore_snapshot_parts(&metadata, &saved)?;
+                // The second board's memory reads continue where the first's have got to.
+                b_host.recorded().continue_from(a_host.recorded());
+                taken.push(index);
+                seconds.push(b);
             }
         }
         if let Some(&at) = checks.get(done.len()).filter(|&&at| index >= at && taken.len() == splits.len()) {
-            if let Ok(ours) = a.save_chunks(&cs) {
-                let hash = monitor(&a, &["hash"])?;
-                let mut differ = Vec::new();
-                for (k, b) in seconds.iter().enumerate() {
-                    if b.save_chunks(&cs).map_err(|e| e.to_string())? != ours || monitor(b, &["hash"])? != hash {
-                        differ.push(k);
-                    }
+            let ours = a.snapshot_parts()?;
+            let hash = monitor(&a, &["hash"])?;
+            let mut differ = Vec::new();
+            for (k, b) in seconds.iter().enumerate() {
+                if b.snapshot_parts()? != ours || monitor(b, &["hash"])? != hash {
+                    differ.push(k);
                 }
-                done.push((index.max(at), differ));
             }
+            done.push((index.max(at), differ));
         }
     }
     Ok((taken, done))
@@ -1112,9 +1120,9 @@ mod tests {
         twice.extend(&board[12..]);
         assert!(Recording::parse(&twice).unwrap_err().contains("second board"));
         assert!(Recording::parse(&board[..12]).unwrap_err().contains("no board record"));
-        // The InfiniteReality4 is not modelled.
-        let e = Recording::parse(&Builder::new(2, "ir4").0).unwrap().config().unwrap_err();
-        assert!(e.contains("ir4") && e.contains("ir2e"), "{e}");
+        // A product the model has no row for.
+        let e = Recording::parse(&Builder::new(2, "ir5").0).unwrap().config().unwrap_err();
+        assert!(e.contains("ir5") && e.contains("ir2e"), "{e}");
     }
 
     /// A recording's product picks the pipe, and its texture size has to be
@@ -1126,7 +1134,7 @@ mod tests {
             records: Vec::new(),
             end: None,
         };
-        for (product, mb) in [("ir2", 64), ("ir2e", 64), ("ir3", 256)] {
+        for (product, mb) in [("ir2", 64), ("ir2e", 64), ("ir3", 256), ("ir4", 1024)] {
             let cfg = board(product, mb).config().unwrap();
             assert_eq!(cfg.spec().name, product);
             assert_eq!(cfg.texture_bytes_per_rm(), (mb as u64) << 20);
@@ -1262,26 +1270,17 @@ mod tests {
         let whole = replay_board(&rec, None).unwrap();
         let want = monitor(&whole, &["hash"]).unwrap();
         for &split in splits {
-            let mut split = split.min(rec.records.len());
-            let saves = TempPath::dir(&format!("kona-replay-snap-{split}"));
-            let cs = crate::chunk_store::ChunkStore::new(&*saves);
-            // A snapshot is refused in the middle of a command; take the next record that is not.
-            let (first, saved) = loop {
-                let first = replay_board(&rec, Some(split)).unwrap();
-                match first.save_chunks(&cs) {
-                    Ok(saved) => break (first, saved),
-                    Err(e) if e.to_string().contains("middle of a command") && split < rec.records.len() => split += 1,
-                    Err(e) => panic!("{name} at {split}: {e}"),
-                }
-            };
+            let split = split.min(rec.records.len());
+            let first = replay_board(&rec, Some(split)).unwrap();
+            let saved = first.snapshot_parts().unwrap();
             let second = new_board(&rec).unwrap();
-            second.load_chunks(&cs, &saved).unwrap();
-            let again = second.save_chunks(&cs).unwrap();
-            assert_eq!(saved, again, "{name} at {split}: save, load, save changed the chunks");
+            second.restore_snapshot_parts(&saved.0, &saved.1).unwrap();
+            let again = second.snapshot_parts().unwrap();
+            assert_eq!(saved, again, "{name} at {split}: save, load, save changed the parts");
             assert_eq!(monitor(&first, &["hash"]).unwrap(), monitor(&second, &["hash"]).unwrap(), "{name} at {split}: the store differs after the load");
             play(&second, rec.records.iter().skip(split));
             assert_eq!(monitor(&second, &["hash"]).unwrap(), want, "{name}: resumed at {split} ends with another store");
-            eprintln!("{name}: resumed at {split} of {} records, {} chunk lists", rec.records.len(), saved.len());
+            eprintln!("{name}: resumed at {split} of {} records, {} parts", rec.records.len(), saved.1.len());
         }
     }
 
@@ -1438,6 +1437,8 @@ mod tests {
         let path = dir.join("onyx2-deskside-irix-4dwm.kona.rec");
         assert!(path.exists(), "{} is not there", path.display());
         let rec = Recording::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let replies = rec.records.iter().filter(|r| matches!(r, Rec::DmaWrite { bytes, .. } if bytes.len() == CONFIG_SIZE)).count();
+        assert_eq!(replies, 1, "the configuration replies that `REPLY_WORDS` changes");
         replay_into(&rec, Behind::Real).unwrap()
     }
 
@@ -1447,7 +1448,7 @@ mod tests {
     /// The whole IRIX stream, which the front end can now frame to its end: the
     /// back end sizes the pixel writes' rows, so no word is dropped. What the
     /// recording shows the board wrote to guest memory is what the back end
-    /// writes, byte for byte: the pixel reads' rows (about 250 KB of them, by
+    /// writes, byte for byte but for `REPLY_WORDS`: the pixel reads' rows (about 250 KB of them, by
     /// DMA into host buffers) come out of this store the same as out of the
     /// recorder's, and the two completions that follow them match. Both models
     /// are approximations of one board, so that agreement is a behaviour match

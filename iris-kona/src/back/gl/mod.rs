@@ -54,6 +54,7 @@
 
 pub mod pixels;
 pub mod query;
+pub mod tally;
 pub mod state;
 pub mod texture;
 pub mod vertex;
@@ -74,7 +75,7 @@ pub const TEXCOORD: [u32; 5] = [SET_CURRENT_TEXTURE_COORDINATE_1_COMPONENTS_SING
 
 /// Whether `selector` is one of the commands `GlPath::command` is given.
 pub const fn is_geometry(selector: u32) -> bool {
-    matches!(selector, CLEAR_SELECTED_BUFFERS | SET_COLOUR_CLEAR_VALUE | SET_COLOUR_INDEX_CLEAR_VALUE | SET_COLOUR_INDEX_WRITE_MASK | SET_CURRENT_COLOUR_INDEX_DOUBLE..=SET_CURRENT_COLOUR_INDEX_SIGNED_SHORT | SET_DEPTH_CLEAR_VALUE | SELECT_DRAW_BUFFER | SELECT_CURRENT_MATRIX_STACK..=TRANSLATE_FLOATS | SET_VIEWPORT | SET_SCISSOR_BOX | ENABLE_CAPABILITY | DISABLE_CAPABILITY | SET_FLAT_OR_SMOOTH_SHADING | SET_FACE_CULLING | SET_FRONT_FACE_WINDING | SET_DEPTH_TEST | SET_ALPHA_TEST | SET_STENCIL_TEST | SET_STENCIL_OPERATIONS | SET_STENCIL_WRITE_MASK | SET_BLEND_FACTORS | SET_CONSTANT_BLEND_COLOUR | SET_BLEND_EQUATION | SET_LOGIC_OPERATION | SET_COLOUR_WRITE_MASK | SET_DEPTH_WRITE_MASK | SET_POLYGON_OFFSET | SET_STENCIL_CLEAR_VALUE | SET_LINE_WIDTH | SET_POINT_SIZE | SET_LINE_STIPPLE | SET_MULTISAMPLE_PATTERN | SET_MULTISAMPLE_COVERAGE_MASK | SET_TEXTURE_ENVIRONMENT_PARAMETER_FLOAT_FORM | SET_TEXTURE_ENVIRONMENT_PARAMETER_INTEGER_FORM | SET_LIGHT_PARAMETER_FLOAT_FORM | SET_LIGHT_PARAMETER_INTEGER_FORM | SET_LIGHTING_MODEL_PARAMETER_FLOAT_FORM | SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM | SET_MATERIAL_PARAMETER_FLOAT_FORM | BEGIN_FIRST..=BEGIN_LAST | BEGIN_PRIMITIVE_RECTANGLE | END | SET_CURRENT_COLOUR_3_COMPONENTS_SIGNED_BYTE..=SET_CURRENT_COLOUR_4_COMPONENTS_UNSIGNED_32_BIT_INTEGER | SET_CURRENT_NORMAL_3_COMPONENTS_SIGNED_BYTE..=SET_CURRENT_NORMAL_3_COMPONENTS_SIGNED_SHORT | SET_CURRENT_TEXTURE_COORDINATE_1_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_2_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_2_COMPONENTS_SIGNED_SHORT | SET_CURRENT_TEXTURE_COORDINATE_3_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_4_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_1_COMPONENTS_DOUBLE | SET_CURRENT_TEXTURE_COORDINATE_2_COMPONENTS_DOUBLE | SET_CURRENT_TEXTURE_COORDINATE_3_COMPONENTS_DOUBLE | SET_CURRENT_TEXTURE_COORDINATE_4_COMPONENTS_DOUBLE | SUBMIT_VERTEX_2_COMPONENTS_DOUBLE..=SUBMIT_VERTEX_4_COMPONENTS_SIGNED_SHORT | SET_USER_CLIP_PLANE | TEXTURE_COORDINATE_GENERATION_FLOAT_FORM | SET_CURRENT_EDGE_FLAG)
+    matches!(selector, CLEAR_SELECTED_BUFFERS | SET_COLOUR_CLEAR_VALUE | SET_COLOUR_INDEX_CLEAR_VALUE | SET_COLOUR_INDEX_WRITE_MASK | SET_CURRENT_COLOUR_INDEX_DOUBLE..=SET_CURRENT_COLOUR_INDEX_SIGNED_SHORT | SET_DEPTH_CLEAR_VALUE | SELECT_DRAW_BUFFER | SELECT_CURRENT_MATRIX_STACK..=TRANSLATE_FLOATS | SET_VIEWPORT | SET_SCISSOR_BOX | ENABLE_CAPABILITY | DISABLE_CAPABILITY | SET_FLAT_OR_SMOOTH_SHADING | SET_FACE_CULLING | SET_FRONT_FACE_WINDING | SET_DEPTH_TEST | SET_ALPHA_TEST | SET_STENCIL_TEST | SET_STENCIL_OPERATIONS | SET_STENCIL_WRITE_MASK | SET_BLEND_FACTORS | SET_CONSTANT_BLEND_COLOUR | SET_BLEND_EQUATION | SET_LOGIC_OPERATION | SET_COLOUR_WRITE_MASK | SET_DEPTH_WRITE_MASK | SET_POLYGON_OFFSET | SET_STENCIL_CLEAR_VALUE | SET_LINE_WIDTH | SET_POINT_SIZE | SET_LINE_STIPPLE | SET_MULTISAMPLE_PATTERN | SET_MULTISAMPLE_COVERAGE_MASK | SET_TEXTURE_ENVIRONMENT_PARAMETER_FLOAT_FORM | SET_TEXTURE_ENVIRONMENT_PARAMETER_INTEGER_FORM | SET_LIGHT_PARAMETER_FLOAT_FORM | SET_LIGHT_PARAMETER_INTEGER_FORM | SET_LIGHTING_MODEL_PARAMETER_FLOAT_FORM | SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM | SET_MATERIAL_PARAMETER_FLOAT_FORM | BEGIN_FIRST..=BEGIN_LAST | BEGIN_PRIMITIVE_RECTANGLE | END | SET_CURRENT_COLOUR_3_COMPONENTS_SIGNED_BYTE..=SET_CURRENT_COLOUR_4_COMPONENTS_UNSIGNED_32_BIT_INTEGER | SET_CURRENT_NORMAL_3_COMPONENTS_SIGNED_BYTE..=SET_CURRENT_NORMAL_3_COMPONENTS_SIGNED_SHORT | SET_CURRENT_TEXTURE_COORDINATE_1_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_2_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_2_COMPONENTS_SIGNED_SHORT | SET_CURRENT_TEXTURE_COORDINATE_3_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_4_COMPONENTS_SINGLE_FLOAT | SET_CURRENT_TEXTURE_COORDINATE_1_COMPONENTS_DOUBLE | SET_CURRENT_TEXTURE_COORDINATE_2_COMPONENTS_DOUBLE | SET_CURRENT_TEXTURE_COORDINATE_3_COMPONENTS_DOUBLE | SET_CURRENT_TEXTURE_COORDINATE_4_COMPONENTS_DOUBLE | SUBMIT_VERTEX_2_COMPONENTS_DOUBLE..=SUBMIT_VERTEX_4_COMPONENTS_SIGNED_SHORT | SET_USER_CLIP_PLANE | TEXTURE_COORDINATE_GENERATION_FLOAT_FORM | SET_CURRENT_EDGE_FLAG | SET_UP_HISTOGRAM | SET_UP_MIN_MAX_TRACKING)
 }
 
 /// What the back end does with a GL command, decided by its selector alone.
@@ -263,6 +264,37 @@ impl GlPath {
     /// The managed area, which a draw's clip rectangle is cut to.
     pub fn screen(&self) -> Rect {
         self.screen
+    }
+
+    pub fn set_screen(&mut self, (width, height): (u32, u32)) {
+        self.screen = Rect { x0: 0, y0: 0, x1: width as i32, y1: height as i32 };
+    }
+
+    /// The primitive open, as the stream module reads and writes it: the clip planes it began
+    /// under, its vertices and how many it has taken. The context's `Gl` says whether one is open.
+    pub fn visit<S: crate::stream::Stream>(&mut self, s: &mut S) {
+        for p in self.clip.user.iter_mut() {
+            s.f32s(p);
+        }
+        s.u32(&mut self.clip.user_on);
+        s.u32(&mut self.seen);
+        s.bool(&mut self.texgen);
+        s.bool(&mut self.texgen_normal);
+        let n = s.len(self.prim.len());
+        if s.loading() {
+            if n > MAX_POLY - 12 {
+                s.fail("a saved primitive is longer than the path takes");
+            }
+            self.prim.clear();
+            self.prim.resize(n.min(MAX_POLY - 12), KVertex::default());
+        }
+        for v in self.prim.iter_mut() {
+            for a in [&mut v.h, &mut v.e, &mut v.c, &mut v.cb, &mut v.t] {
+                s.f32s(a);
+            }
+            s.u32(&mut v.oc);
+            s.bool(&mut v.edge);
+        }
     }
 
     /// A path for a managed area of `screen` pixels, width and height.
@@ -510,14 +542,15 @@ impl GlPath {
         }
     }
 
-    /// Add a vertex to the open primitive and draw what it completes.
+    /// Add a vertex to the open primitive and draw what it completes. The contexts share `prim`, so a
+    /// switch between two open primitives can leave more vertices here than the mode holds.
     fn take(&mut self, gl: &mut Gl, v: KVertex, prims: &mut Prims) {
         self.seen += 1;
         let n = self.prim.len();
         match gl.prim {
             BEGIN_PRIMITIVE_POINTS => self.point(gl, v, prims),
             BEGIN_PRIMITIVE_INDEPENDENT_LINES => {
-                if n == 1 {
+                if n >= 1 {
                     let a = self.prim[0];
                     self.prim.clear();
                     self.line(gl, a, v, prims);
@@ -537,7 +570,7 @@ impl GlPath {
             }
             BEGIN_PRIMITIVE_INDEPENDENT_TRIANGLES => {
                 self.prim.push(v);
-                if self.prim.len() == 3 {
+                if self.prim.len() >= 3 {
                     let t = [self.prim[0], self.prim[1], self.prim[2]];
                     self.prim.clear();
                     self.polygon(gl, &t, 2, prims);
@@ -564,7 +597,7 @@ impl GlPath {
             }
             BEGIN_PRIMITIVE_INDEPENDENT_QUADS => {
                 self.prim.push(v);
-                if self.prim.len() == 4 {
+                if self.prim.len() >= 4 {
                     let q = [self.prim[0], self.prim[1], self.prim[2], self.prim[3]];
                     self.prim.clear();
                     self.polygon(gl, &q, 3, prims);
