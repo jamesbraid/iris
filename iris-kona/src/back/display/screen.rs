@@ -2,11 +2,9 @@
 //! machine keeps a clone of the `Arc` and returns it from `get_display`.
 
 use crate::traits::CyclesPtr;
-use crate::display::Renderer;
-use crate::disp::Screen;
 use crate::status::MachineStatus;
 use crate::display::HeadHandle;
-use crate::gfx_display::{DisplayStop, GfxDisplay};
+use crate::gfx_display::GfxDisplay;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -56,17 +54,10 @@ impl Display {
 }
 
 impl GfxDisplay for Display {
-    fn display_stop(&self) -> &DisplayStop { self.head().display_stop() }
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head().renderer_slot() }
-    fn screen(&self) -> &Mutex<Screen> { self.head().screen() }
-    fn request_screenshot(&self) { self.head().request_screenshot(); }
-    fn screenshot_pending(&self) -> bool { self.head().screenshot_pending() }
+    fn head(&self) -> &Arc<HeadHandle> { Display::head(self) }
     fn cycles(&self) -> CyclesPtr { self.status.lock().cycles() }
     fn hw_cursor(&self) -> Option<crate::gfx_display::HwCursor> {
         // Read live from the registers, not from the last composed frame.
         self.tables.get()?.lock().snapshot().hw_cursor()
     }
-    fn request_frame(&self) { self.head().request_frame(); }
-    fn frame_pending(&self) -> bool { self.head().frame_pending() }
-    fn set_capture(&self, on: bool) { self.head().set_capture(on); }
 }

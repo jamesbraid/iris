@@ -5706,14 +5706,8 @@ impl Drop for Rex3 {
 }
 
 impl crate::gfx_display::GfxDisplay for Rex3 {
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head.renderer_slot() }
-    fn display_stop(&self) -> &crate::gfx_display::DisplayStop { self.head.display_stop() }
-    fn screen(&self) -> &Mutex<Screen> { self.head.screen() }
-    fn request_screenshot(&self) { self.head.request_screenshot() }
-    fn screenshot_pending(&self) -> bool { self.head.screenshot_pending() }
+    fn head(&self) -> &Arc<crate::display::HeadHandle> { &self.head }
     fn cycles(&self) -> crate::traits::CyclesPtr { self.status.cycles() }
-    fn request_frame(&self) { self.head.request_frame() }
-    fn frame_pending(&self) -> bool { self.head.frame_pending() }
     fn minimum_frame_request_timeout(&self) -> std::time::Duration {
         #[cfg(feature = "wgpu")]
         if self.resident_frame.is_active()
@@ -5730,9 +5724,6 @@ impl crate::gfx_display::GfxDisplay for Rex3 {
             return !self.resident_fatal_notified.load(Ordering::Acquire);
         }
         true
-    }
-    fn set_capture(&self, on: bool) {
-        self.head.set_capture(on);
     }
     #[cfg(feature = "wgpu")]
     fn gpu(&self) -> Option<std::sync::Arc<iris_display::wgpu::Gpu>> {

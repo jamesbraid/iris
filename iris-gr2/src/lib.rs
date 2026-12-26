@@ -66,10 +66,8 @@ use std::thread;
 
 use parking_lot::Mutex;
 
-use crate::disp::Screen;
 use crate::gfifo::GFifo;
 use crate::traits::CyclesPtr;
-use crate::display::Renderer;
 use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, BUS_BUSY, BUS_OK};
 
 use bt457::Bt457;
@@ -1133,14 +1131,7 @@ impl Gr2 {
 }
 
 impl crate::gfx_display::GfxDisplay for Gr2 {
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head.renderer_slot() }
-    fn display_stop(&self) -> &crate::gfx_display::DisplayStop { self.head.display_stop() }
-    fn screen(&self) -> &Mutex<Screen> { self.head.screen() }
-    fn request_screenshot(&self) { self.head.request_screenshot(); }
-    fn screenshot_pending(&self) -> bool { self.head.screenshot_pending() }
-    fn request_frame(&self) { self.head.request_frame(); }
-    fn frame_pending(&self) -> bool { self.head.frame_pending() }
-    fn set_capture(&self, on: bool) { self.head.set_capture(on); }
+    fn head(&self) -> &Arc<crate::display::HeadHandle> { &self.head }
     fn cycles(&self) -> CyclesPtr { self.status.cycles() }
     fn hw_cursor(&self) -> Option<crate::gfx_display::HwCursor> {
         // A racy read of the registers, as the display thread's compose does.

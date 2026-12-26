@@ -1427,7 +1427,9 @@ A new board takes the `Arc<MachineStatus>` in its constructor, answers
 
 `GfxDisplay` (`iris-display/src/gfx_display.rs`) is what the window, the CI socket, the
 monitor's `screen`/`ptr` commands and the VNC server see of a board, whichever
-board it is. The refresh thread leaves the composed guest frame in
+board it is. A board returns its `HeadHandle` from `GfxDisplay::head`, and the
+trait answers for the screen, the renderer slot and the frame requests from it.
+The refresh thread leaves the composed guest frame in
 `screen().rgba` (stride 2048, `0xAABBGGRR`, no status bar) and bumps
 `screen().frame_seq` each time it rewrites it. GR2, the O2 and InfiniteReality
 compose on the CPU and do this every frame, as do IMPACT and VPro unless the
