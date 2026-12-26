@@ -238,6 +238,9 @@ pub struct Gr2 {
     threads: Mutex<Vec<thread::JoinHandle<()>>>,
     hq_thread: Mutex<Option<thread::Thread>>,
     re3_thread: Mutex<Option<thread::Thread>>,
+    /// Each running engine thread holds a clone.
+    #[cfg(test)]
+    engines_alive: Arc<()>,
     /// The engine threads parked (`sleep`): producers unpark one only then,
     /// so a push reads a line nobody writes instead of taking the thread's
     /// slot lock and unparking it every time. Each on its own cache line.
@@ -358,6 +361,8 @@ impl Gr2 {
             addr_of_mut!((*p).threads).write(Mutex::new(Vec::new()));
             addr_of_mut!((*p).hq_thread).write(Mutex::new(None));
             addr_of_mut!((*p).re3_thread).write(Mutex::new(None));
+            #[cfg(test)]
+            addr_of_mut!((*p).engines_alive).write(Arc::new(()));
             addr_of_mut!((*p).head).write(status.refresh().head(status.clone()));
             addr_of_mut!((*p).retrace_cb).write(Mutex::new(None));
             addr_of_mut!((*p).status).write(status);
@@ -985,6 +990,8 @@ impl Gr2 {
                 }
             }
         }
+        #[cfg(test)]
+        let _alive = self.engines_alive.clone();
         *self.hq_thread.lock() = Some(thread::current());
         let mut sink = Sink { g: self, stage: [(0, 0); STAGE], n: 0, shadow: [0; 64], known: 0, cpu_writes: 0 };
         let backoff = crossbeam_utils::Backoff::new();
@@ -1028,6 +1035,8 @@ impl Gr2 {
     }
 
     fn re3_loop(&self) {
+        #[cfg(test)]
+        let _alive = self.engines_alive.clone();
         *self.re3_thread.lock() = Some(thread::current());
         let backoff = crossbeam_utils::Backoff::new();
         while self.running.load(Ordering::Relaxed) {
@@ -1271,6 +1280,18 @@ impl Gr2 {
     }
 }
 
+impl Drop for Gr2 {
+    fn drop(&mut self) {
+        // Not stop(): the refresh thread may drop the board, and head.stop() waits for it.
+        self.running.store(false, Ordering::SeqCst);
+        Self::unpark(&self.hq_thread);
+        Self::unpark(&self.re3_thread);
+        for t in self.threads.get_mut().drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
 impl Device for Gr2 {
     fn step(&self, _cycles: u64) {}
 
@@ -1278,8 +1299,8 @@ impl Device for Gr2 {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
-        // SAFETY: Gr2 lives in the machine's Arc for the process lifetime; the
-        // threads are joined in stop() before it could be dropped.
+        // SAFETY: `new` returns the board in an Arc, and both stop() and Drop
+        // join the threads before it is freed.
         let me: &'static Gr2 = unsafe { std::mem::transmute::<&Gr2, &'static Gr2>(self) };
         let mut threads = self.threads.lock();
         threads.push(thread::Builder::new().name("GR2-HQ2".into()).spawn(move || me.hq_loop()).unwrap());
