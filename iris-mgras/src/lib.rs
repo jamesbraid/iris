@@ -40,10 +40,10 @@
 // below through `crate::`; these keep those paths. The board has its own
 // `gl`, `disp` and `wgpu` modules, so the lower crates' modules of those
 // names are spelled out where used.
-pub(crate) use iris_base::{chunk_store, gfifo, gpu_fault, host_simd, irq, locks, rgb_pack, smp, state_toml, trace_sink, traits, w1, widget};
+pub(crate) use iris_base::{chunk_store, devlog, gfifo, gpu_fault, host_simd, irq, locks, rgb_pack, smp, state_toml, trace_sink, traits, w1, widget};
 #[cfg(feature = "perfetto")]
 pub(crate) use iris_base::perfetto;
-pub(crate) use iris_base::{pf_begin, pf_end, pf_instant, pf_level, pf_scope, pf_value, PfBits, PfLevel, PfValue};
+pub(crate) use iris_base::{dlog, notice, pf_begin, pf_end, pf_instant, pf_level, pf_scope, pf_value, PfBits, PfLevel, PfValue};
 pub(crate) use iris_display::{display, gfx_display, status, vc2};
 
 mod dcb;

@@ -318,6 +318,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - A 16-bit GBE frame buffer shows RGB5 and 12-bit indexed pixels in their own colours; the top byte was dropped. O2.
 - GBE's 4-bit-a-channel RGB pixels show the right colours. O2.
 - GBE's crosshair cursor is drawn. O2.
+- IMPACT: the terminal no longer lists each host DMA or display list, or the code of a shader that failed to compile.
+  `log mgras on` shows them. Failures are still reported.
 
 ### Machines
 
