@@ -6,7 +6,7 @@
 
 use super::depth_word::word_for_fraction;
 use super::pipe::backend::{widen8, BackendState, DestMem};
-use super::view::{Kind, MAX_DIM};
+use super::view::{Kind, Rows, MAX_DIM};
 use super::field::{Codec, Layout};
 use super::vram::Format;
 use super::bits::{be16, be32};
@@ -187,11 +187,17 @@ impl Board {
     /// The 0x840 ownership test: the window-id byte at (x, y) under the
     /// test's mask.
     pub fn id_compare_passes(&self, x: i64, y: i64) -> bool {
-        let c = self.win.id_compare;
-        let mask = (c >> ODSY_ID_COMPARE_MASK_SHIFT) as u8;
         // The id bytes are the X server's, written by the front end alone,
         // never by the raster unit: no wait before reading them.
-        c & ODSY_ID_COMPARE_ENABLE == 0 || DestMem::of(self.vram_ptr(), &self.dest_views()).did.load1(x as i32, y as i32).is_some_and(|id| (id ^ c as u8) & mask == 0)
+        !self.id_compare_active() || self.id_passes(&DestMem::of(self.vram_ptr(), &self.dest_views()).did, x, y)
+    }
+
+    /// The enabled test on the id bytes `did`.
+    #[inline(always)]
+    fn id_passes(&self, did: &Rows, x: i64, y: i64) -> bool {
+        let c = self.win.id_compare;
+        let mask = (c >> ODSY_ID_COMPARE_MASK_SHIFT) as u8;
+        did.load1(x as i32, y as i32).is_some_and(|id| (id ^ c as u8) & mask == 0)
     }
 
     /// The one pixel test every write but a copy destination passes: the plane
@@ -269,6 +275,42 @@ impl Board {
         for b in 0..ODSY_BUFFERS {
             if buffers & (1u32 << b) != 0 {
                 self.buffer_store(b, x, y, pixel);
+            }
+        }
+    }
+
+    /// `paint_pixel` for each of `words` from (x, y) along the row.
+    pub fn paint_row(&mut self, x: i64, y: i64, words: &[u32]) {
+        if self.dest_is_id_planes() {
+            // Bytes under the plane mask.
+            for (px, &word) in (x..).zip(words) {
+                self.paint_pixel(px, y, word);
+            }
+            return;
+        }
+        let planes = DestMem::of(self.vram_ptr(), &self.dest_views());
+        let gpu = self.gpu_unit();
+        if !gpu {
+            self.raster_wait();
+        }
+        let buffers = self.draw_buffers();
+        let runs = self.row_runs(y);
+        let id = self.id_compare_active();
+        for k in 0..runs.n as usize {
+            let (mut a, end) = (runs.start[k].max(x), runs.end[k].min(x + words.len() as i64));
+            while a < end {
+                let b = (a..end).find(|&px| id && !self.id_passes(&planes.did, px, y)).unwrap_or(end);
+                let run = &words[(a - x) as usize..(b - x) as usize];
+                for i in (0..ODSY_BUFFERS).filter(|i| a < b && buffers & (1u32 << i) != 0) {
+                    if gpu {
+                        let Some(slot) = self.gpu_dest_slot(&planes) else { return };
+                        let key = super::gpu_unit::BlitKey::store(i, u32::MAX);
+                        self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").blit_row(&slot, &key, a as i32, y as i32, run));
+                    } else {
+                        planes.colour[i as usize].store_row(a as i32, y as i32, run);
+                    }
+                }
+                a = b + 1;
             }
         }
     }
@@ -937,7 +979,7 @@ impl Board {
 /// 0x052) is not applied to image writes in this model.
 ///
 /// The X server's on-screen images under 0x4c come by DMA to the colour
-/// buffer (Board::dma_put()), which still stores 255: they would, by inference, write the A byte, 0 in every traced upload, but the X server
+/// buffer (Board::dma_put_row()), which still stores 255: they would, by inference, write the A byte, 0 in every traced upload, but the X server
 /// passes client pixels through, and whether alpha is stored at all for a
 /// window whose visual has none is unknown. The model keeps one plane for
 /// every visual, so it cannot tell such a window apart.
@@ -990,7 +1032,7 @@ impl Board {
     /// Decode one pixel of a byte-stream source format whose bytes are b[0 ..]:
     /// its 0xRRGGBBAA word, or for 0x41 and 0x61 the raw index. None for a code
     /// this model does not know.
-    pub fn decode_pixel(&mut self, code: u32, b: &[u8]) -> Option<u32> {
+    pub fn decode_pixel(&self, code: u32, b: &[u8]) -> Option<u32> {
         match code {
             image::CODE_ABGR => Some((pack_pixel(b[3] as u32, b[2] as u32, b[1] as u32) & !0xffu32) | b[0] as u32),
             image::CODE_FALLBACK_XRGB => Some(pack_pixel(b[1] as u32, b[2] as u32, b[3] as u32)),

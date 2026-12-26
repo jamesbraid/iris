@@ -155,18 +155,20 @@ impl DmaBus {
 }
 
 impl Board {
-    /// One pixel of a transfer at (x, y) of the colour buffers the drawing
-    /// mask selects, decoded by the header's source format as an image
-    /// transfer's pixel is. Clipped to the plane only.
-    /// One pixel of a DMA to an address: stored with no window clip or id
+    /// A row of `bpp`-byte pixels of a DMA to an address, from (x, y), decoded by the header's source
+    /// format as an image transfer's pixel is: stored with no window clip or id
     /// test (the X server's screen DMA puts land outside the clip rectangles
     /// in force, traced: the icon catalog's tab strip). The drawable-relative
     /// form (dma_draw_sentinel_short()) is window-tested.
-    pub fn dma_put(&mut self, to: &Rows, x: i64, y: i64, src: &[u8], code: u32) {
-        let pixel = self.decode_pixel(code, src).unwrap_or(0);
+    fn dma_put_row(&mut self, to: &Rows, (x, y): (i32, i32), src: &[u8], bpp: u32, code: u32, words: &mut Vec<u32>) {
         let index = code_is_index(code);
-        let word = if index { pixel } else { (pixel & !0xffu32) | 0xff };
-        let word = self.image_transfer(word, index);
+        let opaque = if index { 0 } else { 0xff };
+        words.clear();
+        words.extend(src.chunks_exact(bpp as usize).map(|px| self.decode_pixel(code, px).unwrap_or(0) | opaque));
+        if words.is_empty() {
+            return;
+        }
+        self.image_transfer_row(words, index);
         #[cfg(feature = "wgpu")]
         if self.gpu_unit() {
             // A blit into the put's own surface, in order, no wait.
@@ -174,7 +176,7 @@ impl Board {
                 Ok(view) => {
                     let key = super::gpu_unit::BlitKey { view: super::gpu_unit::BlitView::Own(view), ..super::gpu_unit::BlitKey::store(0, u32::MAX) };
                     let slot = super::gpu_unit::Slot::none();
-                    self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").blit_pixel(&slot, &key, x as i32, y as i32, word));
+                    self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").blit_row(&slot, &key, x, y, words));
                 }
                 Err(error) => {
                     self.raster.run_now(|ctx| ctx.gpu.as_mut().expect("the unit").reject("GPU DMA destination", error.0));
@@ -182,7 +184,7 @@ impl Board {
             }
             return;
         }
-        to.store_word(x as i32, y as i32, word);
+        to.store_row(x, y, words);
     }
 
     /// The A and B fields of the surface a DMA header names: word 0's
@@ -402,6 +404,7 @@ impl Board {
             return;
         }
         let mut row = vec![0u8; rowbytes as usize];
+        let mut words = Vec::new();
         let mut i: usize = 0;
         let mut left: u32 = if n > 0 { e[0].len } else { 0 };
         'done: {
@@ -431,6 +434,10 @@ impl Board {
                 if left != 0 {
                     pos += skip as u64;
                 }
+                if obj.is_none() {
+                    self.dma_put_row(&to, (x as i32, y.wrapping_add(r) as i32), &row, bpp, code, &mut words);
+                    continue;
+                }
                 for c in 0..w {
                     let px = &row[(c * bpp) as usize..];
                     let (ox, oy) = (x.wrapping_add(c) as i32, y.wrapping_add(r) as i32);
@@ -442,19 +449,15 @@ impl Board {
                         to.store_raw(ox, oy, top.checked_shr(8 * (8 - to.v.len())).unwrap_or(0));
                         continue;
                     }
-                    if let (true, Some(())) = (texel12, obj) {
+                    if texel12 {
                         to.store_word(ox, oy, decode_texel12(code, px, bpp != comps));
                         continue;
                     }
-                    if let (Some(form), true) = (&form, obj.is_some()) {
+                    if let Some(form) = &form {
                         to.store_word(ox, oy, form.decode(px));
                         continue;
                     }
-                    if obj.is_some() {
-                        to.store_word(ox, oy, self.decode_pixel(code, px).unwrap_or(0));
-                        continue;
-                    }
-                    self.dma_put(&to, ox as i64, oy as i64, px, code);
+                    to.store_word(ox, oy, self.decode_pixel(code, px).unwrap_or(0));
                 }
             }
         }
@@ -650,30 +653,32 @@ impl Board {
             out += rowbytes as u64;
         }
 
-        for r in 0..h {
-            for c in 0..w {
-                let off = ((r as u64) * (rowbytes as u64) + (c as u64) * (psize as u64)) as usize;
-                let src = &payload[off..];
-                let px = (x as i64) + (c as i64) + self.win.origin[0] as i64;
-                let py = (if top_down {
-                    rows - (y as i64) - (h as i64) + (r as i64)
-                } else {
-                    (y as i64) + (h as i64) - 1 - (r as i64)
-                }) + self.win.origin[1] as i64;
-                if let Some(plane) = depth_stencil {
-                    let value = be32(&src[..4]);
+        let mut words = Vec::new();
+        for (r, row) in payload.chunks_exact(rowbytes as usize).enumerate() {
+            let x0 = (x as i64) + self.win.origin[0] as i64;
+            let py = (if top_down {
+                rows - (y as i64) - (h as i64) + (r as i64)
+            } else {
+                (y as i64) + (h as i64) - 1 - (r as i64)
+            }) + self.win.origin[1] as i64;
+            let pixels = row.chunks_exact(psize as usize);
+            let Some(plane) = depth_stencil else {
+                let form = form.as_ref().expect("a form when not depth or stencil");
+                words.clear();
+                words.extend(pixels.map(|px| form.decode(px)));
+                self.paint_row(x0, py, &words);
+                continue;
+            };
+            for (px, src) in (x0..).zip(pixels) {
+                let value = be32(src);
 
-                    if self.pixel_allowed(px, py) {
-                        if plane == DepthStencil::Depth {
-                            self.depth_store(px, py, value & ODSY_DEPTH24_MAX);
-                        } else {
-                            self.stencil_store(px, py, value as u8);
-                        }
+                if self.pixel_allowed(px, py) {
+                    if plane == DepthStencil::Depth {
+                        self.depth_store(px, py, value & ODSY_DEPTH24_MAX);
+                    } else {
+                        self.stencil_store(px, py, value as u8);
                     }
-                    continue;
                 }
-                let rgba = form.as_ref().expect("a form when not depth or stencil").decode(src);
-                self.paint_pixel(px, py, rgba);
             }
         }
     }
