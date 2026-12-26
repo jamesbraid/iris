@@ -158,6 +158,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 ### Graphics
 
 - `kona status` says why a Kona pipe stopped taking commands. It was only in the log.
+- X on an InfiniteReality pipe no longer loses or misreads a drawing command when the pipe switches between programs in the
+  middle of it. Onyx2 and Onyx 3000.
 - `hinv` and `gfxinfo` on the Onyx 3000 list geometry board 030-1398-002, not the Onyx2's -001.
 - GL visuals with an auxiliary buffer draw; windows using one stayed blank. InfiniteReality.
 - GL picking reports every hit of a selection pass; only the first came back. InfiniteReality.

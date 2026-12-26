@@ -613,6 +613,7 @@ impl Core {
     fn input_restore(&mut self, owner: usize) {
         if let Some(v) = self.saved[owner].take() {
             self.input = *v;
+            self.kernel_resume();
         }
     }
 

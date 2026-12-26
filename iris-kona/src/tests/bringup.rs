@@ -948,6 +948,34 @@ fn a_forced_bracket_suspends_a_user_command_and_resumes_it() {
     assert!(jobs[0].starts_with("Kernel 0x129 [1, 2, 3, 4, 5, 6, 7, 8, 9, a, b, c, d]"), "{jobs:?}");
 }
 
+/// A context switched out part-way through a command of the kernel table (0x129, thirteen words) and
+/// back in after another context has drawn sends the rest, and the command runs whole.
+#[test]
+fn a_command_cut_by_a_context_switch_completes_after_the_switch_back() {
+    let f = Fixture::hooked();
+    let (save_a, save_b) = (0x1000_0000 | (0x50_0000 >> 12), 0x1000_0000 | (0x51_0000 >> 12));
+    let switch = |from: u32, to: u32| {
+        for (token, args) in [(0x1fc, &[from][..]), (0x1f9, &[0x4b4f_4e41, to, 0, 0xeded_eded])] {
+            f.kick(0x30000);
+            f.w(COMMAND_PORT, token);
+            f.kick(0x10000);
+            args.iter().for_each(|&w| f.w(COMMAND_PORT, w));
+            f.kick(0);
+        }
+    };
+    f.cmd(&[0x1fd, save_b, 0, 0x10000]);
+    f.cmd(&[0x1fd, save_a, 0, 0x10000]);
+    f.cmd(&[0x129, 1, 2, 3, 4, 5]);
+    switch(1, save_b);
+    f.cmd(&[0x12b, 1, 0, 0, 0x500, 0x400]);
+    switch(0, save_a);
+    f.take_jobs();
+    f.cmd(&[6, 7, 8, 9, 10, 11, 12, 13]);
+    let jobs = f.take_jobs();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert!(jobs[0].starts_with("Kernel 0x129 [1, 2, 3, 4, 5, 6, 7, 8, 9, a, b, c, d]"), "{jobs:?}");
+}
+
 /// New: a forced store with a kernel command still open ends it short, and the
 /// next packet frames afresh.
 #[test]
