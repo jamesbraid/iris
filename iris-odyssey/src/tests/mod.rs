@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 mod catalogue;
+mod commands;
 mod display;
 mod fills;
 mod dma;
@@ -35,6 +36,7 @@ mod query;
 mod raster;
 mod registers;
 mod stop;
+mod sampling;
 
 pub(super) const VPRO_WIDGET: u32 = 11;
 const HEART_WIDGET: u64 = 8;
