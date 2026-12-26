@@ -137,14 +137,14 @@ jobs:
 
   # Each macOS architecture builds on its own runner, at the same time, like
   # the Windows and Linux matrices; `macos` below glues the two slices into
-  # universal binaries and signs, notarizes and packages them. x86_64 builds
-  # on an Intel runner, which queues far shorter than arm64. The macOS app is the
+  # universal binaries and signs, notarizes and packages them. Both slices
+  # build on Intel runners, which queue far shorter than arm64; arm64 is cross-compiled. The macOS app is the
   # native AppKit one ("IRIS.app", iris-gui/frontends/appkit); the
   # egui IRIS.app is no longer built for macOS.
   macos-build:
     name: macOS build (${{ matrix.arch }})
     needs: version
-    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || inputs.macos_runner || 'macos-26' }}
+    runs-on: macos-15-intel
     timeout-minutes: 90
     strategy:
       fail-fast: false
