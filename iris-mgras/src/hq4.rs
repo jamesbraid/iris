@@ -59,13 +59,14 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::{Gl, Hq3Board, Mgras, MGRAS_SLOT_GFX_BASE};
+use crate::chunk_store::{pack_bytes, unpack_bytes};
 use crate::gfx_display::GraphicsBoard;
 use crate::w1;
 use crate::w1::sgi::{board_record_part, BoardRecord};
 use crate::widget::widget_small_base;
 use crate::irq::{InterruptController, IrqLine};
 use crate::traits::{
-    BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, BUS_ERR, BUS_OK,
+    BoardParts, BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Device, Resettable, SaveableBoard, BUS_ERR, BUS_OK,
 };
 
 /// The widget number of HEART, the only interrupt target on the Octane.
@@ -820,8 +821,10 @@ impl ImpactXio {
     pub fn display(&self) -> Arc<dyn crate::gfx_display::GfxDisplay> {
         self.mgras.clone()
     }
+}
 
-    pub fn snapshot_parts(&self) -> Result<(String, Vec<(String, Vec<u32>)>), String> {
+impl SaveableBoard for ImpactXio {
+    fn snapshot_parts(&self) -> Result<(String, BoardParts), String> {
         let (mgras, mut parts) = self.mgras.snapshot_parts()?;
         let s = self.shared.hq4.lock();
         let mut plain: Vec<_> = s.plain.iter().map(|(&k, &v)| (k, v)).collect();
@@ -870,7 +873,7 @@ impl ImpactXio {
         };
         drop(s);
         let bytes = postcard::to_allocvec(&state).map_err(|e| format!("encode HQ4 snapshot: {e}"))?;
-        parts.push(("hq4".into(), super::pack_snapshot_bytes(&bytes)));
+        parts.push(("hq4".into(), pack_bytes(&bytes)?));
         let metadata = toml::to_string(&ImpactSnapshot {
             version: 1,
             board: self.board.name.to_string(),
@@ -881,7 +884,7 @@ impl ImpactXio {
         Ok((metadata, parts))
     }
 
-    pub fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+    fn restore_snapshot_parts(&self, metadata: &str, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
         let meta: ImpactSnapshot =
             toml::from_str(metadata).map_err(|e| format!("decode IMPACT XIO snapshot metadata: {e}"))?;
         if meta.version != 1 {
@@ -905,7 +908,7 @@ impl ImpactXio {
             }
         }
         let hq4_words = hq4_words.ok_or("IMPACT snapshot part hq4 is missing")?;
-        let bytes = super::unpack_snapshot_bytes("hq4", hq4_words)?;
+        let bytes = unpack_bytes("hq4", hq4_words)?;
         let state: Hq4Snapshot =
             postcard::from_bytes(&bytes).map_err(|e| format!("decode HQ4 snapshot: {e}"))?;
         if state.version != 1 {
@@ -997,7 +1000,9 @@ impl ImpactXio {
         }
         Ok(())
     }
+}
 
+impl ImpactXio {
     /// Put the board's locks in the `locks` monitor listing.
     pub fn register_locks(self: &Arc<Self>) {
         use crate::locks::register_mutex_fn;
@@ -1748,6 +1753,7 @@ mod tests {
         assert_eq!(r.b.mgras().fb_pixel(70, 80), 0x12);
         r.b.mgras().stop_engines();
         let (metadata, parts) = r.b.snapshot_parts().unwrap();
+        assert!(parts.iter().any(|p| p.0 == "hq4"), "the name is in saved files");
 
         r.b.mgras().start_engines();
         r.w32(CONTROL, 0x0102_0304);
