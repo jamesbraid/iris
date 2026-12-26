@@ -18,7 +18,7 @@
 use std::ops::Index;
 use std::sync::Arc;
 
-use crate::mem::RamWindow;
+use crate::ram::{Mem, RamView};
 
 /// Entries from 0x1000 to the end of TLB.cid (0x1700), two bytes each.
 pub(super) const TLB_ENTRIES: usize = 0x700 / 2;
@@ -36,7 +36,7 @@ pub(super) trait RegFile: Index<usize, Output = u32> {
     fn tlb_entry(&self, idx: usize) -> u16;
     /// Where entry `idx`'s tile starts in `mem`, if the entry is valid and
     /// the whole tile is fitted memory.
-    fn tile_base(&self, mem: &RamWindow, idx: usize) -> Option<usize>;
+    fn tile_base<V: RamView>(&self, mem: &Mem<V>, idx: usize) -> Option<usize>;
 }
 
 impl RegFile for [u32] {
@@ -46,7 +46,7 @@ impl RegFile for [u32] {
         if idx % 2 == 0 { (w >> 16) as u16 } else { w as u16 }
     }
 
-    fn tile_base(&self, mem: &RamWindow, idx: usize) -> Option<usize> {
+    fn tile_base<V: RamView>(&self, mem: &Mem<V>, idx: usize) -> Option<usize> {
         let e = self.tlb_entry(idx);
         if e & 0x8000 == 0 {
             return None;
@@ -73,14 +73,14 @@ impl RegFile for Vec<u32> {
         self[..].tlb_entry(idx)
     }
 
-    fn tile_base(&self, mem: &RamWindow, idx: usize) -> Option<usize> {
+    fn tile_base<V: RamView>(&self, mem: &Mem<V>, idx: usize) -> Option<usize> {
         self[..].tile_base(mem, idx)
     }
 }
 
 /// Tile `tile`'s offset in `mem`, if all 64 KB of it are there.
-fn tile_offset(mem: &RamWindow, tile: u64) -> Option<usize> {
-    mem.dma_offset((tile as u32) << 16).filter(|&o| mem.holds(o, 0x10000))
+fn tile_offset<V: RamView>(mem: &Mem<V>, tile: u64) -> Option<usize> {
+    mem.dma_offset((tile as u32) << 16, 0x10000)
 }
 
 /// The engine's one copy of the tables: decoded again, after the pipe has
@@ -110,7 +110,7 @@ impl TileTable {
     /// The tables for registers `r` and the decode `mem` has now, and
     /// whether they were decoded again: then `drain` first waits for every
     /// queued primitive. Raster thread only.
-    pub(super) fn current(&self, r: &[u32], mem: &mut RamWindow, drain: impl FnOnce(&mut RamWindow)) -> (*const Tiles, bool) {
+    pub(super) fn current<V: RamView>(&self, r: &[u32], mem: &mut Mem<V>, drain: impl FnOnce(&mut Mem<V>)) -> (*const Tiles, bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let p = self.t.get();
         // SAFETY: only this thread writes the tables.
@@ -141,14 +141,14 @@ impl Tiles {
         self.base[entry_index(super::re_reg::TLB_TEX, 0)..].as_ptr()
     }
 
-    pub(super) fn build(r: &[u32], mem: &RamWindow) -> Tiles {
+    pub(super) fn build<V: RamView>(r: &[u32], mem: &Mem<V>) -> Tiles {
         let mut t = Tiles { entries: [0; TLB_ENTRIES], base: [usize::MAX; TLB_ENTRIES], decode_gen: 0 };
         t.rebuild(r, mem);
         t
     }
 
     /// Decode the TLBs again, in place.
-    pub(super) fn rebuild(&mut self, r: &[u32], mem: &RamWindow) {
+    pub(super) fn rebuild<V: RamView>(&mut self, r: &[u32], mem: &Mem<V>) {
         self.decode_gen = mem.decode_gen();
         for i in 0..TLB_ENTRIES {
             let e = r.tlb_entry(i);
@@ -256,7 +256,7 @@ impl RegFile for PipeRegs {
     }
 
     #[inline(always)]
-    fn tile_base(&self, _mem: &RamWindow, idx: usize) -> Option<usize> {
+    fn tile_base<V: RamView>(&self, _mem: &Mem<V>, idx: usize) -> Option<usize> {
         let b = self.tiles().base[idx];
         (b != usize::MAX).then_some(b)
     }

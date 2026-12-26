@@ -2,17 +2,19 @@ use super::*;
 use super::texture::*;
 use crate::gbe::gbe_reg::*;
 use crate::gbe::*;
+use crate::heap_ram::HeapRam;
+use crate::ram::{Guest, Swapped};
 
 /// An engine on its own thread, for tests: `write32`/`write64` retry
 /// while the interface buffer is full and then wait for the engine, so
 /// a test sees each write carried out; `put32`/`put64` only retry.
-struct TestRe(Arc<CrimeRe>);
+struct TestRe<M: Ram = HeapRam>(Arc<Engine<M>>);
 
-impl TestRe {
+impl<M: Ram> TestRe<M> {
     /// IRIS_CRIME_THREADS and IRIS_CRIME_BIN set the threads and bin size
     /// (`set_threads`).
-    fn new(ram: Arc<O2Memory>) -> Self {
-        let re = Arc::new(CrimeRe::new(ram));
+    fn new(ram: Arc<M>) -> Self {
+        let re = Arc::new(Engine::new(ram));
         let threads = iris_env::CRIME_THREADS.get().map_or(DEFAULT_THREADS as usize, |n| n as usize);
         let bin = iris_env::CRIME_BIN.get().map_or(DEFAULT_BIN, |n| n as u32);
         re.set_threads(threads, bin);
@@ -49,15 +51,15 @@ impl TestRe {
 }
 
 /// The engine's thread holds the engine: stop it, and the workers.
-impl Drop for TestRe {
+impl<M: Ram> Drop for TestRe<M> {
     fn drop(&mut self) {
         self.0.stop();
     }
 }
 
-impl std::ops::Deref for TestRe {
-    type Target = CrimeRe;
-    fn deref(&self) -> &CrimeRe {
+impl<M: Ram> std::ops::Deref for TestRe<M> {
+    type Target = Engine<M>;
+    fn deref(&self) -> &Engine<M> {
         &self.0
     }
 }
@@ -69,14 +71,14 @@ fn gbe() -> Gbe {
 
 #[test]
 fn re_save_load_round_trip() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let src = TestRe::new(ram.clone());
     src.write32(0x1500_0000 + FG, 0x1234_5678);
     src.write32(0x1500_0000 + BG, 0x9abc_def0);
     src.write64(0x1500_0000 + TLB_A, 0x0123_4567_89ab_cdef);
     let v1 = src.save_state();
 
-    let dst = CrimeRe::new(ram);
+    let dst = Engine::new(ram);
     dst.load_state(&v1).expect("load_state");
     assert_eq!(v1, dst.save_state(), "CrimeRe save_state mismatch after load_state round-trip");
 }
@@ -134,6 +136,123 @@ fn texture_coordinates_divide_exactly() {
     }
 }
 
+/// The memory [`scene`] draws in: the tiles of TLB A's first three entries,
+/// the clip-ID plane, linear buffers A and B, and last the depth tile.
+const SCENE: [(usize, usize); 4] = [(0x0100_0000, 0x3_0000), (0x0120_0000, 0x1_0000), (0x0030_0000, 0x8000), (0x0110_0000, 0x1_0000)];
+const SCENE_DEPTH: usize = 0x4_8000;
+
+/// A little of everything that reaches memory, each step's name with what
+/// [`SCENE`] holds after it.
+fn scene<M: Ram>(ram: M, bytes: impl Fn(&M, usize, usize) -> Vec<u8>) -> Vec<(&'static str, Vec<u8>)> {
+    let ram = Arc::new(ram);
+    let re = TestRe::new(ram.clone());
+    let tiles = || SCENE.map(|(p, n)| bytes(&*ram, p, n)).concat();
+    let mut steps = vec![("start", tiles())];
+    let base = 0x1500_0000u32;
+    let gl = |x: u32, y: u32| ((0x4800_0000 | x * 64) as u64) << 32 | (0x4800_0000 | y * 64) as u64;
+    // The third entry is not valid, and the fourth is past the end of memory.
+    re.write64(base + TLB_A, 0x8100_8101_0102_8300);
+    re.write64(base + TLB_A + 0x400, (0x8000u64 | 0x110) << 48);
+    for (off, val) in [(MTE_MODE, 0), (MTE_BYTEMASK, 0xffff_ffff), (MTE_DST_STEP, 1), (MTE_FG, 0x1234_5678), (MTE_DST0, 0), (MTE_DST1 | 0x800, 511 << 16 | 99)] {
+        re.write32(base + off, val);
+    }
+    steps.push(("fill", tiles()));
+    for (off, val) in [(BUFMODE_DST, 0x220), (BUFMODE_SRC, 0x220), (DRAWMODE, 0xf << 3), (PRIMITIVE, 3 << 24), (FG, 0xa1b2_c3d4), (VERTEX_0, 5 << 16 | 7), (VERTEX_1 | 0x800, 60 << 16 | 40)] {
+        re.write32(base + off, val);
+    }
+    steps.push(("rectangle", tiles()));
+    for k in 0..4 {
+        re.write32(base + SHADE_R + 4 * k, (0x20 + 0x30 * k) << 12);
+        re.write32(base + SHADE_GRAD + 4 * k, 0x300);
+    }
+    for (off, val) in [(DEPTH_Z0, 0x12_3456u64), (DEPTH_DZDX, 0x101), (DEPTH_DZDY, 0x1_0203)] {
+        re.write64(base + off, val << 12);
+    }
+    let stages = draw::SHADE | draw::DEPTH_TEST | draw::DEPTH_MASK;
+    for (off, val) in [(DEPTH_FUNC, 7 << 25), (BLEND_FUNC, 0x045), (DRAWMODE, draw::GL | 0xf << 3 | stages), (PRIMITIVE, 1 << 24 | 32)] {
+        re.write32(base + off, val);
+    }
+    re.write64(base + TRI_V0, gl(10, 10));
+    re.write64(base + (TRI_V0 + 8) + 0x800, gl(90, 50));
+    steps.push(("line", tiles()));
+    for (off, val) in [(BUFMODE_DST, 0x226), (DRAWMODE, draw::GL | 0xf << 3 | stages | draw::BLEND | draw::DITHER), (PRIMITIVE, 2 << 24)] {
+        re.write32(base + off, val);
+    }
+    re.write64(base + TRI_V0, gl(20, 5));
+    re.write64(base + TRI_V0 + 8, gl(100, 20));
+    re.write64(base + (TRI_V0 + 16) + 0x800, gl(30, 90));
+    steps.push(("triangle", tiles()));
+    for (off, val) in [(BUFMODE_DST, 0x220), (DRAWMODE, draw::GL | draw::PIXEL_XFER | 0xf << 3), (PRIMITIVE, 0x0302_0000), (XFER_STEP_X, 1), (XFER_STEP_ROW, 1), (XFER_SRC, 0)] {
+        re.write32(base + off, val);
+    }
+    re.write64(base + TRI_V0, gl(64, 30));
+    re.write64(base + (TRI_V0 + 8) + 0x800, gl(127, 93));
+    steps.push(("copy", tiles()));
+    // One byte in four, from an odd byte to an even one.
+    let mte = |mode: u32, mask: u32, fg: u32, src: u32, (d0, d1): (u32, u32)| {
+        for (off, val) in [(MTE_MODE, mode), (MTE_BYTEMASK, mask), (MTE_FG, fg), (MTE_SRC0, src), (MTE_DST0, d0), (MTE_DST1 | 0x800, d1)] {
+            re.write32(base + off, val);
+        }
+    };
+    mte(0, 0x1111_1111, 0x0506_0708, 0, (133 << 16 | 100, 502 << 16 | 110));
+    steps.push(("masked fill", tiles()));
+    // The clip-ID plane's first 256 columns, each byte of a word different.
+    re.write64(base + TLB_CID, (0x8000u64 | 0x120) << 48);
+    mte(0x18, 0xffff_ffff, 0x0f33_5501, 0, (0, 31 << 16 | 127));
+    steps.push(("clip-ID plane", tiles()));
+    let rect = |clip: u32, fg: u32, v0: u32, v1: u32| {
+        for (off, val) in [(CLIP_MODE, clip), (DRAWMODE, 0xf << 3), (PRIMITIVE, 3 << 24), (FG, fg), (VERTEX_0, v0), (VERTEX_1 | 0x800, v1)] {
+            re.write32(base + off, val);
+        }
+    };
+    rect(0x800, 0x1122_3344, 100 << 16 | 104, 160 << 16 | 120);
+    steps.push(("clip-ID draw", tiles()));
+    rect(0, 0x5566_7788, 200 << 16 | 10, 450 << 16 | 20);
+    steps.push(("unmapped tiles", tiles()));
+    for (off, val) in [(DRAWMODE, draw::GL | draw::LINE_STIPPLE | 0xf << 3), (PRIMITIVE, 1 << 24 | 32), (STIPPLE_PATTERN, 0xf0f0_f0f0), (STIPPLE_MODE, 0x001f_0001), (FG, 0x99aa_bbcc)] {
+        re.write32(base + off, val);
+    }
+    re.write64(base + TRI_V0, gl(5, 95));
+    re.write64(base + (TRI_V0 + 8) + 0x800, gl(120, 60));
+    steps.push(("stippled line", tiles()));
+    // Pages 2 and 3 of each linear buffer.
+    for (tlb, page) in [(TLB_LINEAR_A, 0x300u64), (TLB_LINEAR_A + 0x80, 0x304)] {
+        re.write64(base + tlb + 8, (1 << 31 | page) << 32 | 1 << 31 | (page + 1));
+    }
+    mte(4 << 2, 0xffff_ffff, 0x0102_0304, 0, (0x2003, 0x310d));
+    steps.push(("linear clear", tiles()));
+    mte(1 << 11 | 4 << 5 | 5 << 2, 0xffff_ffff, 0, 0x2002, (0x2005, 0x310e));
+    steps.push(("linear copy", tiles()));
+    for (off, val) in [(BUFMODE_SRC, 0x1220), (DRAWMODE, draw::GL | draw::PIXEL_XFER | 0xf << 3), (PRIMITIVE, 0x0302_0000), (XFER_STEP_X, 4), (XFER_STEP_ROW, 4), (XFER_SRC, 0x2000)] {
+        re.write32(base + off, val);
+    }
+    re.write64(base + TRI_V0, gl(120, 40));
+    re.write64(base + (TRI_V0 + 8) + 0x800, gl(140, 55));
+    steps.push(("linear transfer", tiles()));
+    steps
+}
+
+/// The machine's memory and a plain buffer in either byte order hold the
+/// same bytes after each step of the same drawing, and every step draws.
+#[test]
+fn a_plain_buffer_is_drawn_into_as_the_machine_s_memory_is() {
+    let want = scene(O2Memory::single(32 << 20), O2Memory::bytes);
+    for w in want.windows(2) {
+        let ((_, before), (step, after)) = (&w[0], &w[1]);
+        assert!(before[..SCENE_DEPTH] != after[..SCENE_DEPTH], "the {step} drew nothing");
+        assert!(after[0x2_0000..0x3_0000].iter().all(|&b| b == 0), "the {step} drew into an unmapped tile");
+        let depth = before[SCENE_DEPTH..] != after[SCENE_DEPTH..];
+        assert_eq!(depth, matches!(*step, "line" | "triangle"), "the {step} and the depth buffer");
+    }
+    let same = |got: Vec<(&str, Vec<u8>)>, ram: &str| {
+        for ((step, got), (_, want)) in got.iter().zip(&want) {
+            assert!(got == want, "{ram} differs after the {step}");
+        }
+    };
+    same(scene(HeapRam::new(32 << 20), HeapRam::bytes), "a plain buffer");
+    same(scene(HeapRam::<Guest>::zeroed(32 << 20), HeapRam::bytes), "a buffer in guest byte order");
+}
+
 /// How fast the engine replays a recorded trace, for comparing changes
 /// without a guest: IRIS_CRIME_SPEED=trace [IRIS_CRIME_SPEED_PASSES=n].
 /// The trace is parsed first; only the register writes are timed.
@@ -151,16 +270,13 @@ fn replay_speed() {
             (u32::from_str_radix(off, 16).unwrap(), u64::from_str_radix(val, 16).unwrap(), w == "w64")
         })
         .collect();
-    let m = O2Memory::from_kits(&[128, 128]).unwrap();
-    m.set_ctrl(0, 0x100);
-    m.set_ctrl(2, 0x100 | 4);
-    let ram = Arc::new(m);
+    let ram = Arc::new(HeapRam::new(256 << 20));
     let re = TestRe::new(ram.clone());
     let mut best = f64::MAX;
     // IRIS_CRIME_SPEED_PROGRESS=n: print the rate every n writes, and stop
     // with the engine's state when one write waits longer than 2 s.
     let progress = iris_env::CRIME_SPEED_PROGRESS.or(0) as usize;
-    let state = |re: &CrimeRe| {
+    let state = |re: &Engine<HeapRam>| {
         format!(
             "ib {} busy {} pool idle {} drawn {}",
             re.ib.len(),
@@ -205,14 +321,14 @@ fn replay_speed() {
         use std::hash::{Hash, Hasher};
         let m = &*ram;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        m.raw(0, m.len()).hash(&mut h);
+        m.bytes(0, m.len()).hash(&mut h);
         h.finish()
     };
     {
-        eprintln!("{}", super::jit::report());
+        eprintln!("{}", super::jit::report::<Swapped>());
         // IRIS_CRIME_SPEED_KEYS=file: the kernels' keys, for tools/gen_crm_kernels.py.
         if let Some(path) = iris_env::CRIME_SPEED_KEYS.get() {
-            let keys = super::jit::store().keys();
+            let keys = super::jit::store::<Swapped>().keys();
             std::fs::write(path, keys.iter().map(|k| format!("{k}\n")).collect::<String>()).unwrap();
             eprintln!("{} keys in {path}", keys.len());
         }
@@ -234,10 +350,7 @@ fn replay_a_recorded_trace() {
         GOURAUD.store(f.parse::<u32>().unwrap() << 8 | v.parse::<u32>().unwrap(), std::sync::atomic::Ordering::Relaxed);
     }
     let out = iris_env::CRIME_REPLAY_PNG.get().unwrap_or("replay.png");
-    // 256 MB as two 128 MB banks, placed the way the PROM places them.
-    let m = O2Memory::from_kits(&[128, 128]).unwrap();
-    m.set_ctrl(0, 0x100);
-    m.set_ctrl(2, 0x100 | 4);
+    let m = HeapRam::new(256 << 20);
     // IRIS_CRIME_REPLAY_PRELOAD="0849:tex-0849.bin,...": 64 KB tiles (by tile
     // number) to fill first, for what the CPU wrote that a register
     // trace cannot hold (textures).
@@ -277,8 +390,7 @@ fn replay_a_recorded_trace() {
     }
     re.wait_idle();
     let r = re.regs.lock().unwrap().clone();
-    let mut mem = ram.window();
-    mem.begin();
+    let mem = Mem::new(ram.view());
     let (w, h) = (1280u32, 1024u32);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     // IRIS_CRIME_REPLAY_BUF=1 or 2: an 8-bit buffer through TLB B or C (the
@@ -327,7 +439,7 @@ fn replay_a_recorded_trace() {
 /// the registers IRIX used.
 #[test]
 fn an_8bit_pixmap_copies_out_of_linear_b_into_the_root_window() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     // Screen: TLB A entry 0 at 0x0100_0000. Pixmap page at 0x0050_0000.
@@ -354,13 +466,83 @@ fn an_8bit_pixmap_copies_out_of_linear_b_into_the_root_window() {
     assert_eq!(&m.bytes(0x0100_0000 + 40, (0x0100_0000 + 44) - (0x0100_0000 + 40)), &[0, 0, 0, 0x21]);
 }
 
+/// An engine whose MTE transfers each take `lag`, and which counts as stuck
+/// after `limit` without one done.
+fn slow_engine(lag: u64, limit: u64) -> Arc<CrimeRe> {
+    let mut re = CrimeRe::new(Arc::new(O2Memory::single(32 << 20)));
+    re.transfer_lag = std::time::Duration::from_millis(lag);
+    re.stall_limit = std::time::Duration::from_millis(limit);
+    let re = Arc::new(re);
+    re.start(re.clone(), |r| r);
+    re
+}
+
+/// Queue `n` MTE transfers, then a write of FG.
+fn queue_transfers(re: &CrimeRe, n: usize, fg: u32) {
+    for (off, val) in std::iter::repeat((MTE_MODE | 0x800, 0x11)).take(n).chain([(FG, fg)]) {
+        assert_eq!(re.write32((0x1500_0000 + off) as u64, val), BUS_OK);
+    }
+}
+
+/// A slow engine is waited for past the stall limit as long as it gets on:
+/// a snapshot holds every write queued before it, and one loads.
+#[test]
+fn a_snapshot_waits_for_an_engine_that_is_slow() {
+    use crate::traits::Saveable;
+    let re = slow_engine(500, 2000);
+    let fg = || re.regs.lock().unwrap()[(FG / 4) as usize];
+    queue_transfers(&re, 6, 0x1234);
+    let state = re.save_state();
+    queue_transfers(&re, 6, 0x5678);
+    let loaded = re.load_state(&state);
+    re.stop();
+    assert_eq!(loaded, Ok(()));
+    assert_eq!(fg(), 0x1234, "the snapshot lost a queued write");
+}
+
+/// An engine that gets nowhere is given up on, whether its thread is held
+/// up or gone, and a load then changes nothing.
+#[test]
+fn a_snapshot_gives_up_on_an_engine_that_is_stuck() {
+    use crate::traits::Saveable;
+    let re = slow_engine(3000, 100);
+    let state = re.save_state();
+    let since = std::time::Instant::now();
+    queue_transfers(&re, 1, 0x1234);
+    assert!(re.stuck());
+    assert!(!re.finish());
+    assert!(re.load_state(&state).is_err());
+    assert!(since.elapsed() < re.transfer_lag, "it waited for the engine");
+    re.stop();
+    assert!(!re.stuck() && re.finish(), "nothing is queued");
+    queue_transfers(&re, 1, 0x5678);
+    assert!(re.stuck());
+    assert!(re.load_state(&state).is_err());
+    assert_eq!(re.regs.lock().unwrap()[(FG / 4) as usize], 0x1234);
+}
+
+/// A reset gives up on a stuck engine too, and leaves its registers alone.
+#[test]
+fn a_reset_gives_up_on_an_engine_that_is_stuck() {
+    use crate::traits::Resettable;
+    let re = slow_engine(3000, 100);
+    assert_eq!(re.write32((0x1500_0000 + MTE_BYTEMASK) as u64, 0x1111_1111), BUS_OK);
+    re.wait_idle();
+    let since = std::time::Instant::now();
+    queue_transfers(&re, 1, 0x1234);
+    re.power_on();
+    assert!(since.elapsed() < re.transfer_lag, "it waited for the engine");
+    re.stop();
+    assert_eq!(re.regs.lock().unwrap()[(MTE_BYTEMASK / 4) as usize], 0x1111_1111);
+}
+
 /// NetBSD's Render text: an 8-bit glyph mask in linear B blended onto a
 /// 32-bit RGBA window with ZERO, ONE_MINUS_SRC_ALPHA (black text), and
 /// a 32-bit coloured one with SRC_ALPHA, ONE_MINUS_SRC_ALPHA, with the
 /// registers its crime driver used.
 #[test]
 fn transfers_blend_onto_the_screen() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -423,7 +605,7 @@ fn texels_sit_in_the_subtile_layout() {
 /// and 2 (NEAREST_MIPMAP_NEAREST), at 128 the base magnified.
 #[test]
 fn mip_levels_come_from_their_places() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -466,7 +648,7 @@ fn mip_levels_come_from_their_places() {
         re.write32(base + TEX_DQDX, 0);
         re.write32(base + (TEX_DQDY | 0x800), 0);
     };
-    let px = |ram: &Arc<O2Memory>| ram.bytes(0x0100_0000 + 512 + 4, 3);
+    let px = |ram: &Arc<HeapRam>| ram.bytes(0x0100_0000 + 512 + 4, 3);
     tri(128);
     assert_eq!(px(&ram), &[255, 0, 0]);
     tri(32);
@@ -480,7 +662,7 @@ fn mip_levels_come_from_their_places() {
 /// entry: Quake 3's 32 x 32 HUD digits were missing.
 #[test]
 fn a_small_map_is_found_whichever_entries_are_valid() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -521,7 +703,7 @@ fn a_small_map_is_found_whichever_entries_are_valid() {
 /// for one (textest, 2026-10-21). Read from offset 0, it drew black.
 #[test]
 fn a_small_map_is_read_from_its_place_in_the_tile() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -562,7 +744,7 @@ fn a_small_map_is_read_from_its_place_in_the_tile() {
 /// same map loaded with GLCRMTEXUSEONCE draws identically on a real O2.
 #[test]
 fn an_unsubtiled_map_is_read_row_by_row() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -638,7 +820,7 @@ fn doublepix_window(re: &TestRe, dm: u32) -> u32 {
 /// an off-grid colour comes out mixed, and an on-grid one stays flat.
 #[test]
 fn dithering_reaches_rectangles_and_lines() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = doublepix_window(&re, 0x0040_0178);
     let gl = |c: u32| 0x4800_0000 | (c * 64);
@@ -730,7 +912,7 @@ fn blending_follows_the_blend_register() {
 /// half-transparent one draws nothing.
 #[test]
 fn triangles_blend_and_alpha_test() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -763,7 +945,7 @@ fn triangles_blend_and_alpha_test() {
 /// starts at zero, and the real O2 draws the FG colour.
 #[test]
 fn a_shaded_gl_point_takes_fg() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -787,7 +969,7 @@ fn a_shaded_gl_point_takes_fg() {
 /// (the real O2's glprim points sit there), where a line end would round.
 #[test]
 fn a_gl_point_floors_its_position() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -806,7 +988,7 @@ fn a_gl_point_floors_its_position() {
 /// FG's alpha (the driver's software walk): red at alpha 0x0f over pink.
 #[test]
 fn a_blended_gl_point_uses_fg_s_alpha() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -829,7 +1011,7 @@ fn a_blended_gl_point_uses_fg_s_alpha() {
 /// factor) and leaves the pattern where it stopped for the next segment.
 #[test]
 fn line_stipple_repeats_and_carries_on() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -861,7 +1043,7 @@ fn line_stipple_repeats_and_carries_on() {
 /// axis, and the end coverage (1/64 units) on the first and last pixels.
 #[test]
 fn an_antialiased_line_follows_the_measured_coverage() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -889,7 +1071,7 @@ fn an_antialiased_line_follows_the_measured_coverage() {
 /// on the real O2 (`IB_CONTROL` in `read_reg`).
 #[test]
 fn the_interface_buffer_control_reads_as_a_later_chip() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram);
     assert_eq!(re.reg32(0x1500_0000 + IB_CONTROL) & 1, 1);
 }
@@ -899,7 +1081,7 @@ fn the_interface_buffer_control_reads_as_a_later_chip() {
 /// destination at an odd byte and stopped the emulator.
 #[test]
 fn a_shaded_gl_point_into_an_8bit_buffer_keeps_fg() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -919,7 +1101,7 @@ fn a_shaded_gl_point_into_an_8bit_buffer_keeps_fg() {
 /// mesh, Gouraud lines with alpha 0 (IRIS GL RGB colours), drew nothing.
 #[test]
 fn an_unblended_gl_line_ignores_its_alpha() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -946,7 +1128,7 @@ fn an_unblended_gl_line_ignores_its_alpha() {
 /// yellow line came out all blue.
 #[test]
 fn a_smooth_gl_line_steps_its_colour() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -993,7 +1175,7 @@ fn fog_mixes_towards_the_fog_colour_by_its_factor() {
 /// ref 5 marks, then LESS 4 (4 < 5) passes where the mark is.
 #[test]
 fn stencil_ops_follow_the_driver_s_numbering() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -1037,7 +1219,7 @@ fn stencil_ops_follow_the_driver_s_numbering() {
 /// gr_osview's bars ask (FG 2 into a pixel-type-0 buffer).
 #[test]
 fn a_flat_colour_index_triangle_stores_fg_as_its_index() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -1061,7 +1243,7 @@ fn a_flat_colour_index_triangle_stores_fg_as_its_index() {
 /// drawn over the whole scene.
 #[test]
 fn a_stencilled_triangle_draws_only_where_the_stencil_was_marked() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -1095,7 +1277,7 @@ fn a_stencilled_triangle_draws_only_where_the_stencil_was_marked() {
 /// emulator on a write to 0x...001. Its pixels then follow a word apart.
 #[test]
 fn a_32bit_linear_end_off_its_word_does_not_abort() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -1177,9 +1359,9 @@ fn a_pipelined_engine_draws_the_same_and_reports_idle_after() {
             w(base + (VERTEX_1 | 0x800), ((i % 100) + 3) << 16 | (i / 100));
         }
     };
-    let one_ram = Arc::new(O2Memory::single(32 << 20));
+    let one_ram = Arc::new(HeapRam::new(32 << 20));
     draw(&TestRe::new(one_ram.clone()), true);
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     draw(&re, false);
     let mut spins = 0;
@@ -1199,8 +1381,8 @@ fn a_pipelined_engine_draws_the_same_and_reports_idle_after() {
 /// keeps drawing while the engine works.
 #[test]
 fn a_status_wait_loop_outlasts_an_engine_held_off_the_processor() {
-    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
-    let status = |re: &CrimeRe| re.read32((0x1500_0000 + STATUS) as u64).data;
+    let re = Arc::new(Engine::new(Arc::new(HeapRam::new(32 << 20))));
+    let status = |re: &Engine<HeapRam>| re.read32((0x1500_0000 + STATUS) as u64).data;
     for i in 0..1000u32 {
         assert_eq!(re.write32((0x1500_0000 + FG) as u64, i), BUS_OK);
     }
@@ -1231,10 +1413,10 @@ fn a_status_wait_loop_outlasts_an_engine_held_off_the_processor() {
 /// the PROM stopped at its serial loader prompt, `SL-9600-8E>`.
 #[test]
 fn a_status_read_answers_only_once_a_queued_transfer_is_done() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let addr = 0x0011_4000u32;
     ram.write(addr as usize, &[0x55; 0x2000]);
-    let re = Arc::new(CrimeRe::new(ram.clone()));
+    let re = Arc::new(Engine::new(ram.clone()));
     let reg = |off: u32| (0x1500_0000 + off) as u64;
     let page = addr >> 12;
     let pair = ((1u64 << 31 | page as u64) << 32) | (1u64 << 31 | (page + 1) as u64);
@@ -1268,8 +1450,8 @@ fn a_status_read_answers_only_once_a_queued_transfer_is_done() {
 /// entries would: what is queued below that, one entry past it.
 #[test]
 fn a_full_interface_buffer_asks_the_cpu_to_retry() {
-    let re = CrimeRe::new(Arc::new(O2Memory::single(32 << 20)));
-    let level = |re: &CrimeRe| re.read32((0x1500_0000 + STATUS) as u64).data;
+    let re = Engine::new(Arc::new(HeapRam::new(32 << 20)));
+    let level = |re: &Engine<HeapRam>| re.read32((0x1500_0000 + STATUS) as u64).data;
     for i in 0..(IB_DEPTH as u32 - 1) {
         assert_eq!(re.write32((0x1500_0000 + FG) as u64, i), BUS_OK, "write {i}");
         if i == 9 {
@@ -1293,7 +1475,7 @@ fn a_full_interface_buffer_asks_the_cpu_to_retry() {
 /// shows, and into an RGBA window FG goes in unchanged.
 #[test]
 fn rectangles_store_fg_in_the_destination_pixel_type() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
@@ -1317,7 +1499,7 @@ fn rectangles_store_fg_in_the_destination_pixel_type() {
 /// carries the 4096 guard band, places it modulo 4096.
 #[test]
 fn a_read_back_fills_the_linear_buffer_bottom_row_first() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     // One 64 KB tile at 0x0010_0000: 128 x 128 pixels of 32 bits.
@@ -1369,7 +1551,7 @@ fn a_read_back_fills_the_linear_buffer_bottom_row_first() {
 /// registers in their place they landed wherever the X server last drew.
 #[test]
 fn a_draw_pixels_fills_the_window_bottom_row_first() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
     let tile = 0x0010_0000u32;
@@ -1417,7 +1599,7 @@ fn a_draw_pixels_fills_the_window_bottom_row_first() {
 /// pairs, then a clear from DST0 to DST1 with the fill colour.
 #[test]
 fn the_mte_clears_pages_through_linear_a_as_irix_asks() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     ram.write(0x0011_3fff, &[0x55; 0x2_0002]);
     let re = TestRe::new(ram.clone());
     let base = 0x1500_0000;
@@ -1447,7 +1629,7 @@ fn the_mte_clears_pages_through_linear_a_as_irix_asks() {
 /// 0xc00 tests map 1, here empty.
 #[test]
 fn the_clip_id_test_draws_where_the_mte_set_the_plane() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     ram.write(0x0100_0000, &[0x55; 64]);
     ram.write(0x0120_0000, &[0xaa; 0x1_0000]);
     let re = TestRe::new(ram.clone());
@@ -1845,7 +2027,7 @@ fn a_filled_rectangle_comes_out_of_scanout_in_its_cmap_colour() {
 /// FG 0x00000002: every set bit is index 2, whatever its byte in the word.
 #[test]
 fn an_8bit_stippled_line_takes_its_colour_from_the_low_byte() {
-    let ram = Arc::new(O2Memory::single(32 << 20));
+    let ram = Arc::new(HeapRam::new(32 << 20));
     let re = TestRe::new(ram.clone());
     let tile = 0x0010_0000u32;
     let b = 0x1500_0000;

@@ -39,7 +39,7 @@ impl RowCursor {
     }
 
     #[inline]
-    pub(super) fn at<R: RegFile + ?Sized>(&mut self, r: &R, mem: &RamWindow, x: u32, y: u32) -> Option<usize> {
+    pub(super) fn at<R: RegFile + ?Sized, V: RamView>(&mut self, r: &R, mem: &Mem<V>, x: u32, y: u32) -> Option<usize> {
         if y != self.y || x < self.x_lo || x > self.x_hi {
             let tw = 512 / self.buf.bd;
             self.y = y;
@@ -134,7 +134,7 @@ pub(super) struct CidMap {
 }
 
 impl CidMap {
-    pub(super) fn new<R: RegFile + ?Sized>(r: &R, mem: &RamWindow) -> Self {
+    pub(super) fn new<R: RegFile + ?Sized, V: RamView>(r: &R, mem: &Mem<V>) -> Self {
         let mut tiles = [None; 16];
         for (n, t) in tiles.iter_mut().enumerate() {
             *t = CrimeRe::locate(r, mem, Buf { tlb: TLB_CID, bd: 1 }, 0, 128 * n as u32);
@@ -145,7 +145,7 @@ impl CidMap {
     /// Whether (x, y) is in the map. Through an invalid entry the engine
     /// reads nothing; the pixel is drawn, as before the plane was modelled.
     #[inline]
-    pub(super) fn ok(&self, mem: &RamWindow, x: i32, y: i32) -> bool {
+    pub(super) fn ok<V: RamView>(&self, mem: &Mem<V>, x: i32, y: i32) -> bool {
         let (x, y) = (x as u32, y as u32);
         let col = self.col0 + x / 8;
         let Some(Some(base)) = self.tiles.get((y >> 7) as usize) else { return true };
@@ -157,7 +157,7 @@ impl CidMap {
 }
 
 impl Clip {
-    pub(super) fn new<R: RegFile + ?Sized>(r: &R, mem: &RamWindow) -> Self {
+    pub(super) fn new<R: RegFile + ?Sized, V: RamView>(r: &R, mem: &Mem<V>) -> Self {
         let mut c = Self::masks(r);
         if r[(CLIP_MODE / 4) as usize] & (1 << 11) != 0 {
             c.cid = Some(CidMap::new(r, mem));
@@ -206,12 +206,12 @@ impl Clip {
     }
 
     #[inline]
-    pub(super) fn ok(&self, mem: &RamWindow, x: i32, y: i32) -> bool {
+    pub(super) fn ok<V: RamView>(&self, mem: &Mem<V>, x: i32, y: i32) -> bool {
         self.masks_ok(x, y) && self.cid.as_ref().is_none_or(|c| x < 0 || y < 0 || c.ok(mem, x, y))
     }
 }
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     pub(super) fn buf<R: RegFile + ?Sized>(&self, r: &R, mode: u32, what: &str) -> Option<Buf> {
         let b = (mode >> 10) & 7;
         let bd = 1 << ((mode >> 8) & 3).min(2);
@@ -224,7 +224,7 @@ impl CrimeRe {
     }
 
     /// Byte offset in `mem` of pixel (x, y) of `buf`, through its tile TLB.
-    pub(super) fn locate<R: RegFile + ?Sized>(r: &R, mem: &RamWindow, buf: Buf, x: u32, y: u32) -> Option<usize> {
+    pub(super) fn locate<R: RegFile + ?Sized, V: RamView>(r: &R, mem: &Mem<V>, buf: Buf, x: u32, y: u32) -> Option<usize> {
         let tw = 512 / buf.bd;
         // TLB.cid is one tile wide: entry n is the n-th band of 128 rows.
         let cols = if buf.tlb == TLB_CID { 1 } else { 16 };
@@ -236,7 +236,7 @@ impl CrimeRe {
         Some(base + ((y % 128) * 512 + (x % tw) * buf.bd) as usize)
     }
 
-    pub(super) fn get_px(mem: &RamWindow, o: usize, bd: u32) -> u32 {
+    pub(super) fn get_px<V: RamView>(mem: &Mem<V>, o: usize, bd: u32) -> u32 {
         mem.get_be(o, bd)
     }
 
@@ -271,7 +271,7 @@ impl CrimeRe {
 
     /// Write `src` to the pixel at `o`, through the logic op, plane mask and
     /// byte-lane enables.
-    pub(super) fn put<R: RegFile + ?Sized>(r: &R, mem: &mut RamWindow, o: usize, bd: u32, src: u32) {
+    pub(super) fn put<R: RegFile + ?Sized, V: RamView>(r: &R, mem: &mut Mem<V>, o: usize, bd: u32, src: u32) {
         let dm = r[(DRAWMODE / 4) as usize];
         let reads = dm & (draw::LOGIC_OP | draw::PLANE_MASK) != 0;
         let old = if reads { Self::get_px(mem, o, bd) } else { 0 };
@@ -301,7 +301,7 @@ impl CrimeRe {
 
     /// `put` for a pixel of BufMode `mode`: a narrow one (`narrow`) into
     /// its half or byte of the word only.
-    pub(super) fn put_px<R: RegFile + ?Sized>(r: &R, mem: &mut RamWindow, o: usize, mode: u32, bd: u32, v: u32) {
+    pub(super) fn put_px<R: RegFile + ?Sized, V: RamView>(r: &R, mem: &mut Mem<V>, o: usize, mode: u32, bd: u32, v: u32) {
         match Self::narrow(mode, bd) {
             Narrow::Half(off) => Self::put(r, mem, o + off, 2, v),
             Narrow::Byte332(off) => Self::put(r, mem, o + off, 1, v),
@@ -389,7 +389,7 @@ impl CrimeRe {
         // a TLB or the memory decode changed); workers draw with the
         // primitive's render-state version (`state.rs`).
         let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mem: &mut Mem<M::View> = &mut ram;
         let pool = self.pool.get();
         let (tiles, rebuilt) = self.tiles.current(&r, mem, |mem| {
             if let Some(pool) = pool {
@@ -469,12 +469,12 @@ impl CrimeRe {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn banded_copy(
         &self,
-        mem: &mut RamWindow,
+        mem: &mut Mem<M::View>,
         w: usize,
         h: usize,
         rev: bool,
-        mut read: impl FnMut(&RamWindow, usize, usize) -> u32,
-        mut write: impl FnMut(&mut RamWindow, usize, usize, u32),
+        mut read: impl FnMut(&Mem<M::View>, usize, usize) -> u32,
+        mut write: impl FnMut(&mut Mem<M::View>, usize, usize, u32),
     ) {
         let s = self.scratch.raster();
         let band = (s.len() / w.max(1)).max(1);
@@ -541,7 +541,7 @@ impl CrimeRe {
     /// Set the current primitive up: its kernel, how its blocks are made
     /// and its clipping. A copy runs here (with every earlier primitive
     /// drawn) and gives None.
-    pub(super) fn prepare(&self, r: &PipeRegs, mem: &mut RamWindow, stipple_out: &std::cell::Cell<Option<u32>>) -> Option<(Kernel, Walk, Clip)> {
+    pub(super) fn prepare(&self, r: &PipeRegs, mem: &mut Mem<M::View>, stipple_out: &std::cell::Cell<Option<u32>>) -> Option<(Kernel, Walk, Clip)> {
         let g = |off: u32| r[(off / 4) as usize];
         let dm = g(DRAWMODE);
         let prim = g(PRIMITIVE);

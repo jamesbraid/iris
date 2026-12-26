@@ -66,6 +66,7 @@ use crate::addr::{LOW_ALIAS_SIZE, RAM_BASE, RAM_WINDOW_SIZE};
 use crate::physical::{BankMapping, Physical, RamBank};
 use crate::ppmem::MappedMemory;
 use crate::ppmem::devmap::SLOT_SHIFT;
+use crate::ram::{Ram, RamView, Swapped};
 use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_ERR};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -357,7 +358,6 @@ impl O2Memory {
             mapped: 0,
             decode_gen: 0,
             dirty: Vec::with_capacity(DIRTY_PAGES),
-            tile: std::cell::Cell::new((u64::MAX, 0)),
         }
     }
 
@@ -573,9 +573,6 @@ pub struct RamWindow {
     mapped: u32,
     decode_gen: u64,
     dirty: Vec<usize>,
-    /// A one-entry cache for the user: (key, offset), keys built with
-    /// [`Self::decode_gen`] so a remap misses.
-    pub tile: std::cell::Cell<(u64, usize)>,
 }
 
 // The pointers are into the window and its generation counters, which live
@@ -682,21 +679,6 @@ impl RamWindow {
         }
     }
 
-    /// Store the low `n` bytes of `v` (1, 2 or 4) at `p`, aligned to `n`,
-    /// big-endian.
-    #[inline]
-    pub fn put_be(&mut self, p: usize, n: u32, v: u32) {
-        assert!(self.holds_at(p) && p % n as usize == 0, "O2 memory write {p:#x}/{n}");
-        unsafe {
-            match n {
-                1 => *self.base.add(p ^ 3) = v as u8,
-                2 => (self.base.add(p ^ 2) as *mut u16).write_unaligned(v as u16),
-                _ => (self.base.add(p) as *mut u32).write_unaligned(v),
-            }
-        }
-        self.touch(p / PAGE);
-    }
-
     /// `data` from `p`, in guest order.
     pub fn write(&mut self, p: usize, data: &[u8]) {
         assert!(self.holds(p, data.len()), "O2 memory write {p:#x}+{:#x}", data.len());
@@ -704,43 +686,6 @@ impl RamWindow {
             unsafe { *self.base.add((p + k) ^ 3) = b };
         }
         for page in p / PAGE..=(p + data.len().max(1) - 1) / PAGE {
-            self.touch(page);
-        }
-    }
-
-    /// Write the bytes of `p..p + len` that `byte(k)` (k from 0) gives a
-    /// value for, leaving the rest, each page bumped once: the memory engine
-    /// fills and copies spans a tile row at a time.
-    #[inline]
-    pub fn write_span(&mut self, p: usize, len: usize, mut byte: impl FnMut(usize) -> Option<u8>) {
-        if len == 0 {
-            return;
-        }
-        assert!(self.holds(p, len), "O2 memory span {p:#x}+{len:#x}");
-        for k in 0..len {
-            if let Some(b) = byte(k) {
-                unsafe { *self.base.add((p + k) ^ 3) = b };
-            }
-        }
-        for page in p / PAGE..=(p + len - 1) / PAGE {
-            self.touch(page);
-        }
-    }
-
-    /// Store `val` through `mask` into `words` aligned 32-bit words from
-    /// `p`, each page bumped once: the memory engine's clears and fills.
-    pub fn fill_words_masked(&mut self, p: usize, words: usize, val: u32, mask: u32) {
-        if words == 0 {
-            return;
-        }
-        assert!(p % 4 == 0 && self.holds(p, 4 * words), "O2 memory fill {p:#x}+{words} words");
-        for i in 0..words {
-            unsafe {
-                let q = self.base.add(p + 4 * i) as *mut u32;
-                q.write_unaligned((q.read_unaligned() & !mask) | (val & mask));
-            }
-        }
-        for page in p / PAGE..=(p + 4 * words - 1) / PAGE {
             self.touch(page);
         }
     }
@@ -775,36 +720,46 @@ impl std::ops::Index<usize> for RamWindow {
     }
 }
 
-/// A [`RamWindow`] for one primitive: the decode taken when it starts, the
-/// pages it wrote bumped when it ends.
-pub struct Draw<'a>(&'a mut RamWindow);
-
-impl<'a> Draw<'a> {
-    pub fn new(w: &'a mut RamWindow) -> Self {
-        w.begin();
-        Draw(w)
+impl Ram for O2Memory {
+    type View = RamWindow;
+    fn view(&self) -> RamWindow {
+        self.window()
     }
 }
 
-impl std::ops::Deref for Draw<'_> {
-    type Target = RamWindow;
-    fn deref(&self) -> &RamWindow {
-        self.0
+// SAFETY: `base` is the ppmem window, which lives as long as the memory,
+// and `holds` checks its mapped slots.
+unsafe impl RamView for RamWindow {
+    type Order = Swapped;
+
+    #[inline(always)]
+    fn base_ptr(&self) -> *mut u8 {
+        self.base
+    }
+    #[inline]
+    fn dma_offset(&self, addr: u32) -> Option<usize> {
+        RamWindow::dma_offset(self, addr)
+    }
+    #[inline(always)]
+    fn holds(&self, p: usize, n: usize) -> bool {
+        // One lookup for a pixel, whose `n` is a constant 1.
+        if n == 1 { self.holds_at(p) } else { RamWindow::holds(self, p, n) }
+    }
+    fn begin(&mut self) {
+        RamWindow::begin(self)
+    }
+    fn end(&mut self) {
+        RamWindow::end(self)
+    }
+    #[inline(always)]
+    fn wrote(&mut self, p: usize, n: usize) {
+        RamWindow::wrote(self, p, n)
+    }
+    #[inline]
+    fn decode_gen(&self) -> u64 {
+        RamWindow::decode_gen(self)
     }
 }
-
-impl std::ops::DerefMut for Draw<'_> {
-    fn deref_mut(&mut self) -> &mut RamWindow {
-        self.0
-    }
-}
-
-impl Drop for Draw<'_> {
-    fn drop(&mut self) {
-        self.0.end();
-    }
-}
-
 
 /// Whether `kits` is a fitting SGI's rules allow.
 pub fn check_kits(kits: &[u32]) -> Result<(), String> {

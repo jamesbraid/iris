@@ -37,6 +37,8 @@
 mod compiler;
 #[cfg(feature = "crm-jit")]
 mod kernels;
+#[cfg(all(feature = "crm-jit", target_os = "macos"))]
+mod map_jit;
 #[macro_use]
 mod native;
 mod shapes;
@@ -51,7 +53,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-use crate::mem::RamWindow;
+use crate::ram::{ByteOrder, Mem, Ram, RamView};
 
 /// The kernel ABI: state and primitive contexts, memory base, colour and depth block offsets,
 /// block origin, mask, and the FG mask or coverage array (`Compiled::run`).
@@ -367,7 +369,7 @@ impl Default for SCtx {
 
 /// Fill a version's state context from registers `r` (whose render-state
 /// words are the version's) and the engine's tile tables.
-pub(in crate::re) fn fill_sctx(re: &super::CrimeRe, r: &super::tiles::PipeRegs, s: &mut SCtx) {
+pub(in crate::re) fn fill_sctx<M: Ram>(re: &super::Engine<M>, r: &super::tiles::PipeRegs, s: &mut SCtx) {
     use super::re_reg::*;
     let g = |off: u32| r[(off / 4) as usize];
     let bytes = |v: u32| [v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
@@ -446,7 +448,7 @@ pub(in crate::re) fn out_key(dm: u32, logic: u32, bd: u32, dmode: u32, nar: supe
 /// `jit_parts`), the render state's at `sat` (filled once per version),
 /// counted; None where no kernel covers it or it is still compiling, or
 /// there is nowhere to build a context.
-pub(in crate::re) fn compile_for(re: &super::CrimeRe, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
+pub(in crate::re) fn compile_for<M: Ram>(re: &super::Engine<M>, r: &super::tiles::PipeRegs, sat: *mut SCtx, at: *mut Ctx, parts: impl FnOnce(&mut Ctx) -> Option<Key>) -> Option<Compiled> {
     if at.is_null() || sat.is_null() {
         return None;
     }
@@ -458,7 +460,7 @@ pub(in crate::re) fn compile_for(re: &super::CrimeRe, r: &super::tiles::PipeRegs
         fill_sctx(re, r, sctx);
     }
     match parts(ctx) {
-        Some(key) => Compiled::new(key, sat, at),
+        Some(key) => Compiled::new::<<M::View as RamView>::Order>(key, sat, at),
         None => {
             DECLINED.fetch_add(1, Relaxed);
             None
@@ -485,10 +487,10 @@ pub(in crate::re) struct Compiled {
 impl Compiled {
     /// The kernel for `key` if there is one (now, or after compiling, in
     /// sync mode), counted.
-    pub fn new(key: Key, sctx: *const SCtx, ctx: *const Ctx) -> Option<Compiled> {
+    pub fn new<O: ByteOrder>(key: Key, sctx: *const SCtx, ctx: *const Ctx) -> Option<Compiled> {
         match mode() {
             MODE_OFF => None,
-            m => match Self::lookup(key, m == MODE_SYNC) {
+            m => match Self::lookup::<O>(key, m == MODE_SYNC) {
                 Some(f) => {
                     HITS.fetch_add(1, Relaxed);
                     Some(Self::make(f, key, sctx, ctx))
@@ -503,17 +505,18 @@ impl Compiled {
 
     /// The kernel for `key`: the one this thread last found if the key is
     /// the same (a run of primitives usually is), else from the store.
-    fn lookup(key: Key, sync: bool) -> Option<KernelFn> {
+    fn lookup<O: ByteOrder>(key: Key, sync: bool) -> Option<KernelFn> {
         thread_local! {
-            static LAST: std::cell::Cell<Option<(Key, KernelFn)>> = const { std::cell::Cell::new(None) };
+            // One for each byte order.
+            static LAST: [std::cell::Cell<Option<(Key, KernelFn)>>; 2] = const { [const { std::cell::Cell::new(None) }; 2] };
         }
-        if let Some((k, f)) = LAST.get() {
+        if let Some((k, f)) = LAST.with(|l| l[O::GUEST as usize].get()) {
             if k == key {
                 return Some(f);
             }
         }
-        let f = store().get(key, sync)?;
-        LAST.set(Some((key, f)));
+        let f = store::<O>().get(key, sync)?;
+        LAST.with(|l| l[O::GUEST as usize].set(Some((key, f))));
         Some(f)
     }
 
@@ -540,8 +543,8 @@ impl Compiled {
 
     /// The kernel for `key`, compiled now if need be, whatever the mode.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn sync(key: Key, sctx: SCtx, ctx: Ctx) -> Option<Compiled> {
-        let f = store().get(key, true)?;
+    pub fn sync<O: ByteOrder>(key: Key, sctx: SCtx, ctx: Ctx) -> Option<Compiled> {
+        let f = store::<O>().get(key, true)?;
         let own = Box::new((sctx, ctx));
         let mut c = Self::make(f, key, &own.0, &own.1);
         c.own = Some(own);
@@ -559,7 +562,7 @@ impl Compiled {
     /// `extra` is the FG mask of a register-colour kernel, the coverage
     /// array of a line kernel.
     #[inline]
-    pub fn run(&self, mem: &mut RamWindow, co: usize, zo: usize, bx: u32, by: u32, mask: u64, extra: u64) {
+    pub fn run<V: RamView>(&self, mem: &mut Mem<V>, co: usize, zo: usize, bx: u32, by: u32, mask: u64, extra: u64) {
         // SAFETY: a block lies inside one 64 KB tile of each buffer, and
         // `block_base` gave tiles that are all in mapped memory; the kernel
         // writes only the block's pixels (rows 512 bytes apart) and reads
@@ -574,8 +577,8 @@ impl Compiled {
 }
 
 /// The mode, the kernels and the counts, for `re jit` and the replay test.
-pub(in crate::re) fn report() -> String {
-    let (ready, queued, failed, bytes, native) = store().summary();
+pub(in crate::re) fn report<O: ByteOrder>() -> String {
+    let (ready, queued, failed, bytes, native) = store::<O>().summary();
     let mode = match mode() {
         MODE_OFF => "off",
         MODE_SYNC => "sync",
@@ -640,24 +643,29 @@ struct Request {
     done: Option<SyncSender<()>>,
 }
 
-/// The process-wide kernel map: kernels depend only on their key.
+/// A process-wide kernel map: kernels depend only on their key and the
+/// memory's byte order, which has a map each.
 pub(in crate::re) struct Store {
     map: RwLock<HashMap<Key, Entry, std::hash::BuildHasherDefault<Fx>>>,
+    #[cfg(feature = "crm-jit")]
+    guest: bool,
     #[cfg(feature = "crm-jit")]
     tx: Mutex<Option<SyncSender<Request>>>,
 }
 
-pub(in crate::re) fn store() -> &'static Store {
-    static STORE: OnceLock<Store> = OnceLock::new();
-    STORE.get_or_init(|| {
+pub(in crate::re) fn store<O: ByteOrder>() -> &'static Store {
+    static STORES: [OnceLock<Store>; 2] = [const { OnceLock::new() }; 2];
+    STORES[O::GUEST as usize].get_or_init(|| {
         let mut map: HashMap<Key, Entry, _> = HashMap::default();
         if native_on() {
-            for &(key, f) in shapes::KERNELS {
+            for &(key, f) in shapes::Kernels::<O>::ALL {
                 map.insert(key, Entry::Native(f));
             }
         }
         Store {
             map: RwLock::new(map),
+            #[cfg(feature = "crm-jit")]
+            guest: O::GUEST,
             #[cfg(feature = "crm-jit")]
             tx: Mutex::new(None),
         }
@@ -673,17 +681,16 @@ fn native_on() -> bool {
 
 impl Store {
     #[cfg(feature = "crm-jit")]
-    fn sender(&self) -> SyncSender<Request> {
+    fn sender(&'static self) -> SyncSender<Request> {
         let mut tx = self.tx.lock().unwrap();
         tx.get_or_insert_with(|| {
             let (tx, rx) = mpsc::sync_channel::<Request>(256);
             std::thread::Builder::new()
                 .name("crm-jit".into())
                 .spawn(move || {
-                    let mut comp = compiler::Compiler::new();
+                    let mut comp = compiler::Compiler::new(self.guest);
                     for req in rx {
-                        let s = store();
-                        let settled = matches!(s.map.read().unwrap().get(&req.key), Some(Entry::Ready(..) | Entry::Failed));
+                        let settled = matches!(self.map.read().unwrap().get(&req.key), Some(Entry::Ready(..) | Entry::Failed));
                         if !settled {
                             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| comp.compile(&req.key)));
                             let entry = match r {
@@ -691,11 +698,11 @@ impl Store {
                                 Ok(None) => Entry::Failed,
                                 Err(_) => {
                                     eprintln!("CRIME JIT: compiler panicked on {:?}", req.key);
-                                    comp = compiler::Compiler::new();
+                                    comp = compiler::Compiler::new(self.guest);
                                     Entry::Failed
                                 }
                             };
-                            s.map.write().unwrap().insert(req.key, entry);
+                            self.map.write().unwrap().insert(req.key, entry);
                         }
                         if let Some(done) = req.done {
                             let _ = done.send(());
@@ -710,7 +717,7 @@ impl Store {
 
     /// The kernel for a key. Async: None until it is compiled (the first
     /// miss queues it). Sync: compile now if need be and wait.
-    pub fn get(&self, key: Key, sync: bool) -> Option<KernelFn> {
+    pub fn get(&'static self, key: Key, sync: bool) -> Option<KernelFn> {
         match self.map.read().unwrap().get(&key) {
             Some(Entry::Ready(f, _)) => return Some(*f),
             Some(Entry::Native(f)) => {

@@ -3,7 +3,7 @@
 
 use super::*;
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     /// A rectangle pixel transfer with a linear buffer at either end: the
     /// X server keeps icons and saved screen areas in linear B and copies
     /// them in and out this way. The linear end starts at a byte address
@@ -72,9 +72,9 @@ impl CrimeRe {
         let src_tiled = Buf { tlb: TLB_A + 0x200 * sb.min(2), bd: sbd };
         let dst_tiled = Buf { tlb: TLB_A + 0x200 * db.min(2), bd: dbd };
         let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mem: &mut Mem<M::View> = &mut ram;
         let clip = Clip::new(r, mem);
-        let src_at = |mem: &RamWindow, i: usize, j: usize| -> Option<usize> {
+        let src_at = |mem: &Mem<M::View>, i: usize, j: usize| -> Option<usize> {
             if lin(sb) {
                 let a = g(XFER_SRC).wrapping_add(lin_off(i, j));
                 Self::linear(r, mem, sb - 4, a & !(sbd - 1))
@@ -87,7 +87,7 @@ impl CrimeRe {
                 Self::locate(r, mem, src_tiled, px as u32, py as u32)
             }
         };
-        let dst_at = |mem: &RamWindow, i: usize, j: usize| -> Option<usize> {
+        let dst_at = |mem: &Mem<M::View>, i: usize, j: usize| -> Option<usize> {
             if lin(db) {
                 let a = g(XFER_DST).wrapping_add(lin_off(i, j));
                 Self::linear(r, mem, db - 4, a & !(dbd - 1))
@@ -166,7 +166,7 @@ impl CrimeRe {
         let dst0 = g(XFER_DST);
         let pitch = ((w - 1) as u32).wrapping_mul(dbd).wrapping_add(g(XFER_DST_STRIDE));
         let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mem: &mut Mem<M::View> = &mut ram;
         for j in 0..h {
             let row = dst0.wrapping_add((j as u32).wrapping_mul(pitch));
             for i in 0..w {

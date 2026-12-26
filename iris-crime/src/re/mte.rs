@@ -3,7 +3,7 @@
 
 use super::*;
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     /// Run the memory transfer engine's current transfer (NetBSD's clears
     /// and scrolls).
     /// RAM offset of byte `addr` of linear buffer `which` (0 = A, 1 = B).
@@ -14,14 +14,14 @@ impl CrimeRe {
     /// the byte is at `page << 12 | addr & 0xfff`. IRIX maps a buffer onto
     /// the pages it is about to clear or copy, with the page number equal to
     /// the address it then hands the MTE.
-    pub(super) fn linear(r: &[u32], mem: &RamWindow, which: u32, addr: u32) -> Option<usize> {
+    pub(super) fn linear<V: RamView>(r: &[u32], mem: &Mem<V>, which: u32, addr: u32) -> Option<usize> {
         let idx = (addr >> 12) & 31;
         let word = TLB_LINEAR_A + 0x80 * which + 8 * (idx / 2);
         let e = r[(word / 4 + (idx & 1)) as usize];
         if e & (1 << 31) == 0 {
             return None;
         }
-        mem.dma_offset(((e & 0x000f_ffff) << 12) | (addr & 0xfff))
+        mem.dma_offset(((e & 0x000f_ffff) << 12) | (addr & 0xfff), 1)
     }
 
     /// An MTE clear or copy whose buffers are linear: DST0..=DST1 (and SRC0
@@ -38,7 +38,7 @@ impl CrimeRe {
         let fg = g(MTE_FG);
         let mask = g(MTE_BYTEMASK);
         let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mem: &mut Mem<M::View> = &mut ram;
         // A 4 KB page at a time: each is contiguous behind its TLB entry.
         let mut a = d0;
         // A copy's page of source bytes in the engine's scratch (0x100
@@ -129,7 +129,7 @@ impl CrimeRe {
         let stipple = g(MTE_STIPPLE);
         let bpp = 1u32 << ((mode >> 8) & 3).min(2);
         let mut ram = Draw::new(self.win.raster());
-        let mem: &mut RamWindow = &mut ram;
+        let mem: &mut Mem<M::View> = &mut ram;
         // A copy's source row (at most 8193 bytes: the span is checked
         // above) in the engine's scratch; a clear needs none.
         let mut scratch = copy.then(|| self.scratch.raster());

@@ -85,7 +85,7 @@ impl LineFrag {
     /// Texture, as for triangles, with the slopes along the major axis (the
     /// driver zeroes the minor ones): s/q, t/q and the level of detail from
     /// one step to the next.
-    fn texel<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, t: &Texture, k: i64, c: [u32; 4]) -> Option<[u32; 4]> {
+    fn texel<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, t: &Texture, k: i64, c: [u32; 4]) -> Option<[u32; 4]> {
         let st = |k: i64| {
             let q = CrimeRe::persp_q(self.q0 + self.dq * k);
             (q != 0).then(|| (tex_coord(CrimeRe::persp_q(self.sq0 + self.ds * k), q, self.ks), tex_coord(CrimeRe::persp_q(self.tq0 + self.dt * k), q, self.kt)))
@@ -101,7 +101,7 @@ impl LineFrag {
 
     /// The interpreter's block kernel; `cov` holds an antialiased line's
     /// coverage (`AA_COVERAGE`) per pixel.
-    pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8, cov: &[u8; 64]) {
+    pub(super) fn block<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, b: &Block8, cov: &[u8; 64]) {
         let cbase = block_base(r, mem, self.dst, b);
         let zbase = if self.depth { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
@@ -139,7 +139,7 @@ impl LineFrag {
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn plot<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: u32, y: u32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3], dmaj: i64, co: Option<usize>, zo: Option<usize>) {
+    fn plot<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, x: u32, y: u32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3], dmaj: i64, co: Option<usize>, zo: Option<usize>) {
         if self.depth {
             let zs = ((self.z0 + dmaj * self.dz) >> 12).clamp(0, 0xff_ffff) as u32;
             if let Some(zo) = zo {
@@ -222,7 +222,7 @@ impl PaintFrag {
         }
     }
 
-    pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8) {
+    pub(super) fn block<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, b: &Block8) {
         let Some(base) = block_base(r, mem, self.dst, b) else { return };
         if let Some(j) = &self.jit {
             j.run(mem, base, 0, b.x, b.y, b.mask, b.fg);
@@ -242,7 +242,7 @@ impl PaintFrag {
     /// its ABGR windows with FG 0x00d4d4d4, and storing that unchanged
     /// showed the grey as 0x00d4d4 (the cyan Motif bevels).
     #[inline]
-    fn paint<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, o: usize, x: i32, y: i32, c: u32) {
+    fn paint<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, o: usize, x: i32, y: i32, c: u32) {
         match self.nar {
             Narrow::Byte332(off) => {
                 let rgba = [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
@@ -264,7 +264,7 @@ impl PaintFrag {
     }
 }
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     /// A GL line: float ends at 0x2080/0x2088 (as the triangle's, biased by
     /// 2^17), coloured by the shade registers. With antialiasing on (draw
     /// mode bit 12) each step along the major axis covers the two pixels
@@ -506,7 +506,7 @@ impl CrimeRe {
     /// if the stipple is opaque.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    pub(super) fn rect_blocks(mem: &mut RamWindow, clip: &Clip, (xa, ya, xb, yb): (u32, u32, u32, u32), stipple: Option<(u32, u32, u32)>, opaque: bool, mut run: impl FnMut(&mut RamWindow, &Block8)) {
+    pub(super) fn rect_blocks<V: RamView>(mem: &mut Mem<V>, clip: &Clip, (xa, ya, xb, yb): (u32, u32, u32, u32), stipple: Option<(u32, u32, u32)>, opaque: bool, mut run: impl FnMut(&mut Mem<V>, &Block8)) {
         let open = clip.open();
         let (xa, ya, xb, yb) = (xa as i32, ya as i32, xb as i32, yb as i32);
         let mut by = ya & !7;

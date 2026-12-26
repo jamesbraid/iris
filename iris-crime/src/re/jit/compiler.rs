@@ -11,18 +11,19 @@
 //!
 //! Guest memory is the window at `base`: an aligned word of guest offset
 //! `p` is the host u32 at `base + p`, a halfword the host u16 at `p ^ 2`
-//! and a byte at `p ^ 3` (`RamWindow::get_be`).
+//! and a byte at `p ^ 3` (`Mem::get_be`). In guest byte order every item is
+//! at `base + p` and the kernel swaps it.
 
 use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64, I8};
+use cranelift_codegen::ir::types::{I16, I32, I64, I8};
 use cranelift_codegen::ir::{AbiParam, Block, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module};
+use cranelift_jit::{JITBuilder, JITMemoryProvider, JITModule};
+use cranelift_module::{Linkage, Module, ModuleError};
 
 use super::{CtxPlane, Key, KernelFn, Nar, OutKey, DITHER_NIBBLES};
 
@@ -46,20 +47,38 @@ pub struct Compiler {
     ctx: Context,
     fctx: FunctionBuilderContext,
     n: u32,
+    /// The host gave no memory for code: later keys are refused unasked.
+    refused: bool,
+    /// Memory is in guest byte order (`ByteOrder::GUEST`).
+    guest: bool,
 }
 
 impl Compiler {
-    pub fn new() -> Self {
+    pub fn new(guest: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        let memory = super::map_jit::MapJit::new();
+        #[cfg(not(target_os = "macos"))]
+        let memory = cranelift_jit::SystemMemoryProvider::new();
+        Self::with_memory(guest, Box::new(memory))
+    }
+
+    /// A compiler that puts its code in `memory`.
+    pub(super) fn with_memory(guest: bool, memory: Box<dyn JITMemoryProvider + Send>) -> Self {
         let mut flags = settings::builder();
         flags.set("opt_level", "speed").unwrap();
         flags.set("is_pic", "false").unwrap();
         let isa = crate::host_simd::jit_isa(flags);
-        let module = JITModule::new(JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
-        Compiler { ctx: module.make_context(), module, fctx: FunctionBuilderContext::new(), n: 0 }
+        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        builder.memory_provider(memory);
+        let module = JITModule::new(builder);
+        Compiler { ctx: module.make_context(), module, fctx: FunctionBuilderContext::new(), n: 0, refused: false, guest }
     }
 
     /// Compile the kernel for a key: its entry and code size.
     pub fn compile(&mut self, key: &Key) -> Option<(KernelFn, u32)> {
+        if self.refused {
+            return None;
+        }
         let ptr = self.module.target_config().pointer_type();
         let name = format!("crm_tri_{}", self.n);
         self.n += 1;
@@ -82,11 +101,18 @@ impl Compiler {
         {
             let b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
             let fc = self.module.target_config();
-            E::emit(b, *key, fc);
+            E::emit(b, *key, self.guest, fc);
         }
         let disasm = iris_env::CRIME_JIT_DISASM.on();
         self.ctx.set_disasm(disasm);
-        if let Err(err) = self.module.define_function(id, &mut self.ctx) {
+        let defined = self.module.define_function(id, &mut self.ctx);
+        if let Err(ModuleError::Allocation { err }) = &defined {
+            eprintln!("CRIME JIT: no memory for compiled code ({err}); drawing without it");
+            self.refused = true;
+            self.module.clear_context(&mut self.ctx);
+            return None;
+        }
+        if let Err(err) = defined {
             eprintln!("CRIME JIT: define_function failed for {key:?}: {err}");
             eprintln!("--- Cranelift IR ---\n{}", self.ctx.func.display());
             self.module.clear_context(&mut self.ctx);
@@ -124,6 +150,8 @@ pub(super) struct E<'a> {
     /// Pixel memory.
     pub m: MemFlagsData,
     pub base: Value,
+    /// `Compiler::guest`.
+    pub guest: bool,
     /// The primitive's context and the render state's.
     pub ctx: Value,
     pub sctx: Value,
@@ -140,7 +168,7 @@ pub(super) struct Args {
 }
 
 impl<'a> E<'a> {
-    fn emit(mut b: FunctionBuilder<'a>, key: Key, fc: cranelift_codegen::isa::TargetFrontendConfig) {
+    fn emit(mut b: FunctionBuilder<'a>, key: Key, guest: bool, fc: cranelift_codegen::isa::TargetFrontendConfig) {
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
@@ -157,7 +185,7 @@ impl<'a> E<'a> {
         // Context fields are loaded where they are used, with loads the
         // optimiser leaves in place: hoisted into the entry block, a
         // kernel's invariants outnumber the registers and spill.
-        let mut e = E { b, out, m: MemFlagsData::trusted(), base: p[2], ctx: p[1], sctx: p[0] };
+        let mut e = E { b, out, m: MemFlagsData::trusted(), base: p[2], guest, ctx: p[1], sctx: p[0] };
         match key {
             Key::Tri(k) => e.tri(k, &a),
             Key::Line(k) => e.line(k, &a),
@@ -245,6 +273,7 @@ impl<'a> E<'a> {
     /// Host address of the `n`-byte item at guest offset `p`.
     pub fn addr(&mut self, p: Value, n: u32) -> Value {
         let p = match n {
+            _ if self.guest => p,
             1 => self.b.ins().bxor_imm_s(p, 3),
             2 => self.b.ins().bxor_imm_s(p, 2),
             _ => p,
@@ -256,22 +285,32 @@ impl<'a> E<'a> {
     pub fn load_host(&mut self, a: Value, n: u32) -> Value {
         match n {
             1 => self.b.ins().uload8(I64, self.m, a, 0),
+            2 | 4 if self.guest => {
+                let v = self.b.ins().load(if n == 2 { I16 } else { I32 }, self.m, a, 0);
+                let v = self.b.ins().bswap(v);
+                self.b.ins().uextend(I64, v)
+            }
             2 => self.b.ins().uload16(I64, self.m, a, 0),
             _ => self.b.ins().uload32(self.m, a, 0),
         }
     }
 
-    /// `RamWindow::get_be`.
+    /// `Mem::get_be`.
     pub fn load_px(&mut self, p: Value, n: u32) -> Value {
         let a = self.addr(p, n);
         self.load_host(a, n)
     }
 
-    /// `RamWindow::put_be`: the low `n` bytes of `v`.
+    /// `Mem::put_be`: the low `n` bytes of `v`.
     pub fn store_px(&mut self, p: Value, n: u32, v: Value) {
         let a = self.addr(p, n);
         match n {
             1 => self.b.ins().istore8(self.m, v, a, 0),
+            2 | 4 if self.guest => {
+                let v = self.b.ins().ireduce(if n == 2 { I16 } else { I32 }, v);
+                let v = self.b.ins().bswap(v);
+                self.b.ins().store(self.m, v, a, 0)
+            }
             2 => self.b.ins().istore16(self.m, v, a, 0),
             _ => self.b.ins().istore32(self.m, v, a, 0),
         };

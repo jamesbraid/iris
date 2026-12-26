@@ -162,7 +162,7 @@ impl TriFrag {
 
     /// The source colour at a pixel as RGBA, before fog and packing.
     #[inline(always)]
-    fn rgba_tex<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64) -> [u32; 4] {
+    fn rgba_tex<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, px: i64, py: i64) -> [u32; 4] {
         match &self.tex {
             Some(t) => self.rgba_textured(r, mem, t, px, py),
             None if self.shaded => self.channels(px, py),
@@ -174,7 +174,7 @@ impl TriFrag {
     /// return their colour in place, where the shared exit copied it from
     /// words just written and stalled for as long as the rest of the pixel.
     #[inline(never)]
-    fn rgba_textured<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, t: &Texture, px: i64, py: i64) -> [u32; 4] {
+    fn rgba_textured<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, t: &Texture, px: i64, py: i64) -> [u32; 4] {
         let (dx, dy) = (px - self.rx, py - self.ry);
         if self.qp.at(dx, dy) == 0 {
             return self.cref;
@@ -198,7 +198,7 @@ impl TriFrag {
     }
 
     #[inline(always)]
-    fn rgba_at<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64) -> [u32; 4] {
+    fn rgba_at<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, px: i64, py: i64) -> [u32; 4] {
         let c = self.rgba_tex(r, mem, px, py);
         if !self.fog {
             return c;
@@ -237,7 +237,7 @@ impl TriFrag {
     }
 
     /// The interpreter's block kernel: every fragment of `b`.
-    pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8) {
+    pub(super) fn block<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, b: &Block8) {
         let cbase = block_base(r, mem, self.dst, b);
         let zbase = if self.depth || self.stencil { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
@@ -255,7 +255,7 @@ impl TriFrag {
     /// One fragment at (x, y): its colour word at `co` and its depth and
     /// stencil word at `zo`, where those are mapped.
     #[inline(always)]
-    fn fragment<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: i32, y: i32, co: Option<usize>, zo: Option<usize>) {
+    fn fragment<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, x: i32, y: i32, co: Option<usize>, zo: Option<usize>) {
         let (px, py) = (x as i64, y as i64);
         // GL order: the alpha test before the depth test, so a rejected
         // fragment leaves depth alone.
@@ -360,7 +360,7 @@ impl Edges {
 
     /// Hand every covered 8x8 block, its mask cut by `clip`, to `run`.
     #[inline(always)]
-    pub(super) fn walk(&self, mem: &mut RamWindow, clip: &Clip, mut run: impl FnMut(&mut RamWindow, &Block8)) {
+    pub(super) fn walk<V: RamView>(&self, mem: &mut Mem<V>, clip: &Clip, mut run: impl FnMut(&mut Mem<V>, &Block8)) {
         if self.x0 > self.x1 || self.y0 > self.y1 {
             return;
         }
@@ -429,7 +429,7 @@ impl Edges {
     }
 }
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     /// A triangle: three vertices at 0x2080/0x2088/0x2090 (x in the high
     /// word, y in the low), floats biased by 2^17 so the mantissa holds
     /// 13.6 fixed point, plus the signed window offset. Colour from the
