@@ -88,6 +88,9 @@ pub const SECTOR_BYTES: usize = 512;
 /// [`SECTOR_BYTES`] as a `u64`, for offset arithmetic.
 pub const SECTOR_SIZE: u64 = SECTOR_BYTES as u64;
 
+/// Most sectors [`CowNode::commit`] moves in one write (1 MiB).
+const COMMIT_SECTORS: usize = 2048;
+
 /// What one layer knows about the allocation of a byte range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockState {
@@ -996,16 +999,22 @@ impl BlockNode for CowNode {
                 "cannot determine base path from overlay path",
             )
         })?;
-        let mut base_rw = OpenOptions::new().read(true).write(true).open(&base_path)?;
-        let mut buf = [0u8; SECTOR_BYTES];
-        let mut committed = 0usize;
-        for &lba in &self.dirty {
-            read_overlay(&self.overlay, lba * SECTOR_SIZE, &mut buf)?;
-            base_rw.seek(SeekFrom::Start(lba * SECTOR_SIZE))?;
-            base_rw.write_all(&buf)?;
-            committed += 1;
+        let base_rw = OpenOptions::new().read(true).write(true).open(&base_path)?;
+        // Adjacent sectors go in one write: a sector at a time, each block not
+        // in the page cache is read from the disk before it can be written.
+        let mut dirty: Vec<u64> = self.dirty.iter().copied().collect();
+        dirty.sort_unstable();
+        let mut buf = vec![0u8; COMMIT_SECTORS * SECTOR_BYTES];
+        let mut rest = dirty.as_slice();
+        while let Some(&first) = rest.first() {
+            let n = rest.iter().take(COMMIT_SECTORS).zip(first..).take_while(|&(&lba, next)| lba == next).count();
+            let run = &mut buf[..n * SECTOR_BYTES];
+            read_overlay(&self.overlay, first * SECTOR_SIZE, run)?;
+            crate::chd_disk::write_all_at(&base_rw, run, first * SECTOR_SIZE)?;
+            rest = &rest[n..];
         }
         base_rw.sync_all()?;
+        let committed = dirty.len();
         self.dirty.clear();
         self.unflushed = true;
         // Empty the record before the overlay, so no listed sector is ever
@@ -2605,6 +2614,36 @@ mod tests {
         node.flush().unwrap();
 
         drop(node);
+    }
+
+    // One write per sector made a 1M-sector commit take over 900 s.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cow_commit_writes_adjacent_sectors_together() {
+        fn writes() -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            io.lines().find_map(|l| l.strip_prefix("syscw: ")).unwrap().parse().unwrap()
+        }
+        const SECTORS: usize = 8192;
+        let dir = TempPath::dir("blocknode");
+        let (backing, backing_path) = raw_filled(&dir, 0xAA, SECTORS * SECTOR_BYTES);
+        let mut node = CowNode::new(Some(Box::new(backing)), dir.join("overlay"), (SECTORS * SECTOR_BYTES) as u64)
+            .unwrap()
+            .with_base_path(&backing_path);
+        // Two runs, one longer than a transfer, with untouched sectors between.
+        let mut want = vec![0xAAu8; SECTORS * SECTOR_BYTES];
+        for (first, count) in [(1, 5000), (6000, 2000)] {
+            let data: Vec<u8> = (0..count * SECTOR_BYTES).map(|i| ((i / SECTOR_BYTES + first) % 251) as u8).collect();
+            node.write(first as u64 * SECTOR_SIZE, &data).unwrap();
+            want[first * SECTOR_BYTES..][..data.len()].copy_from_slice(&data);
+        }
+
+        let before = writes();
+        assert_eq!(node.commit().unwrap(), 7000);
+        let calls = writes() - before;
+
+        assert!(std::fs::read(&backing_path).unwrap() == want, "base differs after commit");
+        assert!(calls < 100, "{calls} write calls for two runs of sectors");
     }
 
     #[test]
