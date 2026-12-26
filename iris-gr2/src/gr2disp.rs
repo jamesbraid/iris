@@ -7,8 +7,9 @@
 //! held for the blank: the kernel's retrace handler polls it before it
 //! writes a pending swap's display mode, and a polling PROM sees both
 //! edges. After the blank, when something visible changed, the frame is
-//! composed from VRAM into `screen.fb_rgb` (`prebuilt`): the handler has
-//! flipped, and the client draws its next frame in the other buffer.
+//! composed from VRAM, into `screen.fb_rgb` or on the window's GPU: the
+//! handler has flipped, and the client draws its next frame in the other
+//! buffer.
 
 use crate::disp::Screen;
 use crate::display::{Composed, Head, Want};
@@ -16,6 +17,30 @@ use crate::display::{Composed, Head, Want};
 use super::gr2comp;
 use super::re3::{FB_H, FB_W};
 use super::Gr2;
+
+#[cfg(feature = "wgpu")]
+impl Gr2 {
+    /// Compose on `device`; None, from then on, once that fails there.
+    pub(crate) fn compose_on(&self, device: &std::sync::Arc<iris_display::wgpu::Gpu>) -> Option<wgpu::Buffer> {
+        let mut slot = self.gpu_scanout.lock();
+        if !matches!(&*slot, Some((d, _)) if std::sync::Arc::ptr_eq(d, device)) {
+            let scanout = super::wgpu::Gr2Scanout::new(device)
+                .map_err(|e| eprintln!("iris: GR2 cannot compose on the window's GPU ({e}); composing on the CPU"))
+                .ok();
+            *slot = Some((device.clone(), scanout));
+        }
+        let (_, scanout) = slot.as_mut()?;
+        let r = self.regs();
+        match scanout.as_mut()?.compose(self.vram(), &r.vc1, &r.xmap, &r.dac) {
+            Ok(frame) => Some(frame),
+            Err(e) => {
+                eprintln!("iris: GR2's compose on the GPU failed ({e}); composing on the CPU");
+                *scanout = None;
+                None
+            }
+        }
+    }
+}
 
 impl Head for Gr2 {
     fn vblank_start(&self, _field: u32, _t_ns: u64) {
@@ -46,19 +71,23 @@ impl Head for Gr2 {
         self.trace_flush(false);
     }
 
-    /// There is nothing smaller to take than the composed frame.
-    fn capture(&self, screen: &mut Screen, _want: Want) -> bool {
-        let r = self.regs();
-        gr2comp::compose(self.vram(), &r.vc1, &r.xmap, &r.dac, &mut screen.fb_rgb);
+    /// On the window's GPU when it presents from one ([`Want::gpu`]), else
+    /// into `screen`.
+    fn compose(&self, screen: &mut Screen, want: Want) -> Composed {
+        (screen.width, screen.height) = (FB_W, FB_H);
         self.presentation_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.presentation_host_read_pixels
             .fetch_add((FB_W * FB_H) as u64, std::sync::atomic::Ordering::Relaxed);
-        screen.width = FB_W;
-        screen.height = FB_H;
-        true
-    }
-
-    fn compose(&self, _screen: &mut Screen, _want: Want) -> Composed {
+        // Not on a software driver: it takes several times the CPU compose's work.
+        #[cfg(feature = "wgpu")]
+        let device = want.gpu.as_ref().filter(|d| d.caps.device_type != wgpu::DeviceType::Cpu);
+        #[cfg(feature = "wgpu")]
+        if let Some(frame) = device.and_then(|d| self.compose_on(d)) {
+            return Composed::Gpu { frame, width: FB_W as u32, height: FB_H as u32 };
+        }
+        let _ = want;
+        let r = self.regs();
+        gr2comp::compose(self.vram(), &r.vc1, &r.xmap, &r.dac, &mut screen.fb_rgb);
         Composed::Frame
     }
 

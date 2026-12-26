@@ -87,7 +87,7 @@ still open the default one). `IRIS_TEST_GPU=skip` skips them even where there
 is a GPU; CI's plain test jobs set it and leave them to the GPU job.
 
 ```sh
-IRIS_TEST_GPU=require cargo test -p iris -p iris-display -p iris-mgras --features wgpu --lib --test shared_gpu -- wgpu:: shared_gpu gpu_fault mgras_tests::wgpu_
+IRIS_TEST_GPU=require cargo test -p iris -p iris-display -p iris-gr2 -p iris-mgras --features wgpu --lib --test shared_gpu -- wgpu:: shared_gpu gpu_fault mgras_tests::wgpu_
 IRIS_TEST_GPU=require cargo test -p iris-odyssey --features wgpu --lib -- wgpu:: gpu_fault tests::present tests::fault
 ```
 
@@ -109,7 +109,7 @@ needs `WGPU_DX12_COMPILER=dxc` with a `dxcompiler.dll` on the `PATH`.
 
 ```sh
 IRIS_WGPU_WARP_DLL='C:\warp\build\native\bin\x64\d3d10warp.dll' IRIS_TEST_GPU=software \
-WGPU_BACKEND=dx12 RUST_MIN_STACK=8388608 cargo test -p iris -p iris-display -p iris-mgras \
+WGPU_BACKEND=dx12 RUST_MIN_STACK=8388608 cargo test -p iris -p iris-display -p iris-gr2 -p iris-mgras \
     --features wgpu --lib --test shared_gpu -- --nocapture wgpu:: shared_gpu gpu_fault mgras_tests::wgpu_
 IRIS_WGPU_WARP_DLL='C:\warp\build\native\bin\x64\d3d10warp.dll' IRIS_TEST_GPU=software \
 WGPU_BACKEND=dx12 RUST_MIN_STACK=8388608 cargo test -p iris-odyssey --features wgpu --lib -- \
