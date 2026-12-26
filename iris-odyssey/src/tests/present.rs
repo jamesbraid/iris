@@ -7,6 +7,7 @@
 
 #![cfg(feature = "wgpu")]
 
+use iris_base::traits::SaveableBoard;
 use super::display::rgb_fill;
 use super::{gpu_board, pixel, screen_field};
 use crate::reader::ScanoutReader;
