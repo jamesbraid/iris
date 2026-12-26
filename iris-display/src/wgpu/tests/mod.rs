@@ -399,3 +399,10 @@ fn a_refused_submission_reports_why() {
     let err = gpu.wait(Some(index)).unwrap_err();
     assert!(err.starts_with("wgpu error"), "{err}");
 }
+
+/// Devices opened on several threads at once, as parallel tests open them.
+#[test]
+fn devices_open_on_several_threads_at_once() {
+    let opens: Vec<_> = (0..4).map(|_| std::thread::spawn(|| (0..4).for_each(|_| drop(gpu())))).collect();
+    opens.into_iter().for_each(|t| t.join().unwrap());
+}

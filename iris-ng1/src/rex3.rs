@@ -1757,6 +1757,8 @@ impl Rex3 {
         gpu: Arc<iris_display::wgpu::Gpu>,
         mode: frame::ResidentDisplayMode,
     ) -> Result<(), crate::wgpu::resident::ResidentError> {
+        use iris_display::wgpu::gate;
+        gate::check_device(gate::RasterBoard::Newport, &gpu).map_err(crate::wgpu::resident::ResidentError::Failed)?;
         self.activate_resident_gpu(gpu)?;
         *self.resident_display_mode.get_mut() = Some(mode);
         Ok(())

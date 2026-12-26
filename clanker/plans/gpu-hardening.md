@@ -146,7 +146,7 @@ The contract as it now stands:
 
 | Item | Newport | IMPACT | VPro |
 |---|---|---|---|
-| Backend gate | `gate::open_raster_gpu` (`machine.rs`) | same (`mgras/mod.rs` `with_raster_at`) | same (`odyssey/board.rs` `enable_gpu`) |
+| Backend gate | `gate::check_device` (`rex3.rs` `activate_resident_gpu_for_runtime`) | same (`iris-mgras/src/lib.rs` `with_raster_at`) | same (`odyssey/board.rs` `enable_gpu`) |
 | Config gate | `MachineConfig::validate_gpu_raster_gate`: names, and direct needs `renderer = "wgpu"` unless `gpu_present = "readback"` | same | same |
 | Sticky fault | `ResidentRaster` latch, `MachineFatal` | `crate::gpu_fault::GpuFault` | `GpuFault` |
 | `BUS_ERR` / `NotReady` | yes | yes | yes |

@@ -2,7 +2,7 @@
 //! reads, the state commands wait for an idle board and answer busy
 //! otherwise, and the pixel commands agree with the scanout.
 
-use crate::board::ODSY_WIDTH;
+use crate::board::ODSY_BOOT_WIDTH;
 use crate::consts::{backend, cmd, dispmode, ODSY_DID_MAIN_SHIFT};
 use crate::debug::memory_hash;
 use crate::tests::pixel_write;
@@ -18,7 +18,7 @@ const WIDGET: u8 = 11;
 const DISPMODE_RGB: u32 = 0x0096_55a6;
 
 fn board() -> Arc<Odyssey> {
-    let v = super::octane_board(WIDGET, "v12", crate::gfx_display::RasterUnit::Cpu).expect("board");
+    let v = super::octane_board(WIDGET, "v12", None).expect("board");
     v.state.test_board().test_screen();
     v
 }
@@ -137,7 +137,7 @@ fn pix_decodes_the_pixel_the_scanout_shows() {
     // The same pixel as the display resolves it.
     let s = v.state.test_board();
     s.scanout_update();
-    assert_eq!(s.reader.frame[20 * ODSY_WIDTH as usize + 10] & 0xff_ffff, 0xff0080);
+    assert_eq!(s.reader.frame[20 * ODSY_BOOT_WIDTH as usize + 10] & 0xff_ffff, 0xff0080);
     let err = vpro(&v, "pix 1280 0").expect_err("outside the screen");
     assert!(err.contains("outside"), "{err}");
 }

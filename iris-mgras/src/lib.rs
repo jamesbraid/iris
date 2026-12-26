@@ -618,20 +618,18 @@ impl Mgras {
     /// `irqs` are the FIFO, general and retrace interrupts, as the slot
     /// wires them.
     pub fn new(board: GraphicsBoard, irqs: [crate::irq::IrqLine; 3], status: Arc<crate::status::MachineStatus>) -> Arc<Self> {
-        Self::with_raster(board, irqs, status, crate::gfx_display::RasterUnit::Cpu, "auto").expect("the CPU raster engines")
+        Self::with_raster(board, irqs, status, None).expect("the CPU raster engines")
     }
 
-    /// `new` with the raster engines where `raster` says: the CPU's threads,
-    /// or one engine whose primitives go to the host GPU through wgpu
-    /// (`wgpu/`; `backend` is `[graphics] gpu_backend`).
+    /// `new` with the raster engines on `gpu`: one engine whose primitives go
+    /// to the host GPU through wgpu (`wgpu/`), or the CPU's threads for `None`.
     pub fn with_raster(
         board: GraphicsBoard,
         irqs: [crate::irq::IrqLine; 3],
         status: Arc<crate::status::MachineStatus>,
-        raster: crate::gfx_display::RasterUnit,
-        backend: &str,
+        gpu: Option<Arc<crate::gfx_display::Gpu>>,
     ) -> Result<Arc<Self>, String> {
-        Self::with_raster_at(board, MGRAS_SLOT_GFX_BASE, irqs, status, raster, backend)
+        Self::with_raster_at(board, MGRAS_SLOT_GFX_BASE, irqs, status, gpu)
     }
 
     /// `with_raster` for a board whose window starts at `base`, `MGRAS_SLOT_GFX_BASE` or `MGRAS_SLOT_EXP0_BASE`.
@@ -640,27 +638,20 @@ impl Mgras {
         base: u32,
         irqs: [crate::irq::IrqLine; 3],
         status: Arc<crate::status::MachineStatus>,
-        raster: crate::gfx_display::RasterUnit,
-        backend: &str,
+        gpu: Option<Arc<crate::gfx_display::Gpu>>,
     ) -> Result<Arc<Self>, String> {
-        let gpu = raster == crate::gfx_display::RasterUnit::Wgpu;
         #[cfg(not(feature = "wgpu"))]
-        if gpu {
-            let _ = backend;
-            return Err("graphics.raster = \"wgpu\" needs a build with the wgpu feature".into());
+        if gpu.is_some() {
+            return Err("the IMPACT board was built without its GPU raster (the wgpu feature)".into());
         }
         #[cfg(feature = "wgpu")]
-        let (unit, scanout, device) = if gpu {
-            let g = iris_display::wgpu::gate::open_raster_gpu(
-                iris_display::wgpu::gate::RasterBoard::Impact,
-                &iris_display::wgpu::GpuOptions { backend: backend.to_string(), ..Default::default() },
-            )?;
-            eprintln!("mgras: raster engine on the GPU: {}", g.caps);
-            let unit = Box::new(wgpu::GpuRaster::new(&g)?);
-            let scanout = Box::new(wgpu::scanout::MgrasScanout::new(&g, &unit.pix_buffer())?);
-            (Some(unit), Some(scanout), Some(g))
+        let (unit, scanout) = if let Some(g) = &gpu {
+            iris_display::wgpu::gate::check_device(iris_display::wgpu::gate::RasterBoard::Impact, g)?;
+            let unit = Box::new(wgpu::GpuRaster::new(g)?);
+            let scanout = Box::new(wgpu::scanout::MgrasScanout::new(g, &unit.pix_buffer())?);
+            (Some(unit), Some(scanout))
         } else {
-            (None, None, None)
+            (None, None)
         };
         let mut a: Arc<MaybeUninit<Self>> = Arc::new_zeroed();
         let p = Arc::get_mut(&mut a).unwrap().as_mut_ptr();
@@ -682,7 +673,7 @@ impl Mgras {
             addr_of_mut!((*p).eng).write(UnsafeCell::new(Hq3Engine::new(if board == GraphicsBoard::MaxImpact { 2 } else { 1 })));
             let planes = (*p).planes.get();
             // One unit draws every scanline.
-            let nrss = if gpu { 1 } else { Self::engines_for(board) };
+            let nrss = if gpu.is_some() { 1 } else { Self::engines_for(board) };
             addr_of_mut!((*p).nrss).write(nrss);
             for id in 0..MAX_ENGINES {
                 let e = match id {
@@ -699,7 +690,7 @@ impl Mgras {
             {
                 addr_of_mut!((*p).gpu_fault).write(crate::gpu_fault::GpuFault::new("IMPACT GPU raster"));
                 addr_of_mut!((*p).gpu_scanout).write(UnsafeCell::new(scanout));
-                addr_of_mut!((*p).gpu_device).write(device);
+                addr_of_mut!((*p).gpu_device).write(gpu);
                 addr_of_mut!((*p).gpu_unit).write(UnsafeCell::new(unit));
                 if let Some(u) = (*(*p).gpu_unit.get()).as_mut() {
                     // Engine 0's primitives go to the unit, which starts

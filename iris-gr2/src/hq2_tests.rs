@@ -3336,3 +3336,375 @@ fn irix_405_tokens_map_down_by_one() {
         assert_eq!(remap_405(t), t);
     }
 }
+
+/// An outline box (sbox) whose far corner is off any screen: only the part inside the window draws. The first box's
+/// far edge at i32::MAX overflowed `xb + 1`; the second's also made the row loop step two billion rows.
+#[test]
+fn a_box_far_off_the_screen_is_clipped_not_walked() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        gl_setup_window(g);
+        let fl = |v: f32| v.to_bits();
+        for v in [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.0f32] { cmd(g, 0x037, fl(v)); }
+        cmd(g, 0x6913, 0x00ff_ffff);
+        cmd(g, 0x052, fl(10.0));
+        for v in [100.0f32, 1e30, 120.0] { data(g, fl(v)); }
+        g.wait_idle();
+        assert_eq!((gl_px(g, 30, 100), gl_px(g, 399, 120)), (0xffffff, 0xffffff), "top and bottom reach the window's edge");
+        cmd(g, 0x052, fl(10.0));
+        for v in [20.0f32, 1e30, 1e30] { data(g, fl(v)); }
+        cmd(g, 0x052, fl(-1e30));
+        for v in [-1e30f32, 50.0, 30.0] { data(g, fl(v)); }
+        g.wait_idle();
+        assert_eq!(gl_px(g, 30, 20), 0xffffff, "the near corner's edges draw");
+        assert_eq!(gl_px(g, 30, 25), 0, "outline only");
+    });
+}
+
+/// A box whose far corner is the window's last pixel draws its right and top edges there.
+#[test]
+fn a_box_ending_on_the_window_s_last_pixel_draws_its_far_edges() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    gl_setup_window(g);
+    let fl = |v: f32| v.to_bits();
+    cmd(g, 0x6913, 0x00ff_ffff);
+    cmd(g, 0x052, fl(10.0));
+    for v in [20.0f32, 399.0, 299.0] { data(g, fl(v)); }
+    g.wait_idle();
+    assert_eq!([(399, 100), (50, 299), (399, 299), (10, 20)].map(|(x, y)| gl_px(g, x, y)), [0xffffff; 4]);
+    assert_eq!([(398, 100), (400, 100), (50, 298), (50, 300)].map(|(x, y)| gl_px(g, x, y)), [0; 4]);
+}
+
+/// A segment spans at most 0xffff in x or y: that one draws, one pixel longer is dropped, and so is one that
+/// overflowed `2 * err`. A segment after them still draws.
+#[test]
+fn a_line_longer_than_a_coordinate_can_span_is_dropped() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, hq2::HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 2);
+        for v in [0xff, 3, 0] { data(g, v); }
+        let px = |x: i32, y: i32| g.vram()[(1023 - y) as usize * FB_W + x as usize] & 0xff;
+        let line = |s: [u32; 4]| {
+            cmd(g, HQ2_2D_LINE_SEG, 0);
+            for v in s { data(g, v); }
+            for v in [0; 4] { data(g, v); }
+            cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+            g.wait_idle();
+        };
+        line([0, 100, 0xffff, 100]);
+        assert_eq!(px(5, 100), 2, "a span of 0xffff draws");
+        line([0, 200, 0x1_0000, 200]);
+        assert_eq!(px(5, 200), 0, "one more is dropped");
+        line([0, 0, 0x7fff_ffff, 0x7fff_ffff]);
+        assert_eq!(px(5, 5), 0, "so is one past any sum");
+        line([200, 300, 210, 300]);
+        assert!((200..=209).all(|x| px(x, 300) == 2), "the next one draws");
+    });
+}
+
+/// The kernel's rectangle fill takes any two corners: it draws the part on the screen and walks no more.
+#[test]
+fn a_rectangle_of_any_size_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        tp_init(g);
+        cmd(g, hq2::PUC_COLOR, 7);
+        cmd(g, hq2::PUC_RECTI2D, i32::MIN as u32);
+        for v in [5, 9, 6] { data(g, v); }
+        g.wait_idle();
+        assert_eq!([(0, 5), (9, 6), (10, 5), (0, 7)].map(|(x, y)| pixel(g, x, y)), [7, 7, 0, 0], "from off the left edge");
+        for _ in 0..64 {
+            cmd(g, hq2::PUC_RECTI2D, 20);
+            for v in [i32::MIN as u32, i32::MAX as u32, i32::MAX as u32] { data(g, v); }
+        }
+        g.wait_idle();
+        assert_eq!([(20, 0), (1279, 1023), (19, 0)].map(|(x, y)| pixel(g, x, y)), [7, 7, 0], "to off every other edge");
+    });
+}
+
+/// An image row as wide as its word can say draws its pixels on the screen, the ones past its data as 0, and walks
+/// no more.
+#[test]
+fn an_image_row_of_any_width_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 0);
+        for v in [0xff, 3, 0] { data(g, v); }
+        for (x, y) in [(100u32, 50), (-3i32 as u32, 200)] {
+            cmd(g, HQ2_2D_DRAW_IMAGE, x);
+            for v in [y, u32::MAX, 64, 2, 2, 0] { data(g, v); }
+            for _ in 0..64 { for v in [0x0102_0304, 0x0506_0708] { data(g, v); } }
+            cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+        }
+        g.wait_idle();
+        let px = |x: usize, y: usize| pixel(g, x, 1023 - y) & 0xff;
+        assert_eq!([100, 107, 108].map(|x| px(x, 50)), [1, 8, 0]);
+        assert_eq!([0, 4, 5].map(|x| px(x, 263)), [4, 8, 0], "from off the left edge");
+    });
+}
+
+/// A stippled span ends at the screen's edge and keeps its pattern's phase from off the left one. One that reached
+/// i32::MAX stepped past it and never ended.
+#[test]
+fn a_stippled_span_of_any_width_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 0);
+        for v in [0xff, 3, 0] { data(g, v); }
+        cmd(g, HQ2_2D_COLOR_ON, 5);
+        cmd(g, HQ2_2D_STIPPLED_SPAN_A, 0);
+        for (x, y) in [(0i32, 100), (-40, 110), (i32::MIN, 120)] {
+            for v in [x as u32, y, i32::MAX as u32, 0x8000_0001] { data(g, v); }
+        }
+        cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+        g.wait_idle();
+        let px = |x: usize, y: usize| pixel(g, x, 1023 - y) & 0xff;
+        assert_eq!([0, 1, 31, 32, 1248, 1279].map(|x| px(x, 100)), [5, 0, 5, 5, 5, 5]);
+        assert_eq!([22, 23, 24, 25, 55, 56].map(|x| px(x, 110)), [0, 5, 5, 0, 5, 5]);
+        assert_eq!(px(0, 120), 0);
+    });
+}
+
+/// The largest copies the RE3 takes, 32767 pixels a side, move what is on the screen and visit no more. The GL one
+/// repeats each pixel 255 times each way.
+#[test]
+fn a_copy_of_the_largest_rectangle_visits_only_the_screen() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        tp_init(g);
+        cmd(g, hq2::PUC_COLOR, 7);
+        cmd(g, hq2::PUC_RECTI2D, 100);
+        for v in [50, 100, 50] { data(g, v); }
+        for _ in 0..64 {
+            cmd(g, hq2::PUC_RECTCOPY, 0);
+            for v in [0, 0, 0, 0x7fff, 0x7fff, 1, 0] { data(g, v); }
+        }
+        g.wait_idle();
+        assert_eq!([163, 164, 165].map(|x| pixel(g, x, 50)), [0, 7, 0], "each copy moved it a pixel right");
+        gl_setup_window(g);
+        // Right of the screen, where nothing is left to walk, then on it.
+        for dx in std::iter::repeat_n(2000, 256).chain([0]) {
+            if dx == 0 {
+                gl_draw_row(g, 0, 1.0, 0, 0, 1, &[0xff00_00ff]);
+            }
+            for v in [0.0f32, 255.0, 255.0] { cmd(g, 0x0bb, v.to_bits()); }
+            cmd(g, 0x0ba, 0);
+            for v in [0, 0, 0x7fff, 0, dx, 0x7fff] { data(g, v); }
+        }
+        g.wait_idle();
+        assert_eq!([(0, 0), (254, 254), (255, 0), (0, 255)].map(|(x, y)| gl_px(g, x, y)), [0xff, 0xff, 0, 0]);
+    });
+}
+
+/// A zoomed pixel draw walks the rows and columns on the screen, whatever the zoom: a zoom of 1e9 stepped a billion
+/// rows a pixel. A pixel wider or higher than the screen covers it from wherever it starts.
+#[test]
+fn a_pixel_draw_of_any_zoom_walks_only_the_screen() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        gl_setup_window(g);
+        cmd(g, 0x004, 10);
+        cmd(g, 0x005, 0xfff);
+        let draw = |zoom: f32, x: i32, y: i32, rows: &[u32]| {
+            for v in [0.0, zoom, zoom] { cmd(g, 0x0bb, v.to_bits()); }
+            w32(g, 0x6a04c, 0);
+            cmd(g, 0x0b8, x as u32);
+            for v in [y as u32, 2, rows.len() as u32, 1, 0, 0] { w32(g, 0x40000, v); }
+            for &v in rows { w32(g, 0x6a068, v); }
+            assert_eq!(r32(g, 0x6a040) & 2, 2, "FIN2");
+            g.wait_idle();
+            [(0, 0), (399, 0), (0, 299), (399, 299)].map(|(x, y)| gl_px(g, x, y) & 0xfff)
+        };
+        assert_eq!(draw(1e9, 0, 0, &[0x0300_0301; 64]), [0x300; 4]);
+        assert_eq!(draw(4000.0, -3000, 0, &[0x0302_0303]), [0x302; 4], "x -3000 to 999");
+        assert_eq!(draw(4000.0, -4100, -4100, &[0x0304_0305, 0x0306_0307]), [0x307; 4], "the second pixel of the second row");
+        assert_eq!(draw(2.0, 0, i32::MAX, &[0x0308_0309; 64]), [0x307; 4], "above the screen");
+        assert_eq!(draw(200.0, -200, 100, &[0x0308_0309]), [0x307, 0x307, 0x309, 0x307], "a block in the middle");
+        assert_eq!([(0, 100), (199, 298), (200, 100), (0, 99)].map(|(x, y)| gl_px(g, x, y) & 0xfff), [0x309, 0x309, 0x307, 0x307]);
+    });
+}
+
+/// Operands at the ends of their range, sent as a guest could: each used to overflow on the HQ2
+/// thread in a debug build, or keep it walking rows off the screen.
+#[test]
+fn operands_at_the_ends_of_their_range_are_bounded() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        tp_init(g);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_MODE, 0x1009);
+        cmd(g, HQ2_2D_ROP, 0);
+        for v in [0xff, 3, 0] { data(g, v); }
+        cmd(g, HQ2_2D_BUF_SELECT, 2);
+        data(g, 0);
+        // A screen-to-host read, a text-port copy and fills at the ends of the i32 range.
+        cmd(g, HQ2_2D_READ_IMAGE, 2);
+        for v in [0x7fff_fff0, 0x8000_0000, 40, 3] { data(g, v); }
+        cmd(g, hq2::PUC_RECTCOPY, 0);
+        for v in [0, 0, 0x8000_0000, 10, 10, 0, 0] { data(g, v); }
+        cmd(g, hq2::PUC_COLOR, 1);
+        cmd(g, hq2::PUC_RECTI2D, 0x8000_0000);
+        for v in [0, 0x7fff_ffff, 5] { data(g, v); }
+        cmd(g, hq2::PUC_RECTI2D, 0);
+        for v in [0, 10, 0x7fff_ffff] { data(g, v); }
+        // A copy of the largest rectangle, a tile of the largest sides and a fill with it.
+        cmd(g, HQ2_2D_COPY_RECT, 0);
+        for v in [0, 0, 32767, 32767, 0, 0, 0] { data(g, v); }
+        cmd(g, HQ2_2D_TILE_SETUP, 0x40);
+        for v in [u32::MAX, u32::MAX, 3, 0xd022] { data(g, v); }
+        cmd(g, HQ2_2D_TILE_RECT, 0);
+        for v in [0x8000_0000, 0, 0x7fff_ffff, 0, 0x7fff_ffff, 0x7fff_ffff] { data(g, v); }
+        // A GL window and scissor of the largest words, then a box.
+        gl_setup_window(g);
+        cmd(g, 0x1e5, 0x7fff_ffff);
+        for v in [0x7fff_ffff, 0x7fff_ffff, 0x7fff_ffff, 0x10, 0, 0] { data(g, v); }
+        for v in 0..8 { data(g, v & 1); }
+        cmd(g, 0x4052, 10);
+        for v in [10, 20, 20] { cmd(g, 0x41df, v); }
+        g.wait_idle();
+        // And the board draws after them.
+        cmd(g, hq2::PUC_COLOR, 7);
+        cmd(g, hq2::PUC_RECTI2D, 10);
+        data(g, 20);
+        data(g, 12);
+        data(g, 21);
+        g.wait_idle();
+        assert_eq!(pixel(g, 11, 20), 7);
+    });
+}
+
+/// A window or a scissor whose far edge is past i32::MAX reaches the screen's edge. The wrapped edge clipped
+/// everything away.
+#[test]
+fn a_window_whose_far_edge_is_past_any_coordinate_still_draws() {
+    crate::test_board::finishes(|| {
+        let fl = |v: f32| v.to_bits();
+        for (what, size, scissor) in [("window", i32::MAX as u32, None), ("scissor", 400, Some([1, 0, i32::MAX as u32, i32::MAX as u32]))] {
+            let g = &live_gr2(Gr2Variant::Xz);
+            gl_setup_window(g);
+            cmd(g, 0x1e5, 64);
+            for v in [660, size, size, 0x10, 0, 1, (463 << 11) | 64, (959 << 10) | 660, 0, 0, 0, 0, 0, 0] { data(g, v); }
+            if let Some([x, y, x1, y1]) = scissor {
+                cmd(g, 0x03c, x);
+                for v in [y, x1, y1] { data(g, v); }
+            }
+            cmd(g, 0x6913, 0x00ff_ffff);
+            cmd(g, 0x052, fl(10.0));
+            for v in [100.0f32, 30.0, 120.0] { data(g, fl(v)); }
+            g.wait_idle();
+            assert_eq!([gl_px(g, 20, 100), gl_px(g, 20, 120), gl_px(g, 20, 110)], [0xffffff, 0xffffff, 0], "{what}");
+        }
+    });
+}
+
+/// The bits of FIN2 (2) or FIN3 (1) once raised, or 0 if the board never raises them.
+fn raised(g: &Gr2, flag: u32) -> u32 {
+    let up = crate::test_board::until(|| {
+        let r = g.read32(GR2_BASE + 0x6a040);
+        r.status != BUS_BUSY && r.data & flag != 0
+    });
+    if up { flag } else { 0 }
+}
+
+/// Draw four pixels of colour 5 at (50, 6), and ask for four pixels a word.
+fn pixels_to_read(g: &Gr2) {
+    use super::hq2::*;
+    cmd(g, HQ2_2D_BEGIN, 0);
+    cmd(g, HQ2_2D_MODE, 0x1009);
+    cmd(g, HQ2_2D_ROP, 5);
+    for v in [0xff, 3, 0] { data(g, v); }
+    cmd(g, HQ2_2D_LINE_SEG, 0);
+    for v in [50, 6, 54, 6, 0, 0, 0, 0] { data(g, v); }
+    cmd(g, HQ2_2D_END_PRIMITIVE, 0);
+    cmd(g, HQ2_2D_BUF_SELECT, 2);
+    data(g, 0);
+}
+
+/// A DMA read that nobody drains is given up when the port is full. The words left in the port are not there for the
+/// next reader.
+#[test]
+fn a_pixel_dma_read_given_up_leaves_nothing_in_the_port() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        pixels_to_read(g);
+        w32(g, 0x6a04c, 0);
+        cmd(g, super::hq2::HQ2_2D_DMA_READ_PIXELS, 50);
+        for v in [6, 8, 5, 4096, 0, 0] { cmd(g, 0, v); }
+        assert_eq!(raised(g, 2), 2, "FIN2");
+        g.wait_idle();
+        assert_eq!(r32(g, 0x6a068), 0, "an empty port");
+    });
+}
+
+/// A pixel DMA read's size is the guest's. One of 2^62 words sends what the reader takes, right from the first word,
+/// then ends with FIN2, which the kernel waits for; and the board still reads after it.
+#[test]
+fn a_pixel_dma_read_of_any_size_streams_and_raises_fin2() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        pixels_to_read(g);
+        for (rows, wpr) in [(0x7fff_ffff, 0x7fff_ffff), (1, 2)] {
+            w32(g, 0x6a04c, 0);
+            cmd(g, super::hq2::HQ2_2D_DMA_READ_PIXELS, 50);
+            for v in [6, 8, rows, wpr, 0, 0] { cmd(g, 0, v); }
+            assert_eq!([r32(g, 0x6a068), r32(g, 0x6a068)], [0x0505_0505, 0], "{rows} rows of {wpr}");
+            assert_eq!(raised(g, 2), 2, "FIN2 after {rows} rows of {wpr}");
+        }
+    });
+}
+
+/// READ_IMAGE stops where shram ends, however many rows it names, and raises the FIN3 the X server spins on. Rows of
+/// no words never reach that end.
+#[test]
+fn a_read_image_past_shram_raises_fin3() {
+    crate::test_board::finishes(|| {
+        use super::hq2::*;
+        let g = &live_gr2(Gr2Variant::Xz);
+        cmd(g, HQ2_2D_BEGIN, 0);
+        cmd(g, HQ2_2D_BUF_SELECT, 0);
+        data(g, 0);
+        for (wpr, rows) in [(0x1000, 0x1000), (0, u32::MAX), (0x7fff_ffff, 0x7fff_ffff)] {
+            w32(g, 0x6b000, 0);
+            cmd(g, HQ2_2D_READ_IMAGE, wpr);
+            for v in [0, 0, 64, rows] { data(g, v); }
+            assert_eq!(raised(g, 1), 1, "FIN3 after {rows} rows of {wpr}");
+        }
+    });
+}
+
+/// A viewport two billion pixels wide puts a line's far end that far off the screen. The end is clipped by
+/// arithmetic: stepping back to the screen a pixel at a time took seconds a line.
+#[test]
+fn a_gl_line_running_far_off_the_screen_does_not_walk_back() {
+    crate::test_board::finishes(|| {
+        let g = &live_gr2(Gr2Variant::Xz);
+        gl_setup_window(g);
+        let fl = |v: f32| v.to_bits();
+        cmd(g, 0x03b, fl(1.0));
+        for v in [0.0f32, 2e9, 0.0, 299.0, 1073741823.0, 1073741823.0] { data(g, fl(v)); }
+        for (row, ends) in [(10.5f32, [0.0f32, 390.0]), (20.5, [390.0, 0.0])] {
+            for _ in 0..128 {
+                cmd(g, 0x17c, 0);
+                cmd(g, 0x456, 0);
+                for x in ends {
+                    for c in [1.0f32, 0., 0.] { cmd(g, 0x1982, fl(c)); }
+                    for v in [x, row, 0.0] { cmd(g, 0xa63, fl(v)); }
+                }
+                cmd(g, 0x057, 0);
+                cmd(g, 0x465, 0);
+            }
+        }
+        g.wait_idle();
+        assert_eq!([gl_px(g, 0, 10), gl_px(g, 399, 10)], [0xff, 0xff], "the part in the window draws");
+    });
+}

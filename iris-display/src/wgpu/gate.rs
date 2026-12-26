@@ -6,12 +6,10 @@
 //! passed them on Vulkan, D3D12 and (2026-12-22, Apple silicon) Metal; GL
 //! has no evidence yet. The
 //! gate runs twice: on the configured name when the configuration is
-//! validated, and on the backend the device actually opened on, which
+//! validated, and by the board on the device it is given, whose backend
 //! `auto` and wgpu's own `WGPU_BACKEND` decide.
 
-use std::sync::Arc;
-
-use super::{Gpu, GpuOptions};
+use super::Gpu;
 
 /// The boards with a GPU raster unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,33 +80,23 @@ pub fn check_backend_name(board: RasterBoard, name: &str) -> Result<(), String> 
     }
 }
 
-/// Run time: refuse a device that opened on a backend the board has not
-/// passed on.
-pub fn check_opened(board: RasterBoard, requested: &str, gpu: &Gpu) -> Result<(), String> {
-    if board.allowed().contains(&gpu.caps.backend) {
-        return Ok(());
+/// Run time: whether `board`'s raster can run on `gpu`, a device some other
+/// board or the window may be using too. Every board asks before it takes one.
+pub fn check_device(board: RasterBoard, gpu: &Gpu) -> Result<(), String> {
+    if !board.allowed().contains(&gpu.caps.backend) {
+        return Err(format!(
+            "{} GPU raster does not support the {} device graphics.gpu_backend selected; use {}",
+            board.name(),
+            backend_label(gpu.caps.backend),
+            board.allowed_names(),
+        ));
     }
-    Err(format!(
-        "{} GPU raster resolved graphics.gpu_backend = {requested:?} to unsupported {}; use {}",
-        board.name(),
-        backend_label(gpu.caps.backend),
-        board.allowed_names(),
-    ))
-}
-
-/// Open the device for `board`'s GPU raster: the backend gate, then the
-/// device's first health check. Every board's GPU raster opens through here.
-pub fn open_raster_gpu(board: RasterBoard, opts: &GpuOptions) -> Result<Arc<Gpu>, String> {
-    check_backend_name(board, &opts.backend)?;
-    let gpu = Gpu::new(opts).map_err(|e| format!("create {} GPU raster device: {e}", board.name()))?;
-    check_opened(board, &opts.backend, &gpu)?;
     // The device opens on an adapter below wgpu's default limits (a window
     // needs little); the raster kernels are written against them.
     if let Some(short) = &gpu.caps.below_default {
         return Err(format!("{} GPU raster cannot run on {}: {short}; use graphics.raster = \"cpu\"", board.name(), gpu.caps.adapter));
     }
-    gpu.check().map_err(|e| format!("initialize {} GPU raster device: {e}", board.name()))?;
-    Ok(gpu)
+    gpu.check().map_err(|e| format!("initialize {} GPU raster device: {e}", board.name()))
 }
 
 #[cfg(test)]

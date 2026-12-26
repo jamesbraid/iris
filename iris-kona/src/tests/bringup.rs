@@ -1034,6 +1034,34 @@ fn swaps_complete_at_once() {
     assert_eq!(f.r(MAILBOX), 0x102);
 }
 
+/// New: a swap whose size, granule and copies multiply to 32 past 2^64 is no swap of 32 bytes: a swap-out leaves the
+/// buffer alone, and neither it nor a swap-in, by DMA or inline, completes. The pipe goes on.
+#[test]
+fn a_swap_whose_size_overflows_is_not_completed() {
+    let f = Fixture::new();
+    f.program_interrupts();
+    f.reason_page(REASON_PAGE);
+    let buf = 0x70_0000u64;
+    f.map(0x1c0, buf);
+    f.host.put(buf, &[0xaa; 64]);
+    let (size, granule, copies) = (1_824_726_041, 105_305_443, 96);
+    assert_eq!(size as u128 * granule as u128 * copies as u128, (1 << 64) + 32);
+    let swap = |token, rest: &[u32]| f.cmd(&[&[token, 0, 0, size, granule, copies, (0x1c0 << 14) >> 12][..], rest].concat());
+    let mailbox = || {
+        let v = f.r(MAILBOX);
+        f.w(MAILBOX, 0);
+        f.w(INT_CAUSE, CAUSE_MAILBOX);
+        v
+    };
+    swap(0x1e3, &[0x9000, 0x102]);
+    let out = (f.host.word(REASON_PAGE), f.host.bytes(buf, 64) == [0xaa; 64]);
+    swap(0x1e2, &[0x9000, 0x102]);
+    let by_dma = mailbox();
+    swap(0x1e2, &[u32::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0x102]);
+    assert_eq!((out, by_dma, mailbox()), ((0, true), 0, 0), "reason and untouched buffer, then the two swap-ins' mailboxes");
+    f.assert_probe_answers();
+}
+
 /// New: a swap-in ended by the wrong word is not completed and the word is
 /// taken afresh.
 #[test]
