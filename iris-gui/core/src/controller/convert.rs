@@ -188,7 +188,7 @@ impl AppController {
         }
         let keys: Vec<u8> = self.config().disks().iter().map(|d| d.0).collect();
         for key in keys {
-            let slow = self
+            let slow = !self.named_diff(key) && self
                 .chd_disk_now(key)
                 .is_some_and(|(_, path, h)| h.slow() && !self.prefs().convert_declined.contains(&path));
             if slow {
@@ -223,6 +223,13 @@ impl AppController {
     }
 
     fn ask(&mut self, key: u8, asking: Asking, fx: &mut Vec<Effect>) {
+        // A conversion rewrites the base, which a named diff is there to prevent.
+        if self.named_diff(key) {
+            if matches!(asking, Asking::Menu) {
+                fx.push(Effect::Toast(t!("session-named-diff")));
+            }
+            return;
+        }
         if let Enabled::No(why) = self.convert_enabled() {
             fx.push(Effect::Toast(why));
             return;
@@ -334,7 +341,7 @@ impl AppController {
             }
         }
         let job_path = PathBuf::from(&path);
-        let Some(job_diff) = self.machine_dir().zip(self.config().disk(key)).map(|(dir, d)| machines::chd_diff(&dir, &d.path)) else {
+        let Some(job_diff) = self.machine_dir().zip(self.config().disk(key)).map(|(dir, d)| machines::chd_diff(&dir, d)) else {
             return;
         };
         let job = Job::spawn(t!("convert-running", disk = label.as_str()), true, self.notify(), move |ctx| {

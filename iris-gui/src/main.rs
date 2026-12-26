@@ -559,7 +559,7 @@ impl App {
             let name = std::path::Path::new(&base).file_name().and_then(|n| n.to_str()).unwrap_or(&base).to_string();
             let label = crate::extra_ui::scsi_name(key);
             ui.label(RichText::new(t!("menu-cow-disk", id = &label, name = &name)).weak());
-            if ui.button(t!("menu-cow-commit")).tip(t!("menu-cow-commit-tip")).clicked() {
+            if !self.app.named_diff(key) && ui.button(t!("menu-cow-commit")).tip(t!("menu-cow-commit-tip")).clicked() {
                 self.run_app(AppAction::Session(SessionAction::ApplyChanges { key }));
                 ui.close();
             }

@@ -73,7 +73,12 @@ pub fn attach_table(
     log_prefix: Option<&str>,
 ) -> Result<(), String> {
     let (path, discs) = dev.media();
-    match bus.attach_device(id, &path, dev.is_cdrom(), discs, dev.overlay, ci_overlay, dev.write_cache) {
+    let chd = crate::chd_disk::is_chd(&path) && !dev.is_cdrom();
+    if dev.chd_diff_path.is_some() && !(chd && dev.overlay) {
+        return Err(format!("{at}: chd_diff_path needs a CHD hard disk with overlay = true"));
+    }
+    let overlay_path = if chd { dev.chd_diff_path.as_deref() } else { ci_overlay };
+    match bus.attach_device(id, &path, dev.is_cdrom(), discs, dev.overlay, overlay_path, dev.write_cache) {
         Ok(blocks) => {
             if let Some(prefix) = log_prefix {
                 if path.is_empty() {
@@ -85,6 +90,10 @@ pub fn attach_table(
             Ok(())
         }
         Err(e) => {
+            // Never run on without a disk whose writes were given a place of their own.
+            if dev.chd_diff_path.is_some() {
+                return Err(format!("could not attach {path} to {at}: {e}"));
+            }
             let msg = match ci_overlay {
                 Some(ov) => format!("could not attach {path} to {at} with its --ci overlay {ov}: {e}"),
                 None => format!("could not attach {path} to {at}: {e}"),
@@ -200,6 +209,20 @@ mod tests {
         let ids = |b: &ScsiBus| (0..16).filter(|&i| b.has_target(i)).collect::<Vec<u8>>();
         assert_eq!(ids(&buses[0]), vec![1]);
         assert_eq!(ids(&buses[1]), vec![2, 5]);
+    }
+
+    #[test]
+    fn a_disk_with_a_named_diff_is_never_left_out() {
+        let dir = TempPath::dir("attach-chd");
+        let dev = ScsiDeviceConfig {
+            path: dir.join("missing.chd").to_string_lossy().into_owned(),
+            overlay: true,
+            chd_diff_path: Some(dir.join("diff.chd").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        // What a program linking iris sets, which lets other disks be skipped.
+        iris_env::EXIT_ON_POWEROFF.set(false);
+        assert!(attach_table(&buses()[0], 1, "SCSI ID 1", &dev, None, None).is_err());
     }
 
     #[test]

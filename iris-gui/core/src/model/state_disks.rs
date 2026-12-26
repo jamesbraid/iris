@@ -35,6 +35,8 @@ type Stamp = Option<(u64, u128)>;
 
 struct Disk {
     path: String,
+    /// Where a CHD there keeps its writes.
+    diff: std::path::PathBuf,
     /// The state holds what was written to it.
     held: bool,
 }
@@ -47,10 +49,11 @@ fn disks(cfg: &MachineConfig) -> Vec<Disk> {
         .chain(cfg.loop_disks())
         .filter_map(|(_, i)| cfg.devices[i].device.scsi())
         .filter(|d| !d.is_cdrom() && !d.is_daynaport())
-        .map(|d| (d.path.clone(), d.overlay));
-    scsi.chain(cfg.nvmes().map(|n| (n.path.clone(), n.overlay)))
-        .filter(|(p, _)| !p.trim().is_empty() && !iris::http_disk::is_url(p))
-        .map(|(path, overlay)| Disk { held: overlay && !iris::chd_disk::is_chd(&path), path })
+        .map(|d| (d.path.clone(), d.chd_diff(), d.overlay));
+    let nvme = cfg.nvmes().map(|n| (n.path.clone(), iris::chd_disk::diff_path_for(Path::new(&n.path)), n.overlay));
+    scsi.chain(nvme)
+        .filter(|(p, ..)| !p.trim().is_empty() && !iris::http_disk::is_url(p))
+        .map(|(path, diff, overlay)| Disk { held: overlay && !iris::chd_disk::is_chd(&path), path, diff })
         .collect()
 }
 
@@ -70,7 +73,7 @@ fn stamp(p: &Path) -> Stamp {
 fn stamps(dir: &Path, disk: &Disk) -> Vec<(String, Stamp)> {
     let mut v = vec![(disk.path.clone(), stamp(&machines::resolve(dir, &disk.path)))];
     if !disk.held && iris::chd_disk::is_chd(&machines::resolve(dir, &disk.path).to_string_lossy()) {
-        v.push((format!("{}#diff", disk.path), stamp(&machines::chd_diff(dir, &disk.path))));
+        v.push((format!("{}#diff", disk.path), stamp(&dir.join(&disk.diff))));
     }
     v
 }
@@ -184,7 +187,8 @@ mod tests {
             note(dir, SUSPENDED, &cfg, true).unwrap();
             assert!(suspended(dir));
             assert_eq!(changed(dir, SUSPENDED, &cfg), Vec::<String>::new());
-            let written = if beside == disk { dir.join(disk) } else { machines::chd_diff(dir, disk) };
+            let dev = iris::config::ScsiDeviceConfig { path: disk.into(), ..Default::default() };
+            let written = if beside == disk { dir.join(disk) } else { machines::chd_diff(dir, &dev) };
             std::fs::write(written, "written since").unwrap();
             assert_eq!(changed(dir, SUSPENDED, &cfg), [disk]);
             forget(dir, SUSPENDED);

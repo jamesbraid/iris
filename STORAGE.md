@@ -198,6 +198,15 @@ process, however it ends. A `--ci` run keeps its own overlay in the temporary
 directory (`$TMPDIR`, else `/tmp`), so any number can run beside an interactive
 iris.
 
+A CHD's diff is locked the same way, on `PATH.diff.chd.lock`, `--ci` or not:
+a second iris on the same CHD disk is refused, because it would write the same
+diff. `chd_diff_path = "FILE"` on a disk with `overlay = true` puts its writes
+in FILE instead, so two runs can share a base, or the base can sit on a
+read-only share. The base is never committed to, and FILE stops opening if the
+base changes (another config folding or converting it): the writes stay in it
+but cannot be read. An existing `PATH.diff.chd` is not read while the setting
+is there.
+
 Monitor commands:
 - `cow status` - show dirty sector count
 - `cow commit [id]` - merge overlay into base image (permanent)
@@ -206,9 +215,11 @@ Monitor commands:
 A compressed CHD gets the same protection automatically: writes go to a
 `.diff.chd` sidecar. `iris-ci chd-sync` (or `iris-ci quit --sync-chd`, or the
 GUI's "Commit changes to disk") folds the diff back into the base. An
-uncompressed CHD is written in place unless `overlay = true`, which puts its
-writes in a diff too; that diff is kept apart until `cow commit`, and the
-folds above leave it alone.
+uncompressed CHD is written in place and takes no diff: a CHD records no
+checksum for one, and a diff cannot be opened without it, so `overlay = true`
+on such a disk is refused. Compress it (`chdman copy`) to keep the base
+untouched. With `overlay = true` a disk's diff is kept apart until
+`cow commit`, and the folds above leave it alone.
 
 While a fold runs, the guest must be stopped and each disk being folded
 answers as a drive with its tray empty. When the fold ends every disk is

@@ -1088,6 +1088,10 @@ pub struct ChdNode {
     /// first, so a transient failure is an I/O error for that command, not a
     /// dead node.
     closed: Option<ClosedChd>,
+    /// The diff the configuration named, if it did.
+    diff: Option<PathBuf>,
+    /// Keeps the diff ours while a commit or rollback has the CHD closed.
+    _lock: Option<crate::cow_disk::OverlayLock>,
     /// Follows the CHD's file across a commit or rollback.
     bg: Arc<Background>,
 }
@@ -1105,17 +1109,29 @@ impl ChdNode {
     /// Open a hard-disk CHD. `cow` is the per-disk copy-on-write toggle, threaded
     /// straight through to [`ChdHd::open`].
     pub fn open(path: &str, cow: bool) -> io::Result<Self> {
-        let hd = ChdHd::open(path, cow)?;
+        Self::open_with_diff(path, cow, None)
+    }
+
+    /// [`ChdNode::open`] with the diff at `diff`, which needs `cow`: the base
+    /// is then never written.
+    pub fn open_with_diff(path: &str, cow: bool, diff: Option<&str>) -> io::Result<Self> {
+        let diff = diff.map(PathBuf::from);
+        let absolute = |p: &Path| std::path::absolute(p).ok();
+        if diff.as_ref().is_some_and(|d| !cow || absolute(d) == absolute(Path::new(path))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a CHD diff path needs overlay, and a file other than the base"));
+        }
+        let hd = ChdHd::open_with_diff(path, cow, diff.as_deref())?;
         let sector_size = u64::from(hd.sector_size());
         let bytes = hd.size();
         let bg = Background::for_durable(hd.file());
-        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, bg })
+        let lock = hd.lock();
+        Ok(Self { hd: Some(hd), sector_size, bytes, closed: None, diff, _lock: lock, bg })
     }
 
     /// Open the CHD again if a commit or rollback closed it and could not.
     fn ensure_open(&mut self) -> io::Result<()> {
         if let Some(c) = &self.closed {
-            let hd = ChdHd::open(&c.base, c.cow)?;
+            let hd = ChdHd::open_with_diff(&c.base, c.cow, self.diff.as_deref())?;
             self.bg.set_durable(Some(hd.file()));
             self.hd = Some(hd);
             self.closed = None;
@@ -1288,6 +1304,10 @@ impl BlockNode for ChdNode {
     /// a flatten error the base and diff are left intact and the diff is
     /// reattached.
     fn commit(&mut self) -> io::Result<usize> {
+        // A diff is named to keep the base as it is, which may not be ours to change.
+        if self.diff.is_some() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "this disk has its own diff path: its base is not committed to"));
+        }
         self.ensure_open()?;
         if !self.hd().diff_dirty() {
             return Ok(0);
@@ -1431,11 +1451,11 @@ pub fn open_image(
             Box::new(ChdCdNode::open(path)?)
         } else {
             // The `overlay` flag is the per-disk copy-on-write toggle: COW on
-            // → always overlay (even an uncompressed base gets a diff) and
+            // → always overlay (an uncompressed base is refused) and
             // never auto-fold on exit (commit/roll back manually); COW off →
             // write in place (uncompressed) or a diff that auto-folds on a
             // clean exit (compressed).
-            Box::new(ChdNode::open(path, overlay)?)
+            Box::new(ChdNode::open_with_diff(path, overlay, overlay_path)?)
         }
     } else if overlay && !cdrom {
         let overlay_path = overlay_path.map(str::to_string).unwrap_or_else(|| format!("{path}.overlay"));
@@ -1724,6 +1744,113 @@ mod tests {
         )
         .unwrap();
         base
+    }
+
+    /// MAME records no SHA-1 for an uncompressed CHD and will not open a diff
+    /// over one, so none is made.
+    #[test]
+    fn an_uncompressed_base_takes_no_diff() {
+        use libchdman_rs::hd::{create_from_reader, HdCreateOptions};
+
+        let dir = TempPath::dir("chd-plain");
+        let base = dir.join("plain.chd");
+        create_from_reader(
+            std::io::Cursor::new(vec![0xAB; 256 * 1024]),
+            &base,
+            HdCreateOptions {
+                logical_size: 256 * 1024,
+                hunk_size: 4096,
+                unit_size: SECTOR_BYTES as u32,
+                codecs: [0; 4],
+                geometry: None,
+                ident: None,
+            },
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+        for attempt in ["first", "second"] {
+            let e = crate::chd_disk::ChdHd::open(base.to_str().unwrap(), true)
+                .err()
+                .unwrap_or_else(|| panic!("{attempt}: a diff over an uncompressed base opened"));
+            let made = crate::chd_disk::diff_path_for(&base).exists();
+            assert!(e.to_string().contains("compress") && !made, "{attempt}: diff made: {made}: {e}");
+        }
+        // The empty diff an earlier version left behind says why, too.
+        let parent = libchdman_rs::Chd::open(base.to_str().unwrap(), false, None).unwrap();
+        let left = crate::chd_disk::diff_path_for(&base);
+        libchdman_rs::Chd::create_with_parent(left.to_str().unwrap(), parent.logical_bytes(), parent.hunk_bytes(), [0; 4], &parent).unwrap();
+        let e = crate::chd_disk::ChdHd::open(base.to_str().unwrap(), true).err().expect("an empty diff opened");
+        assert!(e.to_string().contains("compress") && e.to_string().contains("aside"), "{e}");
+    }
+
+    #[test]
+    fn chd_named_diff_keeps_writes_and_never_touches_the_base() {
+        let dir = TempPath::dir("chd-named");
+        let base = compressed_chd(&dir, 0xAB);
+        let original = std::fs::read(&base).unwrap();
+        let diff = dir.join("elsewhere.chd");
+        let (path, named) = (base.to_str().unwrap(), diff.to_str().unwrap());
+        let open = || open_image(path, ImageKind::Disk, true, Some(named)).unwrap();
+        let mut node = open();
+        node.write(512, &[0x5A; 512]).unwrap();
+        node.flush().unwrap();
+        assert!(node.commit().is_err(), "committing would write the base");
+        drop(node);
+        assert!(diff.exists() && !crate::chd_disk::diff_path_for(&base).exists());
+        let mut got = [0; 512];
+        open().read(512, &mut got).unwrap();
+        assert_eq!(got, [0x5A; 512]);
+        assert_eq!(std::fs::read(&base).unwrap(), original);
+    }
+
+    /// The other process of [`a_second_process_cannot_write_a_diff_in_use`].
+    #[test]
+    #[ignore = "run by a_second_process_cannot_write_a_diff_in_use"]
+    fn open_a_named_diff_from_the_environment() {
+        let [base, diff] = ["TEST_CHD_BASE", "TEST_CHD_DIFF"].map(|k| std::env::var(k).unwrap());
+        match open_image(&base, ImageKind::Disk, true, Some(&diff)) {
+            Ok(_) => println!("OPENED"),
+            Err(e) => println!("REFUSED {e}"),
+        }
+    }
+
+    #[test]
+    fn a_second_process_cannot_write_a_diff_in_use() {
+        let dir = TempPath::dir("chd-two");
+        let base = compressed_chd(&dir, 0xAB);
+        let diff = dir.join("named.chd");
+        let second = || {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "block_node::tests::open_a_named_diff_from_the_environment", "--ignored", "--nocapture"])
+                .env("TEST_CHD_BASE", &base)
+                .env("TEST_CHD_DIFF", &diff)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let mut node = open_image(base.to_str().unwrap(), ImageKind::Disk, true, diff.to_str()).unwrap();
+        let out = second();
+        assert!(out.contains("REFUSED") && out.contains("in use"), "{out}");
+        // A rollback closes and remakes the diff; it stays ours.
+        node.rollback().unwrap();
+        let out = second();
+        assert!(out.contains("REFUSED"), "{out}");
+        drop(node);
+        let out = second();
+        assert!(out.contains("OPENED"), "{out}");
+    }
+
+    /// `stat` fails on a link to itself, which is not the same as no diff.
+    #[cfg(unix)]
+    #[test]
+    fn a_diff_that_cannot_be_looked_at_is_not_replaced() {
+        let dir = TempPath::dir("chd-loop");
+        let base = compressed_chd(&dir, 0xAB);
+        let diff = dir.join("loop.chd");
+        std::os::unix::fs::symlink(&diff, &diff).unwrap();
+        assert!(open_image(base.to_str().unwrap(), ImageKind::Disk, true, diff.to_str()).is_err());
+        assert!(diff.symlink_metadata().unwrap().is_symlink());
     }
 
     /// A node left behind by `process::exit` is never closed. `mem::forget`

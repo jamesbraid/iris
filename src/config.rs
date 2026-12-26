@@ -90,6 +90,9 @@ pub struct ScsiDeviceConfig {
     /// `{path}.overlay`. Delete the overlay file to reset to clean state.
     #[serde(default)]
     pub overlay: bool,
+    /// Where a CHD disk's copy-on-write diff goes, in place of `{path}.diff.chd`. Needs `overlay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chd_diff_path: Option<String>,
     /// Scratch volume: a host-controlled raw block device used for file
     /// injection/extraction without networking. iris auto-creates a zero-filled
     /// file at `path` if it doesn't exist (size = `size_mb`, default 64). The
@@ -133,6 +136,7 @@ impl Default for ScsiDeviceConfig {
             subnet: None,
             write_cache: true,
             overlay: false,
+            chd_diff_path: None,
             scratch: false,
             size_mb: None,
         }
@@ -151,6 +155,14 @@ impl ScsiDeviceConfig {
 
     pub fn is_cdrom(&self) -> bool { self.kind() == ScsiKind::Cdrom }
     pub fn is_daynaport(&self) -> bool { self.kind() == ScsiKind::Daynaport }
+
+    /// The diff a CHD disk's writes go to.
+    pub fn chd_diff(&self) -> std::path::PathBuf {
+        match &self.chd_diff_path {
+            Some(named) => named.into(),
+            None => crate::chd_disk::diff_path_for(std::path::Path::new(&self.path)),
+        }
+    }
 
     /// The media this target starts with: the active image and, for a
     /// CD-ROM, the changer list built from `path` and `discs` with empty
@@ -3444,6 +3456,26 @@ impl MachineConfig {
         Ok(self)
     }
 
+    /// A diff a disk names must be no other disk's: two writers ruin it.
+    fn validate_chd_diffs(&self) -> Result<(), String> {
+        let disks: Vec<_> = self
+            .devices
+            .iter()
+            .filter_map(|d| d.device.scsi())
+            .filter(|d| !d.is_cdrom() && !d.is_daynaport() && !d.path.is_empty())
+            .collect();
+        for (i, d) in disks.iter().enumerate().filter(|(_, d)| d.chd_diff_path.is_some()) {
+            let ours = std::path::absolute(d.chd_diff()).ok();
+            let taken = |(j, other): (usize, &&ScsiDeviceConfig)| {
+                j != i && (ours == std::path::absolute(other.chd_diff()).ok() || ours == std::path::absolute(&other.path).ok())
+            };
+            if disks.iter().enumerate().any(taken) {
+                return Err(format!("chd_diff_path {}: another disk uses this file", d.chd_diff().display()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_ip27_sections()?;
         self.cpu_part()?;
@@ -3646,6 +3678,7 @@ impl MachineConfig {
         if self.has_device("qla2200") && matches!(self.machine.profile, MachineProfile::O2Ip32 | MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35) {
             return Err(format!("[[devices]] qla2200: the {} cannot take a Fibre Channel adapter", placement.machine()));
         }
+        self.validate_chd_diffs()?;
         let slots = (0..self.devices.len()).map(|i| placement.at(i).and_then(|p| scsi_target(&placement.slots, p)).map(|(c, id)| scsi_slot(c, id)));
         for (dev, id) in self.devices.iter().zip(slots).filter_map(|(d, s)| Some((d.device.scsi()?, s?))) {
             let id = &id;
@@ -6348,5 +6381,25 @@ mod tezro_config_tests {
         let again: MachineConfig = toml::from_str(&toml::to_string(&loaded).unwrap()).unwrap();
         assert_eq!(again.tezro.flash.as_deref(), Some("flash.bin"));
         assert!(MachineProfile::ALL.contains(&MachineProfile::TezroIp53));
+    }
+}
+
+#[cfg(test)]
+mod chd_diff_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_diff_no_other_disk_uses() {
+        let two = |second: &str| {
+            MachineConfig::from_toml_str(&format!(
+                "[scsi.1]\npath = \"a.chd\"\noverlay = true\nchd_diff_path = \"w.chd\"\n[scsi.2]\npath = \"b.chd\"\n{second}"
+            ))
+            .expect("parse")
+            .validate()
+        };
+        assert!(two("").is_ok());
+        for second in ["overlay = true\nchd_diff_path = \"./w.chd\"\n", "overlay = true\nchd_diff_path = \"a.chd\"\n"] {
+            assert!(two(second).unwrap_err().contains("another disk"), "{second}");
+        }
     }
 }
