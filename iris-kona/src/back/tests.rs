@@ -434,6 +434,30 @@ fn a_dma_pixel_write_takes_the_packet_that_follows() {
     assert!(text.contains("1 writes (1 by DMA)") && text.contains("1 with no write waiting"), "{text}");
 }
 
+/// A set-up that arrives between a DMA write and its packet can name an image of another size. The rows of the
+/// write then draw nothing, the packet still completes, and the next write draws.
+#[test]
+fn a_set_up_changed_before_the_rows_arrive_draws_nothing() {
+    let (mut b, mut r) = (backend(), Rig::new());
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &INDEX_GC);
+    r.ram.put_words(0x40_0000, &[0x0102_0304, 0x0506_0708]);
+    let announced = [0x10, 0, 1, 8, 4, 2, 0];
+    let packet = || Job::DmaIn { io: 0x40_0000, physical: true, lines: 2, per_line: 4, pitch: 4 };
+    // A row more, a row less, a word more in a row, and a source packing the model does not know.
+    for later in [[0x10, 0, 1, 8, 4, 3, 0], [0x10, 0, 1, 8, 4, 1, 0], [0x10, 0, 1, 8, 5, 2, 0], [0x10, 9, 1, 8, 4, 2, 0]] {
+        r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &announced);
+        r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[0, 0]);
+        r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &later);
+        assert_eq!(r.send(&mut b, packet()), Reply::Done, "{later:?}");
+        assert_eq!(b.store.read(0, 1023, 1), 0, "{later:?}");
+    }
+    assert!(run(&mut b, &["status"]).1.contains("0 writes (0 by DMA)"));
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_PATH_SET_UP, &announced);
+    r.x(&mut b, WINDOW_SYSTEM_PIXEL_WRITE, &[0, 0]);
+    assert_eq!(r.send(&mut b, packet()), Reply::Done);
+    assert_eq!([b.store.read(0, 1023, 1), b.store.read(3, 1022, 1)], [0x100, 0x800]);
+}
+
 /// A read answers on the return page after its first word, which is set
 /// last; with no context current it is not answered.
 #[test]
@@ -676,11 +700,10 @@ fn a_finish_with_its_wait_flag_posts_a_bare_completion() {
     assert_eq!(b.query_counts.unposted, 1);
 }
 
-/// A bare read whose image would be larger than the page is not built: only the completion word is posted, the
-/// page's reply area is not written past, and the read is counted. Inside a bracket the same read is
-/// refused when it asks for more texels than the model will build.
+/// A bare read larger than the page posts only the completion word, and is counted; a read too big to build
+/// completes with zeros inside a bracket.
 #[test]
-fn a_texel_read_too_big_to_answer_is_refused_and_counted() {
+fn a_texel_read_too_big_to_answer_is_completed_and_counted() {
     let (mut b, mut r) = (backend(), Rig::new());
     load_grey_level(&mut b, &mut r);
     let mut big = GREY_READ;
@@ -694,49 +717,44 @@ fn a_texel_read_too_big_to_answer_is_refused_and_counted() {
     read_texels(&mut b, &mut r, &huge);
     r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[0x1c0, 0x9000, 8192, 8192, 0, 0]);
     read_texels(&mut b, &mut r, &huge);
-    assert!(b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).is_none(), "the bracket is refused");
+    let done = b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).expect("the bracket completes");
+    assert_eq!(done.data, vec![0; 8192]);
     let text = run(&mut b, &["gl"]).1;
     assert!(text.contains("3 (1 in a bracket)") && text.contains("3 too big"), "{text}");
 }
 
-/// The pack record's skips are the guest's, and they lengthen what the packer builds: a small read under a
-/// huge skip is oversize, not an allocation that aborts the host, and is answered like any other oversize read.
+/// The client applies the pack record's skips and row length itself, to its copy from the page or in the bracket's
+/// address and gap. However large they are, they change nothing the board packs.
 #[test]
-fn a_texel_read_under_a_huge_pack_skip_is_refused_not_allocated() {
+fn a_texel_read_is_packed_without_the_skips_or_the_row_length() {
     let (mut b, mut r) = (backend(), Rig::new());
     load_grey_level(&mut b, &mut r);
-    let store = |b: &mut KonaBackend, r: &mut Rig, name: u32, value: u32| {
-        r.send(b, Job::Command { grammar: Grammar::Gl, selector: SET_PIXEL_STORE_PARAMETER_INTEGER_FORM, args: &[name, value], packed: 0, handled: false });
-    };
     let mut wide = GREY_READ;
     wide[1..3].copy_from_slice(&[8000, 1]);
-    for (name, value) in [(0xd03, u32::MAX), (0xd04, u32::MAX)] {
-        store(&mut b, &mut r, name, value);
+    for name in [0xd02, 0xd03, 0xd04] {
+        r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: SET_PIXEL_STORE_PARAMETER_INTEGER_FORM, args: &[name, u32::MAX], packed: 0, handled: false });
         r.ram.put(RETURN_PAGE, &[0xaa; 0x4010]);
         read_texels(&mut b, &mut r, &wide);
-        assert_eq!(r.ram.word(RETURN_PAGE), 1, "the completion is posted so the client does not wait");
-        assert_eq!(r.ram.bytes(RETURN_PAGE + 8, 0x4008), vec![0xaa; 0x4008], "no image is written");
-        store(&mut b, &mut r, name, 0);
+        assert_eq!((r.ram.word(RETURN_PAGE), r.ram.bytes(RETURN_PAGE + 8, 4)), (1, vec![0, 0, 4, 4]), "{name:#x} on the page");
+        r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[0x1c0, 0x9000, 16000, 16000, 0, 0]);
+        read_texels(&mut b, &mut r, &wide);
+        let done = b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).expect("the bracket holds the read");
+        assert_eq!((done.data.len(), &done.data[..4]), (16000, &[0, 0, 4, 4][..]), "{name:#x} in a bracket");
+        r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: SET_PIXEL_STORE_PARAMETER_INTEGER_FORM, args: &[name, 0], packed: 0, handled: false });
     }
-    // In a bracket the same read is refused, not built.
-    store(&mut b, &mut r, 0xd03, u32::MAX);
-    r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[0x1c0, 0x9000, 16000, 16000, 0, 0]);
-    read_texels(&mut b, &mut r, &wide);
-    assert!(b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).is_none(), "the bracket is refused");
-    let text = run(&mut b, &["gl"]).1;
-    assert!(text.contains("3 too big"), "{text}");
-    // Without the skip the same read is answered.
-    store(&mut b, &mut r, 0xd03, 0);
-    read_texels(&mut b, &mut r, &wide);
-    let text = run(&mut b, &["gl"]).1;
-    assert!(text.contains("texel read-backs  4 (1 in a bracket)") && text.contains("3 too big"), "{text}");
-    assert_eq!(r.ram.bytes(RETURN_PAGE + 8, 4), [0, 0, 4, 4], "16000 bytes are within the page, and the first texels are the level's");
+    // Three texels of two bytes a row, with the gap a pack row length of 10 leaves.
+    let mut narrow = GREY_READ;
+    narrow[1..3].copy_from_slice(&[3, 2]);
+    r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[0x1c0, 0x9000, 12, 6, 14, 0]);
+    read_texels(&mut b, &mut r, &narrow);
+    let done = b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).expect("the bracket holds the read");
+    assert_eq!((done.pitch, done.line, done.data), (20, 6, vec![0, 0, 4, 4, 8, 8, 1, 1, 5, 5, 9, 9]));
 }
 
 /// The texel cap is its own cap: a read of one-byte texels, 2048 by 1024, packs to 2 MiB, well under the byte
-/// cap, but would build 2^21 colours. It is refused in a bracket (where the byte cap does not stop it).
+/// cap, but would build 2^21 colours. It gets zeros in a bracket (where the byte cap does not stop it).
 #[test]
-fn a_texel_read_past_the_texel_cap_is_refused_though_its_bytes_are_few() {
+fn a_texel_read_past_the_texel_cap_is_zeros_though_its_bytes_are_few() {
     let (mut b, mut r) = (backend(), Rig::new());
     load_grey_level(&mut b, &mut r);
     let mut read = GREY_READ;
@@ -745,7 +763,8 @@ fn a_texel_read_past_the_texel_cap_is_refused_though_its_bytes_are_few() {
     read[10..12].copy_from_slice(&[2047, 1023]);
     r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[0x1c0, 0x9000, 1 << 21, 1 << 21, 0, 0]);
     read_texels(&mut b, &mut r, &read);
-    assert!(b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).is_none(), "the bracket is refused");
+    let done = b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).expect("the bracket completes");
+    assert_eq!(done.data, vec![0; 1 << 21]);
     let text = run(&mut b, &["gl"]).1;
     assert!(text.contains("1 too big") && text.contains("0 for a level not loaded"), "{text}");
     // Half the texels (the cap itself) is answered: the level is not that big, so its texels are zeros.
@@ -759,17 +778,18 @@ fn a_texel_read_past_the_texel_cap_is_refused_though_its_bytes_are_few() {
     assert!(text.contains("1 too big"), "{text}");
 }
 
-/// In a bracket, a read of a format or type the packer does not know refuses the bracket, as it has
-/// nothing to describe.
+/// In a bracket, a read of a format or type the packer does not know completes with zeros: the kernel
+/// kills the pipe when a bracket never completes.
 #[test]
-fn an_unsupported_texel_read_in_a_bracket_refuses_it() {
+fn an_unsupported_texel_read_in_a_bracket_is_zeros() {
     let (mut b, mut r) = (backend(), Rig::new());
     load_grey_level(&mut b, &mut r);
     r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[0x1c0, 0x9000, 8192, 8192, 0, 0]);
     let mut unknown = GREY_READ;
     unknown[3] = 0x77;
     read_texels(&mut b, &mut r, &unknown);
-    assert!(b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).is_none());
+    let done = b.contexts.select(Some(0)).x.feed_finish(&[0x100, 7]).expect("the bracket completes");
+    assert_eq!(done.data, vec![0; 8192]);
     let text = run(&mut b, &["gl"]).1;
     assert!(text.contains("1 for a format or type the packer does not know"), "{text}");
 }
@@ -835,13 +855,13 @@ fn a_bracketed_texel_read_is_delivered_by_output_dma_to_the_described_range() {
     assert_eq!([r.ram.word(REASON_PAGE), r.ram.word(REASON_PAGE + 4), r.ram.word(REASON_PAGE + 8), r.ram.word(REASON_PAGE + 12)], [0x100, 7, 0, 0], "event 0x100: the slot, nothing remaining, no overflow");
     let text = run(&mut b, &["gl"]).1;
     assert!(text.contains("texel read-backs  1 (1 in a bracket)"), "{text}");
-    // A descriptor whose length is not the image's is refused, and nothing is posted.
+    // A descriptor whose length is not the image's completes with zeros.
     r.ram.put(REASON_PAGE, &[0; 16]);
     r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[(dev >> 12) as u32, 0x9000 | (dev & 0xfff) as u32, len - 4, len - 4, 0, 0]);
     read_texels(&mut b, &mut r, &read);
     r.x(&mut b, FINISH_SELECT_FEEDBACK_WITH_EVENT_CODE, &[0x100, 8]);
-    assert_eq!(r.ram.word(REASON_PAGE), 0);
-    assert!(run(&mut b, &["status"]).1.contains("read brackets   1 refused"));
+    assert_eq!([r.ram.word(REASON_PAGE), r.ram.word(REASON_PAGE + 4)], [0x100, 8]);
+    assert_eq!(r.ram.bytes(host + 0x100, len as usize), [&vec![0; len as usize - 4][..], &image[len as usize - 4..]].concat());
 }
 
 /// A GL window on the rig's context: 64 by 64 at the origin, an orthographic projection of the same
@@ -911,40 +931,76 @@ fn a_pixel_read_inside_a_bracket_is_delivered_by_output_dma() {
     assert_eq!([r.ram.word(REASON_PAGE), r.ram.word(REASON_PAGE + 4), r.ram.word(REASON_PAGE + 8), r.ram.word(REASON_PAGE + 12)], [0x100, 7, 0, 0]);
     let text = run(&mut b, &["gl"]).1;
     assert!(text.contains("1 reads by DMA"), "{text}");
-    // The same size with no bracket has no buffer to go to, and is counted, not answered.
+    // The same size with no bracket has no buffer to go to: counted, and answered with zeros.
     r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &[0, 0, 64, 64, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0], packed: 0, handled: false });
-    assert_eq!(r.ram.bytes(RETURN_PAGE, 16), [0; 16]);
+    assert_eq!(r.ram.bytes(RETURN_PAGE, 16), [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert!(run(&mut b, &["gl"]).1.contains("1 reads too big for the page with no buffer"));
 }
 
-/// On the DMA route the board writes the caller's finished layout (the whole pack record,
-/// inferred): a 13 by 5 RED read of bytes under alignment 4 is five rows of 13 bytes at a stride of
-/// 16, 80 bytes, as the descriptor names it; a descriptor of any other length refuses the bracket
-/// and posts nothing.
+/// A DMA read is described by the width's bytes and the gap between rows (one line with no gap), with the
+/// skips already in the address. The board leaves gaps and skipped bytes alone.
 #[test]
-fn a_pixel_read_by_dma_is_laid_out_under_the_pack_record() {
-    use crate::defs::pixel::*;
+fn a_pixel_read_by_dma_leaves_the_gap_the_client_describes() {
+    use crate::defs::{pixel::*, MAPRAM_PAGE_SHIFT};
     let (mut b, mut r) = (backend(), Rig::new());
-    r.x(&mut b, WINDOW_CLIP_SETUP, &[0, 0, 64, 64, 0, 0, 64, 64, 0, 13, 0]);
+    r.x(&mut b, WINDOW_CLIP_SETUP, &[0, 0, 101, 101, 0, 0, 101, 101, 0, 13, 0]);
     rig_pixel_window(&mut b, &mut r);
-    rig_draw_pattern(&mut b, &mut r, 13, 5);
+    rig_draw_pattern(&mut b, &mut r, 101, 101);
     let host = 0x40_0000u64;
-    let dev = rig_map_host(&mut r, host, 1, 0);
-    let read = [0, 0, 13, 5, FORMAT_RED, TYPE_UNSIGNED_BYTE, 0];
-    r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[(dev >> 12) as u32, 0x9000 | (dev & 0xfff) as u32, 80, 80, 0, 0]);
-    r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &read, packed: 0, handled: false });
-    r.x(&mut b, FINISH_SELECT_FEEDBACK_WITH_EVENT_CODE, &[0x100, 1]);
-    let image = r.ram.bytes(host, 80);
-    for y in 0..5usize {
-        let row: Vec<u8> = (0..16).map(|x| if x < 13 { x as u8 } else { 0 }).collect();
-        assert_eq!(image[16 * y..][..16], row[..], "row {y}");
+    rig_map_host(&mut r, host, 8, 0);
+    // Width, height, format, type, bytes a pixel, then alignment, row length, skip rows and skip pixels.
+    let cases = [
+        (101u32, 101u32, FORMAT_RGB, TYPE_UNSIGNED_BYTE, 3u32, [4u32, 0, 0, 0]),
+        (101, 101, FORMAT_RGB, TYPE_UNSIGNED_BYTE, 3, [1, 0, 0, 0]),
+        (99, 60, FORMAT_RGB, TYPE_UNSIGNED_BYTE, 3, [8, 0, 0, 0]),
+        (101, 101, FORMAT_LUMINANCE_ALPHA, TYPE_UNSIGNED_BYTE, 2, [4, 0, 0, 0]),
+        (99, 60, FORMAT_RGB, TYPE_UNSIGNED_SHORT, 6, [4, 0, 0, 0]),
+        (99, 60, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 4, [8, 0, 0, 0]),
+        (100, 60, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 4, [4, 128, 0, 0]),
+        (100, 60, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 4, [4, 0, 2, 0]),
+        (99, 60, FORMAT_RGB, TYPE_UNSIGNED_BYTE, 3, [4, 120, 2, 5]),
+    ];
+    for (slot, (w, h, format, ty, p, store)) in cases.into_iter().enumerate() {
+        for (name, value) in [5, 2, 3, 4].into_iter().zip(store) {
+            r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: SET_PIXEL_STORE_PARAMETER_INTEGER_FORM, args: &[PACK_BASE + name, value], packed: 0, handled: false });
+        }
+        // The descriptor as the client works it out.
+        let [align, row_length, skip_rows, skip_pixels] = store;
+        let row = w * p;
+        let stride = (if row_length == 0 { row } else { row_length * p }).next_multiple_of(align);
+        let start = (skip_rows * stride + skip_pixels * p) as usize;
+        let (line, gap) = if stride == row { (row * h, 0) } else { (row, stride - row) };
+        let dev = (8u64 << MAPRAM_PAGE_SHIFT) + start as u64;
+        let size = start + (stride * h) as usize + 16;
+        r.ram.put(host, &vec![0xaa; size]);
+        r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[(dev >> 12) as u32, 0x9000 | (dev & 0xfff) as u32, row * h, line, gap, 0]);
+        r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &[0, 0, w, h, format, ty, 0], packed: 0, handled: false });
+        r.x(&mut b, FINISH_SELECT_FEEDBACK_WITH_EVENT_CODE, &[0x100, slot as u32]);
+        let case = format!("{w} by {h}, format {format} type {ty}, {store:?}");
+        assert_eq!([r.ram.word(REASON_PAGE), r.ram.word(REASON_PAGE + 4), r.ram.word(REASON_PAGE + 8)], [0x100, slot as u32, 0], "{case}");
+        r.ram.put(REASON_PAGE, &[0; 16]);
+        let mut want = vec![0xaa; size];
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let at = start + (y * stride + x * p) as usize;
+            let c = [x, y, x ^ y, 0xff].map(|v| v as u8);
+            let bytes: Vec<u8> = match (format, ty) {
+                (FORMAT_LUMINANCE_ALPHA, _) => vec![(x + y + (x ^ y)).min(255) as u8, 0xff],
+                (_, TYPE_UNSIGNED_SHORT) => c[..3].iter().flat_map(|&v| [v; 2]).collect(),
+                _ => c[..p as usize].to_vec(),
+            };
+            want[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        let got = r.ram.bytes(host, size);
+        assert_eq!(got.iter().zip(&want).position(|(a, b)| a != b), None, "{case}");
     }
-    assert_eq!(r.ram.word(REASON_PAGE + 4), 1);
-    r.ram.put(REASON_PAGE, &[0; 16]);
-    r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[(dev >> 12) as u32, 0x9000 | (dev & 0xfff) as u32, 65, 65, 0, 0]);
-    r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &read, packed: 0, handled: false });
+    // A descriptor that is not the read's size still completes, with zeros.
+    r.ram.put(host, &[0xaa; 65]);
+    let dev = 8u64 << MAPRAM_PAGE_SHIFT;
+    r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[(dev >> 12) as u32, 0x9000, 64, 64, 0, 0]);
+    r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &[0, 0, 13, 5, FORMAT_RED, TYPE_UNSIGNED_BYTE, 0], packed: 0, handled: false });
     r.x(&mut b, FINISH_SELECT_FEEDBACK_WITH_EVENT_CODE, &[0x100, 2]);
-    assert_eq!(r.ram.word(REASON_PAGE), 0, "a descriptor that is not the read's size posts nothing");
+    assert_eq!([r.ram.word(REASON_PAGE), r.ram.word(REASON_PAGE + 4)], [0x100, 2]);
+    assert_eq!(r.ram.bytes(host, 65), [&[0; 64][..], &[0xaa]].concat());
 }
 
 /// A read in a colour-index window returns the indices the draw wrote, from the colour words they
@@ -998,8 +1054,12 @@ fn a_colour_index_window_is_read_in_indices() {
     let c = b.contexts.select(None);
     let env = gl::pixels::Env { store: &b.store, ds };
     let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[0, 0, 1, 1, FORMAT_COLOUR_INDEX, TYPE_UNSIGNED_BYTE, 0]);
-    assert_eq!(out, gl::pixels::Out::Nothing);
+    let zeros = gl::pixels::Out::Reply(vec![0; READ_REPLY_LIMIT]);
+    assert_eq!(out, zeros);
     assert_eq!(b.pix_counts.refused, 1);
+    // A type with no packed form is answered the same way.
+    let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[0, 0, 1, 1, FORMAT_RGBA, 7, 0]);
+    assert_eq!(out, zeros);
 }
 
 /// The reply to a read within the page has the rows of the width's own bytes: the client lays
@@ -1035,6 +1095,57 @@ fn a_read_reply_is_not_padded_by_the_pack_record() {
     assert_eq!(read(&mut b, &[], &args), gl::pixels::Out::Reply(want.clone()));
     assert_eq!(read(&mut b, &[(PACK_BASE + 5, 1)], &args), gl::pixels::Out::Reply(want.clone()));
     assert_eq!(read(&mut b, &[(PACK_BASE + 5, 4), (PACK_BASE + 2, 21), (PACK_BASE + 3, 2), (PACK_BASE + 4, 3)], &args), gl::pixels::Out::Reply(want));
+}
+
+/// A read or copy rectangle is the guest's, 32 bits each way: one past the limit is refused before anything is
+/// built. The client waits for a read's reply, so a refused read is answered with zeros.
+#[test]
+fn a_rectangle_past_the_limit_is_refused_before_it_is_built() {
+    use crate::defs::pixel::*;
+    let mut b = pixel_window();
+    at(&mut b, 1, 1);
+    let screen = b.gl.screen();
+    let ds = b.contexts.select(None).gl.draw_state(screen);
+    b.arrays(&ds);
+    let c = b.contexts.select(None);
+    let env = gl::pixels::Env { store: &b.store, ds };
+    for (n, (w, h)) in [(8193, 8192), (1 << 20, 1 << 20), (u32::MAX, 1), (1, u32::MAX), (u32::MAX, u32::MAX)].into_iter().enumerate() {
+        let n = n as u64 + 1;
+        // The last read's size does not fit 64 bits; the others are too big for the page.
+        let counts = [n + n / 5, n.min(4)];
+        let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, COPY_PIXEL_RECTANGLE_WITHIN_FRAME_BUFFER, &[0, 0, w, h, 0, COPY_COLOUR, 0]);
+        assert_eq!((out, b.pix_counts.refused), (gl::pixels::Out::Nothing, n), "copy {w} by {h}");
+        let out = gl::pixels::plane_command(&mut c.gl, &mut b.pix_counts, &env, READ_PIXEL_RECTANGLE_BACK_TO_HOST, &[0, 0, w, h, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0]);
+        assert_eq!((out, [b.pix_counts.refused, b.pix_counts.read_no_buffer]), (gl::pixels::Out::Reply(vec![0; READ_REPLY_LIMIT]), counts), "read {w} by {h}");
+    }
+    // A read of more than 16M pixels whose bytes fit the bracket is still answered.
+    let read = gl::pixels::read_dma(&c.gl, &mut b.pix_counts, &env, &[0, 0, 4097, 4096, FORMAT_LUMINANCE, TYPE_UNSIGNED_BYTE, 0]);
+    assert_eq!(read.map(|(_, rows, bytes)| (rows, bytes.len())), Some((4096, 4097 * 4096)));
+    // An empty rectangle has no rows to walk.
+    let read = gl::pixels::read_dma(&c.gl, &mut b.pix_counts, &env, &[0, 0, 0, 1 << 20, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, 0]);
+    assert_eq!(read.map(|(_, rows, _)| rows), Some(0));
+}
+
+/// The kernel kills the pipe when a read bracket's finish never completes, so a read the model cannot answer (a
+/// type the packer does not know, a rectangle past the limit) completes with zeros over the buffer.
+#[test]
+fn a_refused_read_in_a_bracket_completes_with_zeros() {
+    use crate::defs::pixel::*;
+    let (mut b, mut r) = (backend(), Rig::new());
+    rig_pixel_window(&mut b, &mut r);
+    let host = 0x40_0000u64;
+    let dev = rig_map_host(&mut r, host, 2, 0);
+    for (slot, w, h, ty) in [(7, 64, 64, 7), (8, 8193, 8192, TYPE_UNSIGNED_BYTE)] {
+        r.ram.put(host, &[0xaa; 0x4004]);
+        r.x(&mut b, START_SELECT_FEEDBACK_RETURN_DMA, &[(dev >> 12) as u32, 0x9000, 0x4000, 0x4000, 0, 0]);
+        r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: READ_PIXEL_RECTANGLE_BACK_TO_HOST, args: &[0, 0, w, h, FORMAT_RGBA, ty, 0], packed: 0, handled: false });
+        r.x(&mut b, FINISH_SELECT_FEEDBACK_WITH_EVENT_CODE, &[0x100, slot]);
+        assert_eq!([r.ram.word(REASON_PAGE), r.ram.word(REASON_PAGE + 4), r.ram.word(REASON_PAGE + 8)], [0x100, slot, 0], "{w} by {h}");
+        assert_eq!(r.ram.bytes(host, 0x4000), vec![0; 0x4000]);
+        assert_eq!(r.ram.bytes(host + 0x4000, 4), [0xaa; 4], "nothing past the buffer");
+        // The driver rewrites word 0 once it has read it; the next reason waits for that.
+        r.ram.put(REASON_PAGE, &[0; 16]);
+    }
 }
 
 /// A pixel draw in a colour-index window writes indices into the colour words (12-bit index,
@@ -2055,6 +2166,38 @@ fn draw_pixels_lands_at_the_raster_position_and_zooms() {
     draw_pixels(&mut b, 1, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0xffff_ffff]);
     assert_eq!(colour_at(&mut b, 63, 63), 0);
     assert!(run(&mut b, &["gl"]).1.contains("1 with no valid raster position"));
+}
+
+/// A negative zoom draws left of and below the raster position, the image turned round.
+#[test]
+fn a_negative_zoom_draws_back_from_the_raster_position() {
+    use crate::defs::pixel::*;
+    let mut b = pixel_window();
+    command(&mut b, Grammar::Gl, SET_PIXEL_ZOOM_FACTORS, &[(-2.0f32).to_bits(), (-1.0f32).to_bits()]);
+    at(&mut b, 30, 30);
+    draw_pixels(&mut b, 2, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0xff00_00ff, 0x00ff_00ff]);
+    let row = [25, 26, 27, 28, 29, 30].map(|x| colour_at(&mut b, x, 29));
+    assert_eq!(row, [0, 0xff00_ff00, 0xff00_ff00, 0xffff_0000, 0xffff_0000, 0]);
+    assert_eq!([colour_at(&mut b, 28, 28), colour_at(&mut b, 28, 30)], [0, 0], "one row");
+}
+
+/// A zoom that is not finite draws nothing, and a huge one costs no more than the window.
+#[test]
+fn a_nonfinite_or_huge_zoom_cannot_spin_a_draw() {
+    crate::test_board::finishes(|| {
+        use crate::defs::pixel::*;
+        let mut b = pixel_window();
+        for zoom in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
+            command(&mut b, Grammar::Gl, SET_PIXEL_ZOOM_FACTORS, &[zoom.to_bits(), 1.0f32.to_bits()]);
+            at(&mut b, 10, 10);
+            draw_pixels(&mut b, 2, 2, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0xffff_ffff; 4]);
+            assert_eq!(colour_at(&mut b, 10, 10), 0, "a zoom of {zoom} draws nothing");
+        }
+        command(&mut b, Grammar::Gl, SET_PIXEL_ZOOM_FACTORS, &[1.0e9f32.to_bits(), 1.0e9f32.to_bits()]);
+        at(&mut b, 0, 0);
+        draw_pixels(&mut b, 1, 1, FORMAT_RGBA, TYPE_UNSIGNED_BYTE, &[0xff00_00ff]);
+        assert_eq!(colour_at(&mut b, 63, 63), 0xffff_0000, "the window is filled");
+    });
 }
 
 /// The pixel-store tokens set the unpack record that sizes the next draw; the transfer scale
