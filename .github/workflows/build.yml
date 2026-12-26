@@ -513,7 +513,7 @@ jobs:
       matrix:
         platform:
           - { os: linux,   arch: x64,       runner: *ubuntu }
-          - { os: macos,   arch: universal, runner: "${{ inputs.macos_runner || 'macos-26' }}" }
+          - { os: macos,   arch: universal, runner: macos-15-intel }
           - { os: windows, arch: x64,       runner: *windows }
         # Stock installs on origami-dist. Each path carries the first eight hex
         # digits of the file's sha256, so a rebuilt disk is a new URL. To rotate
