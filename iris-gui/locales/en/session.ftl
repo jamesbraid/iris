@@ -26,8 +26,9 @@ status-cdrom-tip = CD-ROM { $id }: { $disc }
 status-cdrom-empty-tip = CD-ROM { $id }: no disc
 status-chd-sync-pending = Changes are merged into the disk image when the machine stops.
 status-net-guest-ip = Guest address: { $ip }
-status-audio-tip = Audio
-status-audio-playing-tip = Audio: playing
+status-audio-tip = Audio: click to mute
+status-audio-playing-tip = Audio: playing, click to mute
+status-audio-muted-tip = Audio: muted, click to unmute
 status-serial-tip = Serial console
 status-serial-connected-tip = Serial console: connected
 

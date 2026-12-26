@@ -137,6 +137,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - Android: an audio service that is slow or stuck no longer holds up the
   start or stop of a machine.
+- iris-gui: clicking the audio light mutes and unmutes the sound, until clicked again.
 - HAL2 digital loopback no longer grows host memory indefinitely when transmission runs with reception
   stopped. Indy and Indigo2.
 - Sound on Android, through AAudio.
