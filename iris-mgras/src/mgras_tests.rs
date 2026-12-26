@@ -4,14 +4,14 @@
 //! and replay of text recordings (`testdata/*.txt`).
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use super::record::tests::{live_board, live_board_of, poll_until, read, replay_recs, write};
 use super::record::load_text;
-use super::Mgras;
+use super::{host, Mgras};
 use crate::gfx_display::GraphicsBoard;
 use crate::traits::{BusDevice, BusRead32, BusRead8, BUS_OK};
 
@@ -3902,18 +3902,46 @@ fn gl_raster_color_query_is_latched() {
     m.stop_engines();
 }
 
+/// A live board whose display clock the test moves, and that clock in ns.
+fn board_on_a_clock() -> (Arc<Mgras>, Arc<AtomicU64>) {
+    let clock = Arc::new(AtomicU64::new(1_000_000_000));
+    let c = clock.clone();
+    let refresh = crate::display::Refresh::manual(move || c.load(Ordering::Relaxed));
+    let status = crate::status::MachineStatus::with_refresh(Arc::default(), refresh);
+    let m = Mgras::new(GraphicsBoard::HighImpact, std::array::from_fn(|_| crate::irq::IrqLine::unconnected()), status);
+    m.start_engines();
+    (m, clock)
+}
+
+/// STATUS reads vertical blank for the first millisecond of a frame, on the display clock.
+#[test]
+fn status_reads_vertical_blank_on_the_display_clock() {
+    let (m, clock) = board_on_a_clock();
+    let vblank = || m.status_read(host::STATUS) & host::STATUS_VBLANK != 0;
+    m.start_display();
+    let retrace = m.status.refresh().step().expect("the head runs");
+    assert!(!vblank(), "before the first retrace");
+    clock.store(retrace, Ordering::Relaxed);
+    m.status.refresh().step();
+    assert!(vblank(), "at the retrace");
+    clock.store(retrace + 999_999, Ordering::Relaxed);
+    assert!(vblank(), "still in the first millisecond");
+    clock.store(retrace + 1_000_000, Ordering::Relaxed);
+    assert!(!vblank(), "a millisecond on");
+    m.stop_display();
+}
+
 /// `bound_busy_status`: STATUS's idle bits read set once a busy stretch
 /// has outlasted the bound, and the stretch ends when the board goes idle.
 /// Without the option, nothing changes.
 #[test]
 fn bounded_busy_status_reads_idle_after_the_bound() {
-    use std::sync::atomic::Ordering;
-    let m = live_board();
+    let (m, clock) = board_on_a_clock();
     assert!(!m.busy_overdue(false), "off by default");
     m.bound_busy_status();
     assert!(!m.busy_overdue(false), "a stretch starts");
     assert!(!m.busy_overdue(false), "still inside the bound");
-    std::thread::sleep(super::BUSY_STATUS_BOUND + std::time::Duration::from_millis(50));
+    clock.fetch_add(super::BUSY_STATUS_BOUND.as_nanos() as u64 + 1, Ordering::Relaxed);
     assert!(m.busy_overdue(false), "past the bound");
     assert!(!m.busy_overdue(true), "idle ends the stretch");
     assert_eq!(m.busy_since.load(Ordering::Relaxed), 0);
@@ -3924,10 +3952,10 @@ fn bounded_busy_status_reads_idle_after_the_bound() {
 /// next one already overdue: the store that restarts work restarts the bound.
 #[test]
 fn a_new_busy_stretch_is_timed_from_its_first_store() {
-    let m = live_board();
+    let (m, clock) = board_on_a_clock();
     m.bound_busy_status();
     assert!(!m.busy_overdue(false), "a stretch starts");
-    std::thread::sleep(super::BUSY_STATUS_BOUND + std::time::Duration::from_millis(50));
+    clock.fetch_add(super::BUSY_STATUS_BOUND.as_nanos() as u64 + 1, Ordering::Relaxed);
     assert!(m.busy_overdue(false), "that stretch is overdue");
     // The board goes idle with no STATUS read to notice, then work arrives.
     while !m.idle() {

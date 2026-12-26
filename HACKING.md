@@ -744,6 +744,11 @@ frame for every board:
 5. **present** through the renderer in the head's slot, then screenshots
    and frame requests.
 
+A test that must not sleep builds the status with
+`MachineStatus::with_refresh` over `Refresh::manual`, moves the clock itself and
+calls `Refresh::step`; what a board reports from display time (IMPACT's
+vertical-blank bit) reads that clock through `HeadHandle::now_ns`.
+
 The rate is the guest's timing or what the thread manages, whichever is
 slower. A retrace the thread reaches late (a compose that took longer than
 a period, a host that held the thread) happens then and the schedule
