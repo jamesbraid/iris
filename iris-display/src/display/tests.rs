@@ -511,6 +511,86 @@ fn a_requested_frame_is_read_back_once() {
     assert_eq!(handle.screen().lock().rgba[0], 0xff00_0002);
 }
 
+/// With the clock standing still no retrace is due, but a reader still gets the
+/// latest drawing, and the schedule goes on from where it was.
+#[test]
+fn requests_are_served_while_the_clock_stands() {
+    let rig = Rig::new();
+    let (head, handle) = rig.head("a");
+    handle.set_screenshot_files(false);
+    handle.start();
+    rig.run(20 * MS);
+    let (retraces, beam) = (handle.retraces(), handle.beam(handle.now_ns()));
+    rig.take();
+
+    head.pixel.store(0xff00_0002, Ordering::SeqCst);
+    handle.damage();
+    handle.request_frame();
+    let next = rig.refresh.step();
+    assert!(handle.frame_pending(), "a step waits for the retrace");
+    rig.refresh.serve_requests();
+    assert!(!handle.frame_pending());
+    assert_eq!(handle.screen().lock().rgba[0], 0xff00_0002);
+    // The picture is the same: served again without a compose.
+    handle.request_screenshot();
+    rig.refresh.serve_requests();
+    assert!(!handle.screenshot_pending());
+    rig.refresh.serve_requests();
+    assert_eq!(rig.take(), ["a capture", "a compose", "a present", "a bar"]);
+    assert_eq!((handle.retraces(), handle.beam(handle.now_ns())), (retraces, beam));
+    assert_eq!(rig.refresh.step(), next);
+
+    handle.stop();
+    rig.take();
+    handle.request_frame();
+    rig.refresh.serve_requests();
+    assert!(rig.take().is_empty(), "a stopped head is left alone");
+}
+
+/// A restart shows the picture afresh, also when the only frame was served before a retrace.
+#[test]
+fn a_restart_resizes_after_a_frame_served_before_the_first_retrace() {
+    let rig = Rig::new();
+    let (_head, handle) = rig.head("a");
+    handle.start();
+    handle.request_frame();
+    rig.refresh.serve_requests();
+    assert_eq!(rig.take(), ["a capture", "a compose", "a resize 4x2", "a present"]);
+    handle.stop();
+    assert_eq!(rig.take(), ["a rstop"]);
+    handle.damage();
+    handle.start();
+    rig.run(20 * MS);
+    assert_eq!(rig.take(), ["a start0", "a end0", "a capture", "a compose", "a resize 4x2", "a present"]);
+}
+
+/// A window's renderer belongs to the refresh's own thread, so only that thread makes frames.
+#[test]
+fn a_refresh_with_a_thread_serves_requests_only_there() {
+    struct Named(Mutex<Vec<Option<String>>>);
+    impl Head for Named {
+        fn compose(&self, screen: &mut Screen, _: Want) -> Composed {
+            self.0.lock().push(std::thread::current().name().map(str::to_string));
+            (screen.width, screen.height) = (4, 2);
+            Composed::Frame
+        }
+    }
+    let refresh = Refresh::new();
+    let head = Arc::new(Named(Mutex::default()));
+    let weak: Weak<dyn Head> = Arc::downgrade(&(head.clone() as Arc<dyn Head>));
+    let handle = refresh.add_head(weak, MachineStatus::detached());
+    handle.start();
+    handle.request_frame();
+    refresh.serve_requests();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.frame_pending() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    handle.stop();
+    let threads = head.0.lock();
+    assert!(!threads.is_empty() && threads.iter().all(|t| t.as_deref() == Some("Display-Refresh")), "{threads:?}");
+}
+
 #[test]
 fn capture_keeps_the_frame_in_memory() {
     let rig = Rig::new();

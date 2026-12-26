@@ -196,8 +196,9 @@ pub trait Head: Send + Sync {
     /// [`compose`](Self::compose). Returns false when the board
     /// cannot show a consistent frame yet (drawing queued before a
     /// display-state change has not drained): the last frame stays up and
-    /// the head is asked again at the next retrace. The board bounds how
-    /// long it answers false.
+    /// the head is asked again at the next retrace or
+    /// [`Refresh::serve_requests`]. The board bounds how long it answers
+    /// false.
     fn capture(&self, _screen: &mut Screen, _want: Want) -> bool { true }
 
     /// The vertical blank of `field` begins (scheduled for `t_ns`).
@@ -518,7 +519,7 @@ impl HeadHandle {
         let mut slots = shared.slots.lock();
         slots.append(&mut shared.incoming.lock());
         if let Some(slot) = slots.iter_mut().find(|s| std::ptr::eq(s.handle.as_ptr(), self)) {
-            slot.frame(&shared, self, head);
+            slot.frame(&shared, self, head, false);
         }
     }
 
@@ -719,6 +720,25 @@ impl Refresh {
         self.shared.step()
     }
 
+    /// Serve the frame and screenshot requests now, with no retrace, while a [`manual`](Self::manual)
+    /// clock stands still. Stopped heads are not asked, nor any on a refresh with its own thread.
+    pub fn serve_requests(&self) {
+        if self.shared.threaded() {
+            return;
+        }
+        let mut slots = self.shared.slots.lock();
+        slots.append(&mut self.shared.incoming.lock());
+        for slot in slots.iter_mut() {
+            let Some(handle) = slot.handle.upgrade() else { continue };
+            if !handle.is_active() || !(handle.frame_pending() || handle.screenshot_pending()) {
+                continue;
+            }
+            if let Some(head) = handle.board() {
+                slot.frame(&self.shared, &handle, &*head, true);
+            }
+        }
+    }
+
     /// Hold the thread between steps: no callback runs until the guard is
     /// dropped. For snapshots.
     pub fn quiesce(&self) -> impl Drop + '_ {
@@ -886,6 +906,8 @@ impl Slot {
             let stopping = *handle.stopping.lock();
             if stopping {
                 handle.stop.finish(&handle.renderer);
+                self.shown = false;
+                self.size = (0, 0);
                 *handle.stopping.lock() = false;
             }
             handle.stopped.notify_all();
@@ -984,7 +1006,7 @@ impl Slot {
             self.field += 1;
             // Compose once a frame, after its last field.
             if self.field % fields == 0 {
-                self.frame(shared, handle, &*head);
+                self.frame(shared, handle, &*head, false);
                 // Back to the thread after a frame, so a head that is slow
                 // to compose does not hold up the others' retraces.
                 return Some(self.field_time(self.field).min((shared.clock)()));
@@ -996,7 +1018,8 @@ impl Slot {
         h.screenshot.pending() || h.frame_request.pending() || h.capture.load(Ordering::Acquire) > 0
     }
 
-    fn frame(&mut self, shared: &Shared, h: &HeadHandle, head: &dyn Head) {
+    /// `present` shows the frame again even if nothing changed, as a heartbeat does.
+    fn frame(&mut self, shared: &Shared, h: &HeadHandle, head: &dyn Head, present: bool) {
         let now = (shared.clock)();
         // The requests this frame serves: those made before it began.
         let (shot, frame_ticket) = (h.screenshot.taken(), h.frame_request.taken());
@@ -1011,7 +1034,7 @@ impl Slot {
         // one the screen does not hold.
         let due = changed || !self.shown || (readback && !self.rgba_current && !self.cpu_frame);
         let stale = readback && !self.rgba_current;
-        let heartbeat = now.saturating_sub(self.last_present_ns) >= HEARTBEAT_NS;
+        let heartbeat = present || now.saturating_sub(self.last_present_ns) >= HEARTBEAT_NS;
         if !(due || stale || heartbeat) {
             return;
         }
