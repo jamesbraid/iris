@@ -93,6 +93,10 @@ const F2_23: u32 = 0x4B00_0000;
 pub const PROGRAM: u32 = 0x13B;
 /// ERAM word typing the host elements.
 pub const ELEMENT_TYPE: u32 = 0xDBB;
+/// Pixels a `ByteTable` repeats after: its modules cycle over 12 elements.
+const TABLE_PLACES: usize = 12;
+/// Building a `ByteTable` runs 3072 pixels, so a smaller image does without.
+pub const TABLE_MIN_PIXELS: usize = 4096;
 
 /// A context's pixel pipeline memory. Plain data, valid zeroed (part of
 /// `Gl`, saved with the context).
@@ -224,6 +228,45 @@ impl PixMem {
         let prog: Vec<u32> = (0..len as u32).map(|k| self.read(PROGRAM + k)).collect();
         let n = prog.len() / 2;
         (0..n).map(|k| (prog[2 * k], if 2 * k + 3 < prog.len() { prog[2 * k + 3] } else { 0 })).collect()
+    }
+
+    /// The pipeline for 8-bit elements to 8-bit components (`pack` makes the
+    /// byte) as lookups. None when a component takes more than one element.
+    pub fn byte_table(&self, lut: &[u32], comps: usize, out_comps: usize, pack: impl Fn(f64, &mut Vec<u8>)) -> Option<ByteTable> {
+        let mut expand = None;
+        for (e, st) in self.modules() {
+            match e {
+                // A colour map's cycle varies; the others regroup elements.
+                entry::LUT | entry::UNPACK | entry::COMPRESS => return None,
+                entry::EXPAND if expand.is_some() => return None,
+                entry::EXPAND => expand = Some(self.read(st + 5)),
+                _ => {}
+            }
+        }
+        let src = match expand {
+            None => [0, 1, 2, 3],
+            Some(0..=4 | 7) => [0; 4],
+            Some(5) => [0, 0, 0, 1],
+            Some(6) => [0, 1, 2, 0],
+            Some(_) => return None,
+        };
+        // Every byte value at every place, the elements of a pixel alike.
+        let probe: Vec<u8> = (0..=255).flat_map(|v| std::iter::repeat_n(v, TABLE_PLACES * comps)).collect();
+        let mut out = Vec::new();
+        for v in self.run_row(lut, &probe, 256 * TABLE_PLACES, out_comps) {
+            pack(v, &mut out);
+        }
+        if out_comps > 4 || out.len() != 256 * TABLE_PLACES * out_comps {
+            return None;
+        }
+        let mut cols = vec![[0; 256]; TABLE_PLACES * out_comps];
+        for (v, places) in out.chunks_exact(TABLE_PLACES * out_comps).enumerate() {
+            for (col, &b) in cols.iter_mut().zip(places) {
+                col[v] = b;
+            }
+        }
+        let copy = expand.is_none() && cols.iter().all(|c| c.iter().enumerate().all(|(v, &b)| v == b as usize));
+        Some(ByteTable { comps, out_comps, src, cols, copy })
     }
 
     /// The GE's x replication for a fractional zoom (`xzoom`, its state
@@ -464,6 +507,46 @@ impl PixMem {
     }
 }
 
+/// See `PixMem::byte_table`.
+pub struct ByteTable {
+    comps: usize,
+    out_comps: usize,
+    /// The element of its pixel each output component comes from.
+    src: [usize; 4],
+    /// The output byte for each input byte, by place then component.
+    cols: Vec<[u8; 256]>,
+    /// Every byte comes through as it is.
+    copy: bool,
+}
+
+impl ByteTable {
+    /// A row of whole pixels, as `run_row` and its caller's packing give it.
+    pub fn row(&self, row: &[u8], out: &mut Vec<u8>) {
+        if self.copy {
+            out.extend_from_slice(row);
+            return;
+        }
+        let start = out.len();
+        out.resize(start + row.len() / self.comps * self.out_comps, 0);
+        match self.out_comps {
+            // A constant width unrolls the loop.
+            4 => self.lookup(row, &mut out[start..], 4),
+            n => self.lookup(row, &mut out[start..], n),
+        }
+    }
+
+    #[inline(always)]
+    fn lookup(&self, row: &[u8], out: &mut [u8], n: usize) {
+        for (row, out) in row.chunks(TABLE_PLACES * self.comps).zip(out.chunks_mut(TABLE_PLACES * n)) {
+            for ((px, out), cols) in row.chunks_exact(self.comps).zip(out.chunks_exact_mut(n)).zip(self.cols.chunks_exact(n)) {
+                for ((o, col), &s) in out.iter_mut().zip(cols).zip(&self.src) {
+                    *o = col[px[s] as usize];
+                }
+            }
+        }
+    }
+}
+
 /// A host element type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Elem {
@@ -628,5 +711,60 @@ mod tests {
         let out = m.run_row(&lut.0[..], &[0x20, 0x40, 0x60, 0x80], 1, 4);
         let r: Vec<u32> = out.iter().map(|x| x.round() as u32).collect();
         assert_eq!(r, [0xDF, 0x40, 0x60, 0xFF]);
+    }
+
+    /// The lookups give the bytes the pipeline gives, for random programs of
+    /// the modules a table covers, and are refused for the others.
+    #[test]
+    fn byte_table_matches_the_pipeline() {
+        let mut seed = 1u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let (lut, mut tables) = (Lut::default(), 0);
+        for trial in 0..500 {
+            let expand = rnd(3) > 0;
+            let mode = rnd(8);
+            let mut mods = vec![entry::INTTOFLOAT];
+            mods.extend((0..rnd(4)).map(|_| [entry::SCALEBIAS, entry::CLAMP, entry::COLMATRIX][rnd(3) as usize]));
+            if expand {
+                mods.insert(1 + rnd(mods.len() as u32) as usize, entry::EXPAND);
+            }
+            mods.push(entry::CLAMP);
+            let state = |k: usize| 0xC40 + 0x20 * k as u32;
+            let mut prog = vec![mods[0], 0];
+            for (k, &e) in mods.iter().enumerate().skip(1) {
+                prog.extend([e, state(k - 1)]);
+            }
+            prog.extend([entry::PIPECONTROL, state(mods.len() - 1)]);
+            let mut m = mem(&prog);
+            for (k, &e) in mods.iter().enumerate() {
+                let words: Vec<u32> = match e {
+                    entry::INTTOFLOAT => vec![[1.0f32 / 255.0, 2.0 / 255.0][rnd(2) as usize].to_bits()],
+                    entry::EXPAND => vec![mode, 0, 0.25f32.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits()],
+                    entry::CLAMP => (0..12).map(|_| [255.0f32, 255.0, 127.0, 300.0][rnd(4) as usize].to_bits()).collect(),
+                    _ => (0..24).map(|i| if i % 2 == 0 { rnd(100) as f32 / 200.0 - 0.1 } else { rnd(100) as f32 / 50.0 }.to_bits()).collect(),
+                };
+                put(&mut m, state(k) + 5, &words);
+            }
+            m.write(ELEMENT_TYPE, rnd(2));
+            let (ty, out_comps) = ([0, 4][rnd(2) as usize], if expand { 4 } else { 3 + rnd(2) as usize });
+            let comps = m.input_shape(out_comps).0;
+            let pack = |v: f64, out: &mut Vec<u8>| crate::rss::pack_comp(ty, v, out);
+            let table = m.byte_table(&lut.0[..], comps, out_comps, pack).unwrap_or_else(|| panic!("trial {trial}: refused {mods:x?} mode {mode}"));
+            let w = 1 + rnd(40) as usize;
+            let row: Vec<u8> = (0..w * comps).map(|_| rnd(256) as u8).collect();
+            let (mut fast, mut slow) = (Vec::new(), Vec::new());
+            table.row(&row, &mut fast);
+            m.run_row(&lut.0[..], &row, w, out_comps).into_iter().for_each(|v| pack(v, &mut slow));
+            assert_eq!(fast, slow, "trial {trial}: {mods:x?} mode {mode}, {w} pixels");
+            tables += !table.copy as u32;
+        }
+        assert!(tables > 200, "only {tables} did any work");
+        for e in [entry::LUT, entry::UNPACK, entry::COMPRESS] {
+            let m = mem(&[entry::INTTOFLOAT, 0, e, 0xC40, entry::PIPECONTROL, 0xC60]);
+            assert!(m.byte_table(&lut.0[..], 4, 4, |v, out| crate::rss::pack_comp(0, v, out)).is_none(), "{e:#x}");
+        }
     }
 }

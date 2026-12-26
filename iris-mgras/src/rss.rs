@@ -23,7 +23,7 @@
 //! (by PIO through the character registers, or by DMA).
 
 use super::fixed;
-use super::pixmem::{Buffer, Kind, PixMem, WORD_MASK};
+use super::pixmem::{Buffer, Kind, PixMem, TILE_W, WORD_MASK};
 use super::plain::{RegMap, Slot};
 use super::te1::{self, reg as te_reg, tex_env, Sampler, Te1, ITER_ONE, TEXMODE1_ENABLE};
 use serde::{Deserialize, Serialize};
@@ -3062,6 +3062,13 @@ impl Rss {
             self.stats.dma_lines_jit += 1;
             return;
         }
+        if frag || !self.put_line_plain(x, line, bytes) {
+            self.put_line_pixels(x, line, bytes, frag);
+        }
+    }
+
+    /// `put_line` a pixel at a time, through the fragment stage with `frag`.
+    fn put_line_pixels(&mut self, x: &Xfer, line: u32, bytes: &[u8], frag: bool) {
         let bpp = x.bpp as usize;
         for k in 0..(bytes.len() / bpp.max(1)).min(x.width as usize) {
             let (fx, fy) = self.block_px(&x.block, k as i32, line as i32);
@@ -3102,6 +3109,82 @@ impl Rss {
             } else {
                 self.put(fx, fy, from_host(x.format, v));
             }
+        }
+    }
+
+    /// `put_line` with the registers read once, where every pixel does the
+    /// same: a colour copied into one 32-bit buffer, clipped to a rectangle.
+    fn put_line_plain(&mut self, x: &Xfer, line: u32, bytes: &[u8]) -> bool {
+        let (pp1, clip) = (self.reg(reg::PP1FILLMODE), self.reg(reg::CLIP_MODE));
+        let (field, logic) = (draw_buffer(pp1), pp1 & PP1_LOGIC_OP_ENABLE != 0);
+        let (bpp, rgba8) = (x.bpp as usize, (pp1 >> 8) & 7 == 2);
+        let n = (bytes.len() / bpp.max(1)).min(x.width as usize);
+        let plain = x.format != DEPTH_FORMAT
+            && field != DRAW_CID
+            && !self.draws_overlay()
+            && !(draws_a_and_b(field) && self.second_buffer().is_some())
+            && !(logic && (pp1 >> 26) & 0xF != 3)
+            && !ci_pixtype(pp1)
+            && Pair::of(pp1).is_none()
+            && !self.deep36()
+            && cid_match(self.reg(reg::PP1WINMODE)) == 0
+            // Every enabled screen mask keeps its inside.
+            && clip & !(clip >> 4) & 0xF == 0
+            // No part pixel at the end.
+            && (n == x.width as usize || n * bpp == bytes.len());
+        let (fx, fy) = self.block_px(&x.block, 0, line as i32);
+        if !plain || x.block.dx() < 0 || fx.unsigned_abs() > 1 << 28 {
+            return false;
+        }
+        if !self.owns_row(fy) {
+            return true;
+        }
+        let (mut x0, mut x1) = (0, WIDTH as i32 - 1);
+        let mut inside = (0..HEIGHT as i32).contains(&fy);
+        for m in (0..4).filter(|m| clip & (1 << m) != 0) {
+            let (mx, my) = (self.reg(reg::CLIP_X + 2 * m), self.reg(reg::CLIP_Y + 2 * m));
+            inside &= (signed16(my >> 16)..=signed16(my)).contains(&fy);
+            (x0, x1) = (x0.max(signed16(mx >> 16)), x1.min(signed16(mx)));
+        }
+        let from = (x0 - fx).clamp(0, n as i32);
+        let to = if inside { (x1 - fx + 1).clamp(from, n as i32) } else { from };
+        self.stats.dma_px_put += (to - from) as u64;
+        self.stats.dma_px_clipped += n as u64 - (to - from) as u64;
+        if from == to {
+            return true;
+        }
+        // Copy keeps 24 bits outside RGBA8888, which alone has a plane mask.
+        let (planes, keep) = if rgba8 {
+            (self.reg(if draws_b(field) { reg::COLORMASKLSBSB } else { reg::COLORMASKLSBSA }), u32::MAX)
+        } else {
+            (u32::MAX, if logic { 0xFF_FFFF } else { u32::MAX })
+        };
+        let at = (self.target(), (fx + from) as usize, fy as u32);
+        let bytes = &bytes[from as usize * bpp..to as usize * bpp];
+        let f = x.format;
+        // The usual formats as constants, so that their loops vectorise.
+        match (f, bpp) {
+            ((8, 0x10), 4) => self.put_run(at, planes, keep, bytes, 4, |p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
+            ((8, 0), 4) => self.put_run(at, planes, keep, bytes, 4, |p| u32::from_be_bytes([p[0], p[1], p[2], p[3]])),
+            ((7, 0), 3) => self.put_run(at, planes, keep, bytes, 3, |p| pack_rgb(p[0] as u32, p[1] as u32, p[2] as u32)),
+            _ if generic_format(f) => self.put_run(at, planes, keep, bytes, bpp, |p| fb_pixel(f, p)),
+            _ => self.put_run(at, planes, keep, bytes, bpp, |p| from_host(f, p.iter().fold(0, |a, &b| a << 8 | b as u64))),
+        }
+        true
+    }
+
+    /// Store host pixels rightwards from (`x`, `y`), a tile's run at a time.
+    #[inline(always)]
+    fn put_run(&mut self, (b, x, y): (Buffer, usize, u32), planes: u32, keep: u32, mut bytes: &[u8], bpp: usize, px: impl Fn(&[u8]) -> u32) {
+        let mut x = x;
+        while !bytes.is_empty() {
+            let n = (TILE_W - x % TILE_W).min(bytes.len() / bpp);
+            let (run, rest) = bytes.split_at(n * bpp);
+            let at = b.locate(x as u32, y).0;
+            for (w, p) in self.mem.words[at..at + n].iter_mut().zip(run.chunks_exact(bpp)) {
+                *w = (*w & !WORD_MASK) | ((*w as u32 & !planes) | (px(p) & keep & planes)) as u64;
+            }
+            (bytes, x) = (rest, x + n);
         }
     }
 
@@ -4600,6 +4683,71 @@ mod tests {
         r.write(reg::LINE_START, 300 << 16 | 40, false);
         r.write(reg::LINE_END, 303 << 16 | 40, true);
         assert_eq!((300..304).map(|x| px(&r, x, 40)).collect::<Vec<_>>(), [0, 0xF, 0, 0xF]);
+    }
+
+    /// The run-at-a-time store leaves what the per-pixel one does, under
+    /// random formats, masks, buffers, positions and raster engines.
+    #[test]
+    fn plain_lines_store_what_single_pixels_do() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = |n: u32| {
+            (0..3).for_each(|i| seed ^= if i == 1 { seed >> 7 } else { seed << [13, 0, 17][i] });
+            ((seed >> 32) as u32) % n
+        };
+        let (mut fast, mut slow) = (x_server(), x_server());
+        for i in 0..fast.mem.words.len() {
+            let v = (rnd(u32::MAX) as u64) << 32 | rnd(u32::MAX) as u64;
+            (fast.mem.words[i], slow.mem.words[i]) = (v, v);
+        }
+        let mut stored = 0;
+        for trial in 0..3000 {
+            let w = if rnd(3) == 0 { 150 + rnd(300) } else { 1 + rnd(60) };
+            let on = rnd(16);
+            let mut regs = vec![
+                (reg::PP1FILLMODE, [2, 2, 2, 3, 3, rnd(8)][rnd(6) as usize] << 8 | rnd(6) << 14 | [0, 4 | 3 << 26, 4 | 6 << 26][rnd(3) as usize]),
+                (reg::COLORMASKLSBSA, [u32::MAX, 0xFF_FFFF, rnd(u32::MAX)][rnd(3) as usize]),
+                (reg::COLORMASKLSBSB, [u32::MAX, 0xFF_FFFF, rnd(u32::MAX)][rnd(3) as usize]),
+                (reg::DRBPOINTERS, 0x240 | [0, 0x2E0][rnd(2) as usize] << 10),
+                (reg::XYWIN, 1023 << 16 | rnd(100)),
+                (reg::CLIP_MODE, on | if rnd(8) != 0 { on << 4 } else { rnd(16) << 4 }),
+                (reg::PP1WINMODE, if rnd(16) == 0 { 0xF0 } else { 0 }),
+                (reg::FILLMODE, 5 << 22),
+                (reg::XFRMODE, [0xC0_0080, 0x80, 0x70, 0xC0_0081, 0xC0_0070, 0x71, 0x01, 0x00, 0xC0_0030, 0x88][rnd(10) as usize]),
+                (reg::XFRSIZE, 4 << 16 | w),
+            ];
+            for m in 0..4 {
+                let lo = rnd(60) as i32 - 30;
+                regs.push((reg::CLIP_X + 2 * m, (lo as u16 as u32) << 16 | (lo as u32).wrapping_add(rnd(500)) & 0xFFFF));
+                regs.push((reg::CLIP_Y + 2 * m, rnd(40) << 16 | 2047));
+            }
+            let engine = [(0, 0), (0, 1), (1, 1)][rnd(3) as usize];
+            let (x0, y0) = (rnd(80) as i32 - 10, rnd(1100));
+            let x1 = if rnd(8) == 0 { x0 - (w as i32 - 1) } else { x0 + (w as i32 - 1) };
+            for r in [&mut fast, &mut slow] {
+                r.set_engine(engine.0, engine.1);
+                regs.iter().for_each(|&(reg, v)| _ = r.write(reg, v, false));
+                block(r, x0 as u16 as u32, y0, x1 as u16 as u32, y0 + 3);
+            }
+            let x = *slow.xfer.as_ref().unwrap();
+            for line in 0..2 {
+                // Up to a pixel short or long.
+                let len = (w * x.bpp + rnd(2 * x.bpp + 1)).saturating_sub(x.bpp);
+                let bytes: Vec<u8> = (0..len).map(|_| rnd(256) as u8).collect();
+                let before = fast.stats.dma_px_put;
+                if fast.put_line_plain(&x, line, &bytes) {
+                    stored += (fast.stats.dma_px_put != before) as u32;
+                } else {
+                    fast.put_line_pixels(&x, line, &bytes, false);
+                }
+                slow.put_line_pixels(&x, line, &bytes, false);
+                let counts = |r: &Rss| (r.stats.dma_px_put, r.stats.dma_px_clipped);
+                assert_eq!(counts(&fast), counts(&slow), "trial {trial} line {line}: {regs:x?}");
+            }
+            if trial % 100 == 99 {
+                assert!(fast.mem.words == slow.mem.words && fast.cid[..] == slow.cid[..], "by trial {trial}");
+            }
+        }
+        assert!(stored > 500, "only {stored} lines took the plain route");
     }
 }
 

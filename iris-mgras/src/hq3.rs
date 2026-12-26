@@ -1686,9 +1686,10 @@ impl Hq3Engine {
                 }
                 format_pixels(self.formatter, &mut bytes);
                 match &mut peer {
-                    DmaPeer::EramIn(buf) => buf.extend(bytes.chunks(4).map(|c| {
-                        c.iter().enumerate().fold(0u32, |w, (j, b)| w | (*b as u32) << (24 - 8 * j))
-                    })),
+                    DmaPeer::EramIn(buf) => {
+                        bytes.resize(bytes.len().next_multiple_of(4), 0);
+                        buf.extend(bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())));
+                    }
                     _ => sink.dma_write_line(i, &bytes),
                 }
             }
@@ -1704,12 +1705,18 @@ fn read_host(mem: &dyn BusDevice, pa: u64, out: &mut [u8]) {
     let base = pa & !7;
     if mem.mem_ptr(base).is_some() {
         let skip = (pa - base) as usize;
-        let mut buf = vec![0u64; (skip + out.len()).div_ceil(8)];
-        if mem.read_block(base, &mut buf) == crate::traits::BUS_OK {
-            for (i, b) in out.iter_mut().enumerate() {
-                let at = skip + i;
-                *b = (buf[at / 8] >> (56 - 8 * (at % 8))) as u8;
+        let (mut words, mut bytes) = ([0u64; 64], [0u8; 512]);
+        // Whole doublewords a chunk, so each starts `skip` bytes into one.
+        let read = out.chunks_mut(504).enumerate().all(|(i, part)| {
+            let words = &mut words[..(skip + part.len()).div_ceil(8)];
+            let ok = mem.read_block(base + 504 * i as u64, words) == crate::traits::BUS_OK;
+            for (b, w) in bytes.chunks_exact_mut(8).zip(words) {
+                b.copy_from_slice(&w.to_be_bytes());
             }
+            part.copy_from_slice(&bytes[skip..skip + part.len()]);
+            ok
+        });
+        if read {
             return;
         }
     }
@@ -2062,7 +2069,7 @@ mod tests {
     fn read_host_matches_byte_reads() {
         let ram = Ram((0..0x2000u32).map(|i| (i * 7 + (i >> 8)) as u8).collect());
         for pa in [0x1000u32, 0x1001, 0x1003, 0x1007, 0x1008, 0x10F5] {
-            for len in [0usize, 1, 5, 7, 8, 9, 16, 23, 64, 0x100] {
+            for len in [0usize, 1, 5, 7, 8, 9, 16, 23, 64, 0x100, 503, 504, 505, 1009, 0xF00] {
                 let mut fast = vec![0u8; len];
                 read_host(&ram, pa.into(), &mut fast);
                 let slow: Vec<u8> = (0..len as u32).map(|i| ram.read8((pa + i) as u64).data).collect();
