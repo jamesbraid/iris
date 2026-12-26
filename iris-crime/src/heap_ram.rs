@@ -57,7 +57,7 @@ impl<O: ByteOrder> HeapRam<O> {
     }
 
     pub fn dma_offset(&self, addr: u32) -> Option<usize> {
-        self.view().dma_offset(addr)
+        RamView::dma_offset(self, addr)
     }
 }
 
