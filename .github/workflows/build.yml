@@ -246,7 +246,8 @@ jobs:
   macos:
     name: macOS (universal)
     needs: [version, macos-build]
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    # Only lipo and packaging run here; Intel runners queue far shorter than arm64.
+    runs-on: macos-15-intel
     # Three notarization round trips, each retrying a dropped connection. The
     # ceiling leaves room for an Apple-side queue without hiding a hang.
     timeout-minutes: 90
