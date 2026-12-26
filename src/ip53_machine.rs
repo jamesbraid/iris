@@ -58,6 +58,7 @@ use crate::ip35::{attach_vpro, BEDROCK_PORT};
 use crate::xtalk::Upstream;
 use crate::ip35::node::NodeSpec;
 use crate::sn::BoardIo;
+use crate::snapshot::BoardList;
 use crate::pci::{DevFn, PciToPciBridge, PCI_INTA};
 use crate::topology::MachineSlotKind;
 use crate::sn::{NodeBoard};
@@ -457,7 +458,7 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
         refusal: None,
         blockers: vec![Arc::new(move || blocking.snapshot_blocker())],
         cards: None,
-        vpro: vpro.iter().map(|(at, v)| (if vpro.len() == 1 { "vpro".to_string() } else { format!("vpro_{at}") }, v.clone())).collect(),
+        boards: vpro.iter().map(|(at, v)| (if vpro.len() == 1 { "vpro".to_string() } else { format!("vpro_{at}") }, BoardList::Vpro, v.clone() as _)).collect(),
     };
     let cpu_presence = presence;
     scsi.register_locks();

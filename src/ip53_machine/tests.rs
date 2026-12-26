@@ -692,6 +692,15 @@ fn a_second_vpro_sits_at_widget_13_with_a_head_of_its_own() {
         let heads: Vec<_> = (0..3).map(|n| crate::workstation::Workstation::display(m, n)).collect();
         assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none());
         assert!(!Arc::ptr_eq(heads[0].as_ref().unwrap(), heads[1].as_ref().unwrap()));
+
+        // A snapshot keeps each under its slot's name: a write to widget 12 changes only that one.
+        let states: Vec<_> = crate::workstation::Workstation::snapshot_layout(m).boards.into_iter().map(|b| b.0).collect();
+        assert_eq!(states, ["vpro_xio12", "vpro_xio13"]);
+        let parts = || -> Vec<_> { m.io.snapshot.as_ref().unwrap().boards.iter().map(|b| b.2.snapshot_parts().unwrap()).collect() };
+        let before = parts();
+        assert_eq!(Pio(m.nodes[0].chip.pio()).pio_write(widget(12, 0x107c), 4, 0x1234), BUS_OK);
+        let after = parts();
+        assert!(after[0] != before[0] && after[1] == before[1]);
     });
 }
 

@@ -63,6 +63,7 @@ use crate::ip35::presence::PresenceHold;
 use crate::dev::serial_dev::connect_l1_board;
 use crate::ip35::{attach_ioc3, attach_usb, attach_vpro, xbridge_on};
 use crate::sn::BoardIo;
+use crate::snapshot::BoardList;
 use crate::topology::{DeviceFamily, MachineSlotKind};
 use crate::sn::NodeBoard;
 use crate::traits::{Device, Resettable, Saveable};
@@ -293,7 +294,7 @@ fn build_baseio(
         refusal: None,
         blockers: vec![Arc::new(move || blocking_usb.snapshot_blocker())],
         cards: None,
-        vpro: Vec::new(),
+        boards: Vec::new(),
     };
     let devices: Vec<Arc<dyn Device>> = vec![ioc3.clone(), usb, fibre];
     Ok(BoardIo {
@@ -468,7 +469,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
             Arc::new(move || reset.power_on()),
             Box::new(move |io| {
                 if let Some(s) = io.snapshot.as_mut() {
-                    s.vpro.push(("vpro".into(), vpro.clone()));
+                    s.boards.push(("vpro".into(), BoardList::Vpro, vpro.clone()));
                 }
                 io.displays.push(vpro.display());
                 io.gpu_faults.push(vpro.gpu_fault());
